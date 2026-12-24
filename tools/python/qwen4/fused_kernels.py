@@ -1,0 +1,501 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+"""Graph rewrites of `build_package.py --fused-kernels`: a Qwen4 CUDA package for the fused kernels of ONNX Runtime.
+
+Target graph:
+  * GatedDeltaNetMixer: the state updates of a verify step become inputs of the next one (deferred state updates), so the
+    engine does not replay them.
+  * QMoE: takes over the second projection and the gate of the shared expert (MatMulNBits and GatedAdd).
+  * The recurrence's gate projection runs before the large projection that shares its input, which then directly precedes
+    the mixer: the mixer loads its states while that projection runs.
+
+Drafter graph (dflash2.onnx): the LM head keeps the frequent tokens only, and everything between two projections of a
+sublayer becomes one ShiftMixTransition.
+
+Weights that change go to new files. The result needs an ONNX Runtime with these operators and inputs.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import onnx
+from gdn_mixer import _topological_sort, fuse_gated_delta_net_mixer
+from onnx import TensorProto, helper, numpy_helper
+from package_io import write_text_replacing
+
+_MS = "com.microsoft"
+_ALIGNMENT = 4096
+
+# Rows of the drafter's LM head that are kept: the most frequent tokens, which have the lowest IDs, and the special tokens.
+DRAFT_HEAD_TOKENS = 98304
+DRAFT_HEAD_SPECIAL_TOKENS = 320
+
+FUSED_SESSION_OPTIONS = {
+    "ep.cuda.fpa_intb_short_gemm": "1",  # the tensor-core kernels for the rows of a verify step
+    "ep.cuda.fpa_intb_large_m_reuse_min_m": "2048",  # no tuning stall in the first long prompt
+}
+# With one slot the engine defers the state updates and queues the next draft early; with more it does neither. The
+# eligibility matches no device, so the profile applies only when ORTGENAI_ENABLE_RUNTIME_PROFILE names it.
+SINGLE_REQUEST_PROFILE = {
+    "id": "gpu-single-request",
+    "eligibility": {"minimum_total_device_memory_bytes": 3, "maximum_total_device_memory_bytes": 4},
+    "overlay": {
+        "model": {
+            "decoder": {"session_options": {"session.moe.offload.mode": "disabled"}},
+            "qwen4_graph": {"prefill": {"max_chunk": 8192}},
+        },
+        "engine": {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1, "max_scheduled_tokens": 8192}},
+    },
+}
+
+
+def _attributes(node):
+    return {a.name: helper.get_attribute_value(a) for a in node.attribute}
+
+
+def _set_int(node, name, value):
+    next(a for a in node.attribute if a.name == name).i = value
+
+
+class _Index:
+    """Producers, consumers and initializers of a graph."""
+
+    def __init__(self, graph):
+        self.producer = {o: n for n in graph.node for o in n.output if o}
+        self.consumers = {}
+        for node in graph.node:
+            for name in node.input:
+                if name:
+                    self.consumers.setdefault(name, []).append(node)
+        self.initializers = {t.name: t for t in graph.initializer}
+        self.outputs = {o.name for o in graph.output}
+
+    def only_consumer(self, name):
+        consumers = self.consumers.get(name, [])
+        return consumers[0] if len(consumers) == 1 and name not in self.outputs else None
+
+    def ints(self, name):
+        tensor = self.initializers.get(name)
+        if tensor is None and name in self.producer and self.producer[name].op_type == "Constant":
+            tensor = _attributes(self.producer[name]).get("value")
+        if tensor is None or tensor.data_location == TensorProto.EXTERNAL:
+            return None
+        return numpy_helper.to_array(tensor).tolist()
+
+
+def _replace_nodes(graph, nodes):
+    nodes = _topological_sort(graph, nodes)
+    del graph.node[:]
+    graph.node.extend(nodes)
+
+
+def _remove_unused_initializers(graph):
+    used = {name for node in graph.node for name in node.input} | {o.name for o in graph.output}
+    kept = [t for t in graph.initializer if t.name in used]
+    del graph.initializer[:]
+    graph.initializer.extend(kept)
+
+
+def _dims(value_info):
+    return [d.dim_value or d.dim_param for d in value_info.type.tensor_type.shape.dim]
+
+
+def defer_state_updates(model, capacity):
+    """Adds pending_<state update> inputs and pending_state_update_count to every GatedDeltaNetMixer.
+
+    A deferred step needs room for all rows of a verify step (capacity), one more than the replay of a rejected one does.
+    The engine defers the recurrent states of all layers or of none.
+    """
+    graph = model.graph
+    mixers = [n for n in graph.node if n.op_type == "GatedDeltaNetMixer" and len(n.input) <= 12 and len(n.output) >= 5]
+    count = next((i for i in graph.input if i.name == "state_update_capture_count"), None)
+    if not mixers or count is None:
+        return 0
+    old = _attributes(mixers[0])["state_update_capacity"]
+    for node in graph.node:
+        if _attributes(node).get("state_update_capacity") == old:
+            _set_int(node, "state_update_capacity", capacity)
+    outputs = {}
+    for output in graph.output:
+        if not output.name.startswith("state_update."):
+            continue
+        dim = output.type.tensor_type.shape.dim[1]
+        if dim.dim_value % old != 0:
+            raise ValueError(f"{output.name} does not hold {old} updates: {_dims(output)}")
+        dim.dim_value = dim.dim_value // old * capacity
+        outputs[output.name] = output
+    for node in mixers:
+        node.input.extend([""] * (12 - len(node.input)))
+        for name in node.output[3:5]:
+            output = outputs[name]
+            graph.input.append(
+                helper.make_tensor_value_info(f"pending_{name}", output.type.tensor_type.elem_type, _dims(output))
+            )
+            node.input.append(f"pending_{name}")
+        node.input.append("pending_state_update_count")
+    graph.input.append(helper.make_tensor_value_info("pending_state_update_count", TensorProto.INT32, _dims(count)))
+    inputs = {i.name for i in graph.input}
+    if kept := [n for n in outputs if n.endswith(".recurrent_capsule") and f"pending_{n}" not in inputs]:
+        raise ValueError(f"no GatedDeltaNetMixer computes {', '.join(kept)}")
+    return len(mixers)
+
+
+def _has_nvfp4_experts(node):
+    return node.op_type == "QMoE" and _attributes(node).get("quant_type") == b"nvfp4"
+
+
+def fuse_shared_experts(model):
+    """GatedAdd(QMoE(x), MatMulNBits(activation), x, gate_weight) -> QMoE with the shared expert inputs.
+
+    Only for NVFP4 experts: the kernels of other experts gain nothing, and INT4 experts decode 1% slower.
+    """
+    graph = model.graph
+    index = _Index(graph)
+    dead = set()
+    for add in graph.node:
+        if add.op_type != "GatedAdd" or len(add.input) < 4:
+            continue
+        moe, dense = index.producer.get(add.input[0]), index.producer.get(add.input[1])
+        if moe is None or dense is None or not _has_nvfp4_experts(moe) or dense.op_type != "MatMulNBits":
+            continue
+        attributes = _attributes(dense)
+        if (
+            moe.input[0] != add.input[2]
+            or len(moe.input) > 21
+            or len(dense.input) != 3
+            or (attributes["bits"], attributes["block_size"], attributes.get("weight_prepacked", 0)) != (8, 32, 1)
+            or index.only_consumer(moe.output[0]) is None
+            or index.only_consumer(dense.output[0]) is None
+        ):
+            continue
+        moe.input.extend([""] * (21 - len(moe.input)))
+        moe.input.extend([*dense.input, add.input[3]])
+        moe.output[0] = add.output[0]
+        moe.attribute.extend(
+            [
+                helper.make_attribute("shared_expert_weight_bits", 8),
+                helper.make_attribute("shared_expert_block_size", 32),
+                helper.make_attribute("shared_expert_weight_prepacked", 1),
+            ]
+        )
+        dead |= {id(add), id(dense)}
+    if dead:
+        _replace_nodes(graph, [n for n in graph.node if id(n) not in dead])
+    return len(dead) // 2
+
+
+def order_gate_projections(model):
+    """Moves the decay/beta MatMul of a mixer before the MatMulNBits right in front of it that reads the same tensor."""
+    graph = model.graph
+    index = _Index(graph)
+    nodes = list(graph.node)
+    moved = 0
+    for i in range(1, len(nodes)):
+        projection, gate = nodes[i - 1], nodes[i]
+        if gate.op_type != "MatMul" or projection.op_type != "MatMulNBits" or gate.input[0] != projection.input[0]:
+            continue
+        mixer = index.only_consumer(gate.output[0])
+        if mixer is not None and mixer.op_type == "GatedDeltaNetMixer" and mixer.input[2] == gate.output[0]:
+            nodes[i - 1], nodes[i] = gate, projection
+            moved += 1
+    del graph.node[:]
+    graph.node.extend(nodes)
+    return moved
+
+
+def _set_external(tensor, location, offset, length):
+    del tensor.external_data[:]
+    for key, value in (("location", location), ("offset", offset), ("length", length)):
+        entry = tensor.external_data.add()
+        entry.key, entry.value = key, str(value)
+
+
+class _Weights:
+    """The external weights of a package and the new ones of the rewritten graph."""
+
+    def __init__(self, directory):
+        self.directory, self.new = Path(directory), {}
+
+    def rows(self, tensor, dtype):
+        if tensor.name in self.new:
+            return self.new[tensor.name]
+        if tensor.data_location != TensorProto.EXTERNAL:
+            return np.frombuffer(tensor.raw_data, dtype).reshape(tensor.dims[0], -1)
+        entries = {e.key: e.value for e in tensor.external_data}
+        offset = int(entries.get("offset", 0))
+        path = self.directory / entries["location"]
+        return np.fromfile(path, dtype, int(np.prod(tensor.dims)), offset=offset).reshape(tensor.dims[0], -1)
+
+    def replace(self, tensor, rows, dims):
+        """Gives a weight new contents under the same name."""
+        self.new[tensor.name] = rows
+        del tensor.dims[:], tensor.external_data[:]
+        tensor.ClearField("raw_data")
+        tensor.data_location = TensorProto.EXTERNAL
+        tensor.dims.extend(dims)
+
+    def save(self, graph, directory, location):
+        """Writes the new weights the graph uses to a new file: an existing one may be a hard link to the source package."""
+        tensors = [t for t in graph.initializer if t.name in self.new]
+        if not tensors:
+            return
+        with open(Path(directory) / location, "xb") as file:
+            for tensor in tensors:
+                file.write(b"\0" * (-file.tell() % _ALIGNMENT))
+                offset, data = file.tell(), np.ascontiguousarray(self.new[tensor.name]).tobytes()
+                file.write(data)
+                _set_external(tensor, location, offset, len(data))
+
+
+def order_decay_before_beta(model, weights):
+    """Swaps the halves of a merged beta/decay projection: GatedDeltaNetMixer reads such a tensor as [decay, beta]."""
+    graph = model.graph
+    index = _Index(graph)
+    count = 0
+    for node in graph.node:
+        if node.op_type != "GatedDeltaNet":
+            continue
+        decay, beta = node.input[4:6]
+        split = index.producer.get(decay)
+        projection = index.producer.get(split.input[0]) if split is not None and split.op_type == "Split" else None
+        if (
+            projection is None
+            or projection.op_type != "MatMul"
+            or list(split.output) != [beta, decay]
+            or index.only_consumer(projection.output[0]) is None
+        ):
+            continue
+        weight = index.initializers[projection.input[1]]
+        dtype = {TensorProto.BFLOAT16: np.uint16, TensorProto.FLOAT16: np.uint16, TensorProto.FLOAT: np.uint32}
+        if weight.data_type not in dtype:
+            raise ValueError(f"{weight.name} is not a floating-point weight")
+        first, second = np.split(weights.rows(weight, dtype[weight.data_type]), 2, axis=1)
+        weights.replace(weight, np.concatenate([second, first], axis=1), list(weight.dims))
+        split.output[0], split.output[1] = decay, beta
+        count += 1
+    return count
+
+
+def use_active_verify_rows(model):
+    """A verify step computes only the rows of the tokens that were drafted."""
+    nodes = [n for n in model.graph.node if n.op_type == "SpeculativePrefixCommit"]
+    for node in nodes:
+        if "use_active_verify_rows" in _attributes(node):
+            _set_int(node, "use_active_verify_rows", 1)
+        else:
+            node.attribute.append(helper.make_attribute("use_active_verify_rows", 1))
+    return len(nodes)
+
+
+def shrink_draft_head(model, weights, tokens=DRAFT_HEAD_TOKENS, special_tokens=DRAFT_HEAD_SPECIAL_TOKENS):
+    """Keeps the LM head rows of the first `tokens` and the last `special_tokens` token IDs of a drafter.
+
+    The drafter then never proposes the other tokens. This lowers the acceptance a little and does not change the output.
+    """
+    graph = model.graph
+    index = _Index(graph)
+    top_k = next((n for n in graph.node if n.op_type == "TopK"), None)
+    head = top_k
+    while head is not None and head.op_type != "MatMulNBits":
+        head = index.producer.get(head.input[0])
+    if head is None or len(head.input) != 3 or index.only_consumer(head.output[0]) is None:
+        return 0
+    vocabulary = _attributes(head)["N"]
+    if tokens + special_tokens >= vocabulary:
+        return 0
+    if tokens % 4 or special_tokens % 4 or vocabulary % 4:
+        raise ValueError("the token counts of the drafter head must be multiples of 4")
+    kept = np.r_[:tokens, vocabulary - special_tokens : vocabulary]
+    for name, dtype, columns in ((head.input[1], np.uint8, 4), (head.input[2], np.uint16, 1)):
+        tensor = index.initializers[name]
+        if index.only_consumer(name) is None:
+            raise ValueError(f"the drafter head weight {name} has another reader")
+        groups = weights.rows(tensor, dtype).reshape(vocabulary // columns, -1)[kept[::columns] // columns]
+        weights.replace(tensor, groups.reshape(len(kept), -1), [len(kept), *tensor.dims[1:]])
+    _set_int(head, "N", len(kept))
+    graph.initializer.append(numpy_helper.from_array(kept.astype(np.int64), "draft_head.token_ids"))
+    token_ids, top_k.output[1] = top_k.output[1], "draft_head.rows"
+    gather = helper.make_node(
+        "Gather", ["draft_head.token_ids", "draft_head.rows"], [token_ids], "draft_head/token_ids"
+    )
+    graph.node.insert(list(graph.node).index(top_k) + 1, gather)
+    del graph.value_info[:]
+    return 1
+
+
+def fuse_draft_transitions(model, block_length):
+    """Fuses norm, mix projection and shifted gating between the projections of a DFlash2 drafter.
+
+    A sublayer is norm -> prepare mix -> projections -> finish mix, where mix(x, a, b) = x * a + (x one row down) * b. One
+    projection of the normalized rows gives the factors a and b of both mixes. Any other layout raises ValueError.
+    """
+    graph = model.graph
+    index = _Index(graph)
+
+    def unexpected(name):
+        return ValueError(f"unexpected drafter layout at {name}")
+
+    def reader(name, op_type):
+        node = index.only_consumer(name)
+        if node is None or node.op_type != op_type:
+            raise unexpected(name)
+        return node
+
+    def other_input(node, name):
+        return node.input[1] if node.input[0] == name else node.input[0]
+
+    def mix(factors):
+        """The names of x and of mix(x, *factors)."""
+        a, b = (reader(factor, "Reshape").output[0] for factor in factors)
+        term_a, term_b = reader(a, "Mul"), reader(b, "Mul")
+        total = reader(term_a.output[0], "Add")
+        x, shifted = other_input(term_a, a), other_input(term_b, b)
+        concat = index.producer.get(shifted)
+        rows = index.producer.get(concat.input[1]) if concat is not None and concat.op_type == "Concat" else None
+        if (
+            rows is None
+            or rows.op_type != "Slice"
+            or rows.input[0] != x
+            or [index.ints(name) for name in rows.input[1:]] != [[0], [-1], [0]]
+            or _attributes(concat)["axis"] != 0
+            or reader(rows.output[0], "Concat") is not concat
+            or reader(shifted, "Mul") is not term_b
+            or reader(term_b.output[0], "Add") is not total
+        ):
+            raise unexpected(total.output[0])
+        return x, total.output[0]
+
+    mixes = [n for n in graph.node if n.op_type == "MatMul" and "kernel_projection" in n.input[1]]
+    if not mixes:
+        return 0
+    first = index.producer.get(mixes[0].input[0])
+    if first is None or first.op_type != "SimplifiedLayerNormalization":
+        raise unexpected(mixes[0].input[0])
+    fused, finish = {}, None
+    for position, norm in enumerate(
+        [first, *(n for n in graph.node if n.op_type == "SkipSimplifiedLayerNormalization")]
+    ):
+        outputs = [norm.output[0], "", ""]
+        if position == 0:
+            inputs = ["", "", *norm.input[:2]]
+        else:
+            if finish is None or norm.input[1] != finish[1] or index.only_consumer(finish[1]) is not norm:
+                raise unexpected(norm.output[0])
+            inputs = [finish[0], f"shift_mix.{position - 1}.finish_mix", norm.input[0], norm.input[2]]
+            outputs[1] = norm.output[3] if len(norm.output) > 3 else ""
+        finish = None
+        readers = index.consumers.get(norm.output[0], [])
+        projection = next((n for n in readers if any(n is m for m in mixes)), None)
+        if projection is not None:
+            factors = reader(projection.output[0], "Reshape").output[0]
+            add = reader(factors, "Add")
+            mask = reader(add.output[0], "Mul")
+            split = reader(reader(mask.output[0], "Reshape").output[0], "Split")
+            base = index.initializers.get(other_input(add, factors))
+            first_rows = index.initializers.get(other_input(mask, add.output[0]))
+            if base is None or first_rows is None or len(split.output) != 4 or len(readers) != 3:
+                raise unexpected(split.output[0])
+            if list(first_rows.dims[:3]) != [1, block_length, 4]:
+                raise ValueError(f"the drafter does not compute blocks of {block_length} rows")
+            normalized, prepared = mix(split.output[:2])
+            finish = mix(split.output[2:])
+            if normalized != norm.output[0] or norm.output[0] in index.outputs:
+                raise unexpected(norm.output[0])
+            inputs += [projection.input[1], base.name]
+            outputs = [prepared, outputs[1], f"shift_mix.{position}.finish_mix"]
+        while not outputs[-1]:
+            outputs.pop()
+        fused[id(norm)] = helper.make_node(
+            "ShiftMixTransition",
+            inputs,
+            outputs,
+            name=f"shift_mix.{position}",
+            domain=_MS,
+            epsilon=_attributes(norm)["epsilon"],
+            block_length=block_length,
+        )
+    if finish is not None or sum(len(node.input) == 6 for node in fused.values()) != len(mixes):
+        raise unexpected(mixes[-1].output[0])
+    produced = {o for node in fused.values() for o in node.output if o}
+    nodes = [fused.get(id(n), n) for n in graph.node if id(n) in fused or not any(o in produced for o in n.output if o)]
+    needed, live = {o.name for o in graph.output}, []
+    for node in reversed(nodes):
+        if any(o in needed for o in node.output if o):
+            live.append(node)
+            needed.update(name for name in node.input if name)
+    del graph.node[:]
+    graph.node.extend(reversed(live))
+    _remove_unused_initializers(graph)
+    del graph.value_info[:]
+    return len(fused)
+
+
+def _replace_model(model, path):
+    path.unlink()  # the file may be a hard link
+    onnx.save(model, path)
+
+
+def _graph_files(package, config):
+    """The target and the drafter graph of a package that has one of each, which every runtime profile uses.
+
+    The other graphs that the runtime can select, such as those of a context tier, are in the package too.
+    """
+    models = [config["model"], *(p.get("overlay", {}).get("model", {}) for p in config.get("runtime_profiles", []))]
+    target, drafter, embedding = (
+        {(package / m[name]["filename"]).resolve() for m in models if m.get(name, {}).get("filename")}
+        for name in ("decoder", "dflash2", "embedding")
+    )
+    others = {p.resolve() for p in package.rglob("*.onnx")} - drafter - embedding
+    if len(target) != 1 or others != target or len(drafter) != 1:
+        raise ValueError("the fused kernels need a package with one target graph and a DFlash2 drafter")
+    return target.pop(), drafter.pop()
+
+
+def _unbind_pooled_weights(manifest, session, names):
+    """Makes a graph load weights that no longer equal those of the pool from its own file."""
+    if not manifest.is_file():
+        return
+    lines = manifest.read_text(encoding="utf-8").splitlines()
+    kept = [line for line in lines if line.split()[:2] != ["session", session] or line.split()[2] not in names]
+    if kept != lines:
+        write_text_replacing(manifest, "\n".join(kept) + "\n")
+
+
+def apply_fused_kernels(package, config):
+    """Rewrites the package in place, and its config, for the fused CUDA kernels. Weight files are only added.
+
+    Raises ValueError when a part of the package does not have the expected form, so that the result is never half fused.
+    """
+    package = Path(package)
+    target, drafter = _graph_files(package, config)
+    rows = config["model"]["dflash2"]["block_size"]
+    counts = {}
+    weights = _Weights(target.parent)
+    model = onnx.load(target, load_external_data=False)
+    if any(i.name == "tree_parent_ids" for i in model.graph.input):
+        raise ValueError("the target graph verifies trees; the engine cannot defer their state updates")
+    order_decay_before_beta(model, weights)
+    counts["fused mixers"] = fuse_gated_delta_net_mixer(model, base_dir=target.parent)
+    counts["active verify rows"] = use_active_verify_rows(model)
+    counts["deferred mixers"] = defer_state_updates(model, rows)
+    if any(_has_nvfp4_experts(node) for node in model.graph.node):
+        counts["shared experts"] = fuse_shared_experts(model)
+    order_gate_projections(model)
+
+    draft_weights = _Weights(drafter.parent)
+    draft_model = onnx.load(drafter, load_external_data=False)
+    counts["draft heads"] = shrink_draft_head(draft_model, draft_weights)
+    counts["draft transitions"] = fuse_draft_transitions(draft_model, rows)
+    if missing := [name for name, count in counts.items() if count == 0]:
+        raise ValueError(f"the package has no {', '.join(missing)}; is it a Qwen4 package without fused kernels?")
+
+    weights.save(model.graph, target.parent, "fused_target.data")
+    _replace_model(model, target)
+    draft_weights.save(draft_model.graph, drafter.parent, "fused_drafter.data")
+    _replace_model(draft_model, drafter)
+    _unbind_pooled_weights(package / "weights_pool.txt", "dflash2", draft_weights.new)
+
+    config["model"]["decoder"]["session_options"].update(FUSED_SESSION_OPTIONS)
+    return counts
