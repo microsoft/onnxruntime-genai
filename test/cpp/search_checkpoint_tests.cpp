@@ -220,9 +220,13 @@ TEST(BeamSearchScorerTest, NoEarlyStoppingUsesEachBatchEntrysOwnCandidateScores)
   Sequences sequences(*params);
   BeamSearchScorer scorer(*params);
 
-  // A 3-token prompt in each of the batch_size * num_beams rows.
+  // A 3-token prompt in each of the batch_size * num_beams rows. AfterAppendNextTokens only
+  // advances the length and swaps in the next-sequences buffer, so write the prompt there first.
   auto prompt = params->p_device->Allocate<int32_t>(4 * 3);
   std::fill(prompt.CpuSpan().begin(), prompt.CpuSpan().end(), 5);
+  auto next_sequences = sequences.GetNextSequences().CpuSpan();
+  for (size_t row = 0; row < 4; ++row)
+    std::fill_n(next_sequences.begin() + row * config.search.max_length, 3, 5);
   sequences.AfterAppendNextTokens(prompt, 4);
 
   // 2 * num_beams candidates per batch entry, sorted by score. In both entries the two best
