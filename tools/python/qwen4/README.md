@@ -335,6 +335,17 @@ Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that gra
   - Pass `--clean-package` to `build_package.py` or `build_package_gguf.py` (or `--clean-from <existing_pkg> --out <clean_pkg>` to `build_package.py`) to emit a clean model-data package without bundled `provider/*` runtime binaries, `*.matmulnbits_fpa_intb.tsv` / `*.lock` sidecars, `bank_metadata.json`, `qmoe_bank_metadata.json`, `package_manifest.json`, or `generation_config.json`.
   - `--clean-from` recovers the source target/drafter architecture, refreshes standard hardware tiers, and preserves custom profile IDs and their referenced graphs/data. Exported profiles win over source profiles with the same ID; a source-only profile whose eligibility overlaps an exported profile (the runtime would reject the ambiguity) is omitted, and each omitted ID is printed with the exported profile IDs it conflicts with and returned in `omitted_source_profiles`. Expert popularity files are optional; an existing source filename is reused when present. Qwen4 batched tiers use architecture-specific drafter reservations, not the Qwen3.8-only `6B + 7` formula.
   - `genai_config.json` sets `model.qwen4_graph.plane_library = ""` (selecting the plane built into `onnxruntime-genai-cuda`), sets `ep.cuda.gemm_tactic_cache_to_model = "0"` across `decoder` and `dflash2` sessions so inference leaves no `.tsv` / `.tsv.lock` sidecars in the model directory, and emits production-only monotonic `runtime_profiles` (omitting `32k` / `64k` / `128k` full-VRAM profiles so full-VRAM GPUs always get `256k` context across `B = 1, 2, 4, 8`, while routing `consumer-gpu-*` offload profiles to `model_int8kv.onnx` + `expert-profile.bin`).
+- **Fused CUDA kernels for Qwen4-35B-A3B (`--fused-kernels`)**: `--clean-from <package> --fused-kernels` also rewrites the exported graphs (`fused_kernels.py`). The weights of the target model stay the same:
+  - The drafter's LM head keeps the first 98,304 and the last 320 tokens.
+  - Verify steps compute only the rows of the drafted tokens.
+  - `GatedDeltaNetMixer` replaces the token mixer of a Gated DeltaNet layer and gets the `pending_state_update.*` inputs: the accepted transitions of a verify step are applied at the start of the next one, and the engine no longer replays them.
+  - `QMoE` with NVFP4 experts computes the shared expert: the `MatMulNBits` and `GatedAdd` behind it become its inputs 21 to 24 (INT8 weights). INT4 experts keep the separate nodes, which decode 1% faster.
+  - The drafter runs everything between two projections of a sublayer in one `ShiftMixTransition`.
+  - The source must be a package with one target graph and a DFlash2 drafter, without tree verification. The export fails without output when a graph does not have the expected form.
+  - `--int4-dense --hf-dir <checkpoint>` also converts 48 dense projections from INT8 to INT4, quantized from the checkpoint with a scale search: the LM head, the inputs of all token mixers (without the columns nothing reads), and the attention outputs except those of layers 11, 15 and 19. The recurrence outputs and the shared experts stay INT8. This is a trade: on an RTX 5090 a verify step takes 4.5 instead of 5.1 ms, and the KLD of the logits against the unquantized model rises from 0.05 to 0.08 in verify steps. The source package needs INT8 projections (the default `--linear-bits`), and `--hf-dir` must be the checkpoint it was built from: its INT8 weights are recomputed and compared first.
+  - With INT4 projections the session option `ep.cuda.matmul_nbits_w8a8_prefill=2` selects their INT8 prompt kernel on SM 12.0. With the default of `1` only INT8 projections take it, and prompts run about 20% slower on an RTX 5090.
+  - The Engine section and, without `--runtime-profiles`, the runtime profiles of the source package are kept. The opt-in profile `gpu-single-request` is added, unless its eligibility overlaps that of another profile: with `max_batch_size` 1 the engine defers state updates and drafts ahead, which it does not do with more slots. Select it with `ORTGENAI_ENABLE_RUNTIME_PROFILE=gpu-single-request` when only one request runs at a time.
+  - The result needs an ONNX Runtime with these operators, inputs and option values. Prompts use the fused recurrence kernel when the session options set `ep.cuda.gated_delta_net_bf16_precision` to `bf16`. Set `ORT_CUDA_GEMM_TACTIC_CACHE_DIR` to a writable directory to keep the GEMM tuning results between processes: it cuts the load time and the first request of a process.
 - **Coexisting `model.onnx` (`256K` Standard RoPE) + `model_1m.onnx` (`1M` YaRN-4) (`--emit-1m-yarn-variant` / `rc8_*` presets)**:
   - Long-context capacity must be demonstrated by the selected graph's exported capacity metadata and bounded by its rotary tables. Renaming a legacy symbolic graph to `model_1m.onnx` does not qualify it for `512K` or `1M`.
   - The YaRN variant is constructed through shared `OnnxSourceModel`/`Model` emission: capacity, cache shapes, indexer attributes, and rotary initializers are supplied during construction, not patched into an exported graph. Existing weight slices retain their external references; saving the new header does not overwrite another component's `.onnx.data` file. This path requires the shared Python model-builder dependencies and uses the repository's `src/python/py/models` import path. CPU ORT rotary-table/capacity reload tests are not CUDA custom-op or full-model hardware parity evidence.
@@ -346,6 +357,19 @@ Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that gra
 python tools/python/qwen4/build_package.py \
   --clean-from /data/tlwu/qwen_flash_next_rc6_2b375_fp32 \
   --out /data/tlwu/qwen_flash_next_rc7_2b375_fp32
+
+# Rewrite a Qwen4-35B-A3B package for the fused CUDA kernels:
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_dflash2_fused \
+  --fused-kernels
+
+# The same with INT4 instead of INT8 weights in 48 dense projections:
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
+  --fused-kernels --int4-dense \
+  --hf-dir /data/tlwu/Qwen4-35B-A3B
 
 # Or build a clean RC6 package directly from checkpoints:
 python tools/python/qwen4/build_package.py \

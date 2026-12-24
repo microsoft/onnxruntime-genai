@@ -5573,6 +5573,98 @@ def test_clean_export_reports_source_profiles_it_omits_for_overlapping_eligibili
     assert "Omitting source runtime profile 'custom-everywhere'" in capsys.readouterr().out
 
 
+def test_fused_kernels_need_a_package_and_int4_its_checkpoint(builders, capsys):
+    for args, message in (
+        (["--out", "o", "--hf-dir", "h", "--fused-kernels"], "pass it with --clean-from"),
+        (["--clean-from", "s", "--out", "o", "--int4-dense", "--hf-dir", "h"], "an addition to --fused-kernels"),
+        (["--clean-from", "s", "--out", "o", "--fused-kernels", "--int4-dense"], "needs --hf-dir"),
+    ):
+        with pytest.raises(SystemExit):
+            builders.pkg.main(args)
+        assert message in capsys.readouterr().err
+
+
+def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after_a_failure(
+    builders, tmp_path, monkeypatch, capsys
+):
+    pkg = builders.pkg
+    base, pool = make_synthetic_rc5_base_package(tmp_path / "base", num_layers=4, num_experts=8)
+    src, out = tmp_path / "src", tmp_path / "fused"
+    assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    cfg["engine"] = {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1}}
+    calls = []
+    monkeypatch.setattr(pkg, "_checkpoint_quantizer", lambda hf_dir: f"quantizer of {hf_dir}")
+    monkeypatch.setattr(pkg, "apply_fused_kernels", lambda *args: calls.append(args[2]) or {"steps": 1})
+    args = ["--clean-from", str(src), "--out", str(out), "--fused-kernels", "--copy"]
+    # The runtime rejects overlapping profiles, so the profile for one request is not added to one for every device.
+    for minimum, profiles in ((1, ["custom"]), (1 << 30, ["custom", "gpu-single-request"])):
+        eligibility = {"minimum_total_device_memory_bytes": minimum}
+        cfg["runtime_profiles"] = [{"id": "custom", "eligibility": eligibility, "overlay": {}}]
+        (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        assert pkg.main(args) == 0
+        exported = json.loads((out / "genai_config.json").read_text(encoding="utf-8"))
+        assert exported["engine"] == cfg["engine"]
+        assert [p["id"] for p in exported["runtime_profiles"]] == profiles
+        assert ("Not adding runtime profile 'gpu-single-request'" in capsys.readouterr().out) == (minimum == 1)
+    int4 = ["--clean-from", str(src), "--out", str(tmp_path / "int4"), "--fused-kernels", "--copy"]
+    assert pkg.main([*int4, "--int4-dense", "--hf-dir", str(tmp_path / "hf")]) == 0
+    assert calls == [None, None, f"quantizer of {tmp_path / 'hf'}"]
+
+    def fail(*args, **kwargs):
+        raise ValueError("another package")
+
+    for stage in ("apply_external_data_layout", "apply_fused_kernels"):
+        monkeypatch.setattr(pkg, stage, fail)
+        with pytest.raises(SystemExit):
+            pkg.main(args)
+        assert not out.exists()
+
+
+def test_scale_search_lowers_the_error_of_int4_blocks(builders):
+    weight = torch.randn(16, 128, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    weight[0, :32] = 0
+    weight[1, :32] = 0
+    weight[1, 5] = 8.0  # a positive extreme takes the code -8 with a negative scale
+
+    def error(search_scales):
+        packed, scales = builders.pkg.fast_quant_prepack_batch(
+            weight, bits=4, device="cpu", search_scales=search_scales
+        )
+        assert packed.shape == (16, 4, 16) and torch.isfinite(scales.float()).all()
+        scale = scales.float().repeat_interleave(32, dim=1)
+        codes = torch.where(scale != 0, torch.round(weight.float() / scale), torch.zeros_like(scale)).clamp(-8, 7)
+        return (codes * scale - weight.float()).square().reshape(16, 4, 32).sum(-1), scales
+
+    (plain, _), (searched, scales) = error(False), error(True)
+    assert (searched <= plain).all() and searched.sum() < 0.95 * plain.sum()
+    assert (scales < 0).any()
+
+
+def test_checkpoint_weights_are_quantized_in_row_batches(builders, tmp_path, monkeypatch):
+    weight = torch.randn(80, 64, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    parts = {"a.weight": weight[:24], "b.weight": weight[24:]}
+    _write_safetensors_file(
+        tmp_path / "model.safetensors",
+        {name: ("BF16", list(rows.shape), rows.view(torch.uint8).numpy().tobytes()) for name, rows in parts.items()},
+    )
+    quantize_batch, batches = builders.pkg.fast_quant_prepack_batch, []
+
+    def record(rows, **kwargs):
+        batches.append(len(rows))
+        return quantize_batch(rows, device="cpu", **kwargs)
+
+    monkeypatch.setattr(builders.pkg, "fast_quant_prepack_batch", record)
+    quantize = builders.pkg._checkpoint_quantizer(tmp_path, batch_rows=32)
+    for bits in (8, 4):
+        batches.clear()
+        blocks, scales = quantize(list(parts), bits, True)
+        assert batches == [32, 32, 16]
+        expected_blocks, expected_scales = quantize_batch(weight, bits=bits, device="cpu", search_scales=True)
+        assert np.array_equal(blocks, expected_blocks.numpy())
+        assert np.array_equal(scales, expected_scales.view(torch.uint16).numpy())
+
+
 def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
     intersect = builders.pkg._profile_eligibilities_intersect
     discrete = {"is_integrated": False}
