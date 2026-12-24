@@ -1182,6 +1182,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   bool CanUseDevicePrefillEmbedding() const noexcept;
   void StepPrefill(std::span<const int32_t> tokens);
   std::vector<float> ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row);
+  const uint8_t* CopyLogitsRowsToHost(const void* logits, size_t rows, size_t row_bytes, const char* what);
   void ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElementDataType type, std::vector<float>& out) const;
   void SaveSamplingLogits(OrtIoBinding& binding, size_t slot, size_t row);
   bool SampledDflashActive(int slot) const;
@@ -1197,6 +1198,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::array<bool, kMaxBatch> sampled_inflight_{};
   std::array<std::vector<float>, kMaxBatch> sampling_logits_;
   std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
+  PlaneHostBuffer logits_host_;  // pinned: see CopyLogitsRowsToHost
+  size_t logits_host_bytes_{};
   void FastAppend(std::span<const int32_t> tokens);
   void FastAppendSlot(int slot, std::span<const int32_t> tokens);
   void FastAppendSlotsBatched(int first_slot, std::span<const std::span<const int32_t>> chunks);
