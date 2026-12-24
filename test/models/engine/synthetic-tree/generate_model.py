@@ -8,7 +8,8 @@
 Each packed row caches key = token + 1 and value = (position + 1) * (token + 3) at slot past + row offset, like
 PagedAttention. Its next token is a hash of key * value summed over the request's cached rows, the row and its
 ancestors: the tree_parent_ids chain for a tree request, every earlier row of the request for a linear one (-2). A
-wrong parent, position, sentinel or cache compaction therefore changes the emitted tokens.
+wrong parent, position or cache compaction therefore changes the emitted tokens. So does a request whose rows are neither
+all linear (-2) nor a tree (-1 for the root and only for it, a row for the others): all its rows select other tokens.
 """
 
 from pathlib import Path
@@ -51,6 +52,7 @@ initializers = [
     int64("one", 1),
     int64("three", 3),
     int64("linear_row", -2),
+    int64("root_row", -1),
     int64("block_size", BLOCK_SIZE),
     int64("axis0", [0]),
     int64("axis1", [1]),
@@ -144,9 +146,25 @@ for i in range(5):
         helper.make_node("Min", [f"paths_{i}", "one"], [f"reach_{i + 1}"]),
     ]
 nodes += [
+    # Requests with inconsistent sentinels; the first row tells whether a request is linear.
+    helper.make_node("Gather", ["tree_parent", "request_start"], ["first_parent"]),
+    helper.make_node("Equal", ["first_parent", "linear_row"], ["request_is_linear"]),
+    helper.make_node("Xor", ["is_linear", "request_is_linear"], ["is_mixed"]),
+    helper.make_node("Equal", ["offset", "zero"], ["is_first"]),
+    helper.make_node("Equal", ["tree_parent", "root_row"], ["is_root"]),
+    helper.make_node("Xor", ["is_first", "is_root"], ["is_misplaced"]),
+    helper.make_node("Not", ["request_is_linear"], ["request_is_tree"]),
+    helper.make_node("And", ["is_misplaced", "request_is_tree"], ["is_bad_root"]),
+    helper.make_node("Or", ["is_mixed", "is_bad_root"], ["is_bad_row"]),
+    cast("is_bad_row", "bad_row", TensorProto.INT64),
+    helper.make_node("Equal", ["request_col", "request"], ["same_request"]),
+    cast("same_request", "same_request_i64", TensorProto.INT64),
+    helper.make_node("MatMul", ["same_request_i64", "bad_row"], ["bad_rows"]),
+    helper.make_node("Min", ["bad_rows", "one"], ["token_shift"]),
     helper.make_node("Mul", ["key", "value"], ["term"]),
     helper.make_node("MatMul", ["reach_5", "term"], ["step_sum"]),
-    helper.make_node("Add", ["past_sum", "step_sum"], ["score"]),
+    helper.make_node("Add", ["past_sum", "step_sum"], ["path_sum"]),
+    helper.make_node("Add", ["path_sum", "token_shift"], ["score"]),
     helper.make_node("Mod", ["score", "token_range"], ["score_mod"]),
     helper.make_node("Add", ["score_mod", "first_token"], ["next_token"]),
     helper.make_node("Unsqueeze", ["next_token", "axis1"], ["next_token_col"]),

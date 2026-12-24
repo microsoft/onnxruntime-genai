@@ -1229,8 +1229,10 @@ To qualify a Qwen3.8-27B INT4 UBTree export, set
 The test runs the same decoder with and without the drafter, for one and four
 requests and with CUDA graph capture off and on, and compares the target row
 behind every generated token. Different tokens pass only as a rounding-level tie
-in both runs, and the average difference of the matching rows is bounded as well,
-so corrupted state fails even while the tokens still agree. The rows come from the
+in both runs, and the average difference of the winner's lead on the other rows is
+bounded as well, so corrupted state fails even while the tokens still agree. Each
+case has to compare the row of an accepted draft and a row of a later step, which
+reads the state that the tree committed. The rows come from the
 `ubtree_target_row` records of `ORT_GENAI_TRACE_SPECULATIVE=1`: `position` is
 absolute, `node=-1` denotes a linear row and `node>=0` the packed verifier node,
 and `past` shows whether a difference appears within a verification step or on the
@@ -1244,14 +1246,15 @@ input. Disable the drafter and `engine.dynamic_batching.prefix_caching` in
 both benchmark configurations. Compare the actual prompt lengths, generated
 token IDs, and median TTFT rather than comparing full request times.
 
-The tree-enabled graph feeds `tree_parent_ids` on linear steps too, with every row `-2`. In eager
-steps, which include prefill, CUDA PagedAttention, GatedDeltaNet and VarlenCausalConvWithState treat
-such an input as absent and keep their linear prefill kernels. GatedDeltaNet needs
-microsoft/onnxruntime#34735 for that, and VarlenCausalConvWithState microsoft/onnxruntime#34822; older
-builds run their slower tree kernels on every prefill chunk. Median TTFT on H200 for Qwen3.8-27B INT4
-with 1,024-token chunks:
+The tree-enabled graph feeds `tree_parent_ids` on linear steps too, with every row `-2`. Whether prefill
+then keeps the linear kernels depends on the ONNX Runtime build. In eager steps, which include prefill,
+the CUDA operators can treat such an input as absent: PagedAttention does, and GatedDeltaNet does in
+builds with microsoft/onnxruntime#34735. VarlenCausalConvWithState needs microsoft/onnxruntime#34822,
+which is not part of ONNX Runtime yet; without it, the convolution runs its slower tree kernel on every
+prefill chunk. Median TTFT on H200 for Qwen3.8-27B INT4 with 1,024-token chunks, where the last column
+was measured with both patches applied:
 
-| Prompt | No tree input | Tree input, before #34735 | Tree input, with #34735 | Tree input, with both |
+| Prompt | No tree input | Tree input, before #34735 | Tree input, with #34735 | Tree input, #34735 and #34822 patches |
 |---|---|---|---|---|
 | 2K | 247 ms | 787 ms | 298 ms | 250 ms |
 | 8K | 1,036 ms | 3,181 ms | 1,231 ms | 1,044 ms |
