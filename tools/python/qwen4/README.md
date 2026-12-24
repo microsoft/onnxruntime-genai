@@ -342,6 +342,8 @@ Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that gra
   - `QMoE` with NVFP4 experts computes the shared expert: the `MatMulNBits` and `GatedAdd` behind it become its inputs 21 to 24 (INT8 weights). INT4 experts keep the separate nodes, which decode 1% faster.
   - The drafter runs everything between two projections of a sublayer in one `ShiftMixTransition`.
   - The source must be a package with one target graph and a DFlash2 drafter, without tree verification. The export fails without output when a graph does not have the expected form.
+  - `--int4-dense --hf-dir <checkpoint>` also converts 48 dense projections from INT8 to INT4, quantized from the checkpoint with a scale search: the LM head, the inputs of all token mixers (without the columns nothing reads), and the attention outputs except those of layers 11, 15 and 19. The recurrence outputs and the shared experts stay INT8. This is a trade: on an RTX 5090 a verify step takes 4.5 instead of 5.1 ms, and the KLD of the logits against the unquantized model rises from 0.05 to 0.08 in verify steps. The source package needs INT8 projections (the default `--linear-bits`), and `--hf-dir` must be the checkpoint it was built from: its INT8 weights are recomputed and compared first.
+  - With INT4 projections the session option `ep.cuda.matmul_nbits_w8a8_prefill=2` selects their INT8 prompt kernel on SM 12.0. With the default of `1` only INT8 projections take it, and prompts run about 20% slower on an RTX 5090.
   - The Engine section and, without `--runtime-profiles`, the runtime profiles of the source package are kept. The opt-in profile `gpu-single-request` is added, unless its eligibility overlaps that of another profile: with `max_batch_size` 1 the engine defers state updates and drafts ahead, which it does not do with more slots. Select it with `ORTGENAI_ENABLE_RUNTIME_PROFILE=gpu-single-request` when only one request runs at a time.
   - The result needs an ONNX Runtime with these operators, inputs and option values. Prompts use the fused recurrence kernel when the session options set `ep.cuda.gated_delta_net_bf16_precision` to `bf16`. Set `ORT_CUDA_GEMM_TACTIC_CACHE_DIR` to a writable directory to keep the GEMM tuning results between processes: it cuts the load time and the first request of a process.
 - **Coexisting `model.onnx` (`256K` Standard RoPE) + `model_1m.onnx` (`1M` YaRN-4) (`--emit-1m-yarn-variant` / `rc8_*` presets)**:
@@ -361,6 +363,13 @@ python tools/python/qwen4/build_package.py \
   --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
   --out /data/tlwu/qmoe_nvfp4_dflash2_fused \
   --fused-kernels
+
+# The same with INT4 instead of INT8 weights in 48 dense projections:
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
+  --fused-kernels --int4-dense \
+  --hf-dir /data/tlwu/Qwen4-35B-A3B
 
 # Or build a clean RC6 package directly from checkpoints:
 python tools/python/qwen4/build_package.py \

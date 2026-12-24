@@ -968,8 +968,12 @@ def fast_quant_prepack_batch(
     block_size: int = 32,
     is_qmoe: bool = False,
     device: str | torch.device | None = None,
+    search_scales: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact SM80 CutlassFpAIntB / QMoE blockwise symmetric quantizer + prepacker."""
+    """Exact SM80 CutlassFpAIntB / QMoE blockwise symmetric quantizer + prepacker.
+
+    search_scales picks the scale of each block by its squared error instead of from its largest value.
+    """
     orig_shape = weights_bf16.shape
     if weights_bf16.ndim == 2:
         weights_bf16 = weights_bf16.unsqueeze(0)
@@ -996,7 +1000,23 @@ def fast_quant_prepack_batch(
         torch.round(w_f32 / scales_f32),
         torch.zeros_like(w_f32),
     )
-    q_signed = q.clamp(qmin, qmax).to(torch.int16).reshape(num_experts, rows, cols)
+    q = q.clamp(qmin, qmax)
+    if search_scales:
+        error = (q * scales_f32 - w_f32).square().sum(dim=-1)
+        # With a negative scale the largest value can take the code -2^(bits-1), which has no positive counterpart.
+        largest = w_f32.gather(-1, w_f32.abs().argmax(dim=-1, keepdim=True)).squeeze(-1)
+        signed_amax = torch.where(largest > 0, -amax, amax).double()
+        for factor in np.linspace(0.70, 1.12, 22):
+            candidate = (signed_amax * factor / qmax).float().to(torch.bfloat16)
+            candidate_f32 = candidate.float().unsqueeze(-1)
+            codes = torch.where(candidate_f32 != 0, torch.round(w_f32 / candidate_f32), torch.zeros_like(w_f32))
+            codes = codes.clamp(qmin, qmax)
+            candidate_error = (codes * candidate_f32 - w_f32).square().sum(dim=-1)
+            better = candidate_error < error
+            error = torch.where(better, candidate_error, error)
+            scales_bf16 = torch.where(better, candidate, scales_bf16)
+            q = torch.where(better.unsqueeze(-1), codes, q)
+    q_signed = q.to(torch.int16).reshape(num_experts, rows, cols)
 
     signed_t = q_signed.permute(0, 2, 1).contiguous()
     if bits == 4:
@@ -4575,6 +4595,25 @@ def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
     )
 
 
+def _checkpoint_quantizer(hf_dir: Path, batch_rows: int = 8192) -> Callable:
+    """Returns the quantize(names, bits, search_scales) of apply_fused_kernels for a Hugging Face checkpoint.
+
+    It quantizes `batch_rows` output rows at a time, a multiple of the 16 that are packed together: the scale search keeps
+    several copies of its weights, for a whole LM head more than 10 GiB.
+    """
+    reader = HFCheckpointReader(hf_dir, require_checkpoint=True)
+
+    def quantize(names: list[str], bits: int, search_scales: bool) -> tuple[np.ndarray, np.ndarray]:
+        weight = torch.cat([reader.read_tensor(name) for name in names])
+        batches = [
+            fast_quant_prepack_batch(rows, bits=bits, search_scales=search_scales) for rows in weight.split(batch_rows)
+        ]
+        blocks, scales = (torch.cat(parts) for parts in zip(*batches, strict=True))
+        return blocks.numpy(), scales.view(torch.uint16).numpy()
+
+    return quantize
+
+
 def export_clean_package(
     src_pkg: Path,
     out_pkg: Path,
@@ -4593,6 +4632,7 @@ def export_clean_package(
     ple_num_files: int | None = None,
     runtime_profiles_json: Path | None = None,
     fused_kernels: bool = False,
+    int4_dense_hf_dir: Path | None = None,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4604,6 +4644,8 @@ def export_clean_package(
 
     `fused_kernels` rewrites the exported graphs for the fused CUDA kernels (see `fused_kernels.apply_fused_kernels`). Such
     an export keeps the Engine section of the source package and, without `runtime_profiles_json`, its runtime profiles.
+    `int4_dense_hf_dir` is the checkpoint the package was built from; with it, `fused_kernels` also converts dense projections
+    to INT4.
     """
     t0 = time.time()
     src_root = Path(src_pkg).expanduser().resolve()
@@ -4620,6 +4662,7 @@ def export_clean_package(
         {
             "--clean-from": src_root,
             "--tactic-cache-dir": tactic_cache_dir,
+            "--hf-dir": int4_dense_hf_dir,
         },
     )
 
@@ -4849,7 +4892,8 @@ def export_clean_package(
 
     try:
         if fused_kernels:
-            fused = apply_fused_kernels(out_resolved, config)
+            quantize = _checkpoint_quantizer(int4_dense_hf_dir) if int4_dense_hf_dir is not None else None
+            fused = apply_fused_kernels(out_resolved, config, quantize, arch.full_attention_interval)
             # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
             if "engine" in src_cfg:
                 config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
@@ -5121,6 +5165,13 @@ def build_parser() -> argparse.ArgumentParser:
         "README.md, section 3",
     )
     ap.add_argument(
+        "--int4-dense",
+        action="store_true",
+        help="With --fused-kernels: also convert the dense projections that tolerate it from INT8 to INT4. Decodes faster and "
+        "moves the logits away from those of the unquantized model; see README.md, section 3. Reads the weights from --hf-dir, "
+        "the checkpoint the package was built from",
+    )
+    ap.add_argument(
         "--runtime-profiles",
         type=Path,
         default=None,
@@ -5217,6 +5268,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.fused_kernels and args.clean_from is None:
         parser.error("--fused-kernels rewrites an existing package; pass it with --clean-from")
+    if args.int4_dense and not args.fused_kernels:
+        parser.error("--int4-dense is an addition to --fused-kernels")
+    if args.int4_dense and args.hf_dir is None:
+        parser.error("--int4-dense needs --hf-dir, the checkpoint the package was built from")
 
     if args.clean_from is not None:
         if args.out is None:
@@ -5262,6 +5317,7 @@ def main(argv: list[str] | None = None) -> int:
                 ple_num_files=pcfg.ple_num_files,
                 runtime_profiles_json=args.runtime_profiles,
                 fused_kernels=args.fused_kernels,
+                int4_dense_hf_dir=args.hf_dir if args.int4_dense else None,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
