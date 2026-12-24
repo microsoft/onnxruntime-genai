@@ -47,6 +47,7 @@ enum class PyEngineErrorCode : uint32_t {
   RequestUnserviceable = OgaErrorCode_RequestUnserviceable,
   EngineContractFailure = OgaErrorCode_EngineContractFailure,
   EngineExecutionFailure = OgaErrorCode_EngineExecutionFailure,
+  GuidanceDeadEnd = OgaErrorCode_GuidanceDeadEnd,
 };
 
 // If a parameter to a C++ function is an array of float16, this type will let pybind11::array_t<Ort::Float16_t> map to numpy's float16 format
@@ -983,7 +984,8 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .value("RETRYABLE_EXECUTION", PyEngineErrorCode::RetryableExecution)
       .value("REQUEST_UNSERVICEABLE", PyEngineErrorCode::RequestUnserviceable)
       .value("ENGINE_CONTRACT_FAILURE", PyEngineErrorCode::EngineContractFailure)
-      .value("ENGINE_EXECUTION_FAILURE", PyEngineErrorCode::EngineExecutionFailure);
+      .value("ENGINE_EXECUTION_FAILURE", PyEngineErrorCode::EngineExecutionFailure)
+      .value("GUIDANCE_DEAD_END", PyEngineErrorCode::GuidanceDeadEnd);
 
   pybind11::enum_<PyEngineEventFlags>(m, "EngineEventFlags", pybind11::arithmetic())
       .value("NONE", PyEngineEventFlags::None)

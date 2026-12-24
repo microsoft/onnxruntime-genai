@@ -4354,8 +4354,10 @@ int32_t Qwen4GraphEngine::SelectPendingToken(size_t slot) {
   if (slot >= MaxBatchSize()) throw std::out_of_range("qwen4_graph: sampling slot out of range");
   if (token_samplers_[slot]) {
     if (sampling_logits_[slot].empty()) throw std::logic_error("qwen4_graph: missing prompt sampling logits");
-    slot_pending_[slot] = token_samplers_[slot](sampling_logits_[slot]);
+    const auto selected = token_samplers_[slot](sampling_logits_[slot]);
     sampling_logits_[slot].clear();
+    if (selected == kQwen4GuidanceDeadEnd) return selected;
+    slot_pending_[slot] = selected;
     if (slot == 0) pending_ = slot_pending_[0];
   }
   return PendingTokenSlot(slot);
@@ -4793,6 +4795,20 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
   const int bank = max_batch_ == 1 ? ledger.Bank() : bank_phase_;
   Direction* direction;
   if (max_batch_ > 1) {
+    // A guided slot can miss a bank rotation while its previous token is being committed.
+    if (ledger.Bank() != bank) {
+      for (const auto& [name, dst] : banks_[bank].tensors) {
+        const size_t bytes = bank_slot_bytes_.at(name);
+        const size_t offset = static_cast<size_t>(slot) * bytes;
+        plane_.Check(plane_.memcpy_d2d(dst->ptr + offset, banks_[ledger.Bank()].tensors.at(name)->ptr + offset,
+                                       bytes, stream_),
+                     "resume sampled slot bank");
+      }
+      ledger.SetBank(bank);
+      if (log_live_batch_runs_ && g_log.enabled) {
+        Log("qwen4_graph") << "realigned sampled state bank: slot=" << slot << std::endl;
+      }
+    }
     // Batched prep treats muted slots as idle; mute only the fold commit, not input preparation.
     MutedPrefillSlot(slot, false);
     PrepBatch(1, slot);
@@ -4925,9 +4941,11 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   ClearSampledDraftState(slot);
   // Retired slots drain their target row without drawing from the retired Request's RNG.
   int32_t next = PendingTokenSlot(static_cast<size_t>(slot));
+  int32_t selected = next;
   if (token_samplers_[slot]) {
     const auto logits = ReadLogits(logits_data, logits_type, 0);
-    next = token_samplers_[slot](logits);
+    selected = token_samplers_[slot](logits);
+    if (selected != kQwen4GuidanceDeadEnd) next = selected;
   }
   const int64_t state[2] = {next, static_cast<int64_t>(ledger.Length() + 1)};
   WriteCtlSlot(slot, 0, {state, 2});
@@ -4935,7 +4953,8 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   MutedPrefillSlot(slot, false);
   sampled_inflight_[slot] = false;
   Qwen4CycleRecord record;
-  record.pred0 = record.new_pending = next;
+  record.pred0 = selected;
+  record.new_pending = next;
   record.new_length = state[1];
   record.proposed_count = record.draft_forward_count = 0;
   record.target_forward_group = static_cast<size_t>(slot);
@@ -5352,10 +5371,10 @@ void Qwen4GraphEngine::WaitBatchDecode(std::span<const size_t> active_slots,
 
 void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
                                           std::span<const Qwen4CycleRecord> records,
-                                          std::span<const uint8_t> want_more,
+                                          std::span<const Qwen4DecodeContinuation> continuation,
                                           bool defer_next_cycle) {
   if (max_batch_ == 1 && !defer_next_cycle && active_slots.size() == 1 && active_slots[0] == 0) {
-    Advance(records[0], want_more[0] != 0);
+    Advance(records[0], continuation[0] == Qwen4DecodeContinuation::LookAhead);
     return;
   }
   const int prev_bank = bank_phase_;
@@ -5386,10 +5405,10 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
       ledger_ = slot_ledgers_[0];
       pending_ = slot_pending_[0];
     }
-    if (want_more[i] != 0) {
+    if (continuation[i] == Qwen4DecodeContinuation::LookAhead) {
       next_active_slots.push_back(active_slots[i]);
       next_active_indices.push_back(i);
-    } else {
+    } else if (continuation[i] == Qwen4DecodeContinuation::Stop) {
       MuteSlot(s);
     }
   }
@@ -7761,6 +7780,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   capabilities.supports_penalties = false;
   capabilities.supports_min_generated_tokens = false;
   capabilities.supports_guidance = false;
+  capabilities.supports_greedy_whole_turn_guidance = USE_GUIDANCE && engine_->SupportsSampling();
   capabilities.supports_stop_strings = true;
   capabilities.max_slots = engine_->MaxBatchSize();
   capabilities.configured_max_batch_size = capabilities.max_slots;

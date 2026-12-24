@@ -2854,7 +2854,10 @@ while engine.has_pending_requests():
         if event.flags & og.EngineEventFlags.FAILED:
             if (
                 event.request is None
-                or event.error_code != og.EngineErrorCode.REQUEST_UNSERVICEABLE
+                or event.error_code not in (
+                    og.EngineErrorCode.REQUEST_UNSERVICEABLE,
+                    og.EngineErrorCode.GUIDANCE_DEAD_END,
+                )
             ):
                 raise RuntimeError(
                     f"Engine failure: flags={event.flags}, error_code={event.error_code}"

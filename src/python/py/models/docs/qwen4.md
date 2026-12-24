@@ -306,7 +306,7 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   pool hands a mirror out again only after the upload that read it has run, and never waits for the device to do so. A
   single-slot engine keeps one mirror per tensor, as before.
 - `ModelExecutor::ValidateTurn` and `BackendCapabilities` reject, before any Request mutation, what the device loop cannot do:
-  repetition penalty, no-repeat n-grams, `min_generated_tokens`, per-turn seeds and guidance. Sampled turns (`do_sample` with
+  repetition penalty, no-repeat n-grams, `min_generated_tokens`, and per-turn seeds. Guidance-enabled builds support greedy whole-turn guidance only, without stop strings, delimited guidance, or grammar fast-forward. Guided slots use target-only decoding and fail independently of their peers. Sampled turns (`do_sample` with
   temperature / top-k / top-p) are admitted whenever the device can sample (`SupportsSampling()`; the model's device always
   can) and draw from the Request's random streams seeded by `search.random_seed`; only a device without sampling rejects
   them. A sampled DFlash2 proposal that cannot be sampled (an incomplete or malformed lattice, greedy path or set of draft
