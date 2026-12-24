@@ -481,6 +481,44 @@ TEST_F(CudaAdjacentPluginTest, HardwareFilterExcludesGpuZeroBeforeStreamCreation
 }
 #endif
 
+TEST(ReInitTests, KeepsCudaAddOnMappedUntilTheAllocatorSessionIsReleased) {
+  if (CudaAddOnIsMapped()) GTEST_SKIP() << "The CUDA add-on is already pinned by another test";
+  if (const std::string reason = CudaUnavailableReason(1); !reason.empty()) GTEST_SKIP() << reason;
+  OgaHandle handle;
+  auto* device = Generators::GetDeviceInterface(Generators::DeviceType::CUDA);
+  ASSERT_NE(device->GetCudaStream(), nullptr);
+  ASSERT_TRUE(CudaAddOnIsMapped());
+
+  // Use a real CPU session in the CUDA allocator slot so this exercises teardown without a plugin EP.
+  auto& entry = Generators::GetOrtGlobals()->device_allocators_[static_cast<int>(Generators::DeviceType::CUDA)];
+  {
+    auto options = OrtSessionOptions::Create();
+    const std::filesystem::path model_path{MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32/past.onnx"};
+    entry.session_ = OrtSession::Create(Generators::GetOrtEnv(), model_path.c_str(), options.get());
+    entry.allocator_ = Ort::Allocator::Create(*entry.session_, Ort::Allocator::GetWithDefaultOptions().GetInfo());
+    device->InitOrt(*Ort::api, *entry.allocator_);
+  }
+  static const OrtApi* real_api;
+  static const Generators::OrtGlobals::Allocator* device_allocator;
+  static bool released_session;
+  device_allocator = &entry;
+  real_api = Ort::api;
+  released_session = false;
+  OrtApi test_api = *real_api;
+  test_api.ReleaseSession = [](OrtSession* session) noexcept {
+    released_session = true;
+    EXPECT_EQ(device_allocator->allocator_, nullptr);
+    EXPECT_TRUE(CudaAddOnIsMapped());
+    real_api->ReleaseSession(session);
+  };
+  Ort::api = &test_api;
+
+  OgaShutdown();
+  Ort::api = real_api;
+
+  EXPECT_TRUE(released_session);
+}
+
 // The CUDA add-on keeps its stream, its allocator pointer and its device interface in file-scope state. The qwen4 plane built
 // into the add-on is never unloaded (a library that has launched kernels must not be unloaded and loaded again, see
 // Qwen4Plane), so a process that has loaded a qwen4_graph model keeps the add-on mapped across OgaShutdown() and the

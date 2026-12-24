@@ -298,6 +298,9 @@ struct OrtGlobals {
   // unloading it (on teardown) runs the add-on's static destructors. The interface pointer it
   // provides is non-owning and lives in device_interfaces_.
   std::unique_ptr<LibraryHandle> cuda_library_;
+  using CudaTeardownFn = void (*)();
+  CudaTeardownFn release_cuda_interface_{};
+  CudaTeardownFn shutdown_cuda_interface_{};
 };
 
 std::unique_ptr<OrtGlobals>& GetOrtGlobals();
