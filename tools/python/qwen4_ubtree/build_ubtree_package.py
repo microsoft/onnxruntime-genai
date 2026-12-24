@@ -33,8 +33,10 @@ qwen4/graph_builder.py); ``--keep-source-drafter`` needs only the last.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,10 +45,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
-import torch
 from onnx import helper, numpy_helper
-from safetensors import safe_open
-from safetensors.torch import save_file
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -67,6 +66,7 @@ REPLACED = {
 
 
 TREE_TARGET = "model_int8kv.onnx"
+DEFAULT_SLOTS = 16  # engine.dynamic_batching.max_batch_size when the config leaves it out
 
 
 def is_unpatched_target(relative: Path) -> bool:
@@ -78,6 +78,17 @@ def is_unpatched_target(relative: Path) -> bool:
     return (len(relative.parts) == 1 and name.startswith("model")) or (
         relative.parts[0] == "target" and name.startswith("model_s")
     )
+
+
+def reject_stale_targets(out: Path) -> None:
+    """Refuses an output folder that holds target variants the package leaves out: the runtime could still select them."""
+    stale = sorted(
+        path.relative_to(out).as_posix() for path in out.rglob("*.onnx") if is_unpatched_target(path.relative_to(out))
+    )
+    if stale:
+        raise SystemExit(
+            f"--out {out} has target graphs that cannot verify trees; remove them first: {', '.join(stale)}"
+        )
 
 
 def link_unchanged(source: Path, out: Path) -> None:
@@ -108,6 +119,23 @@ def write_tree_target(source: Path, out: Path, capacity: int) -> onnx.ModelProto
     return model
 
 
+def read_external(tensor: onnx.TensorProto, folder: Path) -> bytes:
+    """The external data of ``tensor``, which must be a range of a file inside ``folder`` (symlinks resolved)."""
+    ext = {e.key: e.value for e in tensor.external_data}
+    root = folder.resolve()
+    path = (root / ext.get("location", "")).resolve()
+    if path == root or not path.is_relative_to(root):
+        raise ValueError(f"{tensor.name}: external data {ext.get('location')!r} must be a file inside {root}")
+    size = path.stat().st_size
+    offset = int(ext.get("offset", 0))
+    length = int(ext["length"]) if "length" in ext else size - offset
+    if offset < 0 or length < 0 or offset + length > size:
+        raise ValueError(f"{tensor.name}: external data [{offset}, {offset + length}) exceeds {path} ({size} bytes)")
+    with open(path, "rb") as handle:
+        handle.seek(offset)
+        return handle.read(length)
+
+
 def float32_initializer(tensor: onnx.TensorProto, folder: Path) -> np.ndarray:
     """A FLOAT, FLOAT16 or BFLOAT16 initializer (inline or external data) as float32."""
     kinds = {
@@ -120,10 +148,7 @@ def float32_initializer(tensor: onnx.TensorProto, folder: Path) -> np.ndarray:
     dtype = kinds[tensor.data_type]
     count = int(np.prod(tensor.dims, dtype=np.int64))
     if tensor.data_location == onnx.TensorProto.EXTERNAL:
-        ext = {e.key: e.value for e in tensor.external_data}
-        with open(folder / ext["location"], "rb") as handle:
-            handle.seek(int(ext.get("offset", 0)))
-            values = np.frombuffer(handle.read(count * np.dtype(dtype).itemsize), dtype=dtype)
+        values = np.frombuffer(read_external(tensor, folder), dtype=dtype)
     elif tensor.raw_data:
         values = np.frombuffer(tensor.raw_data, dtype=dtype)
     elif tensor.data_type == onnx.TensorProto.FLOAT:
@@ -173,7 +198,41 @@ def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> Non
     print(f"QSA constants: {len(norms)} key norms, rotary {tables[0].shape}")
 
 
-@torch.no_grad()
+def target_feature_taps(target: onnx.ModelProto) -> tuple[list[int], bool]:
+    """The target layers behind ``aux_hidden_states``, in order, and whether their features are the mix that opens the
+    next layer (causal drafters) rather than the mean of the residual branches."""
+    node = next((n for n in target.graph.node if "aux_hidden_states" in n.output), None)
+    if node is None or node.op_type != "Concat":
+        raise ValueError("the target has no aux_hidden_states Concat to draft from")
+    opening_mix = r"v_model\.layers\.(\d+)\.attn_hyper_connection\.HyperConnectionPreMix_\d+"
+    mixes = [re.fullmatch(opening_mix, name) for name in node.input]
+    means = [re.fullmatch(r"dflash_aux_layer_(\d+)_mean", name) for name in node.input]
+    if all(mixes):
+        return [int(match[1]) - 1 for match in mixes], True
+    if all(means):
+        return [int(match[1]) for match in means], False
+    raise ValueError(f"cannot tell which target layers feed aux_hidden_states: {list(node.input)}")
+
+
+def check_drafter(drafter: Path, source: Path) -> None:
+    """Rejects a checkpoint that was not trained on the features and vocabulary of the source package's target."""
+    config = json.loads((drafter / "config.json").read_text())
+    dfl = config["dflash_config"]
+    model = json.loads((source / "genai_config.json").read_text())["model"]
+    taps, premix = target_feature_taps(onnx.load(source / TREE_TARGET, load_external_data=False))
+    expected = {
+        "hidden_size": (config["hidden_size"], model["decoder"]["hidden_size"]),
+        "vocab_size": (config["vocab_size"], model["vocab_size"]),
+        "target_layer_ids": (list(dfl["target_layer_ids"]), taps),
+        "is_causal": (bool(dfl.get("is_causal", config.get("is_causal", False))), premix),
+    }
+    problems = [f"{key} {got} (the target needs {want})" for key, (got, want) in expected.items() if got != want]
+    if not config.get("sliding_window") or not config.get("use_sliding_window", True):
+        problems.append("no sliding attention window")
+    if problems:
+        raise SystemExit(f"--drafter {drafter} does not fit the target of {source}: {'; '.join(problems)}")
+
+
 def converted_drafter(
     drafter: Path, target: Path, workdir: Path, device: str, block: int | None = None, top_k: int | None = None
 ) -> tuple[Path, np.ndarray, np.ndarray]:
@@ -183,8 +242,12 @@ def converted_drafter(
     of a longer block compute the same lattice, and a tree of ``block - 1`` nodes never needs a deeper depth.
     ``top_k`` overrides the candidates per depth (the trained ``candidate_k`` by default).
     """
+    import torch  # noqa: PLC0415
+
     # From the UBTree training repository (see the module docstring).
     from qwen4.eval.replay_eval import load_draft  # noqa: PLC0415
+    from safetensors import safe_open  # noqa: PLC0415
+    from safetensors.torch import save_file  # noqa: PLC0415
 
     config = json.loads((drafter / "config.json").read_text())
     dfl = config["dflash_config"]
@@ -194,13 +257,18 @@ def converted_drafter(
     key = next(k for k in index["weight_map"] if k.endswith("language_model.embed_tokens.weight"))
     with safe_open(target / index["weight_map"][key], "pt") as handle:
         embedding = handle.get_tensor(key).to(device, torch.bfloat16)
-    draft.bigram_selector.materialize_factor_cache(embedding)
-    factorizer = draft.bigram_selector.tied_token_factorizer
+    with torch.no_grad():
+        draft.bigram_selector.materialize_factor_cache(embedding)
+        factorizer = draft.bigram_selector.tied_token_factorizer
+        predecessor, successor = (
+            cache.to(torch.bfloat16).cpu().contiguous()
+            for cache in (factorizer._predecessor_cache, factorizer._successor_cache)
+        )
+        alpha, lam = (t.float().cpu().numpy() for t in draft.bigram_selector.depth_scale_values())
     tables = {
-        "candidate_selector.predecessor_codebook": factorizer._predecessor_cache.to(torch.bfloat16).cpu().contiguous(),
-        "candidate_selector.successor_codebook": factorizer._successor_cache.to(torch.bfloat16).cpu().contiguous(),
+        "candidate_selector.predecessor_codebook": predecessor,
+        "candidate_selector.successor_codebook": successor,
     }
-    alpha, lam = (t.float().cpu().numpy() for t in draft.bigram_selector.depth_scale_values())
     weights = {}
     with safe_open(drafter / "model.safetensors", "pt") as handle:
         for name in handle.keys():  # noqa: SIM118
@@ -220,14 +288,14 @@ def converted_drafter(
         "selector_rank": int(selector["rank"]),
         "selector_top_k": int(top_k or selector["candidate_k"]),
     }
+    # DFlashArchSpec reads the top-level flag only.
+    converted["is_causal"] = bool(dfl.get("is_causal", config.get("is_causal", False)))
     if block is not None:
         trained = int(dfl.get("block_size", config.get("block_size", 8)))
         if not 2 <= block <= trained:
             raise ValueError(f"draft block {block} must lie in [2, {trained}] (the trained block)")
-        if not dfl.get("is_causal", config.get("is_causal", False)):
+        if block < trained and not converted["is_causal"]:
             raise ValueError("only a drafter that is causal within its block can run a truncated block")
-        # DFlashArchSpec reads the top-level flag only.
-        converted["is_causal"] = True
         converted["dflash_config"]["block_size"] = block
         if "block_size" in converted:
             converted["block_size"] = block
@@ -303,10 +371,7 @@ def use_source_int4_lm_head(model: onnx.ModelProto, source: Path, out: Path) -> 
     with open(data, "ab") as sink:
         for name in names:
             tensor = found[name]
-            ext = {e.key: e.value for e in tensor.external_data}
-            with open(source / ext["location"], "rb") as handle:
-                handle.seek(int(ext["offset"]))
-                payload = handle.read(int(ext["length"]))
+            payload = read_external(tensor, source)
             sink.write(b"\0" * (-sink.tell() % 4096))
             offset = sink.tell()
             sink.write(payload)
@@ -372,7 +437,17 @@ def write_drafter(
         f"drafter: block {arch.block_size}, K {arch.selector_top_k}, causal {arch.is_causal}, rows {draft_rows}, "
         f"LM head INT{lm_head_bits}"
     )
-    return {"filename": "ubtree.onnx", "block_size": arch.block_size, "selector_top_k": arch.selector_top_k}
+    return {
+        "filename": "ubtree.onnx",
+        "num_hidden_layers": arch.num_hidden_layers,
+        "num_key_value_heads": arch.num_key_value_heads,
+        "head_size": arch.head_dim,
+        "block_size": arch.block_size,
+        "num_draft_tokens": arch.num_draft_tokens,
+        "selector_top_k": arch.selector_top_k,
+        "mask_token_id": arch.mask_token_id,
+        "sliding_window": arch.sliding_window,
+    }
 
 
 def keep_source_drafter(source: Path, out: Path, tree_budget: int) -> dict:
@@ -387,11 +462,7 @@ def keep_source_drafter(source: Path, out: Path, tree_budget: int) -> dict:
     if tree_budget > int(dflash["num_draft_tokens"]) * int(dflash["selector_top_k"]):
         raise ValueError(f"tree budget {tree_budget} exceeds the drafter's lattice")
     print(f"drafter: source dflash2.onnx, block {dflash['block_size']}, K {dflash['selector_top_k']}")
-    return {
-        "filename": "dflash2.onnx",
-        "block_size": int(dflash["block_size"]),
-        "selector_top_k": int(dflash["selector_top_k"]),
-    }
+    return {"filename": "dflash2.onnx"}
 
 
 def write_weights_pool(source: Path, out: Path, share_lm_head: bool) -> None:
@@ -407,19 +478,72 @@ def write_weights_pool(source: Path, out: Path, share_lm_head: bool) -> None:
     (out / "weights_pool.txt").write_text("\n".join(lines + extra) + "\n")
 
 
+def reserved_drafter_blocks(model: dict, batching: dict) -> int:
+    """The part of ``num_blocks`` the runtime sets aside for the drafter (``ResolveQwen4DflashReservedBlocks``): one KV
+    ring per slot and per retained prefix snapshot, and the embedding staging, in target blocks."""
+    dflash, decoder = model["dflash2"], model["decoder"]
+    slots = batching.get("max_batch_size", DEFAULT_SLOTS)
+    snapshots = 0
+    if batching.get("prefix_caching", "sliding_window" not in decoder):
+        snapshots = min(batching.get("dflash2_max_snapshots", 1), batching.get("max_snapshots", slots), slots)
+    page, draft_block = 128, dflash.get("block_size", 8)
+    ring_pages = -(-(dflash.get("sliding_window", 2048) + 2 * draft_block) // page) + 1
+    layer_bytes = 2 * 2 * dflash.get("num_key_value_heads", 8) * dflash.get("head_size", 128)  # bfloat16 K and V
+    ring_bytes = ring_pages * page * dflash.get("num_hidden_layers", 5) * layer_bytes
+    staging_bytes = 3 * 2 * slots * draft_block * decoder.get("hidden_size", 2560)
+    # Every fourth target layer has a KV cache: 16-bit K and V, and a 128-channel float32 index key.
+    kv_layers = decoder.get("num_hidden_layers", 48) // 4 or 12
+    token_bytes = 2 * 2 * decoder.get("num_key_value_heads", 2) * decoder.get("head_size", 256) + 4 * 128
+    block_bytes = batching.get("block_size", 256) * kv_layers * token_bytes
+    return -(-((slots + snapshots) * ring_bytes + staging_bytes) // block_bytes)
+
+
+def serve_one_slot(config: dict, source: dict) -> None:
+    """Tree verification serves one request slot, which owns every KV block. Cuts the pools of ``config`` to one slot of
+    the ``source`` config: the slot keeps the context, and the QSA indexer the selection, that it had there."""
+    source_base = source.get("engine", {}).get("dynamic_batching", {})
+    base = config.get("engine", {}).get("dynamic_batching", {})
+
+    def one_slot(batching: dict) -> int:
+        slots = batching.get("max_batch_size", DEFAULT_SLOTS)
+        target_blocks = (batching["num_blocks"] - reserved_drafter_blocks(source["model"], batching)) // slots
+        if target_blocks < 1:
+            raise ValueError(f"num_blocks {batching['num_blocks']} leaves no target block for each of {slots} slots")
+        return target_blocks + reserved_drafter_blocks(config["model"], {**batching, "max_batch_size": 1})
+
+    if base:
+        if base.get("num_blocks"):
+            base["num_blocks"] = one_slot(source_base)
+        base["max_batch_size"] = 1
+    for profile in config.get("runtime_profiles", []):
+        batching = profile.get("overlay", {}).get("engine", {}).get("dynamic_batching")
+        if not batching:
+            continue
+        effective = {**source_base, **batching}
+        slots = effective.get("max_batch_size", DEFAULT_SLOTS)
+        if batching.get("num_blocks"):
+            batching["num_blocks"] = one_slot(effective)
+            if slots > 1:
+                # A batch may have traded context for slots: give the one slot the base context where the profile's
+                # own budget holds it.
+                floor = min(base.get("num_blocks") or 0, effective["num_blocks"])
+                batching["num_blocks"] = max(batching["num_blocks"], floor)
+        if not base or "max_batch_size" in batching:
+            batching["max_batch_size"] = 1
+
+
 def write_config(source: Path, out: Path, drafter: dict, args: argparse.Namespace) -> None:
     config = json.loads((source / "genai_config.json").read_text())
+    source_config = copy.deepcopy(config)
     dflash = config["model"]["dflash2"]
-    dflash["filename"] = drafter["filename"]
-    dflash["block_size"] = drafter["block_size"]
-    dflash["num_draft_tokens"] = drafter["block_size"] - 1
-    dflash["selector_top_k"] = drafter["selector_top_k"]
+    dflash.update(drafter)
     dflash["tree_budget"] = args.tree_budget
     dflash["supertree_width"] = args.supertree_width
     dflash["tree_depth_bonus"] = 0.0
     # Sampled turns verify a deterministic tree by sampling the target and following the matching child: at these
     # budgets it accepts at least as much as the hybrid (sampled-tail) tree (paired TF-EAL at T=1).
     dflash["sampled_proposal"] = args.sampled_proposal
+    dflash.pop("independent_sampling", None)  # the legacy alias of a proposal that trees do not support
     # Only the patched tree target can verify trees: every profile runs it, without KV hot-cache streaming (tree
     # verification does not support it).
     decoder = config["model"]["decoder"]
@@ -435,19 +559,7 @@ def write_config(source: Path, out: Path, drafter: dict, args: argparse.Namespac
     if args.tail_temperature is not None:
         dflash["tree_tail_temperature"] = args.tail_temperature
     config.setdefault("speculative", {})["max_draft_tokens"] = args.tree_budget
-    # Tree verification serves one request slot: no runtime profile may raise the batch. A single slot owns every KV
-    # block, so a profile's pool is cut to one slot's share; otherwise the slot's capacity (and with it the QSA
-    # indexer's selection over the compressed index keys) would grow by the batch factor.
-    base_blocks = config.get("engine", {}).get("dynamic_batching", {}).get("num_blocks")
-    for section in [config] + [p.get("overlay", {}) for p in config.get("runtime_profiles", [])]:
-        batching = section.get("engine", {}).get("dynamic_batching")
-        if batching is None or "max_batch_size" not in batching:
-            continue
-        batch = int(batching["max_batch_size"])
-        if batch > 1 and "num_blocks" in batching:
-            share = -(-int(batching["num_blocks"]) // batch) + 1
-            batching["num_blocks"] = max(share, int(base_blocks)) if base_blocks else share
-        batching["max_batch_size"] = 1
+    serve_one_slot(config, source_config)
     (out / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
 
@@ -514,6 +626,14 @@ def main() -> None:
     args = parser.parse_args()
     if (args.drafter is None) == (not args.keep_source_drafter):
         parser.error("pass exactly one of --drafter and --keep-source-drafter")
+    if args.keep_source_drafter:
+        trained_only = {
+            "--selector-top-k": args.selector_top_k,
+            "--draft-block": args.draft_block,
+            "--lm-head-bits": args.lm_head_bits,
+        }
+        if unused := [option for option, value in trained_only.items() if value is not None]:
+            parser.error(f"--keep-source-drafter links the source drafter unchanged; remove {', '.join(unused)}")
     if not make_tree_target.MIN_TREE_BUDGET <= args.tree_budget <= make_tree_target.MAX_TREE_BUDGET:
         parser.error(
             f"--tree-budget must lie in [{make_tree_target.MIN_TREE_BUDGET}, {make_tree_target.MAX_TREE_BUDGET}]"
@@ -521,8 +641,11 @@ def main() -> None:
     args.out = reject_output_overlap(
         args.out, {"--source": args.source, "--drafter": args.drafter, "--target": args.target}
     )
-    if args.lm_head_bits is None and not args.keep_source_drafter:
-        args.lm_head_bits = default_lm_head_bits(args.source)
+    reject_stale_targets(args.out)
+    if not args.keep_source_drafter:
+        check_drafter(args.drafter, args.source)
+        if args.lm_head_bits is None:
+            args.lm_head_bits = default_lm_head_bits(args.source)
     args.out.mkdir(parents=True, exist_ok=True)
     link_unchanged(args.source, args.out)
     target = write_tree_target(args.source, args.out, args.tree_budget + 1)

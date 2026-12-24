@@ -104,6 +104,11 @@ def patch(model: onnx.ModelProto) -> Counter:
     for node in graph.node:
         if node.domain != "com.microsoft":
             continue
+        if node.op_type == "GatedDeltaNetMixer":
+            raise ValueError(
+                f"{node.name}: the fused GatedDeltaNetMixer takes no tree parents and would verify siblings as a "
+                "chain; build the source package without --gdn-mixer"
+            )
         if node.op_type == "GatedDeltaNet":
             set_inputs(node, 14, {13: TREE_INPUT})
         elif node.op_type == "CausalConvWithState":

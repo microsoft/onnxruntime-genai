@@ -67,6 +67,12 @@ operators need ONNX Runtime with tree verification on CausalConvWithState and th
   `head_rows` with the capture capacity. Without `--lm-head-bits` the trained drafter uses the source DFlash-2 drafter's
   INT4 LM head when it has one, otherwise the target's INT8 head. QSA key norms and rotary tables may be float32,
   float16 or bfloat16 (written as float32); the index caches must be float32.
+- The builder refuses a source target with fused `GatedDeltaNetMixer` nodes (`--gdn-mixer`), which take no tree parents,
+  a `--drafter` checkpoint trained on other target layers or another vocabulary, and an output folder that still holds
+  other target variants. A pool of several slots (`num_blocks`) is cut to one slot's share plus the drafter's
+  reservation, so the slot keeps its context.
+- `speculative.max_draft_tokens` limits the tree nodes of a step below `tree_budget`; the target graph still runs all its
+  verify rows. Turns with guidance decode without drafts, as on a chain package.
 - A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible, and
   the walk stops at a stop token.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
