@@ -9,6 +9,7 @@
 #include "generator/generators.h"
 #include "io/kv_cache.h"
 #include "logging.h"
+#include "onnx_proto_field_reader.h"
 #include "qwen4_graph.h"
 #include "qwen4_replay_geometry.h"
 #include "runtime_profiles.h"
@@ -28,6 +29,7 @@
 #include <map>
 #include <new>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
@@ -109,6 +111,7 @@ std::vector<int64_t> FixedShape(std::vector<int64_t> shape) {
 }
 
 constexpr int kStatusRingSpinCheck = 1 << 16;
+constexpr const char* kExternalInitializersFolderKey = "session.model_external_initializers_file_folder_path";
 
 // What the replay validation reads of a tensor: its name, shape and element size. `slot_shape` is the shape of one slot (the
 // tensor itself carries the slot dimension of a multi-slot device).
@@ -124,103 +127,6 @@ std::vector<Qwen4CacheInput> CacheInputsOf(const SessionInfo& info, const char* 
   }
   return inputs;
 }
-
-// Walks the fields of one protobuf message that occupies the bytes [begin, end) of a stream. Only the headers of the fields
-// are read: a length-delimited payload is skipped unless ReadPayload() asks for it, so the initializers that make up the bulk
-// of a model file are never touched. A malformed message (a truncated field, a length that leaves the message, a group) ends
-// the walk with Failed() set.
-class ProtoFieldReader {
- public:
-  struct Field {
-    uint32_t number{};
-    bool length_delimited{};
-    uint64_t payload_begin{};
-    uint64_t payload_size{};
-    uint64_t varint_value{};
-  };
-
-  ProtoFieldReader(std::istream& in, uint64_t begin, uint64_t end) : in_(in), pos_(begin), end_(end) {}
-
-  bool Failed() const { return failed_; }
-
-  // Moves to the next field; false at the end of the message and when it is malformed.
-  bool Next(Field& field) {
-    if (failed_ || pos_ >= end_) return false;
-    uint64_t tag = 0;
-    if (!ReadVarint(tag)) return Fail();
-    const uint64_t number = tag >> 3;
-    if (number == 0 || number > kMaxFieldNumber) return Fail();
-    field = Field{static_cast<uint32_t>(number), false, 0, 0, 0};
-    switch (tag & 7u) {
-      case 0: {  // varint
-        return ReadVarint(field.varint_value) || Fail();
-      }
-      case 1:  // 64-bit
-        return Skip(8);
-      case 2: {  // length-delimited
-        uint64_t size = 0;
-        if (!ReadVarint(size) || size > end_ - pos_) return Fail();
-        field.length_delimited = true;
-        field.payload_begin = pos_;
-        field.payload_size = size;
-        return Skip(size);
-      }
-      case 5:  // 32-bit
-        return Skip(4);
-      default:  // groups and unknown wire types
-        return Fail();
-    }
-  }
-
-  // The payload of a length-delimited field that Next() returned.
-  bool ReadPayload(const Field& field, std::string& bytes) {
-    bytes.resize(static_cast<size_t>(field.payload_size));
-    in_.clear();
-    in_.seekg(static_cast<std::streamoff>(field.payload_begin));
-    in_.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    stream_at_pos_ = false;
-    return static_cast<bool>(in_) || Fail();
-  }
-
- private:
-  bool Fail() {
-    failed_ = true;
-    return false;
-  }
-
-  bool Skip(uint64_t count) {
-    if (count > end_ - pos_) return Fail();
-    pos_ += count;
-    stream_at_pos_ = false;
-    return true;
-  }
-
-  bool ReadVarint(uint64_t& value) {
-    value = 0;
-    for (unsigned shift = 0; shift < 64; shift += 7) {
-      if (pos_ >= end_) return false;
-      if (!stream_at_pos_) {
-        in_.clear();
-        in_.seekg(static_cast<std::streamoff>(pos_));
-        stream_at_pos_ = true;
-      }
-      const std::istream::int_type byte = in_.get();
-      if (byte == std::istream::traits_type::eof()) return false;
-      ++pos_;
-      value |= static_cast<uint64_t>(byte & 0x7F) << shift;
-      if ((byte & 0x80) == 0) return true;
-    }
-    return false;
-  }
-
-  std::istream& in_;
-  uint64_t pos_;
-  uint64_t end_;
-  bool stream_at_pos_{false};  // whether the stream is positioned at pos_
-  bool failed_{false};
-
-  static constexpr uint64_t kMaxFieldNumber = (uint64_t{1} << 29) - 1;  // the protobuf limit
-};
 
 }  // namespace
 
@@ -318,6 +224,33 @@ void RequireQwen4DenseHandoffStore(const std::string& name, ONNXTensorElementDat
   }
 }
 
+void RequireQwen4HeadPrefillStore(const Qwen4HeadPrefillStore& store) {
+  const auto reject = [](const std::string& why) {
+    throw std::runtime_error(
+        "qwen4_graph: the separate head-KV prefill (prefill.head_kv) cannot write the MTP head KV cache: " + why +
+        ". Head caches with packed, side-plane or mixed-width storage need the unified prefill (no dense session) or "
+        "prefill.enabled=false.");
+  };
+  if (store.has_side_plane) reject("it has no side-plane path");
+  if (store.key_type != store.value_type) reject("it writes one storage type for both K and V");
+  for (const auto* shape : {&store.key_shape, &store.value_shape}) {
+    if (shape->size() != 4 || (*shape)[1] != 2 || (*shape)[3] != 256) {
+      reject("it writes rows of 2 KV heads of 256 channels only");
+    }
+  }
+  const bool quantized = store.key_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 ||
+                         store.key_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
+  if (!quantized && store.key_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 &&
+      store.key_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+    reject("it writes bfloat16, float16, int8 or float8e4m3fn rows only");
+  }
+  const auto source = quantized ? ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 : store.key_type;
+  if (store.source_key_type != source || store.source_value_type != source) {
+    reject(quantized ? "it quantizes bfloat16 rows only"
+                     : "it copies rows as they are, but the head-KV graph outputs another type than the cache");
+  }
+}
+
 size_t ResolveQwen4MaxBatchSize(const Config& config) {
   constexpr long long kMaxSlots = Config::Model::Qwen4Graph::kMaxBatchSize;
   const auto checked = [&](long long requested, const char* setting) {
@@ -371,114 +304,48 @@ bool Qwen4HasSeparatePrefillSessions(const Config& config) {
   return q.prefill.enabled && !q.prefill.dense.filename.empty() && q.prefill.dense.filename != config.model.decoder.filename;
 }
 
-Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers) {
+namespace {
+
+Qwen4KvCacheLayers Qwen4KvLayersOf(const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
+  if (!layers.has_value()) return std::nullopt;
+  return std::span<const Qwen4KvCacheLayerFormat>(*layers);
+}
+
+}  // namespace
+
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, Qwen4KvCacheLayers layers) {
   namespace kvc = onnxruntime::kv_cache;
   Qwen4KvFormatFeatures out;
   std::vector<kvc::KvCacheFormatPair> pairs;
 
-  auto parse_pair_tolerant = [&](const std::string& spec, kvc::KvCacheFormatPair& p) -> bool {
-    std::string err;
-    return kvc::ParseKvFormatPair(spec, p, err);
-  };
-
-  // The entries the sessions are given: explicit session.kv_cache.* entries win over the ones generated from
-  // decoder.kv_cache, which fill only the keys left unset (as Model::CreateSessionOptions merges them).
-  std::vector<Config::NamedString> entries = config.model.decoder.session_options.config_entries;
-  if (config.model.decoder.kv_cache.has_value()) {
-    try {
-      for (auto& entry : BuildKvCacheFormatSessionEntries(config)) {
-        const bool present = std::any_of(entries.begin(), entries.end(),
-                                         [&](const Config::NamedString& e) { return e.first == entry.first; });
-        if (!present) entries.push_back(std::move(entry));
-      }
-    } catch (...) {
-      // Malformed specs will be surfaced with full diagnostics by ORT / ValidateEffectiveKvCacheLayouts.
-      out.disables_host_streaming = true;
-    }
-  }
-
-  kvc::KvCacheFormatPair sess_pair;
-  std::string preset, format_k, format_v, gran_k, gran_v, window, strict_value;
-  std::map<std::string, std::string> layer_formats;  // past key input name -> pair spec (the last entry wins, as in ORT)
-  for (const auto& [k, v] : entries) {
-    // Entries are collected first because ORT resolves the preset before sides and the window, whatever their order.
-    if (k == "session.kv_cache.preset") {
-      preset = v;
-    } else if (k == "session.kv_cache.format_k") {
-      format_k = v;
-    } else if (k == "session.kv_cache.format_v") {
-      format_v = v;
-    } else if (k == "session.kv_cache.granularity_k") {
-      gran_k = v;
-    } else if (k == "session.kv_cache.granularity_v") {
-      gran_v = v;
-    } else if (k == "session.kv_cache.window") {
-      window = v;
-    } else if (k == "session.kv_cache.strict") {
-      strict_value = v;
-    } else if (k.rfind("session.kv_cache.layer_format.", 0) == 0) {
-      const auto name = k.substr(std::string_view("session.kv_cache.layer_format.").size());
-      if (v.empty()) {
-        layer_formats.erase(name);
-      } else {
-        layer_formats[name] = v;
-      }
-    }
-  }
-  {
-    std::string err;
-    if (!preset.empty() && !parse_pair_tolerant(preset, sess_pair)) out.disables_host_streaming = true;
-    if (!format_k.empty() && !kvc::ParseKvFormat(format_k, sess_pair.k, err)) out.disables_host_streaming = true;
-    if (!format_v.empty() && !kvc::ParseKvFormat(format_v, sess_pair.v, err)) out.disables_host_streaming = true;
-    if (!window.empty()) {
-      kvc::KvRecentWindow w;
-      if (kvc::ParseKvWindow(window, w, err)) {
-        sess_pair.window = w;
-      } else {
-        out.disables_host_streaming = true;
-        out.uses_cptc_or_window = true;
-      }
-    }
-    if (!gran_k.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.k, gran_k, err)) out.disables_host_streaming = true;
-    if (!gran_v.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.v, gran_v, err)) out.disables_host_streaming = true;
-  }
-
-  // Strict unless session.kv_cache.strict relaxes it, as in ORT. Without strict, ORT leaves a rewrite it cannot make
-  // unchanged, so the format a graph was exported with may stay in effect under a runtime override.
-  std::transform(strict_value.begin(), strict_value.end(), strict_value.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  const bool strict = strict_value != "0" && strict_value != "false" && strict_value != "off" && strict_value != "no";
-
-  auto layer_pair = [&](const std::string& spec, kvc::KvCacheFormatPair& p) {
-    if (!parse_pair_tolerant(spec, p)) {
-      out.disables_host_streaming = true;
-      return false;
-    }
-    return true;
-  };
-
   // The storage width overrides the constructor's estimate only when every side of every cache layer has one.
   bool widths_resolved = true;
-  if (layers.empty()) {
-    // The cache layers are unknown: any configured format may reach one of them, and a layer the global pair leaves
-    // (or, without strict, a rewrite ORT cannot make) keeps a width of its own.
-    if (sess_pair.k.IsAuto() || sess_pair.v.IsAuto() || !strict) widths_resolved = false;
-    if (!sess_pair.IsAuto()) pairs.push_back(sess_pair);
-    for (const auto& [name, spec] : layer_formats) {
-      kvc::KvCacheFormatPair p;
-      if (layer_pair(spec, p) && !p.IsAuto()) pairs.push_back(p);
+  if (!layers.has_value()) {
+    // The graph is unread: the formats decoder.kv_cache.format declares. A relaxed declaration may not match the graph,
+    // which may then keep kernel-private state (CPTC / recent window), so it fails closed. A layer the declaration
+    // leaves on auto keeps a width of its own.
+    const auto& kv_cache = config.model.decoder.kv_cache;
+    if (!kv_cache.has_value() || !kv_cache->format.strict) widths_resolved = false;
+    if (kv_cache.has_value() && !kv_cache->format.strict) {
+      out.uses_cptc_or_window = true;
+      out.disables_host_streaming = true;
+    }
+    try {
+      for (const auto& p : ResolvePagedLayerKvFormats(config)) {
+        if (p.k.IsAuto() || p.v.IsAuto()) widths_resolved = false;
+        if (!p.IsAuto()) pairs.push_back(p);
+      }
+    } catch (...) {
+      // Malformed specs are reported with full diagnostics by ValidateEffectiveKvCacheLayouts.
+      out.disables_host_streaming = true;
     }
   } else {
-    for (const auto& layer : layers) {
-      kvc::KvCacheFormatPair p = sess_pair;
-      if (const auto it = layer_formats.find(layer.key_input); it != layer_formats.end()) {
-        if (!layer_pair(it->second, p)) continue;
-      }
-      // A side no runtime setting names keeps the format the graph was exported with, and so may a side whose runtime
-      // rewrite a non-strict session lets ORT skip.
-      kvc::KvCacheFormatPair exported;
-      const auto graph_side = [&](const std::string& spec, kvc::KvFormat& side, bool used) {
-        if (!used || spec.empty()) return;
+    // The graph's own k_cache_format / v_cache_format attributes: a side without one stores the activation type or a
+    // legacy static format of its own.
+    for (const auto& layer : *layers) {
+      kvc::KvCacheFormatPair p;
+      const auto graph_side = [&](const std::string& spec, kvc::KvFormat& side) {
+        if (spec.empty()) return;
         std::string err;
         if (!kvc::ParseKvFormat(spec, side, err)) {
           // ORT rejects the graph; until it does, assume the format keeps kernel-private state.
@@ -486,17 +353,10 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
           out.uses_cptc_or_window = true;
         }
       };
-      graph_side(layer.k_cache_format, exported.k, p.k.IsAuto() || !strict);
-      graph_side(layer.v_cache_format, exported.v, p.v.IsAuto() || !strict);
-      const bool rewrites_exported = (!p.k.IsAuto() && !exported.k.IsAuto()) || (!p.v.IsAuto() && !exported.v.IsAuto());
-      if (p.k.IsAuto()) p.k = exported.k;
-      if (p.v.IsAuto()) p.v = exported.v;
+      graph_side(layer.k_cache_format, p.k);
+      graph_side(layer.v_cache_format, p.v);
       if (p.k.IsAuto() || p.v.IsAuto()) widths_resolved = false;
       if (!p.IsAuto()) pairs.push_back(p);
-      if (!strict && rewrites_exported) {
-        if (exported.k.IsAuto() || exported.v.IsAuto()) widths_resolved = false;
-        pairs.push_back(exported);
-      }
     }
   }
 
@@ -545,7 +405,269 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
   return out;
 }
 
-void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers) {
+namespace {
+
+bool IsQuantizedKvStorage(int elem_type) {
+  return elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 ||
+         elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN ||
+         elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2;
+}
+
+// The format one side of a cache layer stores, or nullopt when it cannot be determined. A side without a format
+// attribute gets the format ORT's KvCacheLayoutTransformer assumes for it: native for a 16/32-bit cache, else static
+// scales unless k|v_quant_type says otherwise (DynamicSparseAttention has no such attribute and uses PER_CHANNEL).
+std::optional<onnxruntime::kv_cache::KvFormat> StoredKvFormat(const std::string& spec,
+                                                              const Qwen4KvCacheSideStorage& storage) {
+  namespace kvc = onnxruntime::kv_cache;
+  kvc::KvFormat format;
+  if (!spec.empty()) {
+    std::string err;
+    if (!kvc::ParseKvFormat(spec, format, err)) return std::nullopt;
+  }
+  if (!format.IsAuto()) return format;
+  switch (storage.elem_type) {
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+      format.element = kvc::KvLogicalType::kFloat16;
+      return format;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16:
+      format.element = kvc::KvLogicalType::kBFloat16;
+      return format;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+      return format;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+      format.element = kvc::KvLogicalType::kInt8;
+      format.bits_per_value = 8;
+      break;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN:
+      format.element = kvc::KvLogicalType::kFloat8E4M3FN;
+      format.bits_per_value = 8;
+      break;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
+      format.element = kvc::detail::ToLowerCopy(storage.cache_dtype) == "float4e2m1" ? kvc::KvLogicalType::kFloat4E2M1
+                                                                                     : kvc::KvLogicalType::kInt4;
+      format.bits_per_value = 4;
+      break;
+    default:
+      return std::nullopt;
+  }
+  format.encoding = kvc::KvEncoding::kScalarLinear;
+  format.scale.type = kvc::kDataTypeFloat;
+  const std::string quant = kvc::detail::ToLowerCopy(storage.quant_type);
+  if (quant.empty() || quant == "per_channel") {
+    format.scale.granularity = kvc::KvQuantGranularity::kPerChannel;
+  } else if (quant == "per_token_head") {
+    format.scale.granularity = kvc::KvQuantGranularity::kPerTokenHead;
+  } else {
+    format.scale.granularity = kvc::KvQuantGranularity::kPerTensor;
+  }
+  return format;
+}
+
+bool SameStoredKvSide(const std::string& a_spec, const Qwen4KvCacheSideStorage& a, const std::string& b_spec,
+                      const Qwen4KvCacheSideStorage& b) {
+  if (a.elem_type != b.elem_type) return false;
+  if (a.head_extent > 0 && b.head_extent > 0 && a.head_extent != b.head_extent) return false;
+  const auto a_format = StoredKvFormat(a_spec, a);
+  const auto b_format = StoredKvFormat(b_spec, b);
+  return a_format.has_value() && b_format.has_value() && *a_format == *b_format;
+}
+
+bool StoresStaticKvScales(const std::string& spec, const Qwen4KvCacheSideStorage& storage) {
+  const auto format = StoredKvFormat(spec, storage);
+  return format.has_value() && format->NeedsStaticScale();
+}
+
+std::string ValueInputOf(const std::string& key_input) {
+  return key_input.substr(0, key_input.size() - std::string_view("key").size()) + "value";
+}
+
+// One side of a KV cache layer that has static scales.
+struct StaticKvSide {
+  std::string cache_input;
+  const char* scales;  // "key scales" or "value scales"
+  const Qwen4KvCacheSideStorage* storage;
+};
+
+std::vector<StaticKvSide> StaticKvSides(std::span<const Qwen4KvCacheLayerFormat> layers) {
+  std::vector<StaticKvSide> sides;
+  for (const auto& layer : layers) {
+    if (StoresStaticKvScales(layer.k_cache_format, layer.k_storage)) {
+      sides.push_back({layer.key_input, "key scales", &layer.k_storage});
+    }
+    if (StoresStaticKvScales(layer.v_cache_format, layer.v_storage)) {
+      sides.push_back({ValueInputOf(layer.key_input), "value scales", &layer.v_storage});
+    }
+  }
+  return sides;
+}
+
+// Pairs the static sides of two graphs that store the same KV formats (SameQwen4KvFormats).
+std::vector<std::pair<StaticKvSide, StaticKvSide>> PairStaticKvSides(std::span<const Qwen4KvCacheLayerFormat> a,
+                                                                     std::span<const Qwen4KvCacheLayerFormat> b) {
+  std::map<std::string, StaticKvSide> b_sides;
+  for (auto& side : StaticKvSides(b)) b_sides.emplace(side.cache_input, side);
+  std::vector<std::pair<StaticKvSide, StaticKvSide>> pairs;
+  for (auto& side : StaticKvSides(a)) pairs.emplace_back(side, b_sides.at(side.cache_input));
+  return pairs;
+}
+
+std::string UnverifiedKvScales(const std::string& graph, const StaticKvSide& side) {
+  return "the static " + std::string(side.scales) + " of " + graph + " for '" + side.cache_input +
+         "' cannot be verified: " + side.storage->scale_error;
+}
+
+}  // namespace
+
+bool Qwen4GraphChoiceKeepsKvFormats(const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& decoder_layers,
+                                    bool format_declared) {
+  if (format_declared || !decoder_layers.has_value()) return true;
+  return std::any_of(decoder_layers->begin(), decoder_layers->end(), [](const Qwen4KvCacheLayerFormat& layer) {
+    return !layer.k_cache_format.empty() || !layer.v_cache_format.empty() ||
+           IsQuantizedKvStorage(layer.k_storage.elem_type) || IsQuantizedKvStorage(layer.v_storage.elem_type);
+  });
+}
+
+bool SameQwen4KvFormats(std::span<const Qwen4KvCacheLayerFormat> a, std::span<const Qwen4KvCacheLayerFormat> b) {
+  const auto by_input = [](std::span<const Qwen4KvCacheLayerFormat> layers) {
+    std::map<std::string, const Qwen4KvCacheLayerFormat*> formats;
+    for (const auto& layer : layers) formats[layer.key_input] = &layer;
+    return formats;
+  };
+  const auto a_layers = by_input(a);
+  const auto b_layers = by_input(b);
+  const auto same_layer = [](const auto& x, const auto& y) {
+    const Qwen4KvCacheLayerFormat& l = *x.second;
+    const Qwen4KvCacheLayerFormat& r = *y.second;
+    return x.first == y.first && SameStoredKvSide(l.k_cache_format, l.k_storage, r.k_cache_format, r.k_storage) &&
+           SameStoredKvSide(l.v_cache_format, l.v_storage, r.v_cache_format, r.v_storage);
+  };
+  return std::equal(a_layers.begin(), a_layers.end(), b_layers.begin(), b_layers.end(), same_layer);
+}
+
+void ValidateQwen4SharedHeadKvFormats(const Qwen4HeadKvGraph& a, const Qwen4HeadKvGraph& b) {
+  if (!a.layers.has_value() && !b.layers.has_value()) return;
+  const std::string pair = "qwen4_graph: " + a.label + " and " + b.label + " share the MTP head KV cache, but ";
+  if (a.layers.has_value() != b.layers.has_value()) {
+    throw std::runtime_error(pair + "the KV cache format of " + (a.layers.has_value() ? b.label : a.label) +
+                             " cannot be read, so the formats cannot be compared. Use ONNX graphs for both.");
+  }
+  // The fold target prefixes the head's cache inputs with "head."; the standalone head graphs do not.
+  const auto head_layers = [](const Qwen4HeadKvGraph& graph) {
+    auto layers = *graph.layers;
+    for (auto& layer : layers) {
+      if (StartsWith(layer.key_input, "head.")) layer.key_input.erase(0, std::string_view("head.").size());
+    }
+    return layers;
+  };
+  const auto a_layers = head_layers(a);
+  const auto b_layers = head_layers(b);
+  if (!SameQwen4KvFormats(a_layers, b_layers)) {
+    throw std::runtime_error(pair +
+                             "they store it in different formats (storage type, codec, scale granularity or rotation). "
+                             "Write the same KV cache format into every graph that binds the head cache.");
+  }
+  for (const auto& [a_side, b_side] : PairStaticKvSides(a_layers, b_layers)) {
+    for (const auto& [graph, side] : {std::pair(&a, &a_side), std::pair(&b, &b_side)}) {
+      if (side->storage->static_scales.empty()) {
+        throw std::runtime_error(pair + UnverifiedKvScales(graph->label, *side) +
+                                 ". Store the scales as an FP32 initializer in every graph that binds the head cache.");
+      }
+    }
+    if (a_side.storage->static_scales != b_side.storage->static_scales) {
+      throw std::runtime_error(pair + "their static " + a_side.scales + " for '" + a_side.cache_input +
+                               "' differ, so each would misread the rows the other wrote. Export every graph that "
+                               "binds the head cache with the same scales.");
+    }
+  }
+}
+
+void RequireSameQwen4KvCacheContract(const std::string& graph, const Qwen4KvCacheContract& original,
+                                     const Qwen4KvCacheContract& reopened) {
+  const auto fail = [&](const std::string& what) {
+    throw std::runtime_error("qwen4_graph: " + graph +
+                             " was reopened from the model folder for another Engine thread, but " + what +
+                             ". The file must be the graph the model was created with; reload the model.");
+  };
+  if (original.layers.has_value() != reopened.layers.has_value()) {
+    fail("its KV cache formats cannot be compared with those of the original graph");
+  }
+  if (original.layers.has_value() && !SameQwen4KvFormats(*original.layers, *reopened.layers)) {
+    fail("it stores other KV cache formats than the original graph");
+  }
+  if (original.layers.has_value()) {
+    for (const auto& [before, after] : PairStaticKvSides(*original.layers, *reopened.layers)) {
+      if (before.storage->static_scales == after.storage->static_scales) continue;
+      if (after.storage->static_scales.empty()) fail(UnverifiedKvScales("the reopened graph", after));
+      if (before.storage->static_scales.empty()) fail(UnverifiedKvScales("the original graph", before));
+      fail("it has other static " + std::string(after.scales) + " for '" + after.cache_input +
+           "' than the original graph");
+    }
+  }
+  const auto by_name = [](const Qwen4KvCacheContract& contract) {
+    std::map<std::string, std::pair<int, std::vector<int64_t>>> tensors;
+    for (const auto& tensor : contract.tensors) tensors[tensor.name] = {tensor.elem_type, tensor.shape};
+    return tensors;
+  };
+  const auto expected = by_name(original);
+  const auto actual = by_name(reopened);
+  for (const auto& [name, tensor] : expected) {
+    const auto it = actual.find(name);
+    if (it == actual.end()) {
+      fail("it has no '" + name + "'");
+    } else if (it->second != tensor) {
+      fail("'" + name + "' has another type or shape");
+    }
+  }
+  for (const auto& entry : actual) {
+    if (expected.count(entry.first) == 0) fail("it adds '" + entry.first + "'");
+  }
+}
+
+void RequireReadableQwen4SharedKvScales(const std::string& graph, const Qwen4KvCacheContract& contract) {
+  if (contract.layers.has_value()) return;
+  std::set<std::string> names;
+  for (const auto& tensor : contract.tensors) names.insert(tensor.name);
+  for (const auto& tensor : contract.tensors) {
+    if (tensor.name.find("past_key_values.") == std::string::npos || !IsQuantizedKvStorage(tensor.elem_type)) continue;
+    const std::string tail = tensor.name.substr(tensor.name.rfind('.') + 1);
+    if ((tail != "key" && tail != "value") || names.count(tensor.name + "_side") != 0) continue;
+    throw std::runtime_error("qwen4_graph: " + graph + " shares the quantized KV cache '" + tensor.name +
+                             "' with another writer, but the graph cannot be read, so the static scales of the cache "
+                             "cannot be verified. Use an ONNX graph.");
+  }
+}
+
+void ValidateQwen4PrefillKvScales(const std::string& graph, std::span<const Qwen4KvCacheLayerFormat> layers,
+                                  const Qwen4QsaConstants::Set& target, const Qwen4QsaConstants::Set& head) {
+  for (const auto& side : StaticKvSides(layers)) {
+    const bool is_head = StartsWith(side.cache_input, "head.");
+    const Qwen4QsaConstants::Set& set = is_head ? head : target;
+    const auto& constants = side.scales[0] == 'k' ? set.host_kscale : set.host_vscale;
+    const size_t layer_begin = side.cache_input.find("past_key_values.") + std::string_view("past_key_values.").size();
+    int layer = -1;
+    std::from_chars(side.cache_input.data() + layer_begin, side.cache_input.data() + side.cache_input.size(), layer);
+    const auto written = constants.find(layer);
+    if (written == constants.end()) continue;
+    const std::string pair = "qwen4_graph: the separate prefill (prefill.constants) writes the KV cache " + graph +
+                             " reads, but ";
+    const std::vector<float>& read = side.storage->static_scales;
+    if (read.empty()) {
+      throw std::runtime_error(pair + UnverifiedKvScales(graph, side) +
+                               ". Store the scales as an FP32 initializer in the graph.");
+    }
+    // The constants hold one scale per channel, also for a PER_TENSOR cache.
+    const bool same = read.size() == 1 ? std::all_of(written->second.begin(), written->second.end(),
+                                                     [&](float scale) { return scale == read.front(); })
+                                       : written->second == read;
+    if (!same) {
+      throw std::runtime_error(pair + "their static " + side.scales + " for '" + side.cache_input +
+                               "' differ, so the graph would misread the rows the prefill quantized. Export the "
+                               "constants with the scales of the graph, or use the unified prefill.");
+    }
+  }
+}
+
+void ValidateQwen4MultiSlotConfig(const Config& config, Qwen4KvCacheLayers layers) {
   const size_t slots = ResolveQwen4MaxBatchSize(config);
   if (slots <= 1) return;
   const auto& q = config.model.qwen4_graph;
@@ -599,8 +721,8 @@ void ValidateQwen4MtpHeadKvFormat(const Config& config, bool head_kv_uses_cptc_o
       " ORT sessions (" + (config.model.qwen4_graph.fold.enabled ? std::string("the fold target with fold.head_r2 and/or the separate prefill.head_kv graph") : std::string("the S=1 and S=2 head sessions")) +
       "), which is not supported with CPTC / recent-window KV cache formats (k4v4_cptc, k4v2_cptc): each session keeps "
       "the cache's sink/ring state privately, so a session that did not write the head history would read it missing or "
-      "stale. Give the head caches a stateless KV format (e.g. a session.kv_cache.layer_format entry or a "
-      "kv_cache.format.overrides entry for them, or a stateless global preset), or use the fold stack with a unified "
+      "stale. Give the head caches a stateless KV format (head graphs that store one, declared by a "
+      "kv_cache.format.overrides entry for them or a stateless global preset), or use the fold stack with a unified "
       "prefill and no fold.head_r2.");
 }
 
@@ -883,9 +1005,12 @@ class MemoryReadBuf final : public std::streambuf {
   char* end_;
 };
 
-std::optional<std::vector<Qwen4CacheInput>> ReadQwen4OnnxCacheInputsFromStream(std::istream& stream, uint64_t size) {
-  constexpr uint32_t kModelGraph = 7;      // onnx.ModelProto.graph
-  constexpr uint32_t kGraphInput = 11;     // onnx.GraphProto.input
+constexpr uint64_t kMaxQwen4ValueInfoBytes = uint64_t{1} << 20;
+
+// Reads one onnx.ValueInfoProto into `out` when `wanted` accepts its name. Returns false when the message is malformed
+// or a wanted value is not a tensor.
+bool ReadQwen4TensorValueInfo(const std::string& value_info, const std::function<bool(const std::string&)>& wanted,
+                              std::optional<Qwen4CacheInput>& out) {
   constexpr uint32_t kValueInfoName = 1;   // onnx.ValueInfoProto.name
   constexpr uint32_t kValueInfoType = 2;   // onnx.ValueInfoProto.type
   constexpr uint32_t kTypeTensor = 1;      // onnx.TypeProto.tensor_type
@@ -899,8 +1024,86 @@ std::optional<std::vector<Qwen4CacheInput>> ReadQwen4OnnxCacheInputsFromStream(s
   constexpr uint32_t kShapeDim = 1;        // onnx.TensorShapeProto.dim
   constexpr uint32_t kDimValue = 1;        // onnx.TensorShapeProto.Dimension.dim_value
   constexpr uint32_t kDimParam = 2;        // onnx.TensorShapeProto.Dimension.dim_param
-  constexpr uint64_t kMaxValueInfoBytes = uint64_t{1} << 20;
 
+  out.reset();
+  MemoryReadBuf info_buf(value_info.data(), value_info.size());
+  std::istream info_stream(&info_buf);
+  ProtoFieldReader info(info_stream, 0, value_info.size());
+  ProtoFieldReader::Field entry;
+  std::string name;
+  bool has_type = false;
+  ProtoFieldReader::Field type_field;
+  while (info.Next(entry)) {
+    if (entry.number == kValueInfoName && entry.length_delimited) {
+      if (!info.ReadPayload(entry, name)) return false;
+    } else if (entry.number == kValueInfoType && entry.length_delimited) {
+      has_type = true;
+      type_field = entry;
+    }
+  }
+  if (info.Failed() || name.empty()) return false;
+  if (!wanted(name)) return true;
+  if (!has_type) return false;
+
+  ProtoFieldReader type_reader(info_stream, type_field.payload_begin,
+                               type_field.payload_begin + type_field.payload_size);
+  ProtoFieldReader::Field tf;
+  bool has_tensor = false;
+  ProtoFieldReader::Field tensor_field;
+  while (type_reader.Next(tf)) {
+    if (tf.number == kTypeTensor && tf.length_delimited) {
+      has_tensor = true;
+      tensor_field = tf;
+    } else if (tf.number == kTypeSequence || tf.number == kTypeMap || tf.number == kTypeOpaque ||
+               tf.number == kTypeSparse || tf.number == kTypeOptional) {
+      has_tensor = false;
+    }
+  }
+  if (type_reader.Failed() || !has_tensor) return false;
+
+  std::vector<int64_t> dims;
+  int elem_type = 0;
+  ProtoFieldReader tensor_reader(info_stream, tensor_field.payload_begin,
+                                 tensor_field.payload_begin + tensor_field.payload_size);
+  ProtoFieldReader::Field tsf;
+  while (tensor_reader.Next(tsf)) {
+    if (tsf.number == kTensorElemType && !tsf.length_delimited) {
+      elem_type = static_cast<int>(tsf.varint_value);
+      continue;
+    }
+    if (tsf.number != kTensorShape || !tsf.length_delimited) continue;
+    ProtoFieldReader shape_reader(info_stream, tsf.payload_begin, tsf.payload_begin + tsf.payload_size);
+    ProtoFieldReader::Field dim_field;
+    while (shape_reader.Next(dim_field)) {
+      if (dim_field.number != kShapeDim || !dim_field.length_delimited) continue;
+      ProtoFieldReader dim_reader(info_stream, dim_field.payload_begin,
+                                  dim_field.payload_begin + dim_field.payload_size);
+      ProtoFieldReader::Field df;
+      int64_t dim_val = -1;
+      while (dim_reader.Next(df)) {
+        if (df.number == kDimValue && !df.length_delimited) {
+          dim_val = static_cast<int64_t>(df.varint_value);
+        } else if (df.number == kDimParam && df.length_delimited) {
+          dim_val = -1;
+        }
+      }
+      if (dim_reader.Failed()) return false;
+      dims.push_back(dim_val);
+    }
+    if (shape_reader.Failed()) return false;
+  }
+  if (tensor_reader.Failed()) return false;
+  out = Qwen4CacheInput{std::move(name), std::move(dims), elem_type};
+  return true;
+}
+
+std::optional<std::vector<Qwen4CacheInput>> ReadQwen4OnnxCacheInputsFromStream(std::istream& stream, uint64_t size) {
+  constexpr uint32_t kModelGraph = 7;   // onnx.ModelProto.graph
+  constexpr uint32_t kGraphInput = 11;  // onnx.GraphProto.input
+
+  const auto wanted = [](const std::string& name) {
+    return StartsWith(name, "past_key_values.") || name == "past_position_ids";
+  };
   std::vector<Qwen4CacheInput> inputs;
   bool has_graph = false;
   ProtoFieldReader model(stream, 0, size);
@@ -914,77 +1117,12 @@ std::optional<std::vector<Qwen4CacheInput>> ReadQwen4OnnxCacheInputsFromStream(s
     while (graph.Next(input_field)) {
       if (input_field.number != kGraphInput || !input_field.length_delimited) continue;
       std::string value_info;
-      if (input_field.payload_size > kMaxValueInfoBytes || !graph.ReadPayload(input_field, value_info)) {
+      std::optional<Qwen4CacheInput> input;
+      if (input_field.payload_size > kMaxQwen4ValueInfoBytes || !graph.ReadPayload(input_field, value_info) ||
+          !ReadQwen4TensorValueInfo(value_info, wanted, input)) {
         return std::nullopt;
       }
-      MemoryReadBuf info_buf(value_info.data(), value_info.size());
-      std::istream info_stream(&info_buf);
-      ProtoFieldReader info(info_stream, 0, value_info.size());
-      ProtoFieldReader::Field entry;
-      std::string name;
-      bool has_type = false;
-      ProtoFieldReader::Field type_field;
-      while (info.Next(entry)) {
-        if (entry.number == kValueInfoName && entry.length_delimited) {
-          if (!info.ReadPayload(entry, name)) return std::nullopt;
-        } else if (entry.number == kValueInfoType && entry.length_delimited) {
-          has_type = true;
-          type_field = entry;
-        }
-      }
-      if (info.Failed() || name.empty()) return std::nullopt;
-      if (!StartsWith(name, "past_key_values.") && name != "past_position_ids") continue;
-      if (!has_type) return std::nullopt;
-
-      ProtoFieldReader type_reader(info_stream, type_field.payload_begin,
-                                   type_field.payload_begin + type_field.payload_size);
-      ProtoFieldReader::Field tf;
-      bool has_tensor = false;
-      ProtoFieldReader::Field tensor_field;
-      while (type_reader.Next(tf)) {
-        if (tf.number == kTypeTensor && tf.length_delimited) {
-          has_tensor = true;
-          tensor_field = tf;
-        } else if (tf.number == kTypeSequence || tf.number == kTypeMap || tf.number == kTypeOpaque ||
-                   tf.number == kTypeSparse || tf.number == kTypeOptional) {
-          has_tensor = false;
-        }
-      }
-      if (type_reader.Failed() || !has_tensor) return std::nullopt;
-
-      std::vector<int64_t> dims;
-      int elem_type = 0;
-      ProtoFieldReader tensor_reader(info_stream, tensor_field.payload_begin,
-                                     tensor_field.payload_begin + tensor_field.payload_size);
-      ProtoFieldReader::Field tsf;
-      while (tensor_reader.Next(tsf)) {
-        if (tsf.number == kTensorElemType && !tsf.length_delimited) {
-          elem_type = static_cast<int>(tsf.varint_value);
-          continue;
-        }
-        if (tsf.number != kTensorShape || !tsf.length_delimited) continue;
-        ProtoFieldReader shape_reader(info_stream, tsf.payload_begin, tsf.payload_begin + tsf.payload_size);
-        ProtoFieldReader::Field dim_field;
-        while (shape_reader.Next(dim_field)) {
-          if (dim_field.number != kShapeDim || !dim_field.length_delimited) continue;
-          ProtoFieldReader dim_reader(info_stream, dim_field.payload_begin,
-                                      dim_field.payload_begin + dim_field.payload_size);
-          ProtoFieldReader::Field df;
-          int64_t dim_val = -1;
-          while (dim_reader.Next(df)) {
-            if (df.number == kDimValue && !df.length_delimited) {
-              dim_val = static_cast<int64_t>(df.varint_value);
-            } else if (df.number == kDimParam && df.length_delimited) {
-              dim_val = -1;
-            }
-          }
-          if (dim_reader.Failed()) return std::nullopt;
-          dims.push_back(dim_val);
-        }
-        if (shape_reader.Failed()) return std::nullopt;
-      }
-      if (tensor_reader.Failed()) return std::nullopt;
-      inputs.push_back(Qwen4CacheInput{std::move(name), std::move(dims), elem_type});
+      if (input.has_value()) inputs.push_back(std::move(*input));
     }
     if (graph.Failed()) return std::nullopt;
   }
@@ -1081,11 +1219,191 @@ std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimitsFromStream(std::istream&
   return limits;
 }
 
-std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormatsFromStream(std::istream& stream,
-                                                                                               uint64_t size) {
+// The k_scale / v_scale inputs of the attention operators that take a quantized KV cache (ORT's contrib op schemas).
+struct KvScaleInputs {
+  std::string_view op_type;
+  size_t k;
+  size_t v;
+};
+constexpr KvScaleInputs kKvScaleInputs[] = {{"GroupQueryAttention", 12, 13},
+                                            {"PagedAttention", 14, 15},
+                                            {"SparsePagedAttention", 19, 20},
+                                            {"DynamicSparseAttention", 18, 19}};
+
+constexpr uint64_t kMaxKvScaleBytes = uint64_t{1} << 20;
+
+// Reads external data from files in `folder`. Locations that leave the folder are refused, as in ORT.
+Qwen4ExternalDataReader ReadQwen4ExternalDataIn(std::filesystem::path folder) {
+  return [folder = std::move(folder)](const std::string& location, uint64_t offset, std::span<std::byte> bytes) {
+    const std::filesystem::path relative{fs::path(location).c_str()};
+    if (relative.empty() || relative.has_root_path() ||
+        std::find(relative.begin(), relative.end(), "..") != relative.end() ||
+        offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+      return false;
+    }
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(folder / relative, error)) return false;
+    std::ifstream file(folder / relative, std::ios::binary);
+    file.seekg(static_cast<std::streamoff>(offset));
+    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return static_cast<bool>(file);
+  };
+}
+
+// Reads the FP32 onnx.TensorProto in the bytes [begin, begin + size) of `stream` into `values`. Returns why it cannot,
+// or an empty string.
+std::string ReadQwen4FloatTensor(std::istream& stream, uint64_t begin, uint64_t size,
+                                 const Qwen4ExternalDataReader& external_data, std::vector<float>& values) {
+  constexpr uint32_t kTensorDims = 1;           // onnx.TensorProto.dims
+  constexpr uint32_t kTensorDataType = 2;       // onnx.TensorProto.data_type
+  constexpr uint32_t kTensorFloatData = 4;      // onnx.TensorProto.float_data
+  constexpr uint32_t kTensorRawData = 9;        // onnx.TensorProto.raw_data
+  constexpr uint32_t kTensorExternalData = 13;  // onnx.TensorProto.external_data
+  constexpr uint32_t kTensorDataLocation = 14;  // onnx.TensorProto.data_location
+  constexpr uint32_t kEntryKey = 1;             // onnx.StringStringEntryProto.key
+  constexpr uint32_t kEntryValue = 2;           // onnx.StringStringEntryProto.value
+  constexpr uint64_t kLocationExternal = 1;     // onnx.TensorProto.EXTERNAL
+  const std::string malformed = "its tensor is malformed";
+
+  std::vector<int64_t> dims;
+  uint64_t data_type = 0;
+  uint64_t data_location = 0;
+  std::string data;
+  std::map<std::string, std::string> external;
+  ProtoFieldReader tensor(stream, begin, begin + size);
+  ProtoFieldReader::Field field;
+  while (tensor.Next(field)) {
+    if (!field.length_delimited) {
+      if (field.number == kTensorDims) dims.push_back(static_cast<int64_t>(field.varint_value));
+      if (field.number == kTensorDataType) data_type = field.varint_value;
+      if (field.number == kTensorDataLocation) data_location = field.varint_value;
+      continue;
+    }
+    const bool is_data = field.number == kTensorRawData || field.number == kTensorFloatData;
+    if (!is_data && field.number != kTensorDims && field.number != kTensorExternalData) continue;
+    std::string payload;
+    if (field.payload_size > kMaxKvScaleBytes) return "its tensor is too large for KV cache scales";
+    if (!tensor.ReadPayload(field, payload)) return malformed;
+    if (is_data) {
+      data += payload;
+    } else if (field.number == kTensorDims) {
+      if (!ParseQwen4Varints(payload, dims)) return malformed;
+    } else {
+      MemoryReadBuf entry_buf(payload.data(), payload.size());
+      std::istream entry_stream(&entry_buf);
+      ProtoFieldReader entry(entry_stream, 0, payload.size());
+      ProtoFieldReader::Field ef;
+      std::string key, value;
+      while (entry.Next(ef)) {
+        if (!ef.length_delimited) continue;
+        if (ef.number == kEntryKey && !entry.ReadPayload(ef, key)) return malformed;
+        if (ef.number == kEntryValue && !entry.ReadPayload(ef, value)) return malformed;
+      }
+      if (entry.Failed()) return malformed;
+      external[key] = value;
+    }
+  }
+  if (tensor.Failed()) return malformed;
+  if (data_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return "it is not an FP32 tensor";
+  uint64_t bytes = sizeof(float);
+  for (const int64_t dim : dims) {
+    if (dim <= 0 || static_cast<uint64_t>(dim) > kMaxKvScaleBytes / bytes) {
+      return "its shape is not one of KV cache scales";
+    }
+    bytes *= static_cast<uint64_t>(dim);
+  }
+  if (data_location == kLocationExternal) {
+    const auto number = [&](const char* key, uint64_t missing) -> std::optional<uint64_t> {
+      const std::string& text = external[key];
+      if (text.empty()) return missing;
+      uint64_t value = 0;
+      const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+      if (error != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+      return value;
+    };
+    const auto offset = number("offset", 0);
+    const auto length = number("length", bytes);
+    if (!offset.has_value() || length != bytes) return malformed;
+    data.resize(static_cast<size_t>(bytes));
+    const std::string& location = external["location"];
+    const std::span<std::byte> read_into(reinterpret_cast<std::byte*>(data.data()), data.size());
+    if (!external_data || !external_data(location, *offset, read_into)) {
+      return "its external data in '" + location + "' cannot be read";
+    }
+  }
+  if (data.size() != bytes) return malformed;
+  values.resize(static_cast<size_t>(bytes / sizeof(float)));
+  std::memcpy(values.data(), data.data(), data.size());
+  return {};
+}
+
+// Reads the static scales of every side of `layers` that has them from the initializers of the graph in the bytes
+// [begin, begin + size) of `stream`.
+void ReadQwen4StaticKvScales(std::istream& stream, uint64_t begin, uint64_t size,
+                             const Qwen4ExternalDataReader& external_data,
+                             std::vector<Qwen4KvCacheLayerFormat>& layers) {
+  constexpr uint32_t kGraphInitializer = 5;  // onnx.GraphProto.initializer
+  constexpr uint32_t kTensorName = 8;        // onnx.TensorProto.name
+  constexpr uint64_t kMaxNameBytes = 4096;
+
+  std::vector<Qwen4KvCacheSideStorage*> sides;
+  std::map<std::string, ProtoFieldReader::Field> initializers;  // the scale inputs, those that are initializers set
+  for (auto& layer : layers) {
+    if (StoresStaticKvScales(layer.k_cache_format, layer.k_storage)) sides.push_back(&layer.k_storage);
+    if (StoresStaticKvScales(layer.v_cache_format, layer.v_storage)) sides.push_back(&layer.v_storage);
+  }
+  for (const auto* side : sides) {
+    for (const auto& name : side->scale_inputs) initializers[name];
+  }
+  if (sides.empty()) return;
+
+  ProtoFieldReader graph(stream, begin, begin + size);
+  ProtoFieldReader::Field field;
+  while (graph.Next(field)) {
+    if (field.number != kGraphInitializer || !field.length_delimited) continue;
+    ProtoFieldReader tensor(stream, field.payload_begin, field.payload_begin + field.payload_size);
+    ProtoFieldReader::Field tf;
+    std::string name;
+    while (name.empty() && tensor.Next(tf)) {
+      if (tf.number == kTensorName && tf.length_delimited && tf.payload_size <= kMaxNameBytes) {
+        tensor.ReadPayload(tf, name);
+      }
+    }
+    if (const auto it = initializers.find(name); it != initializers.end()) it->second = field;
+  }
+
+  for (auto* side : sides) {
+    if (side->scale_inputs.empty()) side->scale_error = "no attention node with a known scale input reads the cache";
+    for (const auto& name : side->scale_inputs) {
+      const ProtoFieldReader::Field& tensor = initializers.at(name);
+      std::vector<float> values;
+      if (name.empty()) {
+        side->scale_error = "an attention node that reads the cache has no scale input";
+      } else if (!tensor.length_delimited) {
+        side->scale_error = "'" + name + "' is not an initializer of the graph";
+      } else if (const std::string error = ReadQwen4FloatTensor(stream, tensor.payload_begin, tensor.payload_size,
+                                                                external_data, values);
+                 !error.empty()) {
+        side->scale_error = "'" + name + "' cannot be read: " + error;
+      } else if (!side->static_scales.empty() && side->static_scales != values) {
+        side->scale_error = "the attention nodes that read the cache use different scales";
+      } else {
+        side->static_scales = std::move(values);
+        continue;
+      }
+      side->static_scales.clear();
+      break;
+    }
+  }
+}
+
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormatsFromStream(
+    std::istream& stream, uint64_t size, const Qwen4ExternalDataReader& external_data) {
   constexpr uint32_t kModelGraph = 7;     // onnx.ModelProto.graph
   constexpr uint32_t kGraphNode = 1;      // onnx.GraphProto.node
+  constexpr uint32_t kGraphInput = 11;    // onnx.GraphProto.input
   constexpr uint32_t kNodeInput = 1;      // onnx.NodeProto.input
+  constexpr uint32_t kNodeOpType = 4;     // onnx.NodeProto.op_type
   constexpr uint32_t kNodeAttribute = 5;  // onnx.NodeProto.attribute
   constexpr uint32_t kAttrName = 1;       // onnx.AttributeProto.name
   constexpr uint32_t kAttrString = 4;     // onnx.AttributeProto.s
@@ -1094,16 +1412,30 @@ std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFor
 
   std::vector<Qwen4KvCacheLayerFormat> layers;
   std::map<std::string, size_t> index;  // past key input name -> layers entry
+  std::map<std::string, Qwen4CacheInput> cache_inputs;
+  const auto is_cache = [&](const std::string& name) { return name.find(kCacheMarker) != std::string::npos; };
   bool has_graph = false;
   ProtoFieldReader model(stream, 0, size);
   ProtoFieldReader::Field field;
+  ProtoFieldReader::Field graph_field;
   while (model.Next(field)) {
     if (field.number != kModelGraph || !field.length_delimited) continue;
     if (has_graph) return std::nullopt;
     has_graph = true;
+    graph_field = field;
     ProtoFieldReader graph(stream, field.payload_begin, field.payload_begin + field.payload_size);
     ProtoFieldReader::Field node_field;
     while (graph.Next(node_field)) {
+      if (node_field.number == kGraphInput && node_field.length_delimited) {
+        std::string value_info;
+        std::optional<Qwen4CacheInput> input;
+        if (node_field.payload_size > kMaxQwen4ValueInfoBytes || !graph.ReadPayload(node_field, value_info) ||
+            !ReadQwen4TensorValueInfo(value_info, is_cache, input)) {
+          return std::nullopt;
+        }
+        if (input.has_value()) cache_inputs[input->name] = *input;
+        continue;
+      }
       // A node too large to be an attention node (a Constant holding a tensor) is skipped, not read.
       if (node_field.number != kGraphNode || !node_field.length_delimited || node_field.payload_size > kMaxNodeBytes) {
         continue;
@@ -1114,13 +1446,18 @@ std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFor
       std::istream node_stream(&node_buf);
       ProtoFieldReader node(node_stream, 0, node_bytes.size());
       ProtoFieldReader::Field nf;
+      std::vector<std::string> node_inputs;
       std::vector<std::string> key_inputs;
-      std::string k_format, v_format;
+      std::string op_type;
+      std::string k_format, v_format, k_dtype, v_dtype, k_quant, v_quant;
       while (node.Next(nf)) {
         if (!nf.length_delimited) continue;
-        if (nf.number == kNodeInput) {
+        if (nf.number == kNodeOpType) {
+          if (!node.ReadPayload(nf, op_type)) return std::nullopt;
+        } else if (nf.number == kNodeInput) {
           std::string input;
           if (!node.ReadPayload(nf, input)) return std::nullopt;
+          node_inputs.push_back(input);
           if (input.find(kCacheMarker) == std::string::npos) continue;
           for (const std::string_view tail : {std::string_view(".key"), std::string_view(".value")}) {
             if (input.size() > tail.size() && input.compare(input.size() - tail.size(), tail.size(), tail) == 0) {
@@ -1145,20 +1482,50 @@ std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFor
           if (attr.Failed()) return std::nullopt;
           if (attr_name == "k_cache_format") k_format = attr_value;
           if (attr_name == "v_cache_format") v_format = attr_value;
+          if (attr_name == "k_cache_dtype") k_dtype = attr_value;
+          if (attr_name == "v_cache_dtype") v_dtype = attr_value;
+          if (attr_name == "k_quant_type") k_quant = attr_value;
+          if (attr_name == "v_quant_type") v_quant = attr_value;
         }
       }
       if (node.Failed()) return std::nullopt;
+      const auto scales = std::find_if(std::begin(kKvScaleInputs), std::end(kKvScaleInputs),
+                                       [&](const KvScaleInputs& op) { return op.op_type == op_type; });
+      const auto add_scale_input = [&](Qwen4KvCacheSideStorage& side, size_t input) {
+        const std::string name = input < node_inputs.size() ? node_inputs[input] : std::string{};
+        auto& names = side.scale_inputs;
+        if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+      };
       for (const auto& key_input : key_inputs) {
         auto [it, inserted] = index.emplace(key_input, layers.size());
-        if (inserted) layers.push_back(Qwen4KvCacheLayerFormat{key_input, {}, {}});
+        if (inserted) layers.push_back(Qwen4KvCacheLayerFormat{key_input, {}, {}, {}, {}});
         auto& layer = layers[it->second];
         if (!k_format.empty()) layer.k_cache_format = k_format;
         if (!v_format.empty()) layer.v_cache_format = v_format;
+        if (!k_dtype.empty()) layer.k_storage.cache_dtype = k_dtype;
+        if (!v_dtype.empty()) layer.v_storage.cache_dtype = v_dtype;
+        if (!k_quant.empty()) layer.k_storage.quant_type = k_quant;
+        if (!v_quant.empty()) layer.v_storage.quant_type = v_quant;
+        if (scales != std::end(kKvScaleInputs)) {
+          add_scale_input(layer.k_storage, scales->k);
+          add_scale_input(layer.v_storage, scales->v);
+        }
       }
     }
     if (graph.Failed()) return std::nullopt;
   }
   if (model.Failed() || !has_graph) return std::nullopt;
+  const auto set_storage = [&](const std::string& name, Qwen4KvCacheSideStorage& storage) {
+    const auto it = cache_inputs.find(name);
+    if (it == cache_inputs.end()) return;
+    storage.elem_type = it->second.elem_type;
+    if (!it->second.shape.empty()) storage.head_extent = it->second.shape.back();
+  };
+  for (auto& layer : layers) {
+    set_storage(layer.key_input, layer.k_storage);
+    set_storage(ValueInputOf(layer.key_input), layer.v_storage);
+  }
+  ReadQwen4StaticKvScales(stream, graph_field.payload_begin, graph_field.payload_size, external_data, layers);
   return layers;
 }
 
@@ -1202,14 +1569,16 @@ std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFor
   file.seekg(0, std::ios::end);
   const std::streamoff file_size = file.tellg();
   if (!file || file_size <= 0) return std::nullopt;
-  return ReadQwen4OnnxKvCacheLayerFormatsFromStream(file, static_cast<uint64_t>(file_size));
+  return ReadQwen4OnnxKvCacheLayerFormatsFromStream(file, static_cast<uint64_t>(file_size),
+                                                    ReadQwen4ExternalDataIn(model_file.parent_path()));
 }
 
-std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes) {
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(
+    std::span<const std::byte> model_bytes, const Qwen4ExternalDataReader& external_data) {
   if (model_bytes.empty()) return std::nullopt;
   MemoryReadBuf buf(reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
   std::istream stream(&buf);
-  return ReadQwen4OnnxKvCacheLayerFormatsFromStream(stream, static_cast<uint64_t>(model_bytes.size()));
+  return ReadQwen4OnnxKvCacheLayerFormatsFromStream(stream, static_cast<uint64_t>(model_bytes.size()), external_data);
 }
 
 bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes) {
@@ -4354,8 +4723,10 @@ int32_t Qwen4GraphEngine::SelectPendingToken(size_t slot) {
   if (slot >= MaxBatchSize()) throw std::out_of_range("qwen4_graph: sampling slot out of range");
   if (token_samplers_[slot]) {
     if (sampling_logits_[slot].empty()) throw std::logic_error("qwen4_graph: missing prompt sampling logits");
-    slot_pending_[slot] = token_samplers_[slot](sampling_logits_[slot]);
+    const auto selected = token_samplers_[slot](sampling_logits_[slot]);
     sampling_logits_[slot].clear();
+    if (selected == kQwen4GuidanceDeadEnd) return selected;
+    slot_pending_[slot] = selected;
     if (slot == 0) pending_ = slot_pending_[0];
   }
   return PendingTokenSlot(slot);
@@ -4793,6 +5164,20 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
   const int bank = max_batch_ == 1 ? ledger.Bank() : bank_phase_;
   Direction* direction;
   if (max_batch_ > 1) {
+    // A guided slot can miss a bank rotation while its previous token is being committed.
+    if (ledger.Bank() != bank) {
+      for (const auto& [name, dst] : banks_[bank].tensors) {
+        const size_t bytes = bank_slot_bytes_.at(name);
+        const size_t offset = static_cast<size_t>(slot) * bytes;
+        plane_.Check(plane_.memcpy_d2d(dst->ptr + offset, banks_[ledger.Bank()].tensors.at(name)->ptr + offset,
+                                       bytes, stream_),
+                     "resume sampled slot bank");
+      }
+      ledger.SetBank(bank);
+      if (log_live_batch_runs_ && g_log.enabled) {
+        Log("qwen4_graph") << "realigned sampled state bank: slot=" << slot << std::endl;
+      }
+    }
     // Batched prep treats muted slots as idle; mute only the fold commit, not input preparation.
     MutedPrefillSlot(slot, false);
     PrepBatch(1, slot);
@@ -4925,9 +5310,11 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   ClearSampledDraftState(slot);
   // Retired slots drain their target row without drawing from the retired Request's RNG.
   int32_t next = PendingTokenSlot(static_cast<size_t>(slot));
+  int32_t selected = next;
   if (token_samplers_[slot]) {
     const auto logits = ReadLogits(logits_data, logits_type, 0);
-    next = token_samplers_[slot](logits);
+    selected = token_samplers_[slot](logits);
+    if (selected != kQwen4GuidanceDeadEnd) next = selected;
   }
   const int64_t state[2] = {next, static_cast<int64_t>(ledger.Length() + 1)};
   WriteCtlSlot(slot, 0, {state, 2});
@@ -4935,7 +5322,8 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   MutedPrefillSlot(slot, false);
   sampled_inflight_[slot] = false;
   Qwen4CycleRecord record;
-  record.pred0 = record.new_pending = next;
+  record.pred0 = selected;
+  record.new_pending = next;
   record.new_length = state[1];
   record.proposed_count = record.draft_forward_count = 0;
   record.target_forward_group = static_cast<size_t>(slot);
@@ -5352,10 +5740,10 @@ void Qwen4GraphEngine::WaitBatchDecode(std::span<const size_t> active_slots,
 
 void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
                                           std::span<const Qwen4CycleRecord> records,
-                                          std::span<const uint8_t> want_more,
+                                          std::span<const Qwen4DecodeContinuation> continuation,
                                           bool defer_next_cycle) {
   if (max_batch_ == 1 && !defer_next_cycle && active_slots.size() == 1 && active_slots[0] == 0) {
-    Advance(records[0], want_more[0] != 0);
+    Advance(records[0], continuation[0] == Qwen4DecodeContinuation::LookAhead);
     return;
   }
   const int prev_bank = bank_phase_;
@@ -5386,10 +5774,10 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
       ledger_ = slot_ledgers_[0];
       pending_ = slot_pending_[0];
     }
-    if (want_more[i] != 0) {
+    if (continuation[i] == Qwen4DecodeContinuation::LookAhead) {
       next_active_slots.push_back(active_slots[i]);
       next_active_indices.push_back(i);
-    } else {
+    } else if (continuation[i] == Qwen4DecodeContinuation::Stop) {
       MuteSlot(s);
     }
   }
@@ -6885,9 +7273,34 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     std::error_code error;
     return !config_->memory_assets_only_ && std::filesystem::is_regular_file(root / file, error);
   };
+  const auto read_kv_layers = [&](const std::string& file) {
+    return ReadKvCacheLayers(file, false, config_->model.decoder.session_options);
+  };
+  // A target graph chosen in place of the configured decoder graph (a context tier, an MTP draft count, or an offload
+  // target) must store the decoder graph's KV cache formats, so a format variant that the config or a runtime profile
+  // selected stays in effect; one whose formats cannot be confirmed is not used. A package without the configured
+  // decoder file has no graph to keep.
+  const std::string decoder_filename = config_->model.decoder.filename;
+  const auto decoder_kv_layers = read_kv_layers(decoder_filename);
+  const bool format_declared = config_->model.decoder.kv_cache.has_value();
+  const bool keep_kv_formats = (format_declared || package_has_file(decoder_filename)) &&
+                               Qwen4GraphChoiceKeepsKvFormats(decoder_kv_layers, format_declared);
+  const auto package_has_target_graph = [&](const std::string& file) {
+    if (!package_has_file(file)) return false;
+    if (!keep_kv_formats || file == decoder_filename) return true;
+    const auto layers = read_kv_layers(file);
+    if (decoder_kv_layers.has_value() && layers.has_value() && SameQwen4KvFormats(*layers, *decoder_kv_layers)) {
+      return true;
+    }
+    if (g_log.enabled) {
+      Log("qwen4_graph") << file << " is not known to store the KV cache formats of " << decoder_filename
+                         << ", so it is not used as the target graph" << std::endl;
+    }
+    return false;
+  };
   const std::string mtp_drafts = drafts_env_val;
-  std::string target_filename = ResolveQwen4TargetGraphFilename(
-      config_->model.decoder.filename, context_request, mtp_drafts, package_has_file);
+  std::string target_filename =
+      ResolveQwen4TargetGraphFilename(decoder_filename, context_request, mtp_drafts, package_has_target_graph);
   std::string head_r2_filename = q.fold.head_r2.filename;
   std::string head_s1_filename = q.head.filename_s1;
   std::string head_s2_filename = q.head.filename_s2;
@@ -6903,27 +7316,17 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   // Expert reads dominate a step when the experts are offloaded: a constrained offload takes the package's S=4 multi-draft
   // graph, which commits more tokens per step, where that graph can run (see SelectQwen4OffloadTargetGraph).
   const std::string resolved_filename = target_filename;
-  target_filename = SelectQwen4OffloadTargetGraph(resolved_filename, moe_offload, context_request, mtp_drafts,
-                                                  !config_->model.dflash2.filename.empty(), request_slots, package_has_file);
+  target_filename =
+      SelectQwen4OffloadTargetGraph(resolved_filename, moe_offload, context_request, mtp_drafts,
+                                    !config_->model.dflash2.filename.empty(), request_slots, package_has_target_graph);
   if (g_log.enabled && target_filename != resolved_filename) {
     Log("qwen4_graph") << "the decoder offloads experts under a budget: target graph " << target_filename << " instead of "
                        << resolved_filename << " (ORT_QWEN4_MTP_DRAFTS=0 keeps " << resolved_filename << ")" << std::endl;
   }
-  // The KV cache layers of a graph with the formats it was exported with (nullopt when it cannot be read).
-  const auto read_kv_layers = [&](const std::string& file) -> std::optional<std::vector<Qwen4KvCacheLayerFormat>> {
-    if (const auto it = config_->model_data_spans_.find(file); it != config_->model_data_spans_.end() && !it->second.empty()) {
-      return ReadQwen4OnnxKvCacheLayerFormats(it->second);
-    }
-    if (config_->memory_assets_only_) return std::nullopt;
-    return ReadQwen4OnnxKvCacheLayerFormats(root / file);
-  };
-  const auto target_kv_layers = read_kv_layers(target_filename);
-  const auto no_kv_layers = std::span<const Qwen4KvCacheLayerFormat>{};
+  auto target_kv_layers = read_kv_layers(target_filename);
   // Several request slots need the fold stack and the unified prefill, and no layer with a CPTC / recent-window format
   // (the graph's own k_cache_format / v_cache_format included): refuse the rest here, not at the first decode.
-  ValidateQwen4MultiSlotConfig(*config_, target_kv_layers.has_value()
-                                             ? std::span<const Qwen4KvCacheLayerFormat>(*target_kv_layers)
-                                             : no_kv_layers);
+  ValidateQwen4MultiSlotConfig(*config_, Qwen4KvLayersOf(target_kv_layers));
   if (!config_->memory_assets_only_ && config_->model_data_spans_.count(target_filename) == 0) {
     ValidateQwen4TargetModelFile(request_slots, root / target_filename);
     if (q.fold.enabled) {
@@ -6938,6 +7341,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
                                               8, host_map_embed);
     if (g_log.enabled) Log("qwen4_graph") << "weight pool " << SecondsSince(start) << " s" << std::endl;
     pool_->AddTo(*session_options_, "target");
+    ForgetReplacedKvScales(target_kv_layers);  // read before the pool existed
   }
 
   if (!config_->model.embedding.shared_initializers.empty()) {
@@ -7089,22 +7493,12 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   }
   const int total_qsa_layers = (detected_qsa_layers > 0) ? detected_qsa_layers : 12;
   // The cache layers of every graph that runs as a session of its own: the target and the head graphs. A graph is
-  // classified with the session options it is created with; one that cannot be read assumes every configured format
-  // reaches some of its layers.
+  // classified by the formats it stores; one that cannot be read by the formats its config declares.
   const bool uses_head_r2 = q.fold.enabled && !head_r2_filename.empty() && config_->model.dflash2.filename.empty();
   const bool uses_head_kv = q.fold.enabled && separate_prefill_sessions && !q.prefill.head_kv.filename.empty();
   const bool uses_head_s12 = !q.fold.enabled && q.mtp.enabled;
-  std::optional<std::vector<Qwen4KvCacheLayerFormat>> head_r2_kv_layers, head_kv_kv_layers, head_s1_kv_layers,
-      head_s2_kv_layers;
-  if (uses_head_r2) head_r2_kv_layers = read_kv_layers(head_r2_filename);
-  if (uses_head_kv) head_kv_kv_layers = read_kv_layers(q.prefill.head_kv.filename);
-  if (uses_head_s12) {
-    head_s1_kv_layers = read_kv_layers(head_s1_filename);
-    head_s2_kv_layers = read_kv_layers(head_s2_filename);
-  }
   const auto graph_features = [](const Config& config, const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
-    return ResolveQwen4KvFormatFeatures(
-        config, layers.has_value() ? std::span<const Qwen4KvCacheLayerFormat>(*layers) : std::span<const Qwen4KvCacheLayerFormat>{});
+    return ResolveQwen4KvFormatFeatures(config, Qwen4KvLayersOf(layers));
   };
   const auto auxiliary_config = [&](const std::optional<Config::SessionOptions>& configured, bool inherit) {
     Config aux = *config_;
@@ -7117,6 +7511,32 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   if (uses_head_r2) head_r2_config = auxiliary_config(q.fold.head_r2.session_options, true);
   if (uses_head_kv) head_kv_config = auxiliary_config(q.prefill.head_kv.session_options, false);
   if (uses_head_s12) head_s12_config = auxiliary_config(q.head.session_options, true);
+  std::optional<std::vector<Qwen4KvCacheLayerFormat>> head_r2_kv_layers, head_kv_kv_layers, head_s1_kv_layers,
+      head_s2_kv_layers;
+  const auto read_head_kv_layers = [&](const std::string& file, const Config& config) {
+    return ReadKvCacheLayers(file, false, config.model.decoder.session_options);
+  };
+  if (uses_head_r2) head_r2_kv_layers = read_head_kv_layers(head_r2_filename, *head_r2_config);
+  if (uses_head_kv) head_kv_kv_layers = read_head_kv_layers(q.prefill.head_kv.filename, *head_kv_config);
+  if (uses_head_s12) {
+    head_s1_kv_layers = read_head_kv_layers(head_s1_filename, *head_s12_config);
+    head_s2_kv_layers = read_head_kv_layers(head_s2_filename, *head_s12_config);
+  }
+
+  // The fold target's head caches; a target without them (a DFlash2 stack) binds no head state.
+  std::optional<std::vector<Qwen4KvCacheLayerFormat>> fold_head_layers;
+  if (target_kv_layers.has_value()) {
+    fold_head_layers.emplace();
+    for (const auto& layer : *target_kv_layers) {
+      if (StartsWith(layer.key_input, "head.")) fold_head_layers->push_back(layer);
+    }
+  }
+  if (uses_head_r2 && (!fold_head_layers.has_value() || !fold_head_layers->empty())) {
+    ValidateQwen4SharedHeadKvFormats({target_filename, fold_head_layers}, {head_r2_filename, head_r2_kv_layers});
+  }
+  if (uses_head_s12) {
+    ValidateQwen4SharedHeadKvFormats({head_s1_filename, head_s1_kv_layers}, {head_s2_filename, head_s2_kv_layers});
+  }
 
   // Each ORT session keeps the sink/ring state of a CPTC cache privately: refuse a CPTC head cache that several share.
   if (Qwen4MtpHeadKvSessionCount(*config_) > 1) {
@@ -7125,14 +7545,6 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     };
     bool head_cptc = false;
     if (q.fold.enabled) {
-      // The fold target's head caches; a target without them (a DFlash2 stack) binds no head state.
-      std::optional<std::vector<Qwen4KvCacheLayerFormat>> fold_head_layers;
-      if (target_kv_layers.has_value()) {
-        fold_head_layers.emplace();
-        for (const auto& layer : *target_kv_layers) {
-          if (StartsWith(layer.key_input, "head.")) fold_head_layers->push_back(layer);
-        }
-      }
       if (!fold_head_layers.has_value() || !fold_head_layers->empty()) head_cptc = head_uses_cptc(*config_, fold_head_layers);
       if (uses_head_r2) head_cptc = head_cptc || head_uses_cptc(*head_r2_config, head_r2_kv_layers);
       if (uses_head_kv) head_cptc = head_cptc || head_uses_cptc(*head_kv_config, head_kv_kv_layers);
@@ -7187,7 +7599,6 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
           "QSA host-mapped KV cache streaming disabled: dynamic/rotated/packed/CPTC KV formats require device-resident caches.");
     }
     session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", "0");
-    session_options_->AddConfigEntry("session.kv_cache.hot_cache_tokens", "0");
     session_options_->AddConfigEntry("ep.cuda.dsa_kv_stream_layers", "0");
   }
   if (requested_hot_cache_tokens > 0 && kv_elem_bytes <= 0) {
@@ -7517,7 +7928,6 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
                                    /*append_providers=*/false);
     if (kv_features.disables_host_streaming) {
       stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", "0");
-      stage0_session_options_->AddConfigEntry("session.kv_cache.hot_cache_tokens", "0");
       stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_stream_layers", "0");
     }
     ApplyQwen4CudaPrefillDefaults(*stage0_session_options_);
@@ -7558,7 +7968,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
 
     // An explicitly configured external-initializers folder takes precedence, as in the single-session path
     // (Model::CreateSession); the split graph's own directory is only the default.
-    constexpr const char* ext_folder_key = "session.model_external_initializers_file_folder_path";
+    constexpr const char* ext_folder_key = kExternalInitializersFolderKey;
     const auto& config_entries = config_->model.decoder.session_options.config_entries;
     const auto configured_folder = std::find_if(config_entries.rbegin(), config_entries.rend(),
                                                 [=](const auto& entry) { return entry.first == ext_folder_key; });
@@ -7734,6 +8144,11 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       session_dense_ = CreateSession(ort_env, q.prefill.dense.filename, dense_session_options_.get());
       session_head_kv_ = CreateSession(ort_env, q.prefill.head_kv.filename, head_kv_session_options_.get());
       qsa_constants_ = std::make_unique<Qwen4QsaConstants>(*plane_, root / q.prefill.constants, root, p_device_->GetCudaStream());
+      if (target_kv_layers.has_value()) {
+        const Qwen4QsaConstants::Set unused{};  // the prefill writes the head cache only with mtp.prefill_head
+        ValidateQwen4PrefillKvScales(target_filename, *target_kv_layers, qsa_constants_->target,
+                                     q.mtp.prefill_head ? qsa_constants_->head : unused);
+      }
     }
     if (g_log.enabled) Log("qwen4_graph") << "head / prefill sessions " << SecondsSince(start) << " s" << std::endl;
   } else if (q.mtp.enabled) {
@@ -7747,6 +8162,17 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   head_s1_filename_ = head_s1_filename;
   head_s2_filename_ = head_s2_filename;
   head_r2_filename_ = head_r2_filename;
+  // A dual-GPU target is recreated from the partitions kept in memory, so only sessions opened by name need a contract.
+  if (!dual_gpu_) kv_cache_contracts_["target"] = KvCacheContractOf(*session_target_, target_kv_layers);
+  if (session_head_s1_) kv_cache_contracts_["head_s1"] = KvCacheContractOf(*session_head_s1_, head_s1_kv_layers);
+  if (session_head_s2_) kv_cache_contracts_["head_s2"] = KvCacheContractOf(*session_head_s2_, head_s2_kv_layers);
+  if (session_head_r2_) kv_cache_contracts_["head_r2"] = KvCacheContractOf(*session_head_r2_, head_r2_kv_layers);
+  // Two graphs that share a cache and cannot be read passed the comparison above unseen.
+  if (session_head_s1_) RequireReadableQwen4SharedKvScales(head_s1_filename_, kv_cache_contracts_["head_s1"]);
+  if (session_head_r2_ && !fold_head_layers.has_value()) {
+    RequireReadableQwen4SharedKvScales(head_r2_filename_, kv_cache_contracts_["head_r2"]);
+  }
+  if (qsa_constants_ && !dual_gpu_) RequireReadableQwen4SharedKvScales(target_filename_, kv_cache_contracts_["target"]);
   InitializeDecodeState();
   engine_thread_ = ExecutionThreadToken();
   auto& capabilities = resolved_capabilities_;
@@ -7761,6 +8187,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   capabilities.supports_penalties = false;
   capabilities.supports_min_generated_tokens = false;
   capabilities.supports_guidance = false;
+  capabilities.supports_greedy_whole_turn_guidance = USE_GUIDANCE && engine_->SupportsSampling();
   capabilities.supports_stop_strings = true;
   capabilities.max_slots = engine_->MaxBatchSize();
   capabilities.configured_max_batch_size = capabilities.max_slots;
@@ -7803,8 +8230,79 @@ void Qwen4GraphModel::InitializeDecodeState(bool is_session_recreation) {
   }
 }
 
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> Qwen4GraphModel::ReadKvCacheLayers(
+    const std::string& filename, bool is_session_recreation, const Config::SessionOptions& options) const {
+  std::optional<std::vector<Qwen4KvCacheLayerFormat>> layers;
+  const auto bytes = config_->model_data_spans_.find(filename);
+  const bool has_bytes = bytes != config_->model_data_spans_.end() && !bytes->second.empty();
+  if (config_->memory_assets_only_) {
+    if (!has_bytes) return std::nullopt;
+    layers = ReadQwen4OnnxKvCacheLayerFormats(
+        bytes->second, [this](const std::string& location, uint64_t offset, std::span<std::byte> data) {
+          const auto file = config_->external_data_spans_.find(location);
+          if (file == config_->external_data_spans_.end() || offset > file->second.size() ||
+              data.size() > file->second.size() - offset) {
+            return false;
+          }
+          std::memcpy(data.data(), file->second.data() + offset, data.size());
+          return true;
+        });
+  } else if (has_bytes && !is_session_recreation) {
+    // The folder Model::CreateSession has ORT resolve the external data of these bytes against.
+    fs::path folder = config_->config_path;
+    for (const auto& [key, value] : options.config_entries) {
+      if (key == kExternalInitializersFolderKey) folder = value.empty() ? fs::path{} : config_->ResolvePath(value);
+    }
+    layers = ReadQwen4OnnxKvCacheLayerFormats(bytes->second,
+                                              ReadQwen4ExternalDataIn(std::filesystem::path{folder.c_str()}));
+  } else {
+    layers = ReadQwen4OnnxKvCacheLayerFormats(
+        std::filesystem::path{(config_->config_path / fs::path(filename)).c_str()});
+  }
+  ForgetReplacedKvScales(layers);
+  return layers;
+}
+
+void Qwen4GraphModel::ForgetReplacedKvScales(std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) const {
+  if (!layers.has_value()) return;
+  const auto gguf_initializers = GetGgufInitializerByteSizes();
+  for (auto& layer : *layers) {
+    for (auto* side : {&layer.k_storage, &layer.v_storage}) {
+      for (const auto& name : side->scale_inputs) {
+        if (gguf_initializers.count(name) == 0 && !(pool_ && pool_->Supplies(name))) continue;
+        side->static_scales.clear();
+        side->scale_error = "the weight pool or a GGUF mapping replaces '" + name + "'";
+      }
+    }
+  }
+}
+
+Qwen4KvCacheContract Qwen4GraphModel::KvCacheContractOf(OrtSession& session,
+                                                        std::optional<std::vector<Qwen4KvCacheLayerFormat>> layers) {
+  Qwen4KvCacheContract contract;
+  contract.layers = std::move(layers);
+  SessionInfo info;
+  info.Add(session);
+  for (const auto& name : session.GetInputNames()) {
+    if (name == "past_position_ids" || name.find("past_key_values.") != std::string::npos) {
+      contract.tensors.push_back({name, info.GetInputShape(name), static_cast<int>(info.GetInputDataType(name))});
+    }
+  }
+  for (const auto& name : session.GetOutputNames()) {
+    if (StartsWith(name, "present") || StartsWith(name, "head.present")) {
+      contract.tensors.push_back({name, info.GetOutputShape(name), static_cast<int>(info.GetOutputDataType(name))});
+    }
+  }
+  return contract;
+}
+
 void Qwen4GraphModel::RecreateCapturedSessions() {
   auto& env = GetOrtEnv();
+  const auto require_same_contract = [&](const char* label, OrtSession& session, const std::string& filename) {
+    RequireSameQwen4KvCacheContract(
+        filename, kv_cache_contracts_.at(label),
+        KvCacheContractOf(session, ReadKvCacheLayers(filename, true, config_->model.decoder.session_options)));
+  };
   try {
     if (dual_gpu_) {
       {
@@ -7821,14 +8319,31 @@ void Qwen4GraphModel::RecreateCapturedSessions() {
           Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{stage1_model_bytes_});
     } else {
       session_target_ = CreateTargetSession(env, target_filename_, true);
+      require_same_contract("target", *session_target_, target_filename_);
+      if (config_->model.qwen4_graph.fold.enabled && !config_->memory_assets_only_) {
+        target_head_rows_ = ReadQwen4OnnxSpeculativePrefixCommitHeadRows(
+            std::filesystem::path{(config_->config_path / fs::path(target_filename_)).c_str()});
+      }
+    }
+    // The engine sizes and binds its buffers from this metadata, so it must describe the sessions that will run.
+    session_info_ = SessionInfo{};
+    session_info_.Add(*session_target_);
+    if (dual_gpu_) {
+      stage0_session_info_ = SessionInfo{};
+      stage0_session_info_.Add(*session_target_stage0_);
     }
     ValidateTargetKvCacheLayouts();
+    // The constructor compared the head graphs that share a cache, and each one must keep its original format and
+    // static scales here.
     if (head_session_options_) {
       session_head_s1_ = CreateSession(env, head_s1_filename_, head_session_options_.get(), true);
+      require_same_contract("head_s1", *session_head_s1_, head_s1_filename_);
       session_head_s2_ = CreateSession(env, head_s2_filename_, head_session_options_.get(), true);
+      require_same_contract("head_s2", *session_head_s2_, head_s2_filename_);
     }
     if (head_r2_session_options_) {
       session_head_r2_ = CreateSession(env, head_r2_filename_, head_r2_session_options_.get(), true);
+      require_same_contract("head_r2", *session_head_r2_, head_r2_filename_);
     }
   } catch (...) {
     DestroyDecodeState();
@@ -7848,8 +8363,7 @@ void Qwen4GraphModel::ValidateTargetKvCacheLayouts() const {
     }
     SessionInfo info;
     info.Add(session);
-    ValidateEffectiveKvCacheLayouts(*config_, info, layers, stage0 ? *stage0_session_options_ : *session_options_,
-                                    kv_cache_kind_only_layer_entries_);
+    ValidateEffectiveKvCacheLayouts(*config_, info, layers);
   };
   if (dual_gpu_)
     validate(*session_target_stage0_, true);

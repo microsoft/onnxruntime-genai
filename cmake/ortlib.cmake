@@ -101,6 +101,11 @@ if(ORT_HOME)
     set(ORT_LIB_DIR ${ORT_HOME}/lib)
   endif()
 else()
+  # The ONNX Runtime packages on the feed do not contain linux-riscv64 binaries.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+    message(FATAL_ERROR "No prebuilt ONNX Runtime package is available for Linux riscv64. Set ORT_HOME to a riscv64 build of ONNX Runtime.")
+  endif()
+
   # If ORT_HOME is not specified, download the onnxruntime headers and libraries from the nightly feed
   set(ORT_VERSION "1.26.0")
   set(ORT_FEED_ORG_NAME "aiinfra")

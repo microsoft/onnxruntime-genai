@@ -601,7 +601,8 @@ struct Config {
           SideFormat v;
         };
         struct Format {
-          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|k4v4_cptc|k4v2_cptc|k2v2_cptc|...) or shorthand (int8|fp8|bf16|...)
+          // preset (int8_g64|fp8_token_head|nvfp4_g16|k8v4|k4v4_cptc|k4v2_cptc|k2v2_cptc|fp8_tensor), shorthand
+          // (int8|fp8|bf16|...), or a pair spec "k=<spec>|v=<spec>"
           std::string preset;
           SideFormat k;
           SideFormat v;

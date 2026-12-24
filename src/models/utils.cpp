@@ -13,6 +13,9 @@
 #else
 #include <cpuid.h>
 #endif
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define OGA_ARCH_ARM64_NEON 1
+#include <arm_neon.h>
 #endif
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -246,7 +249,30 @@ void ConvertBFloat16ToFloat32Sse(const uint16_t* src, float* dst, size_t count) 
     dst[i] = LoadBFloat16AsFloat(src[i]);
 }
 
-#endif  // OGA_ARCH_X86
+#elif defined(OGA_ARCH_ARM64_NEON)
+
+void ConvertFloat16ToFloat32Neon(const uint16_t* src, float* dst, size_t count) {
+  size_t i = 0;
+  for (; i + 8 <= count; i += 8) {
+    const float16x8_t halves = vreinterpretq_f16_u16(vld1q_u16(src + i));
+    vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(halves)));
+    vst1q_f32(dst + i + 4, vcvt_f32_f16(vget_high_f16(halves)));
+  }
+  for (; i + 4 <= count; i += 4) {
+    const float16x4_t halves = vreinterpret_f16_u16(vld1_u16(src + i));
+    vst1q_f32(dst + i, vcvt_f32_f16(halves));
+  }
+  if (i < count) {
+    uint16_t tail[4] = {};
+    float out[4] = {};
+    const size_t rem = count - i;
+    std::memcpy(tail, src + i, rem * sizeof(uint16_t));
+    vst1q_f32(out, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(tail))));
+    std::memcpy(dst + i, out, rem * sizeof(float));
+  }
+}
+
+#endif  // OGA_ARCH_X86 / OGA_ARCH_ARM64_NEON
 
 }  // namespace
 
@@ -257,6 +283,9 @@ void ConvertFloat16ToFloat32(const uint16_t* src, float* dst, size_t count) {
     ConvertFloat16ToFloat32F16C(src, dst, count);
     return;
   }
+#elif defined(OGA_ARCH_ARM64_NEON)
+  ConvertFloat16ToFloat32Neon(src, dst, count);
+  return;
 #endif
   for (size_t i = 0; i < count; ++i)
     dst[i] = FastFloat16ToFloat32(src[i]);

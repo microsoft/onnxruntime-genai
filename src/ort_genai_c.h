@@ -157,6 +157,7 @@ typedef uint32_t OgaErrorCode;
 #define OgaErrorCode_RequestUnserviceable ((OgaErrorCode)4)
 #define OgaErrorCode_EngineContractFailure ((OgaErrorCode)5)
 #define OgaErrorCode_EngineExecutionFailure ((OgaErrorCode)6)
+#define OgaErrorCode_GuidanceDeadEnd ((OgaErrorCode)7)
 
 //! @}
 

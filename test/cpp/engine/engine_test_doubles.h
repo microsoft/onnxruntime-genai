@@ -21,6 +21,7 @@
 #include "engine/scheduler.h"
 #include "engine/engine.h"
 #include "engine/decoders/decoder.h"
+#include "models/utils.h"
 
 namespace Generators {
 namespace test {
@@ -487,10 +488,14 @@ struct ScriptedDecoderIO : DecoderIO {
                     std::span<const int32_t> sampling_candidate_tokens = {},
                     std::span<const std::vector<float>> verify_row_logits = {},
                     int64_t hidden_size = 0,
-                    ONNXTensorElementDataType hidden_type = Ort::TypeToTensorType<float>)
+                    ONNXTensorElementDataType hidden_type = Ort::TypeToTensorType<float>,
+                    bool expose_cpu_fp16_logits = false,
+                    int* process_logits_counter = nullptr)
       : DecoderIO(model, scheduled_requests, cache_manager),
         vocab_size_{static_cast<int64_t>(model->config_->model.vocab_size)},
-        fail_process_logits_{fail_process_logits} {
+        fail_process_logits_{fail_process_logits},
+        expose_cpu_fp16_logits_{expose_cpu_fp16_logits},
+        process_logits_counter_{process_logits_counter} {
     if (forced_token < 0 || forced_token >= vocab_size_) {
       throw std::runtime_error("ScriptedDecoderIO: forced_token out of vocabulary range");
     }
@@ -545,6 +550,10 @@ struct ScriptedDecoderIO : DecoderIO {
       cpu_span[static_cast<int64_t>(row) * vocab_size_ + token] = 100.0f;
     }
     device_span.CopyCpuToDevice();
+    if (expose_cpu_fp16_logits_) {
+      fp16_logits_.resize(rows * static_cast<size_t>(vocab_size_));
+      ConvertFloat32ToFloat16(cpu_span.data(), fp16_logits_.data(), fp16_logits_.size());
+    }
 
     if (hidden_size > 0) {
       hidden_states_ = std::make_unique<Tensor>(model->p_device_inputs_, hidden_type);
@@ -557,6 +566,9 @@ struct ScriptedDecoderIO : DecoderIO {
   }
 
   std::vector<DeviceSpan<float>> ProcessLogits() override {
+    if (process_logits_counter_ != nullptr) {
+      ++(*process_logits_counter_);
+    }
     if (fail_process_logits_) {
       throw std::runtime_error("Injected post-processing failure.");
     }
@@ -568,12 +580,28 @@ struct ScriptedDecoderIO : DecoderIO {
     return rows;
   }
 
+  bool TryGetCpuFp16LogitsRows(std::vector<std::span<const uint16_t>>& rows) const override {
+    if (!expose_cpu_fp16_logits_ || fail_process_logits_) {
+      return false;
+    }
+    rows.clear();
+    rows.reserve(row_count_);
+    const auto width = static_cast<size_t>(vocab_size_);
+    for (size_t i = 0; i < row_count_; ++i) {
+      rows.emplace_back(fp16_logits_.data() + i * width, width);
+    }
+    return true;
+  }
+
   Tensor* HiddenStates() const override { return hidden_states_.get(); }
 
  private:
   int64_t vocab_size_;
   size_t row_count_{};
   bool fail_process_logits_{};
+  bool expose_cpu_fp16_logits_{};
+  int* process_logits_counter_{};
+  std::vector<uint16_t> fp16_logits_;
   std::unique_ptr<Tensor> hidden_states_;
 };
 
@@ -643,7 +671,8 @@ struct RecordingModelExecutor : ModelExecutor {
             model_, scheduled_requests, cache_manager_, forced_token_,
             failure == ScriptedExecutionFailure::PostProcessing,
             context.plan, verify_row_tokens_, sampling_candidate_tokens_,
-            verify_row_logits_, hidden_size_, hidden_type_));
+            verify_row_logits_, hidden_size_, hidden_type_,
+            expose_cpu_fp16_logits_, &process_logits_calls));
     static_cast<void>(context);
   }
 
@@ -661,6 +690,7 @@ struct RecordingModelExecutor : ModelExecutor {
   void SetVerifyRowLogits(std::vector<std::vector<float>> logits) {
     verify_row_logits_ = std::move(logits);
   }
+  void EnableCpuFp16Logits(bool enable) { expose_cpu_fp16_logits_ = enable; }
   bool SupportsDraftVerification() const override {
     return supports_draft_verification_;
   }
@@ -679,6 +709,7 @@ struct RecordingModelExecutor : ModelExecutor {
   }
 
   int decode_calls{0};
+  int process_logits_calls{0};
   std::vector<size_t> decoded_batch_sizes;
   std::vector<size_t> decoded_token_counts;
   std::vector<std::vector<const void*>> decoded_request_ids;
@@ -696,6 +727,7 @@ struct RecordingModelExecutor : ModelExecutor {
   std::vector<int32_t> sampling_candidate_tokens_;
   std::vector<std::vector<float>> verify_row_logits_;
   bool supports_draft_verification_{true};
+  bool expose_cpu_fp16_logits_{false};
   int64_t hidden_size_{};
   ONNXTensorElementDataType hidden_type_{Ort::TypeToTensorType<float>};
 };

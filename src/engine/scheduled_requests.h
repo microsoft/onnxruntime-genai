@@ -24,6 +24,7 @@ TargetTokenSelection BuildTopKTargetSelection(
     const EffectiveTurnPolicy& policy);
 
 int32_t HostVerificationArgMax(std::span<const float> scores);
+int32_t HostVerificationArgMaxFp16(std::span<const uint16_t> scores);
 
 BatchedGuidanceMaskStatus CollectBatchedGuidanceMasks(
     std::span<const std::shared_ptr<Request>> requests,
