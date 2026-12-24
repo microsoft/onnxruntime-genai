@@ -248,6 +248,27 @@ GenAI warnings are enabled, an unsupported opt-in is logged at engine creation a
 the specific fallback reason.
 All three `ORTGENAI_MLX_PAGED_HOST_*` flags are validated eagerly at model load when dynamic batching is configured; invalid or mutually exclusive values throw `std::invalid_argument`.
 
+### macOS direct-disk Engram fast path
+
+On Apple platforms, dynamic-batching decoders with a file-backed CPU Engram
+submodel (`NGramHashMapping` + `GatherBlockQuantized` + `Cast` on an external
+2D `FLOAT8E4M3FN` table, producing `FLOAT16` embeddings) default to a direct
+`F_NOCACHE` `pread` fast path instead of loading an ONNX Runtime Engram session:
+
+- `ORTGENAI_FAST_ENGRAM`: Boolean environment variable (default `true`; accepts
+  case-sensitive `"1"`, `"true"`, `"0"`, or `"false"`). Set to `0` or `false` to
+  force the ONNX Runtime Engram session; any other non-empty value throws
+  `std::invalid_argument`.
+- `ORTGENAI_ENGRAM_CACHE_ROWS`: Optional non-negative integer overriding the
+  2-way set-associative hot-row cache capacity in rows. When unset, the cache
+  targets a 32 MiB byte budget (`32 MiB / row_width_bytes`), capped at the
+  table's row count, 4,194,304 rows, and 512 MiB. Set to `0` to disable caching;
+  malformed non-empty values throw `std::invalid_argument`.
+
+Models that use in-memory assets, non-CPU providers, custom ops, explicit run
+options, or unsupported graph wiring fall back to the ONNX Runtime Engram
+session and log the fallback reason when GenAI warning logging is enabled.
+
 ### Device-memory budget and conservative headroom
 
 Set `engine.dynamic_batching.device_memory_budget_bytes` before loading a model
