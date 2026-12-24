@@ -42,8 +42,9 @@ struct MultiModalLanguageModel : Model {
 
   std::unique_ptr<OrtSession> vision_session_;  // pixel_values, [image_attention_mask], image_sizes -> image_features
 
-  // The video encoder, created on first use from model.vision.video_filename. It shares the vision
-  // session's options and I/O names; only the patch embedder behind pixel_values differs.
+  // The video encoder, created on first use from model.vision.video_filename with the vision
+  // session's options. It takes its pixels under the same input name and returns image_features of
+  // the same type and width as the image encoder; its other inputs may differ.
   OrtSession& GetVideoVisionSession() const;
 
   std::unique_ptr<OrtSession> speech_session_;     // audio_embeds, audio_sizes, audio_projection_mode -> audio_features
@@ -100,12 +101,26 @@ struct VisionState : State {
 // The RADIO ViT export is traced for batch 1 and a single patch grid, so the processor stacks the
 // images (or the temporal patches of a video) into one [N, C, H, W] tensor and this state runs the
 // encoder N times on [1, C, H, W] slices, writing each result one after another into the
-// contiguous [total_tokens, hidden] feature buffer the embedding model reads. C = 3 selects the
-// image encoder; C = 2 * 3 (two frames stacked into channels) selects the video encoder.
+// contiguous [total_tokens, hidden] feature buffer the embedding model reads. An encoder with a
+// symbolic batch dimension takes the N slices in one run instead. C = 3 selects the image encoder;
+// C = 2 * 3 (two frames stacked into channels) selects the video encoder. Either may return its
+// rows as [rows, hidden] or as [slices, rows, hidden].
 struct NemotronOmniVisionState : VisionState {
   using VisionState::VisionState;  // inherit constructor
 
+  void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs, const int64_t num_images, const int64_t num_image_tokens) override;
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices = {}) override;
+
+ protected:
+  // Whether a slice can be bound in place, at a byte offset into its batch. Virtual so that a test
+  // can take the copying path on a device that binds views.
+  virtual bool CanBindOffsetViews(const DeviceInterface& device) const { return device.SupportsOffsetTensorViews(); }
+
+ private:
+  // Decided by SetExtraInputs from the request's pixels, before any input is bound.
+  OrtSession* session_{};                  // the image or the video encoder
+  int64_t num_runs_{1};                    // 1, or one run per slice for an encoder traced for batch 1
+  std::vector<int64_t> run_output_shape_;  // what each run returns; empty when the request has no image tokens
 };
 
 // Factory: pick the right VisionState subclass based on model type.
@@ -166,6 +181,14 @@ struct Lfm2AudioSpeechState : SpeechState {
   size_t FindOutput(const std::string& name) const;
 
   std::vector<int64_t> tokens_per_clip_;
+};
+
+// The speech encoder of nemotron_h_omni. Like NemotronOmniVisionState, it keeps its runs out of
+// graph capture: the buffers it is bound to belong to one request.
+struct NemotronOmniSpeechState : SpeechState {
+  using SpeechState::SpeechState;  // inherit constructor
+
+  DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices = {}) override;
 };
 
 // Factory: pick the right SpeechState subclass based on model type.

@@ -2169,6 +2169,13 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
   if (config->model.type == "nemotron_h_omni") {
     const bool has_vision = !config->model.vision.filename.empty();
     const bool has_speech = !config->model.speech.filename.empty();
+    // The video encoder runs in the vision state, which exists only with an image encoder. Loading
+    // this config would accept video input and then answer as if there were none.
+    if (!has_vision && !config->model.vision.video_filename.empty()) {
+      throw std::runtime_error(
+          "model.vision.video_filename is set but model.vision.filename is not. nemotron_h_omni runs the video "
+          "encoder alongside the image encoder: set both, or remove video_filename.");
+    }
     return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, has_vision, has_speech);
   }
 

@@ -20,7 +20,11 @@
 namespace Generators {
 namespace {
 
-// Properties of the checkpoint's weights (its preprocessor_config.json), not tunables.
+// Properties of the weights, not tunables: the image settings of the processor published with the
+// BF16 checkpoint, which resizes each image to one patch grid of its own. A processor that cuts an
+// image into fixed-size tiles and may add a thumbnail, as the one published with the NVFP4
+// checkpoint does, follows another contract that this file does not implement. The model type is
+// the same for both, so Process checks the resized image against the encoder's declared input.
 constexpr int64_t kPatchSize = 16;
 constexpr int64_t kDownsampleFactor = 2;  // pixel-shuffle ratio 0.5
 constexpr int64_t kMinPatches = 1024;
@@ -195,6 +199,27 @@ std::pair<int64_t, int64_t> NemotronOmniImagePatchGrid(int64_t width, int64_t he
   return {target_width, target_height};
 }
 
+void CheckNemotronOmniPixelShape(const std::vector<int64_t>& declared_shape, int64_t height, int64_t width) {
+  const std::array<int64_t, 4> produced{1, 3, height, width};
+  bool accepted = declared_shape.size() == produced.size();
+  for (size_t i = 0; accepted && i < produced.size(); ++i) {
+    accepted = declared_shape[i] <= 0 || declared_shape[i] == produced[i];  // a symbolic dimension takes any size
+  }
+  if (accepted) {
+    return;
+  }
+  std::string declared;
+  for (const int64_t dim : declared_shape) {
+    declared += (declared.empty() ? "" : ", ") + (dim > 0 ? std::to_string(dim) : std::string("?"));
+  }
+  throw std::runtime_error(
+      "NemotronOmniProcessor: the vision encoder takes pixel_values of shape [" + declared +
+      "], but this processor resizes an image to one patch grid of its own, here [1, 3, " + std::to_string(height) +
+      ", " + std::to_string(width) +
+      "]. An export whose processor cuts images into fixed-size tiles is not supported: prepare pixel_values and "
+      "num_image_tokens for it and pass them as named tensors.");
+}
+
 std::string ExpandNemotronOmniImageTokens(const std::string& prompt, const std::vector<int64_t>& tokens_per_image) {
   size_t num_markers = 0;
   for (size_t match = prompt.find(kImageToken); match != std::string::npos;
@@ -279,6 +304,7 @@ NemotronOmniProcessor::NemotronOmniProcessor(Config& config, const SessionInfo& 
         pixel_values_type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) {
       throw std::runtime_error("NemotronOmniProcessor: pixel_values must be float, float16 or bfloat16.");
     }
+    pixel_values_shape_ = session_info.GetInputShape(config.model.vision.inputs.pixel_values);
     CheckResult(OrtxCreateProcessor(image_decoder_.ToBeAssigned(), kImageDecoderDefinition));
     config.AddMapping(std::string(Config::Defaults::PixelValuesName), config.model.vision.inputs.pixel_values);
   }
@@ -323,6 +349,7 @@ std::unique_ptr<NamedTensors> NemotronOmniProcessor::Process(const Tokenizer& to
   const int64_t target_height = height_patches * kPatchSize;
   const int64_t target_width = width_patches * kPatchSize;
   const int64_t plane_size = target_height * target_width;
+  CheckNemotronOmniPixelShape(pixel_values_shape_, target_height, target_width);
 
   std::vector<float> planar;
   if (image.height == target_height && image.width == target_width) {

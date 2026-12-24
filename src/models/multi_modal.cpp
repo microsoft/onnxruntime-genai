@@ -11,9 +11,12 @@
 #include "models/io/qwen_vl_position_inputs.h"
 #include "pixtral_vision_state.h"
 #include "qwen_vl_state.h"
+#include "utils.h"
 #include <algorithm>
 #include <future>
 #include <numeric>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 namespace Generators {
@@ -79,17 +82,120 @@ int64_t GetImageFeatureBatchSize(const std::vector<ExtraInput>& extra_inputs, co
   return GetQwenImageCount(extra_inputs);
 }
 
+struct TensorDeclaration {
+  std::vector<int64_t> shape;
+  ONNXTensorElementDataType type{};
+};
+
+// What `session` itself declares for `name`. Model::session_info_ merges every component graph
+// under one name, so it cannot say which of them has an input or what rank that graph gives it.
+std::optional<TensorDeclaration> FindDeclaredInput(const OrtSession& session, const std::string& name) {
+  const auto names = session.GetInputNames();
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (names[i] == name) {
+      const auto type_info = session.GetInputTypeInfo(i);
+      const auto& tensor_info = type_info->GetTensorTypeAndShapeInfo();
+      return TensorDeclaration{tensor_info.GetShape(), tensor_info.GetElementType()};
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<TensorDeclaration> FindDeclaredOutput(const OrtSession& session, const std::string& name) {
+  const auto names = session.GetOutputNames();
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (names[i] == name) {
+      const auto type_info = session.GetOutputTypeInfo(i);
+      const auto& tensor_info = type_info->GetTensorTypeAndShapeInfo();
+      return TensorDeclaration{tensor_info.GetShape(), tensor_info.GetElementType()};
+    }
+  }
+  return std::nullopt;
+}
+
 // True when `session` declares a leading dimension of exactly one for `input_name`: such an
 // encoder takes one image per run, while a symbolic leading dimension takes a whole batch.
 bool DeclaresUnitBatch(const OrtSession& session, const std::string& input_name) {
-  const auto names = session.GetInputNames();
-  for (size_t i = 0; i < names.size(); ++i) {
-    if (names[i] == input_name) {
-      const auto shape = session.GetInputTypeInfo(i)->GetTensorTypeAndShapeInfo().GetShape();
-      return !shape.empty() && shape.front() == 1;
+  const auto declared = FindDeclaredInput(session, input_name);
+  return declared && !declared->shape.empty() && declared->shape.front() == 1;
+}
+
+const ExtraInput* FindExtraInput(const std::vector<ExtraInput>& extra_inputs, std::string_view name) {
+  for (const auto& input : extra_inputs) {
+    if (input.name == name) return &input;
+  }
+  return nullptr;
+}
+
+// Sum of a caller-made count tensor. The sum sizes a feature buffer, so it is checked first.
+int64_t ReadNemotronOmniTokenCounts(const ExtraInput& input, int64_t context_length) {
+  if (!input.tensor || !input.tensor->ort_tensor_) {
+    throw std::runtime_error("nemotron_h_omni: " + input.name + " holds no tensor.");
+  }
+  const OrtValue& value = *input.tensor->ort_tensor_;
+  const auto info = value.GetTensorTypeAndShapeInfo();
+  if (info->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
+    throw std::runtime_error("nemotron_h_omni: " + input.name + " must be an int64 tensor, got " +
+                             TypeToString(info->GetElementType()) + ".");
+  }
+  // The counts are read on the host, which cannot dereference a device address.
+  if (value.GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU) {
+    throw std::runtime_error("nemotron_h_omni: " + input.name + " must be in CPU memory.");
+  }
+  const int64_t* counts = value.GetTensorData<int64_t>();
+  int64_t total = 0;
+  for (size_t i = 0; i < info->GetElementCount(); ++i) {
+    if (counts[i] < 0) {
+      throw std::runtime_error("nemotron_h_omni: " + input.name + " holds " + std::to_string(counts[i]) +
+                               "; a token count cannot be negative.");
+    }
+    // Every counted token is a position of the prompt, so the context length bounds the sum.
+    if (counts[i] > context_length - total) {
+      throw std::runtime_error("nemotron_h_omni: " + input.name + " counts more tokens than model.context_length (" +
+                               std::to_string(context_length) + ") holds.");
+    }
+    total += counts[i];
+  }
+  return total;
+}
+
+// nemotron_h_omni takes audio and video as caller-made named tensors, which no processor has
+// checked. A tensor the model has no encoder for, or one whose count says zero, would otherwise
+// be dropped without a word and the request answered as if it were text.
+void ValidateNemotronOmniInputs(const MultiModalLanguageModel& model, const std::vector<ExtraInput>& extra_inputs) {
+  const auto& config = model.config_->model;
+  struct Media {
+    const char* kind;
+    const std::string& tensor_name;
+    std::string_view counts_name;
+    const char* encoder_filename;
+    bool has_encoder;
+  };
+  const Media media[] = {
+      {"image or video", config.vision.inputs.pixel_values, Config::Defaults::NumImageTokens, "model.vision.filename",
+       model.vision_session_ != nullptr},
+      {"audio", config.speech.inputs.audio_embeds, config.speech.inputs.audio_sizes, "model.speech.filename",
+       model.speech_session_ != nullptr},
+  };
+  for (const auto& entry : media) {
+    const ExtraInput* tensor = FindExtraInput(extra_inputs, entry.tensor_name);
+    const ExtraInput* counts = FindExtraInput(extra_inputs, entry.counts_name);
+    const int64_t num_tokens = counts ? ReadNemotronOmniTokenCounts(*counts, config.context_length) : 0;
+    if ((tensor || num_tokens > 0) && !entry.has_encoder) {
+      throw std::runtime_error(std::string("nemotron_h_omni: the request carries ") + entry.kind + " input (" +
+                               (tensor ? entry.tensor_name : std::string(entry.counts_name)) +
+                               "), but this model has no encoder for it: " + entry.encoder_filename + " is not set.");
+    }
+    if (tensor && num_tokens == 0) {
+      throw std::runtime_error("nemotron_h_omni: " + entry.tensor_name + " was supplied without a positive " +
+                               std::string(entry.counts_name) + ", so the encoder would not run. Pass " +
+                               std::string(entry.counts_name) + " with the number of rows the encoder returns.");
+    }
+    if (!tensor && num_tokens > 0) {
+      throw std::runtime_error("nemotron_h_omni: " + std::string(entry.counts_name) + " counts " +
+                               std::to_string(num_tokens) + " tokens, but no " + entry.tensor_name + " was supplied.");
     }
   }
-  return false;
 }
 
 }  // namespace
@@ -188,7 +294,31 @@ OrtSession& MultiModalLanguageModel::GetVideoVisionSession() const {
     // CreateSession only appends to the model's shared-initializer bookkeeping; the session itself is
     // immutable once created, so a const model can build it lazily.
     auto* self = const_cast<MultiModalLanguageModel*>(this);
-    self->video_vision_session_ = self->CreateSession(*ort_env_, config_->model.vision.video_filename, vision_session_options_.get());
+    auto session = self->CreateSession(*ort_env_, config_->model.vision.video_filename, vision_session_options_.get());
+
+    // The feature buffer is typed and sized from the image encoder's output, and either encoder
+    // fills it. The inputs may differ: each request binds against the encoder it runs.
+    const auto& vision = config_->model.vision;
+    const std::string graph = "model.vision.video_filename (" + vision.video_filename + ")";
+    if (!FindDeclaredInput(*session, vision.inputs.pixel_values)) {
+      throw std::runtime_error(graph + " has no input \"" + vision.inputs.pixel_values + "\".");
+    }
+    const auto video_features = FindDeclaredOutput(*session, vision.outputs.image_features);
+    if (!video_features) {
+      throw std::runtime_error(graph + " has no output \"" + vision.outputs.image_features + "\".");
+    }
+    if (const auto image_features = FindDeclaredOutput(*vision_session_, vision.outputs.image_features)) {
+      const int64_t image_width = image_features->shape.empty() ? -1 : image_features->shape.back();
+      const int64_t video_width = video_features->shape.empty() ? -1 : video_features->shape.back();
+      if (video_features->type != image_features->type ||
+          (image_width > 0 && video_width > 0 && image_width != video_width)) {
+        throw std::runtime_error(graph + " returns " + vision.outputs.image_features + " as " +
+                                 TypeToString(video_features->type) + " of width " + std::to_string(video_width) +
+                                 ", but the image encoder returns " + TypeToString(image_features->type) +
+                                 " of width " + std::to_string(image_width) + ". Both must match.");
+      }
+    }
+    self->video_vision_session_ = std::move(session);
   });
   return *video_vision_session_;
 }
@@ -217,9 +347,107 @@ DeviceSpan<float> VisionState::Run(int current_length, DeviceSpan<int32_t>& next
   return {};
 }
 
+void NemotronOmniVisionState::SetExtraInputs(const std::vector<ExtraInput>& extra_inputs, const int64_t num_images, const int64_t num_image_tokens) {
+  num_image_tokens_ = num_image_tokens;
+  num_images_ = num_images;
+  const auto& vision_config = model_.config_->model.vision;
+  const std::string& pixel_name = vision_config.inputs.pixel_values;
+  const std::string& features_name = vision_config.outputs.image_features;
+
+  // The image and video encoders need not take the same inputs, so the pixels pick the encoder
+  // before anything is bound: 3 channels are one RGB image per slice, 6 the two RGB frames of a
+  // video tubelet. A config overlay can also point model.vision at a graph whose input is not
+  // pixels, such as a row selection over features computed before this request; with nothing to
+  // slice, it runs once on the image encoder's session.
+  session_ = model_.vision_session_.get();
+  num_runs_ = 1;
+  int64_t num_slices = 1;
+  if (const ExtraInput* pixels = FindExtraInput(extra_inputs, pixel_name); pixels && pixels->tensor && pixels->tensor->ort_tensor_) {
+    const auto pixel_shape = pixels->tensor->ort_tensor_->GetTensorTypeAndShapeInfo()->GetShape();
+    if (pixel_shape.size() == 4) {
+      num_slices = pixel_shape[0];
+      const int64_t channels = pixel_shape[1];
+      if (num_slices <= 0 || pixel_shape[2] <= 0 || pixel_shape[3] <= 0) {
+        throw std::runtime_error("NemotronOmniVisionState: " + pixel_name + " has shape [" + std::to_string(num_slices) + ", " +
+                                 std::to_string(channels) + ", " + std::to_string(pixel_shape[2]) + ", " +
+                                 std::to_string(pixel_shape[3]) + "]; the slice count, height and width must be positive.");
+      }
+      if (channels == 6) {
+        if (vision_config.video_filename.empty()) {
+          throw std::runtime_error("NemotronOmniVisionState: got video " + pixel_name +
+                                   " but model.vision.video_filename is not set.");
+        }
+        session_ = &model_.GetVideoVisionSession();
+      } else if (channels != 3) {
+        throw std::runtime_error("NemotronOmniVisionState: " + pixel_name + " has " + std::to_string(channels) +
+                                 " channels; expected 3 (image) or 6 (video tubelet).");
+      }
+      // An encoder traced for batch 1 runs once per slice. One with a symbolic batch dimension
+      // takes every slice in one run (a video encoder that pairs consecutive frames itself).
+      if (num_slices > 1 && DeclaresUnitBatch(*session_, pixel_name)) {
+        num_runs_ = num_slices;
+      }
+    }
+  }
+
+  // The embedding model reads the rows of every slice as one [rows, hidden] list. That is the
+  // buffer allocated here, whatever rank the encoder declares for its own output.
+  image_features_ = std::make_unique<MultiModalFeatures>(*this, MultiModalFeatures::Mode::Output, features_name,
+                                                         /*batch_size=*/-1, num_image_tokens_);
+  image_features_->Add();
+  extra_inputs_.Add(extra_inputs, session_->GetInputNames());
+
+  run_output_shape_.clear();
+  if (num_image_tokens_ == 0) {
+    return;  // A request without image tokens does not run the encoder.
+  }
+
+  const std::string encoder = session_ == model_.vision_session_.get() ? "image" : "video";
+  for (const auto& name : session_->GetInputNames()) {
+    if (std::none_of(input_names_.begin(), input_names_.end(), [&name](const char* bound) { return name == bound; })) {
+      throw std::runtime_error("NemotronOmniVisionState: the " + encoder + " encoder takes an input \"" + name +
+                               "\" that the request does not supply.");
+    }
+  }
+
+  const auto declared_features = FindDeclaredOutput(*session_, features_name);
+  if (!declared_features) {
+    throw std::runtime_error("NemotronOmniVisionState: the " + encoder + " encoder has no output \"" + features_name + "\".");
+  }
+  if (num_image_tokens_ % num_runs_ != 0) {
+    throw std::runtime_error("NemotronOmniVisionState: " + std::to_string(num_image_tokens_) + " image tokens cannot be split over " +
+                             std::to_string(num_runs_) + " equally sized slices.");
+  }
+  const int64_t rows_per_run = num_image_tokens_ / num_runs_;
+  const int64_t hidden_size = image_features_->GetShape().back();
+  if (declared_features->shape.size() == 2) {
+    run_output_shape_ = {rows_per_run, hidden_size};
+  } else if (declared_features->shape.size() == 3) {
+    // [slices, rows of one slice, hidden]: every slice of a run returns the same number of rows.
+    const int64_t slices_per_run = num_runs_ > 1 ? 1 : num_slices;
+    if (rows_per_run % slices_per_run != 0) {
+      throw std::runtime_error("NemotronOmniVisionState: " + std::to_string(rows_per_run) + " image tokens cannot be split over " +
+                               std::to_string(slices_per_run) + " equally sized slices.");
+    }
+    run_output_shape_ = {slices_per_run, rows_per_run / slices_per_run, hidden_size};
+  } else {
+    throw std::runtime_error("NemotronOmniVisionState: the " + encoder + " encoder declares " + features_name + " with rank " +
+                             std::to_string(declared_features->shape.size()) +
+                             "; [rows, hidden] and [slices, rows, hidden] are supported.");
+  }
+}
+
 DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
   if (model_.config_->model.vision.run_options.has_value()) {
     State::SetRunOptions(model_.config_->model.vision.run_options.value());
+  }
+  // The encoder is bound to buffers whose addresses change from run to run, which a captured
+  // graph would replay as they were. State::Run opts a run out of capture only when the decoder
+  // captures, while a provider follows the capture option of the encoder's own session.
+  run_options_->AddConfigEntry("gpu_graph_id", "-1");
+
+  if (!session_ || run_output_shape_.empty()) {
+    throw std::runtime_error("NemotronOmniVisionState: the encoder can only run on a request that carries image tokens.");
   }
 
   const auto& vision_config = model_.config_->model.vision;
@@ -229,107 +457,89 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
     }
     throw std::runtime_error(std::string("NemotronOmniVisionState: vision ") + kind + " \"" + wanted + "\" is not bound.");
   };
-  const size_t pixel_index = find(input_names_, vision_config.inputs.pixel_values, "input");
   const size_t features_index = find(output_names_, vision_config.outputs.image_features, "output");
-
-  const auto pixel_info = inputs_[pixel_index]->GetTensorTypeAndShapeInfo();
-  const auto pixel_shape = pixel_info->GetShape();  // [num_slices, channels, height, width]
-  // A config overlay can point model.vision at a graph whose input is not pixels, such as a row
-  // selection over features that were computed before this request. There is nothing to slice.
-  if (pixel_shape.size() != 4) {
-    State::Run(*model_.vision_session_);
-    return {};
-  }
-  const int64_t num_slices = pixel_shape[0];
-  const int64_t channels = pixel_shape[1];
-  if (num_slices <= 0 || pixel_shape[2] <= 0 || pixel_shape[3] <= 0) {
-    throw std::runtime_error("NemotronOmniVisionState: pixel_values has shape [" + std::to_string(num_slices) + ", " +
-                             std::to_string(channels) + ", " + std::to_string(pixel_shape[2]) + ", " +
-                             std::to_string(pixel_shape[3]) + "]; the slice count, height and width must be positive.");
-  }
-
-  // 3 channels are one RGB image; 6 are the two RGB frames of a video tubelet.
-  OrtSession* session = model_.vision_session_.get();
-  if (channels == 6) {
-    if (vision_config.video_filename.empty()) {
-      throw std::runtime_error("NemotronOmniVisionState: got video pixel_values but model.vision.video_filename is not set.");
-    }
-    session = &model_.GetVideoVisionSession();
-  } else if (channels != 3) {
-    throw std::runtime_error("NemotronOmniVisionState: pixel_values has " + std::to_string(channels) +
-                             " channels; expected 3 (image) or 6 (video tubelet).");
-  }
-
-  // One slice fills the whole buffer, and an encoder with a symbolic batch dimension takes every
-  // slice in one run (a video encoder that pairs consecutive frames itself): run it as it stands.
-  if (num_slices == 1 || !DeclaresUnitBatch(*session, vision_config.inputs.pixel_values)) {
-    State::Run(*session);
-    return {};
-  }
-
-  const auto features_info = outputs_[features_index]->GetTensorTypeAndShapeInfo();
-  const auto features_shape = features_info->GetShape();  // [total_tokens, hidden]
-  if (features_shape.empty() || features_shape.back() <= 0) {
-    throw std::runtime_error("NemotronOmniVisionState: the image_features buffer has no positive hidden size (rank " +
-                             std::to_string(features_shape.size()) + ").");
-  }
-  const int64_t hidden_size = features_shape.back();
-  const int64_t total_tokens = static_cast<int64_t>(features_info->GetElementCount()) / hidden_size;
-  if (total_tokens <= 0) {
-    throw std::runtime_error("NemotronOmniVisionState: the image_features buffer holds no image token, but pixel_values has " +
-                             std::to_string(num_slices) + " slices.");
-  }
-  if (total_tokens % num_slices != 0) {
-    throw std::runtime_error("NemotronOmniVisionState: " + std::to_string(total_tokens) + " image tokens cannot be split over " +
-                             std::to_string(num_slices) + " equally sized slices.");
-  }
-  const int64_t tokens_per_slice = total_tokens / num_slices;
-
-  OrtValue* pixel_batch = inputs_[pixel_index];
   OrtValue* feature_batch = outputs_[features_index];
+  const auto features_info = feature_batch->GetTensorTypeAndShapeInfo();
+  const auto features_type = features_info->GetElementType();
+  const size_t features_byte_count = features_info->GetElementCount() * Ort::SizeOf(features_type);
 
+  if (num_runs_ == 1) {
+    if (features_info->GetShape() == run_output_shape_) {
+      State::Run(*session_);
+      return {};
+    }
+    // The same bytes under the rank this encoder declares.
+    auto reshaped_features = feature_batch->CreateTensorView(0, features_byte_count, run_output_shape_, features_type);
+    const OrtValuePointerRestore restore_features{outputs_, features_index, feature_batch};
+    outputs_[features_index] = reshaped_features.get();
+    State::Run(*session_);
+    return {};
+  }
+
+  const size_t pixel_index = find(input_names_, vision_config.inputs.pixel_values, "input");
+  OrtValue* pixel_batch = inputs_[pixel_index];
+  const auto pixel_info = pixel_batch->GetTensorTypeAndShapeInfo();
+  const auto pixel_shape = pixel_info->GetShape();  // [num_slices, channels, height, width]
   const auto pixel_type = pixel_info->GetElementType();
   const size_t pixel_slice_bytes = static_cast<size_t>(pixel_shape[1] * pixel_shape[2] * pixel_shape[3]) * Ort::SizeOf(pixel_type);
-  const size_t feature_slice_bytes = static_cast<size_t>(tokens_per_slice * hidden_size) * Ort::SizeOf(features_info->GetElementType());
-  auto features_bytes = ByteWrapTensor(*p_session_device_, *feature_batch);
-
-  // pixel_values is the caller's tensor and may sit in device memory, which the host cannot read.
-  // Where a tensor can be bound at a byte offset from the batch's address (host memory, and the
-  // devices that say so), each slice is a view into the batch that keeps its memory info, so the
-  // session is handed the slice the same way it is handed the whole batch above and nothing is
-  // copied. Elsewhere that address is a buffer handle, and an offset from it names no memory: the
-  // device copies each slice into a tensor of its own instead.
-  DeviceInterface& pixel_device = DeviceForTensor(*pixel_batch, *p_session_device_);
-  const bool view_slices = pixel_device.SupportsOffsetTensorViews();
-  DeviceSpan<uint8_t> pixel_bytes;
-  if (!view_slices) {
-    pixel_bytes = ByteWrapTensor(pixel_device, *pixel_batch);
-  }
+  const size_t feature_slice_bytes = features_byte_count / static_cast<size_t>(num_runs_);
   const std::vector<int64_t> slice_shape{1, pixel_shape[1], pixel_shape[2], pixel_shape[3]};
+
+  // Where a tensor can be bound at a byte offset from a buffer's address (host memory, and the
+  // devices that say so), each run reads its slice of pixel_values and writes its rows of
+  // image_features in place, and nothing is copied. Elsewhere that address is a buffer handle and
+  // an offset from it names no memory, so each run gets tensors of its own. A copy at an offset
+  // stages its whole buffer through the host on those devices, so the batches cross once each:
+  // pixel_values down before the first run, image_features up after the last.
+  DeviceInterface& pixel_device = DeviceForTensor(*pixel_batch, *p_session_device_);
+  const bool view_pixels = CanBindOffsetViews(pixel_device);
+  DeviceSpan<uint8_t> pixel_bytes;
+  std::span<const uint8_t> host_pixels;
+  if (!view_pixels) {
+    pixel_bytes = ByteWrapTensor(pixel_device, *pixel_batch);
+    host_pixels = pixel_bytes.CopyDeviceToCpu();
+  }
+  DeviceInterface& features_device = DeviceForTensor(*feature_batch, *p_session_device_);
+  const bool view_features = CanBindOffsetViews(features_device);
+  DeviceSpan<uint8_t> features_bytes;
+  std::span<uint8_t> host_features;
+  if (!view_features) {
+    features_bytes = ByteWrapTensor(features_device, *feature_batch);
+    host_features = features_bytes.CpuSpan();
+  }
 
   // Each run binds one slice's tensors, which die with their loop iteration.
   const OrtValuePointerRestore restore_pixels{inputs_, pixel_index, pixel_batch};
   const OrtValuePointerRestore restore_features{outputs_, features_index, feature_batch};
 
-  for (int64_t slice = 0; slice < num_slices; ++slice) {
+  for (int64_t slice = 0; slice < num_runs_; ++slice) {
     const size_t pixel_offset = static_cast<size_t>(slice) * pixel_slice_bytes;
+    const size_t feature_offset = static_cast<size_t>(slice) * feature_slice_bytes;
     std::unique_ptr<OrtValue> slice_pixels;
-    if (view_slices) {
-      auto* pixel_data = static_cast<uint8_t*>(pixel_batch->GetTensorMutableRawData());
-      slice_pixels = OrtValue::CreateTensor(pixel_batch->GetTensorMemoryInfo(), pixel_data + pixel_offset,
-                                            pixel_slice_bytes, slice_shape, pixel_type);
+    if (view_pixels) {
+      slice_pixels = pixel_batch->CreateTensorView(pixel_offset, pixel_slice_bytes, slice_shape, pixel_type);
     } else {
       slice_pixels = OrtValue::CreateTensor(pixel_device.GetAllocator(), slice_shape, pixel_type);
-      ByteWrapTensor(pixel_device, *slice_pixels).CopyFrom(pixel_bytes.subspan(pixel_offset, pixel_slice_bytes));
+      ByteWrapTensor(pixel_device, *slice_pixels).CopyFromCpu(host_pixels.subspan(pixel_offset, pixel_slice_bytes));
     }
-    auto slice_features = OrtValue::CreateTensor(p_session_device_->GetAllocator(),
-                                                 std::vector<int64_t>{tokens_per_slice, hidden_size}, features_info->GetElementType());
+    std::unique_ptr<OrtValue> slice_features;
+    if (view_features) {
+      slice_features = feature_batch->CreateTensorView(feature_offset, feature_slice_bytes, run_output_shape_, features_type);
+    } else {
+      slice_features = OrtValue::CreateTensor(features_device.GetAllocator(), run_output_shape_, features_type);
+    }
 
     inputs_[pixel_index] = slice_pixels.get();
     outputs_[features_index] = slice_features.get();
-    State::Run(*session);
-    features_bytes.subspan(static_cast<size_t>(slice) * feature_slice_bytes, feature_slice_bytes)
-        .CopyFrom(ByteWrapTensor(*p_session_device_, *slice_features));
+    State::Run(*session_);
+    if (!view_features) {
+      auto slice_bytes = ByteWrapTensor(features_device, *slice_features);
+      const auto host_slice = slice_bytes.CopyDeviceToCpu();
+      std::copy(host_slice.begin(), host_slice.end(), host_features.subspan(feature_offset, feature_slice_bytes).begin());
+    }
+  }
+  if (!view_features) {
+    features_bytes.CopyCpuToDevice();
   }
   return {};
 }
@@ -516,7 +726,15 @@ size_t Lfm2AudioSpeechState::FindOutput(const std::string& name) const {
   throw std::runtime_error("Lfm2AudioSpeechState: speech output \"" + name + "\" is not bound.");
 }
 
+DeviceSpan<float> NemotronOmniSpeechState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
+  run_options_->AddConfigEntry("gpu_graph_id", "-1");  // see NemotronOmniVisionState::Run
+  return SpeechState::Run(current_length, next_tokens, next_indices);
+}
+
 std::unique_ptr<SpeechState> CreateSpeechState(const MultiModalLanguageModel& model, const GeneratorParams& params) {
+  if (model.config_->model.type == "nemotron_h_omni") {
+    return std::make_unique<NemotronOmniSpeechState>(model, params);
+  }
   if (model.config_->model.type == "lfm2_audio") {
     return std::make_unique<Lfm2AudioSpeechState>(model, params);
   }
@@ -553,7 +771,9 @@ void EmbeddingState::SetExtraInputs(const int64_t num_images, const int64_t num_
                                                            model_.config_->model.embedding.inputs.image_features,
                                                            num_images, num_image_tokens_);
     image_features_->Add();
-  } else if (model_.session_info_.HasInput(model_.config_->model.embedding.inputs.image_features)) {
+  } else if (FindDeclaredInput(*model_.embedding_session_, model_.config_->model.embedding.inputs.image_features)) {
+    // Asked of the embedding graph itself: session_info_ also lists the inputs of the other
+    // graphs, and one of them declaring this name would bind an input this graph does not have.
     image_features_ = std::make_unique<MultiModalFeatures>(*this, MultiModalFeatures::Mode::Input,
                                                            model_.config_->model.embedding.inputs.image_features,
                                                            num_images, 0);
@@ -936,6 +1156,9 @@ MultiModalPipelineState::MultiModalPipelineState(const MultiModalLanguageModel& 
 }
 
 void MultiModalPipelineState::SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {
+  if (model_.config_->model.type == "nemotron_h_omni") {
+    ValidateNemotronOmniInputs(model_, extra_inputs);
+  }
   num_image_tokens_ = GetNumImageTokens(extra_inputs);
   num_audio_tokens_ = GetNumAudioTokens(extra_inputs, model_.config_->model.speech.inputs.audio_sizes);
   num_images_ = GetImageFeatureBatchSize(extra_inputs, model_.config_->model.vision.inputs.pixel_values);
