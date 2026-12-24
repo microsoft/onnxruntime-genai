@@ -1740,6 +1740,71 @@ Qwen4QsaConstantsDescription ParseQwen4QsaConstantsIndex(const std::filesystem::
   return description;
 }
 
+Qwen4TreeQsaConstantsDescription ParseQwen4TreeQsaConstantsIndex(const std::filesystem::path& index_path,
+                                                                 size_t positions) {
+  std::ifstream in(index_path);
+  if (!in) throw std::runtime_error("qwen4_graph: tree verification needs " + index_path.string());
+  std::string line;
+  GetTextLine(in, line);
+  if (line != "qwen4_tree_qsa_consts 1")
+    throw std::runtime_error("qwen4_graph: unsupported tree QSA constants header: " + line);
+  Qwen4TreeQsaConstantsDescription description;
+  while (GetTextLine(in, line)) {
+    std::istringstream fields(line);
+    std::string key;
+    if (!(fields >> key)) continue;
+    if (key == "file") {
+      fields >> description.file;
+    } else if (key == "epsilon") {
+      fields >> description.epsilon;
+    } else if (key == "width") {
+      fields >> description.width;
+    } else if (key == "rows") {
+      fields >> description.rows;
+    } else if (key == "cos") {
+      fields >> description.cos_offset;
+    } else if (key == "sin") {
+      fields >> description.sin_offset;
+    } else if (key == "knorm") {
+      int layer = 0;
+      size_t offset = 0;
+      fields >> layer >> offset;
+      description.knorm_offsets[layer] = offset;
+    }
+    if (fields.fail()) throw std::runtime_error("qwen4_graph: malformed tree QSA constants line: " + line);
+  }
+  RequireInsideModelFolder(description.file, "the tree QSA constants file");
+  if (!(description.epsilon > 0.0f) || !std::isfinite(description.epsilon) || description.width <= 0 ||
+      description.width > 128 || description.width % 2 != 0 || description.rows == 0 || description.knorm_offsets.empty())
+    throw std::runtime_error("qwen4_graph: incomplete tree QSA constants index " + index_path.string());
+  // Block k covers the positions from 4k on and rotates with the row of its first one.
+  constexpr size_t kBlock = 4;
+  const size_t required_rows = positions < kBlock ? 0 : (positions / kBlock - 1) * kBlock + 1;
+  if (description.rows < required_rows)
+    throw std::runtime_error("qwen4_graph: the tree QSA rotary tables have " + std::to_string(description.rows) +
+                             " rows, but a context of " + std::to_string(positions) + " tokens needs " +
+                             std::to_string(required_rows));
+  return description;
+}
+
+Qwen4TreeRowsDesc Qwen4TreeKvRows(const std::string& name, void* base, const std::vector<int64_t>& shape,
+                                  size_t element_bytes) {
+  Qwen4TreeRowsDesc rows{};
+  if (shape.size() == 4) {
+    rows.base = base;
+    rows.row_stride = rows.row_bytes = static_cast<uint64_t>(shape[3]) * element_bytes;
+    rows.set_count = static_cast<uint64_t>(shape[1]);
+    rows.set_stride = static_cast<uint64_t>(shape[2]) * rows.row_stride;
+    rows.positional = 1;
+  }
+  // The kernel launches four row sets per descriptor and copies whole 32-bit words.
+  if (rows.set_count == 0 || rows.set_count > 4 || rows.row_bytes == 0 || rows.row_bytes % 4 != 0)
+    throw std::runtime_error("qwen4_graph: tree verification cannot move the rows of KV cache " + name + " (" +
+                             std::to_string(rows.set_count) + " sets of " + std::to_string(rows.row_bytes) +
+                             "-byte rows)");
+  return rows;
+}
+
 #if defined(QWEN4_GRAPH_NO_POSIX)
 
 Qwen4FileMapping::Qwen4FileMapping(Qwen4Plane& plane, const std::filesystem::path&, bool) : plane_{plane} {

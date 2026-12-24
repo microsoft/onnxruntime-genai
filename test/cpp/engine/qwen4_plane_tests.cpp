@@ -351,6 +351,50 @@ TEST(Qwen4QsaConstantsIndexTest, ParsesTheIndex) {
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(Qwen4TreeQsaConstantsIndexTest, ParsesTheIndexAndChecksTheRotaryRows) {
+  const auto dir = MakeScratchDir("tree_qsa");
+  const auto index = [](int rows) {
+    return "qwen4_tree_qsa_consts 1\nfile tree.bin\nepsilon 1e-06\nwidth 64\nrows " + std::to_string(rows) +
+           "\nknorm 3 0\nknorm 7 512\ncos 1024\nsin 2048\n";
+  };
+  ForLfAndCrlfLines(index(16), [&](const std::string& lines) {
+    const auto description = ParseQwen4TreeQsaConstantsIndex(WriteFile(dir / "tree.txt", lines), 16);
+    EXPECT_EQ(description.file, "tree.bin");
+    EXPECT_FLOAT_EQ(description.epsilon, 1e-6f);
+    EXPECT_EQ(description.width, 64);
+    EXPECT_EQ(description.rows, 16u);
+    EXPECT_EQ(description.cos_offset, 1024u);
+    EXPECT_EQ(description.sin_offset, 2048u);
+    EXPECT_EQ(description.knorm_offsets, (std::map<int, size_t>{{3, 0}, {7, 512}}));
+  });
+  // The fourth and last block of 16 to 19 positions starts at row 12.
+  const auto thirteen_rows = WriteFile(dir / "thirteen.txt", index(13));
+  EXPECT_NO_THROW(ParseQwen4TreeQsaConstantsIndex(thirteen_rows, 19));
+  EXPECT_THROW(ParseQwen4TreeQsaConstantsIndex(thirteen_rows, 20), std::runtime_error);
+  EXPECT_THROW(ParseQwen4TreeQsaConstantsIndex(WriteFile(dir / "twelve.txt", index(12)), 16), std::runtime_error);
+
+  std::string escaping = index(16);
+  escaping.replace(escaping.find("tree.bin"), 8, "../t.bin");
+  EXPECT_THROW(ParseQwen4TreeQsaConstantsIndex(WriteFile(dir / "escaping.txt", escaping), 16), std::runtime_error);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4TreeKvRowsTest, RejectsRowsTheGatherCannotCopy) {
+  uint8_t base = 0;
+  const auto rows = Qwen4TreeKvRows("past_key_values.3.key", &base, {1, 2, 512, 256}, 1);
+  EXPECT_EQ(rows.base, &base);
+  EXPECT_EQ(rows.row_stride, 256u);
+  EXPECT_EQ(rows.row_bytes, 256u);
+  EXPECT_EQ(rows.set_count, 2u);
+  EXPECT_EQ(rows.set_stride, 512u * 256u);
+  EXPECT_EQ(rows.positional, 1u);
+  EXPECT_NO_THROW(Qwen4TreeKvRows("float32 side plane", &base, {1, 2, 512, 1}, 4));
+  EXPECT_THROW(Qwen4TreeKvRows("float16 side plane", &base, {1, 2, 512, 1}, 2), std::runtime_error);
+  EXPECT_THROW(Qwen4TreeKvRows("five heads", &base, {1, 5, 512, 256}, 1), std::runtime_error);
+  EXPECT_THROW(Qwen4TreeKvRows("rank 3", &base, {1, 512, 256}, 1), std::runtime_error);
+}
+
 // ---- PLE table description -------------------------------------------------------------------
 
 TEST(Qwen4PleDescriptionTest, ParsesAValidTable) {

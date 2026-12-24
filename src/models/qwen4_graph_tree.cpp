@@ -26,7 +26,6 @@
 #include <fstream>
 #include <map>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -59,6 +58,10 @@ uint8_t* Qwen4GraphEngine::TreeLinearParents(int64_t rows) {
   return tree_linear_parents_.data();
 }
 
+Qwen4TreeRowsDesc Qwen4GraphEngine::TreeKvRows(const std::string& name, const DevTensor& tensor) const {
+  return Qwen4TreeKvRows(name, tensor.ptr, store_slot_shape_.at(name), static_cast<size_t>(Ort::SizeOf(tensor.type)));
+}
+
 void Qwen4GraphEngine::BuildTreeCommitDescs() {
   const size_t capacity = static_cast<size_t>(state_update_capacity_);
 
@@ -66,74 +69,39 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   //   qwen4_tree_qsa_consts 1 / file <bin> / epsilon <eps> / width <rotary width> / rows <positions> /
   //   cos <offset> / sin <offset> / knorm <layer> <offset> ... (byte offsets into <bin>).
   const std::filesystem::path root{model_.config_->config_path.string()};
-  std::ifstream index(root / "tree_qsa_constants.txt");
-  if (!index)
-    throw std::runtime_error("qwen4_graph: tree verification needs tree_qsa_constants.txt in the model folder");
-  std::string line, data_file;
-  float epsilon = 0.0f;
-  int width = 0;
-  size_t rows = 0, cos_offset = 0, sin_offset = 0;
-  std::map<int, size_t> knorm_offsets;
-  std::getline(index, line);
-  if (line != "qwen4_tree_qsa_consts 1")
-    throw std::runtime_error("qwen4_graph: unsupported tree_qsa_constants header: " + line);
-  while (std::getline(index, line)) {
-    std::istringstream fields(line);
-    std::string key;
-    if (!(fields >> key)) continue;
-    if (key == "file")
-      fields >> data_file;
-    else if (key == "epsilon")
-      fields >> epsilon;
-    else if (key == "width")
-      fields >> width;
-    else if (key == "rows")
-      fields >> rows;
-    else if (key == "cos")
-      fields >> cos_offset;
-    else if (key == "sin")
-      fields >> sin_offset;
-    else if (key == "knorm") {
-      int layer = 0;
-      size_t offset = 0;
-      fields >> layer >> offset;
-      knorm_offsets[layer] = offset;
-    }
-    if (fields.fail()) throw std::runtime_error("qwen4_graph: malformed tree_qsa_constants line: " + line);
-  }
-  if (data_file.empty() || !(epsilon > 0.0f) || width <= 0 || width > 128 || width % 2 != 0 || rows == 0 ||
-      knorm_offsets.empty())
-    throw std::runtime_error("qwen4_graph: incomplete tree_qsa_constants.txt");
+  // kv_capacity has a few rows past the context for the verify steps at its end.
+  const auto constants = ParseQwen4TreeQsaConstantsIndex(
+      root / "tree_qsa_constants.txt",
+      static_cast<size_t>(std::max(0, std::min(capacity_, model_.config_->model.context_length))));
   // Rows the KV capacity can address (index blocks start at multiples of 4 below it).
-  const size_t used_rows = std::min(rows, static_cast<size_t>(capacity_) + 64);
-  const size_t norm_bytes = knorm_offsets.size() * 128 * sizeof(float);
-  const size_t table_bytes = used_rows * static_cast<size_t>(width) * sizeof(float);
+  const size_t used_rows = std::min(constants.rows, static_cast<size_t>(capacity_) + 64);
+  const size_t norm_bytes = constants.knorm_offsets.size() * 128 * sizeof(float);
+  const size_t table_bytes = used_rows * static_cast<size_t>(constants.width) * sizeof(float);
   std::vector<uint8_t> host(norm_bytes + 2 * table_bytes);
   {
-    // The data file has to stay inside the model folder: no absolute path, no '..' escape, no symlink out of it.
-    const std::filesystem::path data_relative{data_file};
+    // The index parser refuses absolute paths and '..'; a symlink must not lead out of the model folder either.
     std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root);
     if (canonical_root.filename().empty()) canonical_root = canonical_root.parent_path();
-    const std::filesystem::path data_path = std::filesystem::weakly_canonical(root / data_relative);
+    const std::filesystem::path data_path = std::filesystem::weakly_canonical(root / constants.file);
     const auto mismatch =
         std::mismatch(canonical_root.begin(), canonical_root.end(), data_path.begin(), data_path.end());
-    if (data_relative.has_root_path() || mismatch.first != canonical_root.end() || mismatch.second == data_path.end())
-      throw std::runtime_error("qwen4_graph: tree_qsa_constants file must resolve inside the model folder: " +
-                               data_file);
+    if (mismatch.first != canonical_root.end() || mismatch.second == data_path.end())
+      throw std::runtime_error("qwen4_graph: the tree QSA constants file must resolve inside the model folder: " +
+                               constants.file);
     std::ifstream data(data_path, std::ios::binary);
-    if (!data) throw std::runtime_error("qwen4_graph: cannot open " + data_file);
+    if (!data) throw std::runtime_error("qwen4_graph: cannot open " + constants.file);
     size_t at = 0;
-    for (const auto& entry : knorm_offsets) {
+    for (const auto& entry : constants.knorm_offsets) {
       data.seekg(static_cast<std::streamoff>(entry.second));
       data.read(reinterpret_cast<char*>(host.data() + at), 128 * sizeof(float));
       at += 128 * sizeof(float);
     }
-    for (const size_t offset : {cos_offset, sin_offset}) {
+    for (const size_t offset : {constants.cos_offset, constants.sin_offset}) {
       data.seekg(static_cast<std::streamoff>(offset));
       data.read(reinterpret_cast<char*>(host.data() + at), static_cast<std::streamsize>(table_bytes));
       at += table_bytes;
     }
-    if (!data) throw std::runtime_error("qwen4_graph: short read of " + data_file);
+    if (!data) throw std::runtime_error("qwen4_graph: short read of " + constants.file);
   }
   tree_qsa_constants_ = PlaneBuffer(plane_, host.size(), stream_);
   plane_.Check(plane_.memcpy_h2d(tree_qsa_constants_.data(), host.data(), host.size(), stream_), "tree QSA constants");
@@ -141,7 +109,7 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   std::map<int, const float*> knorm_of;
   {
     size_t at = 0;
-    for (const auto& entry : knorm_offsets) {
+    for (const auto& entry : constants.knorm_offsets) {
       knorm_of[entry.first] = reinterpret_cast<const float*>(tree_qsa_constants_.data() + at);
       at += 128 * sizeof(float);
     }
@@ -221,9 +189,11 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
         p.knorm = knorm->second;
         p.cos = cos_table;
         p.sin = sin_table;
-        p.width = width;
-        p.epsilon = epsilon;
-        p.state_capacity = static_cast<int32_t>(shared_slot_shape_.at(base + "index_key").at(1));
+        p.width = constants.width;
+        p.epsilon = constants.epsilon;
+        // The kernel skips blocks from state_capacity on: none may start past the rotary rows.
+        p.state_capacity = static_cast<int32_t>(std::min<size_t>(
+            static_cast<size_t>(shared_slot_shape_.at(base + "index_key").at(1)), (used_rows + 3) / 4));
         pool[b].push_back(p);
       }
     }
@@ -239,8 +209,12 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   }
   // Captures, the QSA KV rows (2 per layer) and the drafter features of the step.
   size_t kv_count = 0;
-  for (const auto& [name, tensor] : store_)
-    if (HasPrefix(name, "past_key_values.")) ++kv_count;
+  for (const auto& [name, tensor] : store_) {
+    if (!HasPrefix(name, "past_key_values.")) continue;
+    // Refuse a cache CommitTreePath cannot move now rather than at the first accepted draft.
+    static_cast<void>(TreeKvRows(name, *tensor));
+    ++kv_count;
+  }
   const size_t max_descs = tree_capture_descs_.size() + kv_count + 1;
   tree_rows_descs_dev_ = PlaneBuffer(plane_, max_descs * sizeof(Qwen4TreeRowsDesc), stream_);
   tree_desc_host_ = PlaneHostBuffer(plane_, max_descs * sizeof(Qwen4TreeRowsDesc));
@@ -309,7 +283,9 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
   std::vector<int32_t> tokens, parents, depths;
   if (!lattices.empty() && lattices[0].top_k != 0) {
     const auto& cfg = model_.config_->model.dflash2;
-    const size_t budget = std::min<size_t>(static_cast<size_t>(cfg.tree_budget), static_cast<size_t>(verify_rows_ - 1));
+    // speculative.max_draft_tokens limits the drafts of a step here as for every drafter; the unused rows are padding.
+    const size_t budget = static_cast<size_t>(std::min(
+        {cfg.tree_budget, verify_rows_ - 1, std::max(1, model_.config_->speculative.max_draft_tokens)}));
     // A tree of `budget` nodes reaches depth `budget` at most, and its nodes rank within the best `budget` of their
     // depth (scores only fall along a path), so the first `budget` depths and a frontier of `budget` give the same
     // tree.
@@ -522,18 +498,7 @@ void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) 
   for (const auto& d : tree_capture_descs_) descs[count++] = d;
   for (const auto& [name, tensor] : store_) {
     if (!HasPrefix(name, "past_key_values.")) continue;
-    const auto& shape = store_slot_shape_.at(name);  // [1, kv heads, capacity, head size]
-    if (shape.size() != 4) throw std::runtime_error("qwen4_graph: unexpected KV store shape of " + name);
-    const size_t element = static_cast<size_t>(Ort::SizeOf(tensor->type));
-    Qwen4TreeRowsDesc d{};
-    d.base = tensor->ptr;
-    d.row_stride = d.row_bytes = static_cast<uint64_t>(shape[3]) * element;
-    d.set_count = static_cast<uint64_t>(shape[1]);
-    d.set_stride = static_cast<uint64_t>(shape[2]) * d.row_stride;
-    d.positional = 1;
-    if (d.set_count > 4 || d.row_bytes % 4 != 0)
-      throw std::runtime_error("qwen4_graph: unsupported KV layout of " + name);
-    descs[count++] = d;
+    descs[count++] = TreeKvRows(name, *tensor);
   }
   const Direction& direction = dirs_[verify_rows_ - 1][source_bank];
   if (direction.auxiliary) {

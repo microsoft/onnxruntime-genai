@@ -1111,6 +1111,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int32_t HybridTreeNodeStep(int node, std::span<const float> logits, int& accepted_child);
   void CommitTreePath(int source_bank, size_t committed_length);
   void BuildTreeCommitDescs();
+  Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
   bool tree_mode_{false};
   bool tree_inflight_{false};
   int tree_nodes_{0};

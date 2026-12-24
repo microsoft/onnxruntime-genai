@@ -579,6 +579,25 @@ struct Qwen4QsaConstantsDescription {
 
 Qwen4QsaConstantsDescription ParseQwen4QsaConstantsIndex(const std::filesystem::path& index_path);
 
+// Parsed "qwen4_tree_qsa_consts 1" index of the float32 key norms and rotary tables a tree commit re-pools index blocks with.
+struct Qwen4TreeQsaConstantsDescription {
+  std::string file;  // relative to the model folder
+  float epsilon{};
+  int width{};    // rotary width (leading channels)
+  size_t rows{};  // positions of the rotary tables
+  size_t cos_offset{};
+  size_t sin_offset{};
+  std::map<int, size_t> knorm_offsets;  // by layer
+};
+
+// Rejects rotary tables that cannot serve every index block a sequence of `positions` tokens closes.
+Qwen4TreeQsaConstantsDescription ParseQwen4TreeQsaConstantsIndex(const std::filesystem::path& index_path, size_t positions);
+
+// The rows of the KV cache tensor `name`, of shape [1, sets, capacity, width], as a tree commit gathers them. Throws for a
+// layout the gather kernel cannot copy.
+Qwen4TreeRowsDesc Qwen4TreeKvRows(const std::string& name, void* base, const std::vector<int64_t>& shape,
+                                  size_t element_bytes);
+
 // Host-registered FP8 PLE shards. The table file (written by tools/qwen4_graph/build_package.py) lists the shard files;
 // each is mapped read-only and registered with the CUDA driver so that the gather kernel reads it zero-copy over PCIe.
 struct Qwen4PleTable {

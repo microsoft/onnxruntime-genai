@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #if defined(__GLIBCXX__)
@@ -844,21 +845,18 @@ int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<co
   if (target_ids.empty() || target_ids.size() != target_probs.size() || child_tokens.size() != children_q.size()) {
     throw std::invalid_argument("Tree node verification needs a target distribution and one proposal per child.");
   }
-  const auto q_of = [](const TargetTokenSelection& q, int32_t token) {
-    float mass = 0.0f;
-    for (size_t i = 0; i < q.indices.size(); ++i) {
-      if (q.indices[i] == token) mass += q.probs[i];
-    }
-    return mass;
-  };
   std::vector<int32_t> ids(target_ids.begin(), target_ids.end());
   std::vector<float> p(target_probs.begin(), target_probs.end());
   std::vector<float> residual(p.size());
+  std::unordered_map<int32_t, float> q_mass;
   accepted_child = -1;
   for (size_t c = 0; c < child_tokens.size(); ++c) {
     const TargetTokenSelection& q = *children_q[c];
     const int32_t x = child_tokens[c];
-    const float q_x = q_of(q, x);
+    q_mass.clear();
+    for (size_t i = 0; i < q.indices.size(); ++i) q_mass[q.indices[i]] += q.probs[i];
+    const auto drafted = q_mass.find(x);
+    const float q_x = drafted == q_mass.end() ? 0.0f : drafted->second;
     float p_x = 0.0f;
     for (size_t i = 0; i < ids.size(); ++i) {
       if (ids[i] == x) p_x += p[i];
@@ -869,7 +867,14 @@ int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<co
     }
     float total = 0.0f;
     for (size_t i = 0; i < ids.size(); ++i) {
-      residual[i] = std::max(0.0f, p[i] - q_of(q, ids[i]));
+      // Most children are point masses on x, and the target's support can be the whole vocabulary: skip the hashing.
+      float mass = 0.0f;
+      if (q_mass.size() == 1) {
+        if (ids[i] == q_mass.begin()->first) mass = q_mass.begin()->second;
+      } else if (const auto found = q_mass.find(ids[i]); found != q_mass.end()) {
+        mass = found->second;
+      }
+      residual[i] = std::max(0.0f, p[i] - mass);
       total += residual[i];
     }
     // p == q (up to rounding) leaves no residual: a rejection then has probability zero, so keep p.
