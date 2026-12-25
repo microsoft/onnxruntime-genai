@@ -4898,16 +4898,27 @@ void Qwen4GraphEngine::ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElemen
   }
 }
 
-std::vector<float> Qwen4GraphEngine::ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row) {
-  const size_t element_bytes = Qwen4DenseLogitsElementBytes(type);
-  const size_t row_bytes = static_cast<size_t>(vocab_) * element_bytes;
-  std::vector<uint8_t> raw(row_bytes);
-  plane_.Check(plane_.memcpy_d2h(raw.data(), static_cast<const uint8_t*>(logits) + row * row_bytes,
-                                 row_bytes, stream_),
-               "read sampling logits");
+// Waits for the rows. They stay valid until the next call: sampled steps read several MB each time, and a new pageable
+// buffer for every step costs more than the copy.
+const uint8_t* Qwen4GraphEngine::CopyLogitsRowsToHost(const void* logits, size_t rows, size_t row_bytes, const char* what) {
+  const size_t bytes = rows * row_bytes;
+  if (logits_host_bytes_ < bytes) {
+    const size_t capacity = std::max(rows, static_cast<size_t>(verify_rows_)) * row_bytes;
+    logits_host_bytes_ = 0;
+    logits_host_ = PlaneHostBuffer(plane_, capacity);
+    logits_host_bytes_ = capacity;
+  }
+  plane_.Check(plane_.memcpy_d2h(logits_host_.data(), logits, bytes, stream_), what);
   SyncStream();
+  return reinterpret_cast<const uint8_t*>(logits_host_.data());
+}
+
+std::vector<float> Qwen4GraphEngine::ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row) {
+  const size_t row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(type);
   std::vector<float> values;
-  ConvertLogitsRow(raw.data(), type, values);
+  ConvertLogitsRow(CopyLogitsRowsToHost(static_cast<const uint8_t*>(logits) + row * row_bytes, 1, row_bytes,
+                                        "read sampling logits"),
+                   type, values);
   return values;
 }
 
@@ -5463,16 +5474,14 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
     const size_t k = drafts.size();
     const size_t total_rows = k + 1;
     const size_t row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type);
-    std::vector<uint8_t> raw(total_rows * row_bytes);
-    plane_.Check(plane_.memcpy_d2h(raw.data(), logits_data, raw.size(), stream_), "read sampled verify logits");
-    SyncStream();
+    const uint8_t* raw = CopyLogitsRowsToHost(logits_data, total_rows, row_bytes, "read sampled verify logits");
 
     std::vector<float> logits;
     std::array<int64_t, 8> preds{};
     int accepted_count = 0;
     bool ended_early = false;
     for (size_t j = 0; j < k; ++j) {
-      ConvertLogitsRow(raw.data() + j * row_bytes, logits_type, logits);
+      ConvertLogitsRow(raw + j * row_bytes, logits_type, logits);
       std::span<const int32_t> q_idx;
       std::span<const float> q_prob;
       if (j < dist_indices.size() && j < dist_probs.size()) {
@@ -5488,7 +5497,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
       ++accepted_count;
     }
     if (!ended_early) {
-      ConvertLogitsRow(raw.data() + k * row_bytes, logits_type, logits);
+      ConvertLogitsRow(raw + k * row_bytes, logits_type, logits);
       preds[k] = token_samplers_[slot](logits);
     }
 
