@@ -613,11 +613,11 @@ TEST(NemotronOmniPipelineTest, AsksTheEmbeddingGraphWhetherItTakesImageFeatures)
   ExpectRows(audio_rows.data(), ExpectedAudioRows(frames));
 }
 
-// The native processor against the processor published with the BF16 checkpoint. The reference
-// values are that processor's image path applied to test/images/sheet.png in float32: the 50x22
-// patch grid of a 487x206 image, torch.nn.functional.interpolate(mode="bicubic",
-// align_corners=False, antialias=True) of the 0..255 RGB image to 800x352, then
-// (x / 255 - mean) / std.
+// The native processor against a PyTorch reimplementation of the image path of the processor
+// published with the BF16 checkpoint; the published processor class itself was not run to make
+// these values. They are test/images/sheet.png in float32: the 50x22 patch grid of a 487x206
+// image, torch.nn.functional.interpolate(mode="bicubic", align_corners=False, antialias=True) of
+// the 0..255 RGB image to 800x352, then (x / 255 - mean) / std.
 TEST(NemotronOmniProcessorTest, MatchesTheReferenceProcessor) {
   const auto model = LoadModel();
   const auto processor = model->CreateMultiModalProcessor();
