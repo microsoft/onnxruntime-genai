@@ -376,8 +376,6 @@ struct InterfaceImpl : DeviceInterface {
   bool SupportsOffsetTensorViews() const override { return true; }
 
  private:
-  LogitReductions reductions_;
-
   void RunStateReplay(OrtSession& session, const StateUpdateReplayDesc& descriptor) {
     if (descriptor.element_size != sizeof(float) || descriptor.channel_count == 0 ||
         descriptor.channel_count > 65535 || descriptor.key_head_count == 0 ||
@@ -482,6 +480,8 @@ struct InterfaceImpl : DeviceInterface {
   const OrtMemoryInfo* ort_memory_info_{};
   // Host-accessible allocator, set by InitDeviceAllocators when the EP advertises one.
   Ort::Allocator* ort_pinned_allocator_{};
+  LogitReductions reductions_;
+
   int device_id_{};
 };
 
@@ -570,16 +570,16 @@ DeviceInterface* GetAMDGPUInterface() {
   return g_amdgpu_device.get();
 }
 
+bool PrepareAMDGPUFullRowReduction(DeviceInterface& device, ONNXTensorElementDataType type, int vocab_size, int k) {
+  return g_amdgpu_device.get() == &device && g_amdgpu_device->PrepareReduction(type, vocab_size, k);
+}
+
 void ResetAMDGPUInterfaceAllocatorState() {
   // Null the cached allocator pointers in place without destroying the singleton (it is p_device_ for
   // the model's lifetime). Called per session, in lockstep with the per-session device_allocators_
   // reset, so the next InitOrt (which asserts !ort_allocator_) and InitDeviceAllocators rebind cleanly.
   if (g_amdgpu_device)
     g_amdgpu_device->ResetOrt();
-}
-
-bool PrepareAMDGPUFullRowReduction(DeviceInterface& device, ONNXTensorElementDataType type, int vocab_size, int k) {
-  return g_amdgpu_device.get() == &device && g_amdgpu_device->PrepareReduction(type, vocab_size, k);
 }
 
 std::unique_ptr<OrtSession> CreateAMDGPUReplaySession(const OrtSessionOptions& model_options) {
