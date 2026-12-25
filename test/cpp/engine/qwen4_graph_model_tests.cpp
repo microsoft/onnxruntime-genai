@@ -346,6 +346,23 @@ TEST(Qwen4GraphConfigTest, ParsesPrefillMaxChunkAndRuntimeProfileOverlay) {
                std::exception);
 }
 
+TEST(Qwen4GraphConfigTest, ARuntimeProfileCanSetTheVerifyRowCost) {
+  const auto profile = [](const char* cost) {
+    return std::string(R"({"model":{"type":"qwen4_graph"},"runtime_profiles":[{
+      "id":"consumer-gpu-32gb",
+      "eligibility":{"minimum_total_device_memory_bytes":30000000000},
+      "overlay":{"model":{"qwen4_graph":{"verify_row_cost":)") +
+           cost + "}}}}]}";
+  };
+  Config config;
+  OverlayConfig(config, profile("0.045"));
+  EXPECT_FALSE(config.model.qwen4_graph.verify_row_cost.has_value());
+  ApplyRuntimeProfile(config, 32000000000ULL);
+  EXPECT_FLOAT_EQ(config.model.qwen4_graph.verify_row_cost.value_or(0.0f), 0.045f);
+  Config invalid;
+  EXPECT_THROW(OverlayConfig(invalid, profile("0")), std::exception);
+}
+
 TEST(Qwen4GraphConfigTest, ParsesPrefillMinChunkAndRuntimeProfileOverlay) {
   Config config;
   EXPECT_FALSE(config.model.qwen4_graph.prefill.min_chunk.has_value());

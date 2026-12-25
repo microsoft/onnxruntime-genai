@@ -3028,6 +3028,14 @@ struct Qwen4GraphPrefill_Element : JSON::Element {
   Int_Array_Element warmup_lengths_{v_.warmup_lengths};
 };
 
+static float GetVerifyRowCost(JSON::Value value) {
+  const double cost = JSON::Get<double>(value);
+  if (!(cost >= 0.001 && cost <= 4.095)) {
+    throw std::out_of_range("verify_row_cost must be in [0.001, 4.095], got " + std::to_string(cost));
+  }
+  return static_cast<float>(cost);
+}
+
 struct Qwen4Graph_Element : JSON::Element {
   explicit Qwen4Graph_Element(Config::Model::Qwen4Graph& v) : v_{v} {}
 
@@ -3063,11 +3071,7 @@ struct Qwen4Graph_Element : JSON::Element {
       }
       v_.verify_active_rows_margin = margin;
     } else if (name == "verify_row_cost") {
-      const double cost = JSON::Get<double>(value);
-      if (!(cost >= 0.001 && cost <= 4.095)) {
-        throw std::out_of_range("verify_row_cost must be in [0.001, 4.095], got " + std::to_string(cost));
-      }
-      v_.verify_row_cost = static_cast<float>(cost);
+      v_.verify_row_cost = GetVerifyRowCost(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -3849,8 +3853,13 @@ struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
 };
 
 struct RuntimeProfileQwen4Graph_Element : JSON::Element {
-  explicit RuntimeProfileQwen4Graph_Element(Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v)
-      : prefill_{v} {}
+  explicit RuntimeProfileQwen4Graph_Element(Config::RuntimeProfile::Overlay::Model& v)
+      : v_{v}, prefill_{v.qwen4_graph_prefill} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name != "verify_row_cost") throw JSON::unknown_value_error{};
+    v_.qwen4_graph_verify_row_cost = GetVerifyRowCost(value);
+  }
 
   Element& OnObject(std::string_view name) override {
     if (name == "prefill") return prefill_;
@@ -3858,6 +3867,7 @@ struct RuntimeProfileQwen4Graph_Element : JSON::Element {
   }
 
  private:
+  Config::RuntimeProfile::Overlay::Model& v_;
   RuntimeProfileQwen4GraphPrefill_Element prefill_;
 };
 
@@ -3879,7 +3889,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
         embedding_{v.embedding_filename},
         dflash2_{v.dflash2_filename},
         mtp_{v.mtp_enabled},
-        qwen4_graph_{v.qwen4_graph_prefill} {}
+        qwen4_graph_{v} {}
 
   Element& OnObject(std::string_view name) override {
     if (name == "decoder") return decoder_;
@@ -4179,8 +4189,9 @@ void ValidateRuntimeProfiles(const Config& config) {
       ValidateConfigPath(*filename, path);
     }
     const auto& prefill = profile.overlay.model.qwen4_graph_prefill;
-    const bool has_prefill_overlay = prefill.chunk || prefill.max_chunk || prefill.min_chunk;
-    if (has_prefill_overlay && !ModelType::IsQwen4Graph(config.model.type)) {
+    const bool has_graph_overlay =
+        prefill.chunk || prefill.max_chunk || prefill.min_chunk || profile.overlay.model.qwen4_graph_verify_row_cost;
+    if (has_graph_overlay && !ModelType::IsQwen4Graph(config.model.type)) {
       throw std::runtime_error("runtime profile '" + profile.id +
                                "' model.qwen4_graph applies only to model.type qwen4_graph, not '" +
                                config.model.type + "'");
@@ -4188,7 +4199,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
-        !profile.overlay.model.decoder_kv_cache && !profile.overlay.model.mtp_enabled && !has_prefill_overlay &&
+        !profile.overlay.model.decoder_kv_cache && !profile.overlay.model.mtp_enabled && !has_graph_overlay &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
         !batching.max_scheduled_tokens && !batching.prefix_caching &&
         !batching.max_snapshots && !batching.snapshot_cache && !search.chunk_size &&
@@ -4865,6 +4876,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.qwen4_graph_prefill.min_chunk) {
     candidate.model.qwen4_graph.prefill.min_chunk = *selected->overlay.model.qwen4_graph_prefill.min_chunk;
+  }
+  if (selected->overlay.model.qwen4_graph_verify_row_cost) {
+    candidate.model.qwen4_graph.verify_row_cost = *selected->overlay.model.qwen4_graph_verify_row_cost;
   }
   for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
     // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale

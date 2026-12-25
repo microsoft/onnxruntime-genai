@@ -1135,6 +1135,7 @@ struct Config {
           std::optional<int> max_chunk;
           std::optional<int> min_chunk;
         } qwen4_graph_prefill;
+        std::optional<float> qwen4_graph_verify_row_cost;
       } model;
 
       struct DynamicBatching {
