@@ -6281,8 +6281,9 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
     // linear step already has its token in row 0, and the graph pooled the index block that token closed: its capture is
     // then the finished index key, not the raw key a tree step captures.
     const bool linear = tree_path_.empty();
-    if (!linear) CommitTreePath(prev_bank, ledger_.Length());
-    SubmitQueuedWork();  // the GPU is idle
+    const bool drafted = std::exchange(drafted_ahead_, false) && want_more && !linear && tree_path_complete_;
+    if (!linear) CommitTreePath(prev_bank, ledger_.Length(), /*with_features=*/!drafted);
+    if (!drafted) SubmitQueuedWork();  // the GPU is idle
     CommitStateUpdates(prev_bank, step, /*host_rows_follow=*/!linear && want_more);
     ledger_.Advance(step);
     ledger_.CheckDeviceLength(record.new_length);
@@ -6291,7 +6292,12 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
       if (host_state_ahead_) WriteHostState();
       return;
     }
-    EnqueueNextTreeStep(dirs_[verify_rows_ - 1][prev_bank].auxiliary, step, ledger_.Length() - step);
+    if (drafted) {
+      dflash_->CommitAhead(SlotRequestKey(0), ledger_.Length());
+      EnqueueTreeStep(/*device_rows=*/true);
+    } else {
+      EnqueueNextTreeStep(dirs_[verify_rows_ - 1][prev_bank].auxiliary, step, ledger_.Length() - step);
+    }
     return;
   }
   // The drafter does not read the recurrent states, so a DFlash2 step launches it first: the device drafts while the

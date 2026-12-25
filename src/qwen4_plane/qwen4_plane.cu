@@ -19,7 +19,8 @@
  *  k_or_status    : accumulate validation status words (deferred check during prefill).
  *  k_prep_tree    : k_prep for all rows of a speculative tree, whose tokens are kernel arguments.
  *  k_publish_tree : k_or_status after the target graph of a tree, and the rows' next tokens for the host.
- *  k_start_draft  : the inputs of the drafter for the rows that the verify step before it accepts.
+ *  k_start_draft, k_walk_tree : the inputs of the drafter for the rows that the verify step before it accepts.
+ *  k_build_tree   : the speculative tree of a greedy step from the scores of the drafter.
  */
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -1673,21 +1674,28 @@ __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* params, con
   }
 }
 
+constexpr int kTreeRowsWords = sizeof(Qwen4TreeRows) / sizeof(int32_t);
+
 // One block per row of a tree. A row follows the context its parent produced: the last token before the parent and the
-// parent's token.
+// parent's token. The tree is that of `step` or, when it is not null, of `device_rows`.
 __global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* params, Qwen4TreeStep step,
-                                                    Qwen4TreeStepBuffers out) {
+                                                    const Qwen4TreeRows* device_rows, Qwen4TreeStepBuffers out) {
+  __shared__ Qwen4TreeRows s_rows;
   const PleParams* P = stage_ple_params(params);
+  if (device_rows != nullptr && threadIdx.x < kTreeRowsWords)
+    reinterpret_cast<int32_t*>(&s_rows)[threadIdx.x] = reinterpret_cast<const int32_t*>(device_rows)[threadIdx.x];
   __syncthreads();
+  const auto token_of = [&](int r) { return device_rows != nullptr ? s_rows.tokens[r] : step.tokens[r]; };
+  const auto parent_of = [&](int r) { return device_rows != nullptr ? s_rows.parents[r] : step.parents[r]; };
   const int row = blockIdx.x;
-  const int parent = step.parents[row];
-  const i64 tok = step.tokens[row];
-  const i64 pos = step.length + step.depths[row];
+  const int parent = parent_of(row);
+  const i64 tok = token_of(row);
+  const i64 pos = step.length + (device_rows != nullptr ? s_rows.depths[row] : step.depths[row]);
   i64 c0 = step.context[0], c1 = step.context[1];
   if (parent >= 0) {
-    const int grandparent = step.parents[parent];
-    c0 = grandparent >= 0 ? step.tokens[grandparent] : c1;
-    c1 = step.tokens[parent];
+    const int grandparent = parent_of(parent);
+    c0 = grandparent >= 0 ? token_of(grandparent) : c1;
+    c1 = token_of(parent);
   }
   if (threadIdx.x == 0) {
     out.input_ids[row] = tok;
@@ -1706,7 +1714,7 @@ __global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* params, Qwe
       out.state[0] = tok;
       out.state[1] = pos;
       out.state[3] = 1;
-      out.state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = step.active_rows;
+      out.state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = device_rows != nullptr ? s_rows.active_rows : step.active_rows;
       if (out.pending_updates != nullptr) out.pending_updates[0] = step.pending_updates;
     }
   }
@@ -3042,6 +3050,19 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
 static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_staged), Qwen4PlanePrepTreeStagedFn>::value,
               "qwen4_plane_prep_tree_staged must match Qwen4PlanePrepTreeStagedFn");
 
+static int LaunchPrepTree(void* s, const void* P, const Qwen4TreeStep& step, const Qwen4TreeRows* device_rows,
+                          const Qwen4TreeStepBuffers& buffers) {
+  cudaStream_t stream = (cudaStream_t)s;
+  size_t staged_ple_total = 0;
+  size_t staged_capacity = 0;
+  const cudaError_t resolved = resolve_staged_ple_geometry(P, stream, &staged_ple_total, &staged_capacity);
+  if (resolved != cudaSuccess) return (int)resolved;
+  if (staged_ple_total != 0) return (int)cudaErrorNotSupported;
+  BeginLaunch();
+  k_prep_tree<<<step.rows, 1024, 0, stream>>>((const PleParams*)P, step, device_rows, buffers);
+  return LaunchStatus();
+}
+
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree(void* s, const void* P, const Qwen4TreeStep* step,
                                                         const Qwen4TreeStepBuffers* buffers) {
   if (step == nullptr || buffers == nullptr || step->rows <= 0 || step->rows > QWEN4_PLANE_MAX_TREE_ROWS ||
@@ -3053,18 +3074,22 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree(void* s, const void* P, 
     if (parent < 0 || parent >= r || step->depths[r] != step->depths[parent] + 1)
       return static_cast<int>(cudaErrorInvalidValue);
   }
-  cudaStream_t stream = (cudaStream_t)s;
-  size_t staged_ple_total = 0;
-  size_t staged_capacity = 0;
-  const cudaError_t resolved = resolve_staged_ple_geometry(P, stream, &staged_ple_total, &staged_capacity);
-  if (resolved != cudaSuccess) return (int)resolved;
-  if (staged_ple_total != 0) return (int)cudaErrorNotSupported;
-  BeginLaunch();
-  k_prep_tree<<<step->rows, 1024, 0, stream>>>((const PleParams*)P, *step, *buffers);
-  return LaunchStatus();
+  return LaunchPrepTree(s, P, *step, nullptr, *buffers);
 }
 static_assert(std::is_same<decltype(&qwen4_plane_prep_tree), Qwen4PlanePrepTreeFn>::value,
               "qwen4_plane_prep_tree must match Qwen4PlanePrepTreeFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_rows(void* s, const void* P, const Qwen4TreeStep* step,
+                                                             const Qwen4TreeRows* device_rows,
+                                                             const Qwen4TreeStepBuffers* buffers) {
+  if (step == nullptr || device_rows == nullptr || buffers == nullptr || step->rows <= 0 ||
+      step->rows > QWEN4_PLANE_MAX_TREE_ROWS) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  return LaunchPrepTree(s, P, *step, device_rows, *buffers);
+}
+static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_rows), Qwen4PlanePrepTreeRowsFn>::value,
+              "qwen4_plane_prep_tree_rows must match Qwen4PlanePrepTreeRowsFn");
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_publish_tree(void* s, const void* status, int status_count, void* state,
                                                            const void* next_tokens, int rows, void* result,
@@ -4911,6 +4936,321 @@ __global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoo
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Greedy tree drafts without the host
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+// A block per row, as for k_start_draft; every block walks the tree.
+__global__ void __launch_bounds__(1024) k_walk_tree(Qwen4TreeRows rows, const Qwen4TreeRows* device_rows,
+                                                    const i64* next_tokens, Qwen4DraftStart draft, i64* pending) {
+  __shared__ Qwen4TreeRows s_rows;
+  __shared__ i64 s_next[QWEN4_PLANE_MAX_PREP_ROWS];
+  __shared__ int s_path[QWEN4_PLANE_MAX_PREP_ROWS];
+  __shared__ int s_committed;
+  __shared__ i64 s_token;
+  const DraftStartBlock block(draft);
+  const int tid = threadIdx.x;
+  if (tid < kTreeRowsWords) {
+    reinterpret_cast<int32_t*>(&s_rows)[tid] = device_rows != nullptr
+                                                   ? reinterpret_cast<const int32_t*>(device_rows)[tid]
+                                                   : reinterpret_cast<const int32_t*>(&rows)[tid];
+  }
+  if (tid < draft.rows) s_next[tid] = next_tokens[tid];
+  __syncthreads();
+  if (tid == 0) {
+    int row = 0, committed = 1;
+    s_path[0] = 0;
+    // The children of a row come after it.
+    for (int child = 1; child <= s_rows.nodes; ++child) {
+      if (s_rows.parents[child] == row && s_rows.tokens[child] == s_next[row]) {
+        row = child;
+        s_path[committed++] = child;
+      }
+    }
+    s_committed = committed;
+    s_token = s_next[row];
+    if (blockIdx.x == 0) pending[0] = s_token;
+  }
+  __syncthreads();
+  const int committed = s_committed;
+  block.Finish(draft, committed, blockIdx.x < static_cast<unsigned>(committed) ? s_path[blockIdx.x] : 0, s_token);
+}
+
+constexpr int kTreeMaxDepth = QWEN4_PLANE_MAX_TREE_DRAFTS;
+constexpr int kTreeMaxNodes = kTreeMaxDepth * kTreeMaxDepth;
+constexpr int kTreeMaxTopK = QWEN4_PLANE_MAX_TREE_TOP_K;
+constexpr int kBuildTreeThreads = kTreeMaxDepth * 32;  // a warp per node of the previous depth, a lane per successor
+static_assert(kTreeMaxTopK == 32 && kBuildTreeThreads >= kTreeRowsWords && kBuildTreeThreads >= kTreeMaxNodes,
+              "a lane per candidate, a thread per word and per node");
+
+struct TreeBuildState {
+  float edges[kTreeMaxDepth * kTreeMaxTopK * kTreeMaxTopK];
+  int32_t candidates[kTreeMaxDepth * kTreeMaxTopK];
+  uint32_t twins[kTreeMaxDepth * kTreeMaxTopK];  // the other candidates of the depth with the same token
+  // The nodes by depth and then by score; 0 is the root.
+  int32_t token[1 + kTreeMaxNodes], parent[1 + kTreeMaxNodes], depth[1 + kTreeMaxNodes], candidate[1 + kTreeMaxNodes];
+  float path_score[1 + kTreeMaxNodes];  // of the path at the temperature of the build
+  float log_prob[1 + kTreeMaxNodes];    // of the path at temperature 1
+  int row[1 + kTreeMaxNodes];
+  uint32_t alive[kTreeMaxDepth];         // the successors that are left, per warp
+  float alive_score[kBuildTreeThreads];  // theirs, in the order of the threads
+  // The best nodes so far with the depth bonus: one copy is read while the next one is written.
+  struct {
+    float score[kTreeMaxDepth];
+    int node[kTreeMaxDepth];
+  } best[2];
+  float probability[kTreeMaxDepth], weight[kTreeMaxDepth];
+  int keep;
+  int32_t anchor;
+  Qwen4TreeRows rows;
+};
+
+__device__ __forceinline__ float WarpMax(float value) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+  return value;
+}
+
+__device__ __forceinline__ float WarpSum(float value) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset);
+  return value;
+}
+
+// The scores among `count` that come before entry `index`: higher ones, and equal ones with a lower index.
+__device__ __forceinline__ int ScoreRank(const float* scores, int count, int index) {
+  const float score = scores[index];
+  int rank = 0;
+  for (int other = 0; other < count; ++other) {
+    rank += scores[other] > score || (scores[other] == score && other < index);
+  }
+  return rank;
+}
+
+// BuildUbTreeProposal, BestUbTreeBudget and TrimUbTreeProposal (block_drafter.cpp) in one block. A depth takes the best
+// `width` successors of the nodes that the previous depth took.
+__global__ void __launch_bounds__(kBuildTreeThreads) k_build_tree(Qwen4TreeBuild build, const int32_t* candidates,
+                                                                  const float* scores, const i64* pending,
+                                                                  i64 sequence, Qwen4TreeRows* device_rows,
+                                                                  Qwen4TreeRows* host_rows) {
+  __shared__ TreeBuildState s;
+  const int tid = threadIdx.x;
+  const int slot = tid >> 5;
+  const int lane = tid & 31;
+  const int top_k = build.top_k;
+  const int width = min(build.width, top_k);
+  const int cells = build.depth * top_k * top_k;
+  if (tid < kTreeRowsWords) reinterpret_cast<int32_t*>(&s.rows)[tid] = 0;
+  for (int i = tid; i < cells; i += kBuildTreeThreads) s.edges[i] = scores[i];
+  if (slot < build.depth) {
+    const int32_t token = lane < top_k ? candidates[slot * top_k + lane] : -1;
+    uint32_t twins = 0;
+#pragma unroll
+    for (int other = 0; other < 32; ++other) {
+      if (__shfl_sync(0xffffffffu, token, other) == token && other != lane && other < top_k) twins |= 1u << other;
+    }
+    if (lane < top_k) {
+      s.candidates[slot * top_k + lane] = token;
+      s.twins[slot * top_k + lane] = twins;
+    }
+  }
+  if (tid == 0) {
+    s.anchor = static_cast<int32_t>(pending[0]);
+    s.candidate[0] = 0;
+    s.path_score[0] = s.log_prob[0] = 0.0f;
+    s.row[0] = 0;
+  }
+  __syncthreads();
+  const float scale = build.temperature > 0.0f ? 1.0f / build.temperature : 1.0f;
+  const bool scaled = scale != 1.0f;
+  int count = 0;                // nodes without the root
+  int first = 0, frontier = 1;  // the nodes of the previous depth
+  int selected = 0;             // entries of the current list of the best nodes
+  int current = 0;
+  float threshold = -INFINITY;  // a node below it can neither be selected nor have a selected descendant
+  float previous_bonus = 0.0f;
+  for (int depth = 1; depth <= build.depth; ++depth) {
+    const float bonus = build.depth_bonus * static_cast<float>(depth);
+    const int node = first + slot;
+    const int offset = (depth - 1) * top_k;
+    float value = -INFINITY, log_prob = 0.0f;
+    if (slot < frontier && s.path_score[node] + previous_bonus >= threshold) {
+      float edge = lane < top_k ? s.edges[(offset + s.candidate[node]) * top_k + lane] : -INFINITY;
+      if (!(edge > -0.5f * FLT_MAX && edge <= FLT_MAX)) edge = -INFINITY;
+      const float top = WarpMax(edge);
+      if (top > -INFINITY) {
+        const float relative = edge - top;
+        const float step = relative * scale - logf(WarpSum(expf(relative * scale)));
+        value = s.path_score[node] + step;
+        log_prob = s.log_prob[node] + (scaled ? relative - logf(WarpSum(expf(relative))) : step);
+        if (value + bonus < threshold) value = -INFINITY;
+        // Of the siblings with the same token, only the best one is a draft.
+        const uint32_t twins = lane < top_k ? s.twins[offset + lane] : 0u;
+        if (__any_sync(0xffffffffu, twins != 0u)) {
+          bool redundant = false;
+          for (int other = 0; other < 32; ++other) {
+            const float other_value = __shfl_sync(0xffffffffu, value, other);
+            const bool better = other_value > value || (other_value == value && other < lane);
+            redundant |= better && ((twins >> other) & 1u) != 0u;
+          }
+          if (redundant) value = -INFINITY;
+        }
+      }
+    }
+    const bool alive = value > -INFINITY;
+    const uint32_t mask = __ballot_sync(0xffffffffu, alive);
+    if (lane == 0) s.alive[slot] = mask;
+    __syncthreads();
+    int before = 0, total = 0;
+#pragma unroll
+    for (int warp = 0; warp < kTreeMaxDepth; ++warp) {
+      const int left = __popc(s.alive[warp]);
+      if (warp < slot) before += left;
+      total += left;
+    }
+    if (total == 0) break;
+    const int index = before + __popc(mask & ((1u << lane) - 1u));
+    if (alive) s.alive_score[index] = value;
+    __syncthreads();
+    const int picked = min(total, width);
+    const int rank = alive ? ScoreRank(s.alive_score, total, index) : total;
+    if (rank < picked) {
+      const int id = count + 1 + rank;
+      s.token[id] = s.candidates[offset + lane];
+      s.parent[id] = node;
+      s.depth[id] = depth;
+      s.candidate[id] = lane;
+      s.path_score[id] = value;
+      s.log_prob[id] = log_prob;
+    }
+    __syncthreads();
+    // Merges the new nodes into the list of the best ones.
+    const auto& list = s.best[current];
+    auto& next = s.best[current ^ 1];
+    const int entries = selected + picked;
+    if (tid < entries) {
+      const auto score_of = [&](int entry) {
+        return entry < selected ? list.score[entry] : s.path_score[count + 1 + entry - selected] + bonus;
+      };
+      const float score = score_of(tid);
+      int position = 0;
+      for (int other = 0; other < entries; ++other) {
+        const float other_score = score_of(other);
+        position += other_score > score || (other_score == score && other < tid);
+      }
+      if (position < build.budget) {
+        next.score[position] = score;
+        next.node[position] = tid < selected ? list.node[tid] : count + 1 + tid - selected;
+      }
+    }
+    __syncthreads();
+    current ^= 1;
+    selected = min(entries, build.budget);
+    if (selected == build.budget) threshold = s.best[current].score[selected - 1];
+    first = count + 1;
+    frontier = picked;
+    count += picked;
+    previous_bonus = bonus;
+  }
+
+  // The best nodes are a subtree, and so are the best of them: no node ranks before its parent.
+  const int* by_rank = s.best[current].node;
+  if (build.row_cost >= 0.0f && tid < selected) {
+    s.probability[tid] = expf(s.log_prob[by_rank[tid]]);
+    s.weight[tid] = 1.0f / (1.0f + build.row_cost * static_cast<float>(tid + 1));
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int keep = selected;
+    if (build.row_cost >= 0.0f) {
+      int best = 0;
+      float expected = 1.0f, best_rate = 0.0f;
+      for (int n = 1; n <= selected; ++n) {
+        expected += s.probability[n - 1];
+        const float rate = expected * s.weight[n - 1];
+        if (rate > best_rate) {
+          best_rate = rate;
+          best = n;
+        }
+      }
+      keep = min(selected, max(best, build.floor_rows - 1));
+    }
+    s.keep = keep;
+  }
+  __syncthreads();
+  const int keep = s.keep;
+  int row = 0;
+  if (tid < keep) {  // the rows follow the order of the nodes
+    const int node = by_rank[tid];
+    row = 1;
+    for (int other = 0; other < keep; ++other) row += by_rank[other] < node;
+    s.row[node] = row;
+  }
+  __syncthreads();
+  if (row > 0) {
+    const int node = by_rank[tid];
+    s.rows.tokens[row] = s.token[node];
+    s.rows.parents[row] = s.row[s.parent[node]];
+    s.rows.depths[row] = s.depth[node];
+  }
+  if (tid < build.rows && (tid == 0 || tid > keep)) {
+    s.rows.tokens[tid] = s.anchor;
+    s.rows.parents[tid] = tid == 0 ? -1 : 0;
+    s.rows.depths[tid] = tid == 0 ? 0 : 1;
+  }
+  if (tid == 0) {
+    const int active_rows = max(keep + 1, 2);
+    s.rows.sequence = sequence;
+    s.rows.nodes = keep;
+    s.rows.active_rows = build.row_cost >= 0.0f && active_rows < build.rows ? active_rows : 0;
+  }
+  __syncthreads();
+  if (tid < kTreeRowsWords) {
+    const int32_t word = reinterpret_cast<const int32_t*>(&s.rows)[tid];
+    reinterpret_cast<int32_t*>(device_rows)[tid] = word;
+    reinterpret_cast<int32_t*>(host_rows)[tid] = word;
+  }
+}
+
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_walk_tree(void* stream, const Qwen4TreeRows* rows,
+                                                        const Qwen4TreeRows* device_rows, const void* next_tokens,
+                                                        const Qwen4DraftStart* draft, int64_t* pending) {
+  if ((rows == nullptr) == (device_rows == nullptr) || !next_tokens || !IsValidDraftStart(draft) || !pending ||
+      (rows != nullptr && (rows->nodes < 0 || rows->nodes >= draft->rows))) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BeginLaunch();
+  k_walk_tree<<<draft->rows, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+      rows != nullptr ? *rows : Qwen4TreeRows{}, device_rows, static_cast<const i64*>(next_tokens), *draft,
+      reinterpret_cast<i64*>(pending));
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_walk_tree), Qwen4PlaneWalkTreeFn>::value,
+              "qwen4_plane_walk_tree must match Qwen4PlaneWalkTreeFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_build_tree(void* stream, const Qwen4TreeBuild* build,
+                                                         const void* candidates, const void* scores,
+                                                         const int64_t* pending, int64_t sequence,
+                                                         Qwen4TreeRows* device_rows, Qwen4TreeRows* host_rows) {
+  if (!build || !candidates || !scores || !pending || !device_rows || !host_rows || build->depth < 1 ||
+      build->depth > QWEN4_PLANE_MAX_TREE_DRAFTS || build->top_k < 1 || build->top_k > QWEN4_PLANE_MAX_TREE_TOP_K ||
+      build->budget < 1 || build->budget > QWEN4_PLANE_MAX_TREE_DRAFTS || build->width < 1 ||
+      build->width > build->budget || build->rows <= build->budget || build->rows > QWEN4_PLANE_MAX_PREP_ROWS ||
+      !(build->depth_bonus <= 0.0f)) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BeginLaunch();
+  k_build_tree<<<1, kBuildTreeThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+      *build, static_cast<const int32_t*>(candidates), static_cast<const float*>(scores),
+      reinterpret_cast<const i64*>(pending), sequence, device_rows, host_rows);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_build_tree), Qwen4PlaneBuildTreeFn>::value,
+              "qwen4_plane_build_tree must match Qwen4PlaneBuildTreeFn");
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, const void* descs, int count,
                                                                const int32_t* path, int kept, int64_t row_offset) {

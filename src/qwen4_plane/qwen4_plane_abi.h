@@ -291,6 +291,50 @@ typedef int (*Qwen4PlanePrepTreeFn)(void* stream, const void* P, const Qwen4Tree
 typedef int (*Qwen4PlanePublishTreeFn)(void* stream, const void* status, int status_count, void* state,
                                        const void* next_tokens, int rows, void* result, int64_t sequence);
 
+// A greedy tree drafter on the device (optional exports "qwen4_plane_walk_tree", "qwen4_plane_build_tree" and
+// "qwen4_plane_prep_tree_rows"). The caller can queue the next draft behind a verify step before it knows the result:
+// walk_tree finds the accepted path and begins the drafter step with it, and build_tree turns the drafter's lattice
+// into the rows of the next step.
+typedef struct Qwen4TreeRows {
+  int64_t sequence;     // of the build_tree call
+  int32_t nodes;        // the drafts are the rows 1 .. nodes, the rows after them are padding
+  int32_t active_rows;  // as Qwen4TreeStep::active_rows
+  int32_t tokens[QWEN4_PLANE_MAX_TREE_ROWS];
+  int32_t parents[QWEN4_PLANE_MAX_TREE_ROWS];
+  int32_t depths[QWEN4_PLANE_MAX_TREE_ROWS];
+} Qwen4TreeRows;
+// Follows the target's next tokens (int64 per row) from row 0 to a child with the token of its parent, the first in row
+// order, until there is none. Then begins a drafter step like start_draft, for the r rows of that path: row i of the
+// drafter's features is that of row i of the path, and the pending token is the next token of its last row, which
+// pending[0] receives as well. The rows of the tree are `device_rows` or, when that is null, `rows`. Returns 0 or a
+// cudaError_t.
+typedef int (*Qwen4PlaneWalkTreeFn)(void* stream, const Qwen4TreeRows* rows, const Qwen4TreeRows* device_rows,
+                                    const void* next_tokens, const Qwen4DraftStart* draft, int64_t* pending);
+#define QWEN4_PLANE_MAX_TREE_DRAFTS 7
+#define QWEN4_PLANE_MAX_TREE_TOP_K 32
+typedef struct Qwen4TreeBuild {
+  int32_t depth;       // depths of the lattice to use, 1 .. QWEN4_PLANE_MAX_TREE_DRAFTS
+  int32_t top_k;       // candidates per depth, 1 .. QWEN4_PLANE_MAX_TREE_TOP_K
+  int32_t budget;      // drafts, 1 .. QWEN4_PLANE_MAX_TREE_DRAFTS and below `rows`
+  int32_t width;       // drafts per depth, 1 .. budget
+  int32_t rows;        // rows of the verify step, at most QWEN4_PLANE_MAX_TREE_ROWS
+  int32_t floor_rows;  // rows that `row_cost` never removes
+  float depth_bonus;   // added to the score of a draft per depth, <= 0
+  float temperature;   // of the scores; 1 when it is not positive
+  float row_cost;      // of a row, as a fraction of a step with one row; negative: verify every draft
+  int32_t reserved;
+} Qwen4TreeBuild;
+// Builds the tree of BuildUbTreeProposal, cut to the drafts that are worth `row_cost`, below the token pending[0]. The
+// candidates are [depth, top_k] int32 and the scores [depth, top_k, top_k] float. Writes the rows to `device_rows` and
+// to `host_rows`, host memory that the device can write; the host may read them after a later publish_tree has stored
+// its sequence number. Returns 0 or a cudaError_t.
+typedef int (*Qwen4PlaneBuildTreeFn)(void* stream, const Qwen4TreeBuild* build, const void* candidates,
+                                     const void* scores, const int64_t* pending, int64_t sequence,
+                                     Qwen4TreeRows* device_rows, Qwen4TreeRows* host_rows);
+// prep_tree with the tokens, the parents, the depths and the active rows of `device_rows` in place of those of `step`.
+typedef int (*Qwen4PlanePrepTreeRowsFn)(void* stream, const void* P, const Qwen4TreeStep* step,
+                                        const Qwen4TreeRows* device_rows, const Qwen4TreeStepBuffers* buffers);
+
 // The largest logits of the rows of a step, for a host that samples with top-k (optional export "qwen4_plane_top_logits").
 // `logits` holds `rows` (1 .. QWEN4_PLANE_MAX_TREE_ROWS) rows of `vocab` bfloat16 values. Row r gets, in host memory that the
 // device can write, results[r].count entries in any order: the `count` (1 .. QWEN4_PLANE_MAX_TOP_LOGITS) largest values of the

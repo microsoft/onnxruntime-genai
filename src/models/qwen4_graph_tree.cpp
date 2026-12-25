@@ -10,7 +10,8 @@
 // each visited node and follow the matching child, both lossless. The accepted rows are then compacted into a prefix
 // (compact captures, QSA KV rows, drafter features), the QSA index blocks the path closed are pooled again (the graph
 // pools them in row order) and the path's transitions are replayed from the pre-step bank, as a linear step of the same
-// length would be.
+// length would be. The device walks the tree of a greedy step as well, and drafts the next tree from the result while
+// the host is still waiting for it (DraftTreeAhead).
 
 #include "block_drafter.h"
 #include "generator/generators.h"
@@ -246,6 +247,12 @@ struct TreePhaseTimer {
 };
 }  // namespace
 
+int Qwen4GraphEngine::TreeDraftBudget() const {
+  // speculative.max_draft_tokens limits the drafts of a step here as for every drafter; the unused rows are padding.
+  return std::min({model_.config_->model.dflash2.tree_budget, verify_rows_ - 1,
+                   std::max(1, model_.config_->speculative.max_draft_tokens)});
+}
+
 void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor) {
   const TreePhaseTimer timer{tree_profile_, tree_seconds_[0]};
   if (!features || rows == 0) throw std::runtime_error("UBTree decode requires committed feature rows");
@@ -281,9 +288,7 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
   std::vector<int32_t> tokens, parents, depths;
   if (!lattices.empty() && lattices[0].top_k != 0) {
     const auto& cfg = model_.config_->model.dflash2;
-    // speculative.max_draft_tokens limits the drafts of a step here as for every drafter; the unused rows are padding.
-    const size_t budget = static_cast<size_t>(std::min(
-        {cfg.tree_budget, verify_rows_ - 1, std::max(1, model_.config_->speculative.max_draft_tokens)}));
+    const size_t budget = static_cast<size_t>(TreeDraftBudget());
     // A tree of `budget` nodes reaches depth `budget` at most, and its nodes rank within the best `budget` of their
     // depth (scores only fall along a path), so the first `budget` depths and a frontier of `budget` give the same
     // tree.
@@ -349,8 +354,8 @@ void Qwen4GraphEngine::EnqueueNextTreeStep(const uint8_t* features, size_t rows,
   EnqueueTreeStep();
 }
 
-void Qwen4GraphEngine::PrepTreeRows(int active_rows) {
-  if (PrepHostRows({tree_tokens_, tree_parents_, tree_depths_, active_rows})) return;
+bool Qwen4GraphEngine::PrepTreeRows(int active_rows) {
+  if (PrepHostRows({tree_tokens_, tree_parents_, tree_depths_, active_rows})) return true;
   if (!plane_.prep_tree_staged) throw std::runtime_error("qwen4_graph: the plane library cannot stage the rows of a tree");
   // The host gathers the rows of a staged PLE table, which takes synchronizations anyway.
   const int rows = verify_rows_;
@@ -370,19 +375,29 @@ void Qwen4GraphEngine::PrepTreeRows(int active_rows) {
                                        2 * static_cast<size_t>(ple_width_), ctl_.data()),
                "prepare the staged tree rows");
   if (in.inputs_embeds) plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, rows);
+  return false;
 }
 
-void Qwen4GraphEngine::EnqueueTreeStep() {
+void Qwen4GraphEngine::EnqueueTreeStep(bool device_rows) {
   const TreePhaseTimer timer{tree_profile_, tree_seconds_[1]};
   const int rows = verify_rows_;
   ledger_.RequireRoom(rows, "the next tree verify step");
   EnsureStoreKvCapacity(ledger_.Length() + static_cast<size_t>(rows) + 16);
   EnsureKvPhysicalCapacity(ledger_.Length() + static_cast<size_t>(rows) + 8);
-  // The rows after the tree are padding, which the kernels that read the active-row word skip.
-  const int active_rows = tree_trims_rows_ ? std::min(std::max(tree_nodes_ + 1, 2), rows) : rows;
-  PrepTreeRows(active_rows < rows ? active_rows : 0);
-  tree_rows_ += static_cast<uint64_t>(active_rows);
-  SubmitQueuedWork();  // the GPU is idle
+  bool host_helped = false;
+  if (device_rows) {
+    device_tree_inflight_ = device_tree_sequence_;
+    const HostRows prepared{.device = reinterpret_cast<const Qwen4TreeRows*>(device_tree_rows_.data())};
+    if (!PrepHostRows(prepared))
+      throw std::logic_error("qwen4_graph: the plane library cannot prepare the tree it built");
+  } else {
+    device_tree_inflight_ = 0;
+    // The rows after the tree are padding, which the kernels that read the active-row word skip.
+    const int active_rows = tree_trims_rows_ ? std::min(std::max(tree_nodes_ + 1, 2), rows) : rows;
+    host_helped = !PrepTreeRows(active_rows < rows ? active_rows : 0);
+    tree_rows_ += static_cast<uint64_t>(active_rows);
+    SubmitQueuedWork();  // the GPU is idle
+  }
   const int bank = ledger_.Bank();
   RunTarget(rows, bank);
   Direction& d = dirs_[rows - 1][bank];
@@ -392,11 +407,95 @@ void Qwen4GraphEngine::EnqueueTreeStep() {
   slot_target_group_[0] = 0;
   tree_inflight_ = true;
   inflight_ = true;
+  drafted_ahead_ = false;
+  if (!host_helped) DraftTreeAhead();
+}
+
+void Qwen4GraphEngine::DraftTreeAhead() {
+  const auto& cfg = model_.config_->model.dflash2;
+  if (!plane_.walk_tree || !plane_.build_tree || !plane_.prep_tree_rows || !CanDraftAhead() ||
+      verify_rows_ > QWEN4_PLANE_MAX_TREE_DRAFTS + 1 || cfg.selector_top_k > QWEN4_PLANE_MAX_TREE_TOP_K) {
+    return;
+  }
+  const Direction& step = *slot_inflight_dirs_[0];
+  if (!device_tree_rows_.data()) {
+    device_tree_rows_ = PlaneBuffer(plane_, sizeof(Qwen4TreeRows), stream_);
+    device_tree_pending_ = PlaneBuffer(plane_, sizeof(int64_t), stream_);
+    device_tree_copies_ = PlaneHostBuffer(plane_, 2 * sizeof(Qwen4TreeRows));
+  }
+  auto* const next_rows = reinterpret_cast<Qwen4TreeRows*>(device_tree_rows_.data());
+  auto* const pending = reinterpret_cast<int64_t*>(device_tree_pending_.data());
+  Qwen4TreeRows host_rows{};
+  if (device_tree_inflight_ == 0) {
+    host_rows.nodes = tree_nodes_;
+    std::copy(tree_tokens_.begin(), tree_tokens_.end(), host_rows.tokens);
+    std::copy(tree_parents_.begin(), tree_parents_.end(), host_rows.parents);
+    std::copy(tree_depths_.begin(), tree_depths_.end(), host_rows.depths);
+  }
+  const size_t rows = static_cast<size_t>(verify_rows_);
+  const size_t feature_bytes = static_cast<size_t>(dflash_width_) * 2;
+  const int64_t shape[2] = {static_cast<int64_t>(rows), static_cast<int64_t>(dflash_width_)};
+  Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+  auxiliary.ort_tensor_ =
+      OrtValue::CreateTensor(*memory_info_, step.auxiliary, rows * feature_bytes, std::span<const int64_t>(shape, 2),
+                             ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+  const Dflash2Drafter::Feed::SelectInputs select_inputs = [&](int32_t* destination, std::span<const int32_t> templates,
+                                                               void* draft_features) {
+    const Qwen4DraftStart draft = PrepareDraftStart(destination, templates, draft_features, step.auxiliary, rows);
+    const bool from_host = device_tree_inflight_ == 0;
+    plane_.Check(plane_.walk_tree(stream_, from_host ? &host_rows : nullptr, from_host ? nullptr : next_rows,
+                                  step.tokens, &draft, pending),
+                 "follow the accepted path of a tree");
+  };
+  Dflash2Drafter::Feed feed{};
+  feed.request = const_cast<Request*>(SlotRequestKey(0));
+  feed.aux_row_count = rows;
+  feed.first_position = ledger_.Length();
+  feed.draft_eligible = true;
+  feed.wants_drafts = true;
+  feed.select_inputs = &select_inputs;
+  std::vector<std::vector<int32_t>> drafts;
+  if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts, nullptr, nullptr, /*device_selection=*/true))
+    throw std::runtime_error("UBTree decode could not ingest the committed target features");
+
+  Qwen4TreeBuild build{};
+  build.top_k = cfg.selector_top_k;
+  build.budget = TreeDraftBudget();
+  build.depth = std::min(static_cast<int>(dflash_->CandidateIds().GetElementCount() / static_cast<size_t>(build.top_k)),
+                         build.budget);
+  build.width = std::min(cfg.supertree_width, build.budget);
+  build.rows = verify_rows_;
+  build.floor_rows = active_rows_floor_;
+  build.depth_bonus = cfg.tree_depth_bonus;
+  build.temperature = cfg.tree_temperature;
+  build.row_cost = tree_trims_rows_ ? static_cast<float>(active_rows_cost_milli_) / 1000.0f : -1.0f;
+  auto* const copies = reinterpret_cast<Qwen4TreeRows*>(device_tree_copies_.data());
+  ++device_tree_sequence_;
+  plane_.Check(plane_.build_tree(stream_, &build, dflash_->CandidateIds().GetRawData(), dflash_->Scores().GetRawData(),
+                                 pending, device_tree_sequence_, next_rows, copies + device_tree_sequence_ % 2),
+               "build the next tree");
+  drafted_ahead_ = true;
+}
+
+void Qwen4GraphEngine::ReadDeviceTreeRows() {
+  const Qwen4TreeRows& tree =
+      reinterpret_cast<const Qwen4TreeRows*>(device_tree_copies_.data())[device_tree_inflight_ % 2];
+  const size_t rows = static_cast<size_t>(verify_rows_);
+  tree_nodes_ = tree.nodes;
+  tree_tokens_.assign(tree.tokens, tree.tokens + rows);
+  tree_parents_.assign(tree.parents, tree.parents + rows);
+  tree_depths_.assign(tree.depths, tree.depths + rows);
+  bool valid = tree.sequence == device_tree_inflight_ && tree_nodes_ >= 0 && tree_nodes_ < verify_rows_ &&
+               tree_parents_[0] == -1;
+  for (int row = 1; valid && row < verify_rows_; ++row) valid = tree_parents_[row] >= 0 && tree_parents_[row] < row;
+  if (!valid) throw std::runtime_error("qwen4_graph: the device returned a malformed draft tree");
+  tree_rows_ += static_cast<uint64_t>(tree.active_rows > 0 ? tree.active_rows : verify_rows_);
 }
 
 Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   const TreePhaseTimer timer{tree_profile_, tree_seconds_[2]};
   const int64_t* argmax_rows = WaitHostRows();
+  if (device_tree_inflight_ != 0) ReadDeviceTreeRows();
   const bool sampled = static_cast<bool>(token_samplers_[0]);
   const bool hybrid = sampled && !tree_distributions_.empty();
   const auto verify_node = [&](int row, std::span<const int> children, int& child) {
@@ -411,6 +510,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   const auto walk = WalkQwen4Tree(std::span<const int32_t>{tree_parents_}.first(static_cast<size_t>(tree_nodes_) + 1),
                                   tree_token_budget_, verify_node, sampled_draft_callbacks_[0].is_stop);
   tree_path_ = walk.path;
+  tree_path_complete_ = !walk.verification.ends_on_draft;
   const int accepted = static_cast<int>(tree_path_.size()) - 1;
   std::array<int64_t, 8> preds{};
   std::copy(walk.tokens.begin(), walk.tokens.end(), preds.begin());
@@ -489,7 +589,7 @@ int32_t Qwen4GraphEngine::HybridTreeNodeStep(const LogitsRow& logits, std::span<
   return VerifyTreeNodeChildren(ids, probs, tokens, proposals, sampling.uniform, child);
 }
 
-void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) {
+void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length, bool with_features) {
   const TreePhaseTimer timer{tree_profile_, tree_seconds_[3]};
   const int kept = static_cast<int>(tree_path_.size());
   const int bank = source_bank % 2;
@@ -498,7 +598,8 @@ void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) 
     for (const auto& [name, tensor] : store_) {
       if (HasPrefix(name, "past_key_values.")) descs.push_back(TreeKvRows(name, *tensor));
     }
-    if (const Direction& direction = dirs_[verify_rows_ - 1][source_bank]; direction.auxiliary) {
+    const Direction& direction = dirs_[verify_rows_ - 1][source_bank];
+    if (direction.auxiliary) {  // the last descriptor
       Qwen4TreeRowsDesc d{};
       d.base = direction.auxiliary;
       d.row_stride = d.row_bytes = static_cast<uint64_t>(dflash_width_) * 2;
@@ -514,7 +615,8 @@ void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) 
                    "tree gather descriptors");
       uploaded = std::move(descs);
     }
-    plane_.Check(plane_.tree_gather_rows(stream_, tree_rows_descs_dev_[bank].data(), static_cast<int>(uploaded.size()),
+    const size_t count = uploaded.size() - (direction.auxiliary && !with_features ? 1 : 0);
+    plane_.Check(plane_.tree_gather_rows(stream_, tree_rows_descs_dev_[bank].data(), static_cast<int>(count),
                                          tree_path_.data(), kept, static_cast<int64_t>(committed_length)),
                  "compact the accepted tree path");
   }
