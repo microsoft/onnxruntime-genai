@@ -81,6 +81,10 @@ examples/csharp/ModelChat/models
 !/test/models/engine/synthetic-qwen4/generate_model.py
 !/test/models/engine/synthetic-qwen4/ple.data
 !/test/models/engine/synthetic-qwen4/ple.txt
+!/test/models/engine/synthetic-tree/
+!/test/models/engine/synthetic-tree/decoder.onnx
+!/test/models/engine/synthetic-tree/genai_config.json
+!/test/models/engine/synthetic-tree/generate_model.py
 
 .ipynb_checkpoints/
 /src/java/.gradle
