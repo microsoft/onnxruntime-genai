@@ -51,9 +51,12 @@ FUSED_SESSION_OPTIONS = {
 INT4_SESSION_OPTIONS = {
     "ep.cuda.matmul_nbits_w8a8_prefill": "2",  # INT4 weights take the INT8 prompt kernel of SM 12.0 like INT8 ones
 }
-# Prompts are fastest in chunks of 8,192 tokens. The engine takes smaller ones when a long context needs the memory of their
-# buffers, and moves the snapshot of a prompt to host memory rather than using up the headroom.
+# Every run that a larger chunk saves makes a prompt 10 to 20 ms faster. The engine takes smaller chunks when a long
+# context needs the memory of their buffers, and moves the snapshot of a prompt to host memory rather than using up the
+# headroom. With one slot it splits a prompt into runs of about equal length, so a chunk above 8,192 tokens avoids a run
+# for many prompts; with more slots it would let the other requests wait longer.
 PROMPT_CHUNKS = {"max_chunk": 8192, "min_chunk": 2048}
+SINGLE_SLOT_PROMPT_CHUNKS = {"chunk": 10240, "max_chunk": 10240, "min_chunk": 2048}
 SNAPSHOT_MEMORY = {
     "device_memory_headroom_bytes": 1 << 30,
     "max_snapshots": 1,
@@ -75,8 +78,8 @@ SINGLE_REQUEST_PROFILE = {
 
 
 def adapt_prompt_chunks(config):
-    """Sets PROMPT_CHUNKS in the runtime profiles that keep every expert and the whole KV cache on the GPU, and the memory
-    settings of snapshots, unless they have their own, in those of them with one slot. Returns the IDs of the profiles."""
+    """Sets the prompt chunks in the runtime profiles that keep every expert and the whole KV cache on the GPU, and the
+    memory settings of snapshots, unless they have their own, in those with one slot. Returns the IDs of the profiles."""
     adapted = []
     base = config.get("engine", {}).get("dynamic_batching", {})
     for profile in config.get("runtime_profiles", []):
@@ -84,10 +87,12 @@ def adapt_prompt_chunks(config):
         options = overlay.get("model", {}).get("decoder", {}).get("session_options", {})
         if options.get("session.moe.offload.mode") != "disabled" or "ep.cuda.dsa_kv_hot_cache_tokens" in options:
             continue
-        overlay["model"].setdefault("qwen4_graph", {}).setdefault("prefill", {}).update(PROMPT_CHUNKS)
         batching = overlay.setdefault("engine", {}).setdefault("dynamic_batching", {})
-        batching["max_scheduled_tokens"] = max(batching.get("max_scheduled_tokens", 0), PROMPT_CHUNKS["max_chunk"])
-        if batching.get("max_batch_size", base.get("max_batch_size")) == 1:
+        single_slot = batching.get("max_batch_size", base.get("max_batch_size")) == 1
+        chunks = SINGLE_SLOT_PROMPT_CHUNKS if single_slot else PROMPT_CHUNKS
+        overlay["model"].setdefault("qwen4_graph", {}).setdefault("prefill", {}).update(chunks)
+        batching["max_scheduled_tokens"] = max(batching.get("max_scheduled_tokens", 0), chunks["max_chunk"])
+        if single_slot:
             for name, value in SNAPSHOT_MEMORY.items():
                 batching.setdefault(name, copy.deepcopy(value))
         adapted.append(profile["id"])

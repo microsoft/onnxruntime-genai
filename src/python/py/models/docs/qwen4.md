@@ -147,6 +147,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   once when the effective chunk is smaller than the drafter context window.
   The H100 prefix-reuse checks reported in #2937 used an explicit 8,192-token prefill chunk, including
   the 8,192- and 10,450-token checkpoint results; those are not results for the default chunk.
+- With one slot, a prompt longer than the chunk is split into runs of about equal length. The host launches every run in
+  about 20 ms, which a run of a few hundred tokens at the end would not hide. The first token is returned before the
+  engine captures the snapshot of the prompt and starts the first verify step.
 - Large prompt chunks are faster but need more device memory for their buffers. Qwen4-35B-A3B holds 1.9 GB for chunks of
   8,192 tokens on an RTX 5090, 1.0 GB for 4,096 and 0.7 GB for 2,048, and a prompt is 6 to 8% faster with 8,192 than with
   4,096. The KV cache of a long context needs that memory, and Windows then pages device memory out instead of refusing an

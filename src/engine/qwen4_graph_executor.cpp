@@ -50,6 +50,7 @@ Qwen4GraphSession::Qwen4GraphSession(std::shared_ptr<Qwen4DecodeDevice> device, 
   // so the preferred size also bounds how long cancellation and Run wait.
   if (const size_t preferred = device_->PrefillChunkTokens(); preferred > 0) {
     options_.prefill_chunk_tokens = preferred;
+    similar_chunks_ = MaxBatchSize() == 1;  // several slots run their chunks together, if these are equally long
   }
   slot_states_.resize(MaxBatchSize());
 }
@@ -141,7 +142,7 @@ std::vector<BackendPlannedRow> Qwen4GraphSession::Plan(std::span<const Qwen4Step
     // A resident decoder paused behind prompt ingestion did not submit work in this step.
     if (!needs_prefill && !collected_cycle) continue;
     const size_t remaining = needs_prefill ? request.tokens.size() - prefilled : 0;
-    const size_t chunk = std::min(options_.prefill_chunk_tokens, remaining);
+    const size_t chunk = NextPromptChunk(remaining);
     plan.push_back(completions_.Plan(request_rows[i], request.slot, request.owner, request.turn_id,
                                      adopted + chunk, needs_prefill && chunk == remaining));
   }
@@ -156,6 +157,11 @@ const Qwen4GraphSession::PrefixEntry* Qwen4GraphSession::FindPrefix(std::span<co
   return prefixes_.Find(tokens);
 }
 
+size_t Qwen4GraphSession::NextPromptChunk(size_t remaining) const {
+  return similar_chunks_ ? NextQwen4PromptRun(remaining, options_.prefill_chunk_tokens)
+                         : std::min(remaining, options_.prefill_chunk_tokens);
+}
+
 void Qwen4GraphSession::SavePrefix(std::span<const int32_t> tokens) {
   if (!device_->PrefixCachingEnabled()) return;
   prefixes_.TryPublish(prefix_metrics_, [&]() -> std::optional<PrefixEntry> {
@@ -167,6 +173,15 @@ void Qwen4GraphSession::SavePrefix(std::span<const int32_t> tokens) {
     }
     return PrefixEntry{std::move(identity), std::move(state)};
   });
+}
+
+void Qwen4GraphSession::StartDecoding(const Qwen4StepRequest& request, bool run_cycle) {
+  if (std::exchange(snapshot_pending_, false)) SavePrefix(request.tokens.first(prefilled_));
+  device_->BeginDecode(run_cycle);
+  if (run_cycle) {
+    cycle_in_flight_ = true;
+    status_checked_ = false;
+  }
 }
 
 void Qwen4GraphSession::RethrowDeferredError() {
@@ -234,6 +249,7 @@ void Qwen4GraphSession::Begin(const Qwen4StepRequest& request) {
   // decode status before Reset clears the device error bits.
   owner_ = nullptr;
   pending_step_ = {};
+  start_pending_ = snapshot_pending_ = false;
   const bool had_cycle_in_flight = std::exchange(cycle_in_flight_, false);
   if (deferred_error_) {
     std::rethrow_exception(std::exchange(deferred_error_, nullptr));
@@ -310,6 +326,7 @@ void Qwen4GraphSession::Release() {
   prefilled_ = 0;
   decoding_ = false;
   pending_step_ = {};
+  start_pending_ = snapshot_pending_ = false;
   const bool had_cycle_in_flight = std::exchange(cycle_in_flight_, false) || batch_inflight_;
   size_t target_forwards = batch_inflight_ ? 0 : 1;
   if (batch_inflight_) {
@@ -476,12 +493,12 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
   pending_step_ = {};
   if (!decoding_) {
     const size_t remaining = request.tokens.size() - prefilled_;
-    const size_t chunk = std::min(options_.prefill_chunk_tokens, remaining);
+    const size_t chunk = NextPromptChunk(remaining);
     device_dirty_ = true;
     if (chunk != 0) {
       if (prefilled_ + chunk < request.tokens.size() && prefilled_ + chunk >= 2) {
         const size_t next_lo = prefilled_ + chunk;
-        const size_t next_chunk = std::min(options_.prefill_chunk_tokens, request.tokens.size() - next_lo);
+        const size_t next_chunk = NextPromptChunk(request.tokens.size() - next_lo);
         device_->HintNextPrefillPle(request.tokens.subspan(next_lo, next_chunk),
                                     request.tokens[next_lo - 2], request.tokens[next_lo - 1]);
       }
@@ -489,8 +506,10 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
       prefilled_ += chunk;
       ++work_metrics_.work_records;
       work_metrics_.prefill_tokens += chunk;
-      if (!request.sampler && device_->ShouldCapturePrefix(request.tokens.size() - prefilled_))
-        SavePrefix(request.tokens.first(prefilled_));
+      if (!request.sampler && device_->ShouldCapturePrefix(request.tokens.size() - prefilled_)) {
+        snapshot_pending_ = prefilled_ == request.tokens.size();
+        if (!snapshot_pending_) SavePrefix(request.tokens.first(prefilled_));
+      }
     }
     result.cached_prefix_tokens = std::exchange(adopted_prefix_, 0);
     pending_cached_prefix_ = result.cached_prefix_tokens;
@@ -499,19 +518,16 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
     if (prefilled_ < request.tokens.size()) {
       return result;
     }
-    // The first token is the target's prediction after the prompt. The head prefill, the first draft and the first verify
-    // are enqueued before it is returned so that the next step finds the GPU already busy.
+    // The first token is the target's prediction after the prompt. If more follow, it is returned at once: the device has
+    // no work until the host has captured the snapshot and enqueued the first cycle, and the next step can do that as well.
     const int32_t first = device_->SelectPendingToken(0);
     if (request.guided && first == kQwen4GuidanceDeadEnd) {
+      if (std::exchange(snapshot_pending_, false)) SavePrefix(request.tokens);
       result.guidance_dead_end = true;
       return result;
     }
-    const bool run_cycle = !request.guided && !IsStopToken(first) && limit > 1;
-    device_->BeginDecode(run_cycle);
-    if (run_cycle) {
-      cycle_in_flight_ = true;
-      status_checked_ = false;
-    }
+    start_pending_ = !request.guided && !IsStopToken(first) && limit > 1;
+    if (!start_pending_) StartDecoding(request, false);
     decoding_ = true;
     result.tokens[0] = first;
     result.count = 1;
@@ -520,6 +536,7 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
     return result;
   }
 
+  if (std::exchange(start_pending_, false)) StartDecoding(request, true);
   if (request.guided && !cycle_in_flight_) {
     const size_t slot = 0;
     device_->EnqueueBatchDecode({&slot, 1});
@@ -812,7 +829,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
     }
     if (!st.decoding) {
       const size_t remaining = req.tokens.size() - st.prefilled;
-      const size_t chunk = std::min(options_.prefill_chunk_tokens, remaining);
+      const size_t chunk = NextPromptChunk(remaining);
       if (st.prefilled == 0) {
         // The length is the slot's own state in the device: slots that start their prompts one after the other never
         // overwrite what the others were told, and the executor never touches the process environment.
@@ -821,7 +838,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
       st.dirty = true;
       if (requests.size() == 1 && st.prefilled + chunk < req.tokens.size() && st.prefilled + chunk >= 2) {
         const size_t next_lo = st.prefilled + chunk;
-        const size_t next_chunk = std::min(options_.prefill_chunk_tokens, req.tokens.size() - next_lo);
+        const size_t next_chunk = NextPromptChunk(req.tokens.size() - next_lo);
         device_->HintNextPrefillPle(req.tokens.subspan(next_lo, next_chunk),
                                     req.tokens[next_lo - 2], req.tokens[next_lo - 1]);
       }

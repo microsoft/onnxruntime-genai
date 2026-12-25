@@ -156,14 +156,20 @@ class Qwen4GraphSession : public FixedSlotSession {
     bool IsResident() const { return state->IsResident(); }
   };
   const PrefixEntry* FindPrefix(std::span<const int32_t> tokens) const;
+  size_t NextPromptChunk(size_t remaining) const;
   void SavePrefix(std::span<const int32_t> tokens);
+  // What follows the first token of a turn: the snapshot of its prompt, and the first cycle if there is one.
+  void StartDecoding(const Qwen4StepRequest& request, bool run_cycle);
 
   std::shared_ptr<Qwen4DecodeDevice> device_;
   Options options_;
+  bool similar_chunks_{};  // of one prompt, see NextQwen4PromptRun()
   const void* owner_{};
   uint64_t turn_id_{};
   size_t prefilled_{};
   bool decoding_{};
+  bool start_pending_{};     // the first token was returned, and the next step begins with StartDecoding()
+  bool snapshot_pending_{};  // ... which has a snapshot to capture
   // Unknown until proven otherwise: the device may hold a previous Engine's state (it outlives its Engine), so the first
   // request always starts with a Reset.
   bool device_dirty_{true};

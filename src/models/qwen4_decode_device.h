@@ -28,6 +28,17 @@ enum class Qwen4DecodeContinuation : uint8_t { Stop,
                                                LookAhead,
                                                AwaitCommit };
 
+// The next run of a prompt that has `remaining` tokens left, with at most `limit` tokens per run. The runs are about
+// equally long rather than full with a short one at the end: the host launches every run in about the same time, up to
+// what the device needs for 1,000 tokens, and only a long run hides that.
+inline size_t NextQwen4PromptRun(size_t remaining, size_t limit) {
+  constexpr size_t kMultiple = 64;
+  if (remaining <= limit) return remaining;
+  const size_t runs = (remaining + limit - 1) / limit;
+  const size_t equal = (remaining + runs - 1) / runs;
+  return std::min(limit, (equal + kMultiple - 1) / kMultiple * kMultiple);
+}
+
 struct Qwen4PrefixState {
   virtual ~Qwen4PrefixState() = default;
   virtual bool IsResident() const = 0;
@@ -284,7 +295,7 @@ class Qwen4DecodeDevice {
   }
 
   // Starts decoding after the prompt: hands the prompt state over to the decode state (fast prefill), prepares the head and,
-  // when `run_cycle`, enqueues the first cycle (so that it is running before the first token is returned to the caller).
+  // when `run_cycle`, enqueues the first cycle. A single-slot session returns the first token before this call.
   virtual void BeginDecode(bool run_cycle) = 0;
   // The tokens that the slot's turn may still produce, announced before WaitCycle: the walk of a tree verify step, which
   // draws the tokens of a sampled turn on the host, stops there.

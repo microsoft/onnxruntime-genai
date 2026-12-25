@@ -4133,7 +4133,8 @@ bool ShouldCaptureQwen4Prefix(size_t remaining, size_t chunk_tokens, bool dflash
                               const std::optional<Qwen4DflashPromptFeatures::Chunk>& saved, size_t context_window) {
   if (remaining == 0) return true;
   if (!dflash || chunk_tokens == 0 || !Qwen4PrefixCheckpointEligible(true, saved, context_window)) return false;
-  const size_t final_rows = (remaining - 1) % chunk_tokens + 1;
+  size_t final_rows = remaining;
+  while (final_rows > chunk_tokens) final_rows -= NextQwen4PromptRun(final_rows, chunk_tokens);
   if (context_window != 0 && final_rows >= context_window) return false;
   // Keep only the last eligible checkpoint when the final chunk cannot reconstruct the drafter.
   return remaining <= chunk_tokens || context_window == 0 || chunk_tokens < context_window;

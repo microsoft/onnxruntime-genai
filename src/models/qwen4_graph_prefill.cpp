@@ -870,7 +870,8 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
   for (size_t lo = 0; lo < n;) {
     const size_t pos = base + lo;
     const bool release = prompt_memory_.release;
-    const size_t m = std::min({release ? kReleaseRunTokens : chunk_tokens, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
+    const size_t run = release ? kReleaseRunTokens : NextQwen4PromptRun(n - lo, chunk_tokens);
+    const size_t m = std::min({run, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
     last_m = m;
     const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
     plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_slot(slot) + 8 * pos, static_cast<int>(m),
@@ -904,7 +905,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
       GetQwen4Env("PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
       if (prefill_ple_prefetch) {
         if (lo + m < n && m >= 2) {
-          const size_t next_m = std::min(chunk_tokens, n - (lo + m));
+          const size_t next_m = NextQwen4PromptRun(n - (lo + m), chunk_tokens);
           if (next_m >= 32) {
             (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
                                            chunk[lo + m - 2], chunk[lo + m - 1]);
@@ -1858,7 +1859,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     for (size_t lo = 0; lo < n;) {
       const size_t pos = base + lo;
       const bool release = prompt_memory_.release;
-      const size_t m = std::min({release ? kReleaseRunTokens : chunk_tokens, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
+      const size_t run = release ? kReleaseRunTokens : NextQwen4PromptRun(n - lo, chunk_tokens);
+      const size_t m = std::min({run, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
       last_m = m;
       const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
       plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_.data() + 8 * pos, static_cast<int>(m),
@@ -1906,7 +1908,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         GetQwen4Env("PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
         if (prefill_ple_prefetch) {
           if (lo + m < n && m >= 2) {
-            const size_t next_m = std::min(chunk_tokens, n - (lo + m));
+            const size_t next_m = NextQwen4PromptRun(n - (lo + m), chunk_tokens);
             if (next_m >= 32) {
               (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
                                              chunk[lo + m - 2], chunk[lo + m - 1]);

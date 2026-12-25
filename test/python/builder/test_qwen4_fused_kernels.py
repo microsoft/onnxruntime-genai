@@ -453,8 +453,10 @@ def test_prompt_chunks_adapt_only_where_everything_stays_on_the_gpu(tool):
     config = {"engine": {"dynamic_batching": {"max_batch_size": 1}}, "runtime_profiles": profiles}
     assert tool.adapt_prompt_chunks(config) == ["one slot", "slots"]
     one, several = (p["overlay"] for p in profiles[:2])
-    assert one["model"]["qwen4_graph"]["prefill"] == several["model"]["qwen4_graph"]["prefill"] == tool.PROMPT_CHUNKS
-    assert one["engine"]["dynamic_batching"] == {**tool.SNAPSHOT_MEMORY, "max_snapshots": 2, "max_scheduled_tokens": 8192}
+    assert one["model"]["qwen4_graph"]["prefill"] == {"chunk": 10240, "max_chunk": 10240, "min_chunk": 2048}
+    assert several["model"]["qwen4_graph"]["prefill"] == {"max_chunk": 8192, "min_chunk": 2048}
+    batching = {**tool.SNAPSHOT_MEMORY, "max_snapshots": 2, "max_scheduled_tokens": 10240}
+    assert one["engine"]["dynamic_batching"] == batching
     assert several["engine"]["dynamic_batching"] == {"max_batch_size": 4, "max_scheduled_tokens": 16384}
     assert profiles[2:] == unchanged
 

@@ -1065,34 +1065,39 @@ TEST(Qwen4GraphSessionTest, DrainedLookAheadCycleIsAccountedExactlyOnceInWorkMet
   request.token_budget = 4;
   request.session_budget = 50;
 
-  // Prefill completes and launches the first look-ahead cycle via BeginDecode(true).
+  // The first token is returned before the first cycle is launched.
   const auto first = session.Step(request);
   EXPECT_EQ(first.count, 1u);
-  EXPECT_TRUE(device->running());
+  EXPECT_FALSE(device->inflight());
   EXPECT_EQ(session.WorkMetrics().work_records, 1u);
   EXPECT_EQ(session.WorkMetrics().target_forward_passes, 0u);
   EXPECT_EQ(session.WorkMetrics().prefill_tokens, 4u);
+  // The next step launches it via BeginDecode(true), consumes it, and launches the look-ahead cycle.
+  EXPECT_GE(session.Step(request).count, 1u);
+  EXPECT_TRUE(device->running());
+  EXPECT_EQ(session.WorkMetrics().work_records, 2u);
+  EXPECT_EQ(session.WorkMetrics().target_forward_passes, 1u);
   EXPECT_EQ(session.WorkMetrics().discarded_completions, 0u);
 
   // Release() before WaitCycle() drains and accounts for the unconsumed look-ahead cycle once.
   session.Release();
   EXPECT_FALSE(device->running());
-  EXPECT_EQ(session.WorkMetrics().work_records, 2u);
-  EXPECT_EQ(session.WorkMetrics().target_forward_passes, 1u);
+  EXPECT_EQ(session.WorkMetrics().work_records, 3u);
+  EXPECT_EQ(session.WorkMetrics().target_forward_passes, 2u);
   EXPECT_EQ(session.WorkMetrics().prefill_tokens, 4u);
   EXPECT_EQ(session.WorkMetrics().discarded_completions, 1u);
 
   // A repeated Release() or a subsequent Begin() must not double-count the already-retired cycle.
   session.Release();
-  EXPECT_EQ(session.WorkMetrics().work_records, 2u);
-  EXPECT_EQ(session.WorkMetrics().target_forward_passes, 1u);
+  EXPECT_EQ(session.WorkMetrics().work_records, 3u);
+  EXPECT_EQ(session.WorkMetrics().target_forward_passes, 2u);
   EXPECT_EQ(session.WorkMetrics().discarded_completions, 1u);
 
   request.turn_id = 2;
   request.token_budget = 1;  // BeginDecode(false): no look-ahead cycle launched
   EXPECT_EQ(session.Step(request).count, 1u);
-  EXPECT_EQ(session.WorkMetrics().work_records, 3u);
-  EXPECT_EQ(session.WorkMetrics().target_forward_passes, 1u);
+  EXPECT_EQ(session.WorkMetrics().work_records, 4u);
+  EXPECT_EQ(session.WorkMetrics().target_forward_passes, 2u);
   EXPECT_EQ(session.WorkMetrics().prefill_tokens, 8u);
   EXPECT_EQ(session.WorkMetrics().discarded_completions, 1u);
 
@@ -1451,7 +1456,8 @@ TEST_F(Qwen4GraphEngineTest, CancelWithACycleInFlightIsSafeAndTheNextRequestWait
   options.request = request;
   const uint64_t turn = request->BeginTurn(Prompt(5), options);
   std::array<EngineEvent, 8> buffer;
-  ASSERT_GE(engine->Run(buffer), 1u);  // prefill + first token (the first cycle is now in flight)
+  ASSERT_GE(engine->Run(buffer), 1u);  // prefill + first token
+  ASSERT_GE(engine->Run(buffer), 1u);  // the first cycle (the second one is now in flight)
   ASSERT_TRUE(device_->inflight());
 
   EXPECT_TRUE(engine->CancelRequest(request, turn));
@@ -1463,6 +1469,44 @@ TEST_F(Qwen4GraphEngineTest, CancelWithACycleInFlightIsSafeAndTheNextRequestWait
   const auto outcome = RunToCompletion(*engine, next);
   EXPECT_EQ(outcome.tokens, Expected(5, 4));
   EXPECT_GE(device_->CallCount("reset"), 1u);
+}
+
+// After the prompt the device has no work until the host has captured the snapshot and enqueued the first cycle, so the
+// first token does not wait for them.
+TEST_F(Qwen4GraphEngineTest, TheFirstTokenIsReturnedBeforeTheSnapshotAndTheFirstCycle) {
+  model_->config_->model.qwen4_graph.prefill.chunk = 64;
+  for (const bool cancel : {false, true}) {
+    SCOPED_TRACE(cancel);
+    device_ = std::make_shared<ScriptedQwen4Device>();
+    device_->prefix_caching = true;
+    auto engine = MakeEngine();
+    auto request = engine->CreateRequest();
+    TurnOptions options;
+    options.request = request;
+    const uint64_t turn = request->BeginTurn(Prompt(5), options);
+    std::array<EngineEvent, 8> buffer;
+    ASSERT_GE(engine->Run(buffer), 1u);
+    EXPECT_EQ(buffer[0].token, device_->TokenAt(5));
+    EXPECT_EQ(device_->calls.back(), "prefill:5");
+
+    if (cancel) {
+      // Nothing was started for the turn, and nothing is left for the next one.
+      EXPECT_TRUE(engine->CancelRequest(request, turn));
+      ASSERT_EQ(engine->Run(buffer), 1u);
+      const auto outcome = RunToCompletion(*engine, Begin(*engine, Prompt(5, 25), /*max_generated_tokens=*/4));
+      EXPECT_EQ(outcome.tokens, Expected(5, 4));
+      EXPECT_EQ(device_->CallCount("capture"), 1u);
+      EXPECT_EQ(device_->CallCount("begin:1"), 1u);
+    } else {
+      ASSERT_GE(engine->Run(buffer), 1u);
+      ASSERT_GE(device_->calls.size(), 4u);
+      EXPECT_EQ((std::vector<std::string>{device_->calls.end() - 4, device_->calls.end()}),
+                (std::vector<std::string>{"capture", "begin:1", "wait", "advance:1"}));
+      const auto retained = request->TokensCpu();
+      EXPECT_EQ(device_->ingested, Prompt(5));
+      EXPECT_GT(retained.size(), 6u);
+    }
+  }
 }
 
 TEST_F(Qwen4GraphEngineTest, AFurtherRequestQueuesBehindTheResidentOneAndRunsAfterIt) {
@@ -1566,6 +1610,31 @@ TEST_F(Qwen4GraphEngineTest, ADeviceWithAPreferredChunkReceivesThePromptInChunks
   EXPECT_EQ(device_->handoffs, 1u);
   EXPECT_EQ(device_->handoff_length, 20u);
   EXPECT_EQ(outcome.tokens, Expected(20, 5));
+}
+
+TEST_F(Qwen4GraphEngineTest, ALongPromptIsSplitIntoSimilarChunksInsteadOfFullOnesAndAShortRest) {
+  const std::pair<size_t, std::vector<size_t>> cases[] = {
+      {256, {256}}, {257, {192, 65}}, {512, {256, 256}}, {520, {192, 192, 136}}, {1000, {256, 256, 256, 232}}};
+  for (const auto& [tokens, expected] : cases) {
+    SCOPED_TRACE(tokens);
+    device_ = std::make_shared<ScriptedQwen4Device>(/*capacity=*/1100);
+    device_->dense_prefill = true;
+    device_->preferred_chunk = 256;
+    model_->config_->model.context_length = 1100;
+    auto engine = MakeEngine();
+    const auto prompt = Prompt(tokens);
+    const auto outcome =
+        RunToCompletion(*engine, Begin(*engine, prompt, /*max_generated_tokens=*/3, /*max_session_tokens=*/1050));
+
+    std::vector<size_t> chunks;
+    for (const auto& call : device_->calls)
+      if (call.rfind("prefill:", 0) == 0) chunks.push_back(std::stoul(call.substr(8)));
+    EXPECT_EQ(chunks, expected);
+    EXPECT_EQ(device_->ingested, prompt);
+    ASSERT_EQ(device_->ple_hints.size(), expected.size() - 1);
+    for (size_t i = 0; i + 1 < expected.size(); ++i) EXPECT_EQ(device_->ple_hints[i].tokens.size(), expected[i + 1]);
+    EXPECT_EQ(outcome.tokens, Expected(tokens, 3));
+  }
 }
 
 TEST_F(Qwen4GraphEngineTest, DenseChunksMayHaveAnOddSizeAndTheLastChunkEndsTheStreamExactly) {
@@ -1811,6 +1880,7 @@ TEST_F(Qwen4GraphEngineTest, DeviceErrorBitsAfterACanceledTurnAreSurfacedOnTheNe
   const uint64_t turn = request->BeginTurn(Prompt(5), options);
   std::array<EngineEvent, 8> buffer;
   ASSERT_GE(engine->Run(buffer), 1u);
+  ASSERT_GE(engine->Run(buffer), 1u);
   ASSERT_TRUE(device_->inflight());
 
   device_->fail_status_check = true;
@@ -1888,16 +1958,17 @@ TEST_F(Qwen4GraphEngineTest, AFailureOfTheLookAheadCycleVisibleOnlyAfterDrainFai
   EXPECT_EQ(device_->CallCount("expect:5"), 1u);                                      // only the first request's announcement
 }
 
-TEST_F(Qwen4GraphEngineTest, AFailureOfTheFirstCycleVisibleOnlyAfterDrainSurfacesAfterACancellation) {
+TEST_F(Qwen4GraphEngineTest, AFailureOfTheLookAheadCycleVisibleOnlyAfterDrainSurfacesAfterACancellation) {
   model_->config_->model.qwen4_graph.prefill.chunk = 64;
-  device_->fail_cycle = 1;  // the cycle BeginDecode enqueued
+  device_->fail_cycle = 2;  // the cycle Advance enqueued
   auto engine = MakeEngine();
   auto request = engine->CreateRequest();
   TurnOptions options;
   options.request = request;
   const uint64_t turn = request->BeginTurn(Prompt(5), options);
   std::array<EngineEvent, 8> buffer;
-  ASSERT_GE(engine->Run(buffer), 1u);  // prefill and the first token; cycle 1 is running
+  ASSERT_GE(engine->Run(buffer), 1u);  // prefill and the first token
+  ASSERT_GE(engine->Run(buffer), 1u);  // cycle 1; cycle 2 is running
   ASSERT_TRUE(device_->running());
 
   EXPECT_TRUE(engine->CancelRequest(request, turn));
@@ -2950,6 +3021,7 @@ TEST_F(Qwen4GraphEngineTest, DestroyingTheEngineDrainsTheDevice) {
     auto engine = MakeEngine();
     auto request = Begin(*engine, Prompt(5), /*max_generated_tokens=*/10);
     std::array<EngineEvent, 8> buffer;
+    ASSERT_GE(engine->Run(buffer), 1u);
     ASSERT_GE(engine->Run(buffer), 1u);
     ASSERT_TRUE(device_->running());
   }
