@@ -14,9 +14,35 @@ from onnxruntime.quantization.matmul_nbits_quantizer import (
 from onnxruntime.quantization.onnx_model import ONNXModel
 
 
+def _was_external_loaded(weight):
+    return isinstance(weight, ir.ExternalTensor) and getattr(weight, "raw", None) is not None
+
+
+def _release_if_loaded_here(weight, was_loaded):
+    if isinstance(weight, ir.ExternalTensor) and not was_loaded:
+        weight.release()
+
+
+def _gather_axis(node, weight):
+    axis = 0
+    for attr in node.attribute:
+        if attr.name == "axis":
+            axis = attr.i
+            break
+    rank = len(weight.shape)
+    if axis < 0 and rank > 0:
+        axis += rank
+    return axis
+
+
 def _quantize_node(quantizer, node, weight, values, repack):
     component = onnx.ModelProto()
-    materialized = ir.tensor(np.ascontiguousarray(weight.numpy()), name=weight.name)
+    was_loaded = _was_external_loaded(weight)
+    try:
+        copied = np.array(weight.numpy(), copy=True, order="C")
+    finally:
+        _release_if_loaded_here(weight, was_loaded)
+    materialized = ir.tensor(copied, dtype=weight.dtype, name=weight.name)
     component.graph.initializer.append(ir.serde.serialize_tensor(materialized))
     component.graph.value_info.extend(values[name] for name in node.input if name in values)
     component.graph.node.extend(quantizer.quantize(node, [component.graph]))
@@ -28,7 +54,7 @@ def _can_chunk_wide_weight(node, weight):
     shape = tuple(weight.shape)
     if len(shape) != 2 or not all(isinstance(dim, int) and dim > 0 for dim in shape):
         return False
-    if node.op_type == "Gather" and shape[1] % 2:
+    if node.op_type == "Gather" and (_gather_axis(node, weight) != 0 or shape[1] % 2):
         return False
     return True
 
@@ -37,25 +63,35 @@ def _quantize_wide_weight(quantizer, node, weight, values, repack, directory, fi
     # MatMul quantizes independent output columns; Gather quantizes independent embedding rows.
     is_gather = node.op_type == "Gather"
     axis = 0 if is_gather else 1
-    data = weight.numpy()
-    width = data.shape[axis]
-    stride = max(2, (chunk_bytes // (2 * max(1, data.nbytes // width))) * 2)
+    was_loaded = _was_external_loaded(weight)
+    data = None
+    try:
+        data = weight.numpy()
+        width = data.shape[axis]
+        stride = max(2, (chunk_bytes // (2 * max(1, data.nbytes // width))) * 2)
 
-    totals = {}
-    for start in range(0, width, stride):
-        chunk = data[start : start + stride] if is_gather else data[:, start : start + stride]
-        nodes, packed = _quantize_node(
-            quantizer, node, ir.tensor(np.ascontiguousarray(chunk), name=weight.name), values, repack
-        )
-        for i, proto in enumerate(packed):
-            tensor = ir.from_proto(proto)
-            if proto.name not in totals:
-                filename = f"{file_prefix}-{i}.data"
-                totals[proto.name] = [filename, [0, *tensor.shape[1:]], tensor.dtype]
-            filename, shape, _ = totals[proto.name]
-            shape[0] += tensor.shape[0]
-            with (Path(directory) / filename).open("ab") as stream:
-                tensor.tofile(stream)
+        totals = {}
+        for start in range(0, width, stride):
+            chunk = np.array(
+                data[start : start + stride] if is_gather else data[:, start : start + stride],
+                copy=True,
+                order="C",
+            )
+            nodes, packed = _quantize_node(
+                quantizer, node, ir.tensor(chunk, dtype=weight.dtype, name=weight.name), values, repack
+            )
+            for i, proto in enumerate(packed):
+                tensor = ir.from_proto(proto)
+                if proto.name not in totals:
+                    filename = f"{file_prefix}-{i}.data"
+                    totals[proto.name] = [filename, [0, *tensor.shape[1:]], tensor.dtype]
+                filename, shape, _ = totals[proto.name]
+                shape[0] += tensor.shape[0]
+                with (Path(directory) / filename).open("ab") as stream:
+                    tensor.tofile(stream)
+    finally:
+        data = None
+        _release_if_loaded_here(weight, was_loaded)
     if not is_gather and nodes and nodes[0].op_type == "MatMulNBits":
         next(attribute for attribute in nodes[0].attribute if attribute.name == "N").i = width
     tensors = []
@@ -113,10 +149,15 @@ def quantize_streamed(model, directory, quant_attrs, repack, *, chunk_bytes=256 
 
     values = {value.name: value for value in (*proto.graph.input, *proto.graph.value_info, *proto.graph.output)}
     nodes = list(proto.graph.node)
+    used_names = (
+        set(initializers)
+        | set(values)
+        | {name for graph_node in nodes for name in (*graph_node.input, *graph_node.output) if name}
+    )
     proto.graph.ClearField("node")
     filename = "packed.data"
-    # Cache quantized packed input rewrites per (source initializer, operator layout) so
-    # incompatible layouts (e.g. Gather vs MatMul sharing one weight) never alias.
+    # Cache quantized packed input rewrites per (source initializer, operator layout, gather axis) so
+    # incompatible layouts (e.g. Gather vs MatMul or Gather axis=0 vs axis=1 sharing one weight) never alias.
     quantized_layouts = {}
     with (Path(directory) / filename).open("wb") as stream:
         for node_index, node in enumerate(nodes):
@@ -132,7 +173,7 @@ def quantize_streamed(model, directory, quant_attrs, repack, *, chunk_bytes=256 
                 continue
             source_name = node.input[index]
             weight = initializers[source_name]
-            layout_key = (source_name, node.op_type)
+            layout_key = (source_name, node.op_type, _gather_axis(node, weight) if node.op_type == "Gather" else None)
             if layout_key in quantized_layouts:
                 template_node, packed_inputs = quantized_layouts[layout_key]
                 reused = onnx.NodeProto()
@@ -158,9 +199,11 @@ def quantize_streamed(model, directory, quant_attrs, repack, *, chunk_bytes=256 
             for result in tensors:
                 tensor = result
                 target_name = tensor.name
-                if target_name in initializers:
-                    target_name = _unique_initializer_name(target_name, node.op_type.lower(), initializers)
-                rename_map[tensor.name] = target_name
+                if target_name in used_names:
+                    target_name = _unique_initializer_name(target_name, node.op_type.lower(), used_names)
+                used_names.add(target_name)
+                if target_name != tensor.name:
+                    rename_map[tensor.name] = target_name
                 if not isinstance(tensor, ir.ExternalTensor):
                     offset = stream.tell()
                     tensor.tofile(stream)
@@ -185,10 +228,18 @@ def quantize_streamed(model, directory, quant_attrs, repack, *, chunk_bytes=256 
                     )
                 initializers[target_name] = tensor
                 proto.graph.initializer.append(ir.serde.serialize_tensor(tensor))
-            for out_node in output_nodes:
-                for input_idx, input_name in enumerate(out_node.input):
-                    if input_name in rename_map:
-                        out_node.input[input_idx] = rename_map[input_name]
+            if rename_map:
+                for out_node in output_nodes:
+                    runtime_input_idx = (
+                        1
+                        if out_node.op_type in {"Gather", "GatherBlockQuantized"}
+                        else 0
+                        if out_node.op_type in {"MatMul", "MatMulNBits"}
+                        else None
+                    )
+                    for input_idx, input_name in enumerate(out_node.input):
+                        if input_idx != runtime_input_idx and input_name in rename_map:
+                            out_node.input[input_idx] = rename_map[input_name]
             if len(output_nodes) == 1 and output_nodes[0].op_type in {"MatMulNBits", "GatherBlockQuantized"}:
                 first_node = output_nodes[0]
                 if node.op_type == "Gather":

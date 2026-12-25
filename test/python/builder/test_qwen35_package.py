@@ -147,6 +147,7 @@ def test_qwen35_streamed_mlx_shared_gather_matmul_and_edge_shapes(tmp_path, monk
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     builder.save_model(out_dir)
+    assert ext_tensor.raw is None
     saved = ir.load(out_dir / builder.filename)
     by_out = {node.outputs[0].name: node for node in saved.graph}
     assert by_out["shared_gather.out"].op_type == "GatherBlockQuantized"
@@ -158,6 +159,83 @@ def test_qwen35_streamed_mlx_shared_gather_matmul_and_edge_shapes(tmp_path, monk
     assert tuple(m_w.shape) == (64, 1, 16)
     assert by_out["odd_gather.out"].op_type == "GatherBlockQuantized"
     assert by_out["unit_mm.out"].op_type == "MatMulNBits"
+
+
+def test_qwen35_streamed_mlx_gather_axes_name_collision_and_external_release(tmp_path, monkeypatch):
+    module = load_builder_module("qwen3_5.text")
+    quantize_streamed = module.quantize_streamed
+    monkeypatch.setattr(module, "quantize_streamed", lambda *args: quantize_streamed(*args, chunk_bytes=256))
+    builder_class = module.Qwen35TextModel
+    builder = builder_class.__new__(builder_class)
+    builder.ep = "mlx"
+    builder.onnx_dtype = ir.DataType.INT4
+    builder.quantization_algo = "default"
+    builder.quant_type = None
+    builder.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul", "Gather"),
+        "nodes_to_exclude": [],
+        "use_qdq": False,
+    }
+    builder.matmul_attrs = {"weights_prepacked": 0}
+    builder.filename = "model.onnx"
+    builder.cache_dir = tmp_path / "unused-cache"
+
+    src_dir = tmp_path / "src_ext"
+    src_dir.mkdir()
+    rng = np.random.default_rng(11)
+    shared_arr = rng.standard_normal((32, 32)).astype(np.float16)
+    (src_dir / "shared.bin").write_bytes(shared_arr.tobytes())
+    shared_ext = ir.ExternalTensor(
+        "shared.bin", 0, shared_arr.nbytes, ir.DataType.FLOAT16, shape=ir.Shape([32, 32]), name="w", base_dir=str(src_dir)
+    )
+    mm_arr = rng.standard_normal((32, 32)).astype(np.float16)
+    (src_dir / "mm.bin").write_bytes(mm_arr.tobytes())
+    mm_ext = ir.ExternalTensor(
+        "mm.bin", 0, mm_arr.nbytes, ir.DataType.FLOAT16, shape=ir.Shape([32, 32]), name="coll", base_dir=str(src_dir)
+    )
+
+    # Deliberately name the runtime activation identical to the quantizer's default packed weight name.
+    x = ir.Value(name="coll_Q4", shape=ir.Shape([1, 32]), type=ir.TensorType(ir.DataType.FLOAT16))
+    idx = ir.Value(name="idx", shape=ir.Shape([1]), type=ir.TensorType(ir.DataType.INT64))
+    graph = ir.Graph([x, idx], [], nodes=[], opset_imports={"": 21}, name="axis_collision_fixture")
+    builder.model = ir.Model(graph, ir_version=10)
+
+    w_val = ir.Value(name="w", shape=shared_ext.shape, type=ir.TensorType(ir.DataType.FLOAT16), const_value=shared_ext)
+    mm_val = ir.Value(name="coll", shape=mm_ext.shape, type=ir.TensorType(ir.DataType.FLOAT16), const_value=mm_ext)
+    graph.register_initializer(w_val)
+    graph.register_initializer(mm_val)
+
+    g0 = ir.Node("", "Gather", [w_val, idx], name="g_axis0", attributes=[ir.AttrInt64("axis", 0)])
+    g0.outputs[0].name = "g0.out"
+    g1 = ir.Node("", "Gather", [w_val, idx], name="g_axis1", attributes=[ir.AttrInt64("axis", 1)])
+    g1.outputs[0].name = "g1.out"
+    mm = ir.Node("", "MatMul", [x, mm_val], name="mm_collide")
+    mm.outputs[0].name = "mm.out"
+    for node in (g0, g1, mm):
+        graph.append(node)
+        graph.outputs.append(node.outputs[0])
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    builder.save_model(out_dir)
+    assert shared_ext.raw is None
+    assert mm_ext.raw is None
+
+    saved = ir.load(out_dir / builder.filename)
+    by_out = {node.outputs[0].name: node for node in saved.graph}
+    assert by_out["g0.out"].op_type == "GatherBlockQuantized"
+    assert by_out["g1.out"].op_type == "GatherBlockQuantized"
+    assert by_out["g0.out"].attributes["gather_axis"].value == 0
+    assert by_out["g1.out"].attributes["gather_axis"].value == 1
+    assert by_out["g0.out"].inputs[0].name != by_out["g1.out"].inputs[0].name
+    assert by_out["mm.out"].op_type == "MatMulNBits"
+    assert by_out["mm.out"].inputs[0].name == "coll_Q4"
+    assert by_out["mm.out"].inputs[1].name != "coll_Q4"
+    assert by_out["mm.out"].inputs[1].name in saved.graph.initializers
 
 
 @pytest.mark.parametrize(

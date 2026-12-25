@@ -844,8 +844,30 @@ def _calibrate_kv_scales(
     )
     use_cuda = bool(ep_devices) or ("CUDAExecutionProvider" in available_providers)
     if not use_cuda:
+        def _model_targets_mlx(path: str) -> bool:
+            config_path = os.path.join(os.path.dirname(os.path.abspath(path)), "genai_config.json")
+            if not os.path.isfile(config_path):
+                return False
+            try:
+                with open(config_path, encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+            except Exception:
+                return False
+            model_cfg = cfg.get("model", {})
+            provider_lists = (
+                model_cfg.get("decoder", {}).get("session_options", {}).get("provider_options", []),
+                model_cfg.get("session_options", {}).get("provider_options", []),
+            )
+            return any(
+                isinstance(entry, dict) and any(k.lower() in {"mlx", "mlxexecutionprovider"} for k in entry)
+                for providers in provider_lists
+                for entry in providers
+            )
+
         mlx_plugin = os.environ.get("ORT_MLX_PLUGIN_PATH", "") or os.environ.get("ONNXRUNTIME_MLX_EP_LIB", "")
-        if not mlx_plugin and is_real_ort:
+        if not mlx_plugin and is_real_ort and (
+            "MLXExecutionProvider" in available_providers or _model_targets_mlx(model_path)
+        ):
             try:
                 mlx_plugin = importlib.import_module("onnxruntime_ep_mlx").library_path()
             except Exception:
