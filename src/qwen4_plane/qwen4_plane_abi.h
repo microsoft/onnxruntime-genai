@@ -163,6 +163,13 @@ typedef int (*Qwen4PlaneDflashSelectFn)(void* stream, const void* candidates, co
 // QWEN4_PLANE_CAP_DFLASH_RULE_MODE and top_k=16.
 typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates, const void* scores, void* control,
                                            int drafts, int top_k, int64_t packed_req);
+// select_draft_inputs (optional export) fills the packed inputs of a drafter step whose committed row count r is only
+// known on the device: r is control word 6 plus 1, clamped to [1, count]. It copies the r-th of `count` consecutive
+// templates of `words` int32 each to `destination`, and overwrites the first int64 with the pending token, control word
+// 0. The templates are pinned host or device memory and must stay unchanged until the kernel has run. words has to be
+// in [2, 512].
+typedef int (*Qwen4PlaneSelectDraftInputsFn)(void* stream, void* destination, const void* templates, int words,
+                                             int count, const void* control);
 
 // replay_state_updates keeps the first kept_count (1 .. QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) transitions of the state updates
 // of a verify step. descs holds fast_count GatedDeltaNet descriptors (kind 2) followed by generic_count descriptors of the
@@ -175,6 +182,56 @@ typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates,
 // (ValidateQwen4ReplayDescriptor).
 typedef int (*Qwen4PlaneReplayStateUpdatesFn)(void* stream, const void* descs, int fast_count, int generic_count,
                                               int fast_blocks_per_descriptor, int kept_count);
+
+// Speculative-tree commit (optional exports "qwen4_plane_tree_gather_rows" and "qwen4_plane_tree_pool_index_keys"). A
+// tree verify step writes every per-row result (compact captures, QSA KV rows, drafter features) at its row; once the
+// walk accepted a root-to-leaf path, tree_gather_rows moves path[i] to row i so the accepted rows form the prefix the
+// replay and the drafter expect, and tree_pool_index_keys re-pools the QSA index-key blocks the path closed (a tree
+// verify pools them in row order).
+#define QWEN4_PLANE_MAX_TREE_ROWS 32
+typedef struct Qwen4TreeRowsDesc {
+  void* base;           // row 0 of the first row set
+  uint64_t row_stride;  // bytes between consecutive rows of a set
+  uint64_t row_bytes;   // bytes of a row to move (a multiple of 4)
+  uint64_t set_count;   // independent row sets (for example KV heads), >= 1
+  uint64_t set_stride;  // bytes between row sets
+  // 1: the rows of a set are positions, offset by the committed length the call passes (KV caches)
+  uint32_t positional;
+  uint32_t reserved;
+} Qwen4TreeRowsDesc;
+// path: kept (1 .. QWEN4_PLANE_MAX_TREE_ROWS) host rows, path[0] = 0 and strictly increasing (topological rows), so the
+// copies run in ascending order and each reads a row none of them has written yet. Returns 0 or a cudaError_t.
+typedef int (*Qwen4PlaneTreeGatherRowsFn)(void* stream, const void* descs, int count, const int32_t* path, int kept,
+                                          int64_t row_offset);
+typedef struct Qwen4TreePoolDesc {
+  float* index_key;        // pooled index keys of the slot, [state_capacity, 128] float (shared by the banks)
+  const float* buffer;     // raw keys of the source bank's incomplete block, [aux rows, 128] float
+  const int32_t* lengths;  // source bank index lengths: committed blocks, buffered tokens
+  const float* raw_keys;   // compacted capture rows: raw keys of the accepted path, [capacity, 128] float
+  const float* knorm;      // key RMSNorm weight, [128] float
+  const float* cos;        // rotary tables, [positions, width] float
+  const float* sin;
+  int32_t width;  // rotary width (leading channels)
+  float epsilon;
+  int32_t state_capacity;
+  int32_t reserved;
+} Qwen4TreePoolDesc;
+// Pools, normalizes and rotates (the arithmetic of the target's indexer) every block that the first `kept` raw keys
+// close after the buffered tokens, writing index_key[committed + k]. Returns 0 or a cudaError_t.
+typedef int (*Qwen4PlaneTreePoolIndexKeysFn)(void* stream, const void* descs, int count, int kept);
+
+// Tree-verify row preparation with a staged (host-gathered) PLE table (optional export "qwen4_plane_prep_tree_staged").
+// Row r is token tokens[r] at position state[1] + depths[r] whose n-gram context is the one its parent row produced
+// (row 0: ctx_in); parents[0] = -1 and parents[r] < r. One synchronizing read of state[1] and ctx_in serves every row
+// (a per-row prep reads its token, position and context back from the device), the rows' table rows are gathered on the
+// host, and one launch per row writes input_ids / position_ids / ctx_out / ple at the given byte strides (row 0 also
+// writes `committed`). Returns cudaErrorNotSupported when the table is not staged (rows are then prepared one by one),
+// otherwise 0 or a cudaError_t.
+typedef int (*Qwen4PlanePrepTreeStagedFn)(void* stream, const void* P, int rows, const int64_t* tokens,
+                                          const int32_t* parents, const int32_t* depths, const void* ctx_in,
+                                          void* ctx_out, size_t ctx_stride, void* input_ids, void* position_ids,
+                                          void* committed, void* past_pos, void* ple_out, size_t ple_stride,
+                                          void* state);
 
 // Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN4_PLANE_ABI_VERSION).
 typedef int (*Qwen4PlaneGetDeviceFn)(int* device);
@@ -201,6 +258,9 @@ typedef int (*Qwen4PlaneVmmReserveFn)(void** ptr, size_t bytes, size_t alignment
 typedef int (*Qwen4PlaneVmmFreeFn)(void* ptr, size_t bytes);
 typedef int (*Qwen4PlaneVmmMapPageFn)(void* page_va, size_t page_bytes, int device, uint64_t* out_handle);
 typedef int (*Qwen4PlaneVmmUnmapPageFn)(void* page_va, size_t page_bytes, uint64_t handle);
+// Maps and zero-fills `count` pages with one wait for all fills. On failure none of the pages stays mapped.
+typedef int (*Qwen4PlaneVmmMapPagesFn)(void* const* page_vas, int count, size_t page_bytes, int device,
+                                       uint64_t* out_handles);
 typedef int (*Qwen4PlaneReplayStateUpdatesBatchedFn)(void* stream, const void* const* descs_per_slot,
                                                      const int* kept_per_slot, int slot_count, int fast_count,
                                                      int generic_count, int fast_blocks_per_descriptor);

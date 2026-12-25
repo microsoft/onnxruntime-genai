@@ -115,6 +115,15 @@ size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t 
 bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
                           size_t tokens_per_request) noexcept;
 
+// Recursive rejection over one tree node's children (SpecInfer): child i, proposed from children_q[i], is accepted
+// with min(1, p(x_i) / q_i(x_i)); otherwise p becomes norm(max(0, p - q_i)) and the next child is tested. Returns the
+// accepted child's token (`accepted_child` = its index) or, after rejecting every child, a draw from the final
+// residual (`accepted_child` = -1); either way the token is distributed as the target p. `uniform` draws in [0, 1).
+int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<const float> target_probs,
+                               std::span<const int32_t> child_tokens,
+                               std::span<const TargetTokenSelection* const> children_q,
+                               const std::function<float()>& uniform, int& accepted_child);
+
 void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
                           size_t supertree_width, float depth_bonus,
                           float temperature, int top_k, float top_p,
@@ -183,6 +192,10 @@ struct BlockDrafter {
     bool wants_drafts{};
     bool wants_independent_sampling{};
     bool wants_lattice{};
+    // Set for a step that is launched before the device has decided how many of the aux_row_count rows are committed
+    // (at least one). It launches the copy of the packed inputs for that row count, templates[(rows - 1) * destination
+    // words ...], with the committed anchor token, to `destination`. See CanProposeAhead() and CommitAhead().
+    const std::function<void(int32_t* destination, std::span<const int32_t> templates)>* select_inputs{};
     // Callers that verify 2/4/7-token proposals opt in; others always receive the full greedy path.
     bool adaptive_draft_width{};
   };
@@ -226,7 +239,9 @@ struct BlockDrafter {
   // Window from which a new or released request may join at a non-zero position; 0 when every
   // request must ingest its context from position 0 (full-attention and DSpark drafters).
   size_t RejoinContextWindow() const noexcept {
-    return (config_.is_dspark || config_.is_ubtree) ? 0 : context_window_;
+    // A full-attention UBTree drafter needs the whole context; a windowed one (a DFlash 2 backbone) rejoins from its
+    // window.
+    return (config_.is_dspark || (config_.is_ubtree && config_.sliding_window <= 0)) ? 0 : context_window_;
   }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
@@ -242,6 +257,11 @@ struct BlockDrafter {
                std::vector<std::vector<TargetTokenSelection>>* draft_distributions = nullptr,
                std::vector<BlockDrafterLattice>* lattices = nullptr,
                bool device_selection = false);
+  // Whether a step with select_inputs can be launched before its inputs are known, which needs captured graphs.
+  bool CanProposeAhead() const noexcept;
+  // Records that `position` is the end of the context that the last select_inputs step committed. Without this call the
+  // step counts as never run.
+  void CommitAhead(const Request* request, size_t position);
   const Tensor& CandidateIds() const {
     return (!fixed_single_request_ && step_tensors_.last_used_packed_outputs)
                ? *step_tensors_.packed_views.fixed_candidate_ids
@@ -299,6 +319,7 @@ struct BlockDrafter {
   };
 
   bool HasContext(const RequestState& state, size_t end_position) const noexcept;
+  bool AcceptsSelectedInputs() const noexcept;
   bool Admit(const Feed& feed);
   bool RestorePrefix(const Feed& feed);
   std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;

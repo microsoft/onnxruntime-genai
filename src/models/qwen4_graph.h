@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -638,6 +639,12 @@ void ValidateQwen4CacheShapes(const std::vector<Qwen4CacheInput>& inputs, int kv
 // dimension become 1.
 std::vector<int64_t> ResolveQwen4CacheSlotShape(const std::string& name, std::vector<int64_t> shape, int kv_capacity);
 
+// The shape to bind for the index_key buffer of one request in a prompt run that ends at position `end`: the leading
+// blocks of the slot, which hold every key of the run. The indexer scores each token against the whole capacity it is
+// given, so its scratch and time grow with it. The capacity doubles from 16384 blocks (64K positions) up to that of the
+// slot, so the runs of a growing context use few different scratch sizes.
+std::vector<int64_t> Qwen4PromptIndexKeyShape(std::vector<int64_t> slot_shape, size_t end);
+
 // How the target graphs (Stage 1 and the Stage 0 of a two-GPU split alike) hold a past_key_values.<n>.<tail> input:
 // key / value and the key_side / value_side planes of a runtime KV format are in-place stores, bound as both input and
 // present output over one buffer; index_key is shared; every other state lives in the ring banks.
@@ -1086,6 +1093,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   bool SupportsSampling() const override { return true; }
   void SetTokenSampler(size_t slot, TokenSampler sampler) override;
   void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) override;
+  void SetTokenBudget(size_t slot, size_t tokens) override;
   int32_t SelectPendingToken(size_t slot) override;
   size_t PrefillChunkTokens() const override;
   void ExpectPrefillTokens(size_t total_tokens) override { run_hints_.ExpectPrefillTokens(total_tokens); }
@@ -1149,6 +1157,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     uint8_t* position_ids{};
     uint8_t* committed{};
     uint8_t* ple{};
+    uint8_t* tree_parents{};  // int32 [rows] of a tree-capable target
   };
   struct HeadSession {
     int rows{};
@@ -1176,6 +1185,14 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void ShutdownFastPrefillPipeline() noexcept;
   void EnsureKvPhysicalCapacity(size_t required_positions);
   void EnsureSlotKvPhysicalCapacity(int slot, size_t required_positions);
+  // The same for positions that are not needed yet. Returns false and maps nothing if they do not fit.
+  bool TryEnsureSlotKvPhysicalCapacity(int slot, size_t positions);
+  // Maps the KV pages for the prompt chunk that ends at token `end` before it is launched. Every growth stalls the GPU
+  // unless GrowKvForNextPromptChunk() hides it (grows_ahead). Without that, the whole announced prompt is mapped if it fits.
+  void MapKvForPromptChunk(int slot, size_t end, size_t total_expected, bool grows_ahead);
+  // Maps the KV pages of the prompt chunk after `ingested` tokens. Called while the GPU still computes the chunk before it,
+  // which would otherwise have to finish first. Pages that do not fit are left to the next chunk.
+  void GrowKvForNextPromptChunk(int slot, size_t ingested, size_t total_expected);
   void ShrinkKvPhysicalCapacityToFloor();
   void ClearTensorData(DevTensor& tensor, void* stream);
   void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream);
@@ -1195,6 +1212,51 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::array<std::vector<std::vector<int32_t>>, kMaxBatch> sampled_draft_dist_indices_;
   std::array<std::vector<std::vector<float>>, kMaxBatch> sampled_draft_dist_probs_;
   std::array<bool, kMaxBatch> sampled_inflight_{};
+  // ---- speculative tree (UBTree) verification: model.dflash2.tree_budget > 0, a target with tree_parent_ids ----
+  // One request slot. Every step verifies the root (pending token) plus up to verify_rows_ - 1 tree nodes in
+  // topological rows, walks the tree on the host (greedy: argmax rows; sampled: the request's sampler at each visited
+  // node), compacts the accepted rows into a prefix (captures, QSA KV rows, drafter features), re-pools the QSA index
+  // blocks the path closed and replays the path's transitions from the pre-step bank.
+  uint8_t* TreeLinearParents(int64_t rows);
+  void DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor);
+  void SetTreeRows(int32_t anchor, std::span<const int32_t> tokens, std::span<const int32_t> parents,
+                   std::span<const int32_t> depths);
+  // Drafts the tree below the pending token from its committed features and verifies it.
+  void EnqueueNextTreeStep(const uint8_t* features, size_t rows, size_t position);
+  void EnqueueTreeStep();
+  Qwen4CycleRecord WaitTreeStep();
+  // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
+  int32_t HybridTreeNodeStep(std::span<const float> logits, std::span<const int> children, int& child);
+  void CommitTreePath(int source_bank, size_t committed_length);
+  void BuildTreeCommitDescs();
+  Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
+  bool tree_mode_{false};
+  bool tree_inflight_{false};
+  int tree_nodes_{0};
+  std::vector<int32_t> tree_tokens_;   // rows: [0] root, then the nodes; padding rows repeat the root token
+  std::vector<int32_t> tree_parents_;  // rows: -1 for the root, padding rows hang off the root
+  std::vector<int32_t> tree_depths_;
+  // Accepted rows of the step to commit, root first; empty when that step was linear (a guided turn).
+  std::vector<int32_t> tree_path_;
+  size_t tree_token_budget_{kMaxVerifyRows};  // SetTokenBudget: tokens the next walk may produce
+  // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
+  // the sampled one), indexed by row - 1; empty when the tree is deterministic.
+  std::vector<TargetTokenSelection> tree_distributions_;
+  PlaneBuffer tree_linear_parents_;
+  PlaneBuffer tree_tokens_dev_;
+  PlaneHostBuffer tree_host_;         // tokens (int64 rows) | parents (int32 rows) | next_tokens (int64 rows)
+  PlaneHostBuffer tree_logits_host_;  // logits rows of a sampled walk
+  PlaneHostBuffer tree_desc_host_;    // per-step gather descriptors
+  PlaneBuffer tree_rows_descs_dev_;
+  PlaneBuffer tree_pool_descs_dev_[2];  // per source bank
+  std::vector<Qwen4TreeRowsDesc> tree_capture_descs_;
+  int tree_pool_count_{0};
+  PlaneBuffer tree_qsa_constants_;  // float32: QSA key norms, then the indexer cos / sin rows (tree_qsa_constants.txt)
+  uint64_t tree_steps_{0}, tree_accepted_{0};
+  // ORT_QWEN4_TREE_PROFILE=1: host seconds of the tree phases (draft, enqueue, wait, commit), printed on Reset.
+  bool tree_profile_{false};
+  bool tree_profile_verbose_{false};
+  double tree_seconds_[7]{};  // draft, enqueue, wait, commit | draft split: sync, propose, build
   std::array<std::vector<float>, kMaxBatch> sampling_logits_;
   std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
   void FastAppend(std::span<const int32_t> tokens);
@@ -1222,7 +1284,13 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
                                   std::deque<PlaneBuffer>& fallback_owned);
   void Warmup();
   void Draft(const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
-  void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
+  // `ahead`: the cycle in flight decides how many of the rows are committed and the anchor (see DraftAhead).
+  void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose,
+                 bool ahead = false);
+  // Queues the drafter step of the next cycle behind the greedy DFlash2 cycle in flight, before its result is known, so
+  // that the device does not wait for the host in between. Advance() adopts the drafts; a caller that stops leaves them
+  // unused.
+  void DraftAhead();
   // Drafts, one slot after the other, the slots whose previous cycle left aux rows behind (EnqueueBatchDecode).
   void DraftDeferredSlots(std::span<const size_t> active_slots);
 
@@ -1245,6 +1313,16 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void RunHeadOnce(HeadSession& head, int rows);
   void ClearHead();
   void ReplayStateUpdates(int src_bank, size_t kept_count);
+  // Keeps the first kept_count rows of the verify step that read src_bank: replays them, or leaves the deferred ones to
+  // the next step.
+  void CommitStateUpdates(int src_bank, size_t kept_count);
+  // count: the pending rows of the next target run; -1 turns deferral off for it.
+  void SetPendingStateUpdates(int count);
+  DevTensor& StateUpdateTensor(const std::string& name, int bank) const;
+  // Binds a pending_state_update* input for slots [first_slot, first_slot + batch) of a run that reads `bank`. Prompt
+  // runs and batched decoding never defer. Returns false for any other input.
+  bool BindPendingStateUpdateInput(OrtIoBinding& binding, const std::string& name, int first_slot, int batch, int bank,
+                                   bool may_defer);
   void ReplayStateUpdatesSlot(int src_bank, int slot, size_t kept_count);
   Qwen4CycleRecord WaitCycleSlot(int slot);
   void CheckDeviceStatus(const char* where, const Direction* dir);
@@ -1386,12 +1464,25 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::map<std::string, std::unique_ptr<DevTensor>> store_;                 // in-place KV / positions
   std::map<std::string, std::unique_ptr<DevTensor>> shared_;                // index_key buffers
   std::map<std::string, std::unique_ptr<DevTensor>> state_update_tensors_;  // compact state_update.* outputs
+  // Deferred state updates: a target with the inputs pending_state_update.<layer>.* and pending_state_update_count
+  // applies the accepted transitions of a verify step at the start of the next one instead of having the plane replay
+  // them. The captures of these states alternate between two buffers (state_update_tensors_ for bank 0, these for bank
+  // 1).
+  std::map<std::string, std::unique_ptr<DevTensor>> state_update_alternate_tensors_;
+  // int32 words: the count the decode graph reads, -1, 0, 1, .., kMaxVerifyRows, then -1 for every slot.
+  PlaneBuffer pending_counts_;
+  bool deferred_state_updates_{false};    // the target has the pending inputs
+  bool deferral_active_{false};           // the running decode defers its updates
+  int replay_deferred_generic_count_{0};  // trailing generic descriptors that deferral makes unnecessary
   std::map<std::string, size_t> store_slot_bytes_;
   std::map<std::string, size_t> shared_slot_bytes_;
   std::map<std::string, size_t> bank_slot_bytes_;
   std::map<std::string, size_t> su_slot_bytes_;
   std::map<std::string, std::vector<int64_t>> store_slot_shape_;
   std::map<std::string, std::vector<int64_t>> shared_slot_shape_;
+  bool symbolic_index_capacity_{true};  // the target graph accepts index_key buffers of any capacity
+  // Two-GPU prompts keep the capacity of the slot.
+  std::vector<int64_t> PromptIndexKeyShape(const std::string& name, size_t end) const;
   std::map<std::string, std::vector<int64_t>> bank_slot_shape_;
   std::map<std::string, std::vector<int64_t>> su_slot_shape_;
   PlaneBuffer replay_descs_dev_[2];
@@ -1427,6 +1518,10 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   PlaneHostBuffer stage_;        // pinned staging words for control-block reads/writes
   int64_t* result_host_{};
   int64_t* stage_host_{};
+  static constexpr size_t kDraftInputBuffers = 4;  // more than the drafter steps that can be in flight
+  PlaneHostBuffer draft_inputs_;                   // pinned: the input templates of DraftAhead, used in turn
+  size_t draft_input_index_{};
+  bool drafted_ahead_{};
   std::unique_ptr<Qwen4PleTable> ple_;
   std::vector<int64_t> pending_prefill_ple_tokens_;
   int64_t pending_prefill_ple_ctx0_{0};
@@ -1484,6 +1579,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     size_t dense_length{};
     std::unique_ptr<OrtValue> logits;  // logits row of the last chunk
     std::unique_ptr<OrtRunOptions> run_options;
+    std::unique_ptr<OrtRunOptions> no_wait_run_options;  // returns once the chunk is launched
     // Two-GPU unified prefill stage-0 buffers & bridge
     OrtSession* stage0_dense{};
     SessionInfo stage0_dense_info;
@@ -1595,6 +1691,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   size_t vmm_initial_kv_tokens_{8456};
   size_t mapped_kv_watermark_{0};
   std::vector<size_t> slot_mapped_kv_watermarks_;
+  bool grow_kv_ahead_{false};  // unified prompt runs map the pages of the next chunk
   size_t baseline_stage1_vmm_bytes_{0};
   size_t baseline_stage0_vmm_bytes_{0};
   uint64_t seq_{};
@@ -1636,6 +1733,7 @@ struct Qwen4GraphModel : Model {
   Qwen4OrtSetElasticReclaimFn ort_set_elastic_reclaim_fn_{nullptr};
   bool dual_gpu_{false};
   Qwen4ExpertPlacement expert_placement_{Qwen4ExpertPlacement::kUnknown};
+  std::optional<Qwen4GraphLimits> target_limits_;  // declared by the target graph
   int stage0_device_id_{-1};
   int stage1_device_id_{0};
   // Destroyed after the Stage 0 session (declared below), also when the constructor throws after creating it.

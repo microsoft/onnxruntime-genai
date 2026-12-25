@@ -36,6 +36,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
+import onnx_ir as ir
 import pytest
 import torch
 from _qwen4_qmoe_offload_contract import (
@@ -76,6 +77,7 @@ def builders():
             "graph_builder",
             "build_package",
             "rope",
+            "tree_package",
         ):
             sys.modules.pop(name, None)
         if sys.path and sys.path[0] == str(FLASH_NEXT_TOOLS_DIR):
@@ -5047,6 +5049,103 @@ def test_causal_dflash2_aux_taps_the_next_layer_premix(builders):
         assert list(reduce.output) == [f"dflash_aux_layer_{lid}_mean"]
 
 
+def test_a_tree_target_is_the_chain_target_with_the_tree_contract(builders, monkeypatch, tmp_path):
+    """Exporting for trees and migrating an exported chain target give the same graph."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "python" / "qwen4_ubtree"))
+    make_tree_target = importlib.import_module("make_tree_target")
+    monkeypatch.delitem(sys.modules, "make_tree_target")
+    gb = builders.gb
+    arch, causal_df, kv_scales = _qwen4_tap_fixture(gb)
+
+    def export(name, **tree):
+        model = gb.build_target_model_proto({}, {}, kv_scales=kv_scales, arch=arch, dflash_arch=causal_df, **tree)
+        for value in [*model.graph.input, *model.graph.output]:
+            if value.name.endswith(".index_buffer"):  # as an fp32 precision profile stores it
+                value.type.tensor_type.elem_type = TensorProto.FLOAT
+        onnx.save(model, tmp_path / name)
+        return model
+
+    export("chain.onnx")
+    exported = export("tree.onnx", tree_verify=True, verify_rows=6)
+    migrated = ir.load(tmp_path / "chain.onnx")
+    make_tree_target.migrate(migrated, tree_budget=5)
+    migrated = ir.to_proto(migrated)
+
+    def nodes(model):
+        flatten = next(node for node in model.graph.node if node.name == "tree/FlattenPositionIds")
+        shape = next(t for t in model.graph.initializer if t.name == flatten.input[1])
+        assert numpy_helper.to_array(shape).tolist() == [-1]
+        flatten.input[1] = "shape"
+        return {
+            node.name: (
+                node.op_type,
+                list(node.input),
+                list(node.output),
+                {a.name: helper.get_attribute_value(a) for a in node.attribute},
+            )
+            for node in model.graph.node
+        }
+
+    def values(infos):
+        return {
+            v.name: (v.type.tensor_type.elem_type, [d.dim_param or d.dim_value for d in v.type.tensor_type.shape.dim])
+            for v in infos
+        }
+
+    assert nodes(exported) == nodes(migrated)
+    assert values(exported.graph.input) == values(migrated.graph.input)
+    assert values(exported.graph.output) == values(migrated.graph.output)
+
+
+def test_a_ubtree_drafter_is_exported_with_its_depth_scales_and_int4_head(builders, tmp_path, monkeypatch):
+    gb = builders.gb
+    _, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+
+    class FakeCheckpoint:
+        def __init__(self, *_):
+            pass
+
+        def read_tensor(self, name):
+            if name.endswith(".base_kernel"):
+                return torch.zeros(2, 2, arch.num_conv_groups, arch.conv_group_size)
+            return torch.zeros(2, 2)
+
+    def fake_quant(weight, **_):
+        return torch.zeros(1, dtype=torch.uint8), torch.zeros(1, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(gb, "CheckpointTensorLoader", FakeCheckpoint)
+    embed = {"location": "model.onnx.data", "offset": 0, "length": 2, "dtype": TensorProto.BFLOAT16, "dims": [1]}
+    # A target whose LM head is not INT8 has only the embedding to share.
+    shared = {"model.embed_tokens.weight": embed, "model.embed_tokens.weight.row_scales": embed}
+    head = {
+        gb.INT4_LM_HEAD[0]: (b"quantized head", TensorProto.UINT8, [14]),
+        gb.INT4_LM_HEAD[1]: (b"head", TensorProto.BFLOAT16, [2]),
+    }
+    alpha, lam = (np.arange(arch.num_draft_tokens, dtype=np.float32) + start for start in (1, 100))
+    options = {"filename": "ubtree.onnx", "int4_lm_head": head, "selector_depth_scales": (alpha, lam)}
+    gb.build_dflash2_from_hf(df_dir, tmp_path, shared, fake_quant, max_position=16, dflash_arch=arch, **options)
+
+    model = onnx.load(tmp_path / "ubtree.onnx", load_external_data=False)
+    nodes = {node.name: node for node in model.graph.node}
+    inits = {tensor.name: tensor for tensor in model.graph.initializer}
+    lm_head = nodes["/lm_head/MatMul"]
+    assert tuple(lm_head.input[1:]) == gb.INT4_LM_HEAD
+    assert next(a.i for a in lm_head.attribute if a.name == "bits") == 4
+    assert not any(name.startswith("lm_head.") for name in inits)
+    external = {entry.key: entry.value for entry in inits[gb.INT4_LM_HEAD[0]].external_data}
+    assert external["location"] == "ubtree.onnx.data"
+    offset = int(external["offset"])
+    assert (tmp_path / "ubtree.onnx.data").read_bytes()[offset : offset + 14] == b"quantized head"
+    # draft_scores = lambda_d * pair + alpha_d * unary
+    producers = {node.output[0]: node for node in model.graph.node}
+    pair, unary = (producers[name] for name in nodes["/dflash2/selector/scores"].input)
+    assert pair.input[0] == "/dflash2/selector/pair_cast/output_0"
+    assert unary.input[0] == "/dflash2/selector/unary4/output_0"
+    np.testing.assert_array_equal(numpy_helper.to_array(inits[pair.input[1]]).ravel(), lam)
+    np.testing.assert_array_equal(numpy_helper.to_array(inits[unary.input[1]]).ravel(), alpha)
+
+
 def test_causal_dflash2_rejects_final_layer_tap_instead_of_changing_every_tap(builders):
     gb = builders.gb
     arch, causal_df, kv_scales = _qwen4_tap_fixture(gb)
@@ -5472,6 +5571,127 @@ def test_clean_export_reports_source_profiles_it_omits_for_overlapping_eligibili
     assert set(result["omitted_source_profiles"]["custom-everywhere"]) <= exported_ids
     assert result["omitted_source_profiles"]["custom-everywhere"]
     assert "Omitting source runtime profile 'custom-everywhere'" in capsys.readouterr().out
+
+
+def test_fused_kernels_need_a_package_and_int4_its_checkpoint(builders, capsys):
+    for args, message in (
+        (["--out", "o", "--hf-dir", "h", "--fused-kernels"], "pass it with --clean-from"),
+        (["--clean-from", "s", "--out", "o", "--int4-dense", "--hf-dir", "h"], "an addition to --fused-kernels"),
+        (["--clean-from", "s", "--out", "o", "--fused-kernels", "--int4-dense"], "needs --hf-dir"),
+        (
+            ["--clean-from", "s", "--out", "o", "--fused-kernels", "--dense-calibration", "c"],
+            "an addition to --int4-dense",
+        ),
+    ):
+        with pytest.raises(SystemExit):
+            builders.pkg.main(args)
+        assert message in capsys.readouterr().err
+
+
+def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after_a_failure(
+    builders, tmp_path, monkeypatch, capsys
+):
+    pkg = builders.pkg
+    base, pool = make_synthetic_rc5_base_package(tmp_path / "base", num_layers=4, num_experts=8)
+    src, out = tmp_path / "src", tmp_path / "fused"
+    assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    cfg["engine"] = {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1}}
+    calls = []
+    monkeypatch.setattr(pkg, "_checkpoint_quantizer", lambda hf_dir: f"quantizer of {hf_dir}")
+    monkeypatch.setattr(
+        pkg, "apply_fused_kernels", lambda *args: calls.append((args[2], args[4] and args[4].path)) or {"steps": 1}
+    )
+    args = ["--clean-from", str(src), "--out", str(out), "--fused-kernels", "--copy"]
+    # The runtime rejects overlapping profiles, so the profile for one request is not added to one for every device.
+    for minimum, profiles in ((1, ["custom"]), (1 << 30, ["custom", "gpu-single-request"])):
+        eligibility = {"minimum_total_device_memory_bytes": minimum}
+        cfg["runtime_profiles"] = [{"id": "custom", "eligibility": eligibility, "overlay": {}}]
+        (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        assert pkg.main(args) == 0
+        exported = json.loads((out / "genai_config.json").read_text(encoding="utf-8"))
+        assert exported["engine"] == cfg["engine"]
+        assert [p["id"] for p in exported["runtime_profiles"]] == profiles
+        assert ("Not adding runtime profile 'gpu-single-request'" in capsys.readouterr().out) == (minimum == 1)
+    int4 = ["--clean-from", str(src), "--out", str(tmp_path / "int4"), "--fused-kernels", "--copy"]
+    int4 += ["--int4-dense", "--hf-dir", str(tmp_path / "hf")]
+    save_moments = sys.modules[pkg.InputMoments.__module__].save_moments
+    statistics, inside = tmp_path / "statistics.npz", tmp_path / "int4" / "statistics.npz"
+    save_moments(statistics, {}, {}, 0)
+    assert pkg.main(int4) == 0
+    assert pkg.main([*int4, "--dense-calibration", str(statistics)]) == 0
+    quantizer = f"quantizer of {tmp_path / 'hf'}"
+    assert calls == [(None, None), (None, None), (quantizer, None), (quantizer, statistics)]
+    # Statistics in the directory that the export replaces, or another file, leave that directory as it was.
+    save_moments(inside, {}, {}, 0)
+    before = snapshot(tmp_path / "int4")
+    for path, message in ((inside, "--dense-calibration"), (src / "genai_config.json", "not a statistics file")):
+        with pytest.raises(SystemExit) as error:
+            pkg.main([*int4, "--dense-calibration", str(path)])
+        assert message in f"{error.value} {capsys.readouterr().err}"
+        assert snapshot(tmp_path / "int4") == before
+
+    def fail(*args, **kwargs):
+        raise ValueError("another package")
+
+    for stage in ("apply_external_data_layout", "apply_fused_kernels"):
+        monkeypatch.setattr(pkg, stage, fail)
+        with pytest.raises(SystemExit):
+            pkg.main(args)
+        assert not out.exists()
+
+
+def test_scale_search_lowers_the_error_of_int4_blocks(builders):
+    weight = torch.randn(16, 128, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    weight[0, :32] = 0
+    weight[1, :32] = 0
+    weight[1, 5] = 8.0  # a positive extreme takes the code -8 with a negative scale
+
+    def error(search_scales):
+        packed, scales = builders.pkg.fast_quant_prepack_batch(
+            weight, bits=4, device="cpu", search_scales=search_scales
+        )
+        assert packed.shape == (16, 4, 16) and torch.isfinite(scales.float()).all()
+        scale = scales.float().repeat_interleave(32, dim=1)
+        codes = torch.where(scale != 0, torch.round(weight.float() / scale), torch.zeros_like(scale)).clamp(-8, 7)
+        return (codes * scale - weight.float()).square().reshape(16, 4, 32).sum(-1), scales
+
+    (plain, _), (searched, scales) = error(False), error(True)
+    assert (searched <= plain).all() and searched.sum() < 0.95 * plain.sum()
+    assert (scales < 0).any()
+
+
+def test_checkpoint_weights_are_quantized_in_row_batches(builders, tmp_path, monkeypatch):
+    weight = torch.randn(80, 64, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    parts = {"a.weight": weight[:24], "b.weight": weight[24:]}
+    _write_safetensors_file(
+        tmp_path / "model.safetensors",
+        {name: ("BF16", list(rows.shape), rows.view(torch.uint8).numpy().tobytes()) for name, rows in parts.items()},
+    )
+    quantize_batch, batches = builders.pkg.fast_quant_prepack_batch, []
+
+    def record(rows, **kwargs):
+        batches.append(len(rows))
+        return quantize_batch(rows, device="cpu", **kwargs)
+
+    monkeypatch.setattr(builders.pkg, "fast_quant_prepack_batch", record)
+    quantize = builders.pkg._checkpoint_quantizer(tmp_path, batch_rows=32)
+    x = torch.randn(200, 8, generator=torch.Generator().manual_seed(1)).repeat(1, 8)
+    moments, results = x.T @ x / len(x), []
+    for bits, statistics in ((8, None), (4, None), (4, moments)):
+        batches.clear()
+        blocks, scales = quantize(list(parts), bits, True, None if statistics is None else statistics.numpy())
+        assert batches == [32, 32, 16]
+        feedback = None if statistics is None else builders.pkg.feedback_factor(statistics)
+        expected_blocks, expected_scales = quantize_batch(
+            weight, bits=bits, device="cpu", search_scales=True, feedback=feedback
+        )
+        assert np.array_equal(blocks, expected_blocks.numpy())
+        assert np.array_equal(scales, expected_scales.view(torch.uint16).numpy())
+        results.append(blocks)
+    assert not np.array_equal(results[1], results[2])
+    with pytest.raises(ValueError, match=r"statistics for a.weight have shape \(32, 32\)"):
+        quantize(list(parts), 4, True, moments[:32, :32].numpy())
 
 
 def test_profile_overlap_honors_the_is_integrated_device_alias(builders):

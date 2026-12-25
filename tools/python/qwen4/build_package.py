@@ -50,6 +50,8 @@ import graph_builder as gb
 import numpy as np
 import onnx
 import torch
+from dense_calibration import InputMoments, best_scales, feedback_factor, round_with_feedback
+from fused_kernels import SINGLE_REQUEST_PROFILE, apply_fused_kernels
 from onnx import TensorProto, helper, numpy_helper
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section
 from package_io import (
@@ -91,6 +93,7 @@ from precision_options import (
     resolve_precision_config,
 )
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
+from tree_package import MAX_TREE_BUDGET, MIN_TREE_BUDGET, finish_tree_package
 
 PLE_INT8_SCALE = 0.000703105776
 DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON = Path(__file__).resolve().parent / "runtime_profiles_qwen4_35b_a3b.json"
@@ -966,8 +969,14 @@ def fast_quant_prepack_batch(
     block_size: int = 32,
     is_qmoe: bool = False,
     device: str | torch.device | None = None,
+    search_scales: bool = False,
+    feedback: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact SM80 CutlassFpAIntB / QMoE blockwise symmetric quantizer + prepacker."""
+    """Exact SM80 CutlassFpAIntB / QMoE blockwise symmetric quantizer + prepacker.
+
+    search_scales picks the scale of each block by its squared error instead of from its largest value. With feedback, the
+    feedback_factor of the inputs of a 2D weight, the search is part of a rounding that compensates its errors.
+    """
     orig_shape = weights_bf16.shape
     if weights_bf16.ndim == 2:
         weights_bf16 = weights_bf16.unsqueeze(0)
@@ -986,15 +995,21 @@ def fast_quant_prepack_batch(
     qmin = -qmax if is_qmoe else -float(1 << (bits - 1))
 
     w_f32 = w.float().reshape(num_experts, rows, cols // block_size, block_size)
-    amax = w_f32.abs().amax(dim=-1)
-    scales_bf16 = (amax / qmax).to(torch.bfloat16)
-    scales_f32 = scales_bf16.float().unsqueeze(-1)
-    q = torch.where(
-        scales_f32 != 0,
-        torch.round(w_f32 / scales_f32),
-        torch.zeros_like(w_f32),
-    )
-    q_signed = q.clamp(qmin, qmax).to(torch.int16).reshape(num_experts, rows, cols)
+    if feedback is not None:
+        q, scales_bf16 = round_with_feedback(w_f32.reshape(rows, cols), feedback.to(dev), qmin, qmax, block_size)
+        scales_bf16 = scales_bf16.unsqueeze(0)
+    elif search_scales:
+        scales_bf16, q = best_scales(w_f32, qmin, qmax)
+    else:
+        scales_bf16 = (w_f32.abs().amax(dim=-1) / qmax).to(torch.bfloat16)
+        scales_f32 = scales_bf16.float().unsqueeze(-1)
+        q = torch.where(
+            scales_f32 != 0,
+            torch.round(w_f32 / scales_f32),
+            torch.zeros_like(w_f32),
+        )
+        q = q.clamp(qmin, qmax)
+    q_signed = q.to(torch.int16).reshape(num_experts, rows, cols)
 
     signed_t = q_signed.permute(0, 2, 1).contiguous()
     if bits == 4:
@@ -3251,6 +3266,7 @@ def _prepare_procedural_base_assets(
     ple_num_files: int = 1,
     qmoe_layer_count: int | None = None,
     before_build: Callable[[gb.TargetArchSpec], None] | None = None,
+    tree_budget: int | None = None,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
@@ -3259,6 +3275,7 @@ def _prepare_procedural_base_assets(
     When a checkpoint is omitted during reuse, its recorded fingerprint is carried forward.
     `qmoe_layer_count`, when given, must equal the resolved target layer count before writing output.
     `before_build`, when given, validates the resolved target architecture before writing output.
+    `tree_budget`, when given, exports a target that verifies trees of that many drafts instead of chains.
     """
     req_ckpt_fp = _requested_checkpoint_fingerprint(hf_dir, "--hf-dir")
     req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
@@ -3592,8 +3609,15 @@ def _prepare_procedural_base_assets(
         )
         if capacity.cache_layout == "fixed":
             cache_args.update(kv_capacity=capacity.kv_capacity, state_capacity=capacity.state_capacity)
+    tree_args = {} if tree_budget is None else {"tree_verify": True, "verify_rows": tree_budget + 1}
     model = gb.build_target_model_proto(
-        tensor_locations, embedded_weights, kv_scales=kv_scales, arch=arch, dflash_arch=dflash_arch, **cache_args
+        tensor_locations,
+        embedded_weights,
+        kv_scales=kv_scales,
+        arch=arch,
+        dflash_arch=dflash_arch,
+        **cache_args,
+        **tree_args,
     )
     metadata = {p.key: p.value for p in model.metadata_props}
     metadata["qwen4.position_config"] = json.dumps(positions, sort_keys=True)
@@ -3651,6 +3675,7 @@ def _build_rc5_package(
     _defer_clean_finalize: bool = False,
     ple_num_files: int = 1,
     runtime_profiles_json: Path | None = None,
+    tree_budget: int | None = None,
     _staged_outputs: dict[Path, Path] | None = None,
     _reuse_source: Path | None = None,
 ) -> dict:
@@ -3898,6 +3923,7 @@ def _build_rc5_package(
             clean_package=clean_package,
             ple_num_files=ple_num_files,
             qmoe_layer_count=requested_layers,
+            tree_budget=tree_budget,
             before_build=lambda target: _require_offline_banks(
                 target.num_hidden_layers, target.num_experts, target.hidden_size, target.moe_intermediate_size
             ),
@@ -4562,6 +4588,35 @@ def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
     )
 
 
+def _checkpoint_quantizer(hf_dir: Path, batch_rows: int = 8192) -> Callable:
+    """Returns the quantize(names, bits, search_scales, moments) of apply_fused_kernels for a Hugging Face checkpoint.
+
+    With `moments`, E[x x^T] of the inputs x of the weight, it compensates the rounding errors (see `dense_calibration`).
+
+    It quantizes `batch_rows` output rows at a time, a multiple of the 16 that are packed together: the scale search keeps
+    several copies of its weights, for a whole LM head more than 10 GiB.
+    """
+    reader = HFCheckpointReader(hf_dir, require_checkpoint=True)
+
+    def quantize(
+        names: list[str], bits: int, search_scales: bool, moments: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        weight = torch.cat([reader.read_tensor(name) for name in names])
+        feedback = None
+        if moments is not None:
+            if moments.shape != (weight.shape[1], weight.shape[1]):
+                raise ValueError(f"the statistics for {names[0]} have shape {moments.shape}")
+            feedback = feedback_factor(torch.from_numpy(moments).to("cuda" if torch.cuda.is_available() else "cpu"))
+        batches = [
+            fast_quant_prepack_batch(rows, bits=bits, search_scales=search_scales, feedback=feedback)
+            for rows in weight.split(batch_rows)
+        ]
+        blocks, scales = (torch.cat(parts) for parts in zip(*batches, strict=True))
+        return blocks.numpy(), scales.view(torch.uint16).numpy()
+
+    return quantize
+
+
 def export_clean_package(
     src_pkg: Path,
     out_pkg: Path,
@@ -4579,6 +4634,9 @@ def export_clean_package(
     consolidate_data_files: bool = True,
     ple_num_files: int | None = None,
     runtime_profiles_json: Path | None = None,
+    fused_kernels: bool = False,
+    int4_dense_hf_dir: Path | None = None,
+    dense_calibration: Path | None = None,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4587,6 +4645,11 @@ def export_clean_package(
     Export profiles take precedence over source profiles with duplicate IDs or overlapping eligibility.
     Excludes `provider/*`, `*.tsv`, `*.lock`, `bank_metadata.json`, `qmoe_bank_metadata.json`,
     `package_manifest.json`, and `generation_config.json`.
+
+    `fused_kernels` rewrites the exported graphs for the fused CUDA kernels (see `fused_kernels.apply_fused_kernels`). Such
+    an export keeps the Engine section of the source package and, without `runtime_profiles_json`, its runtime profiles.
+    `int4_dense_hf_dir` is the checkpoint the package was built from; with it, `fused_kernels` also converts dense projections
+    to INT4. `dense_calibration` has the statistics of `calibrate_qwen4_dense.py` to compensate their rounding errors with.
     """
     t0 = time.time()
     src_root = Path(src_pkg).expanduser().resolve()
@@ -4603,13 +4666,18 @@ def export_clean_package(
         {
             "--clean-from": src_root,
             "--tactic-cache-dir": tactic_cache_dir,
+            "--hf-dir": int4_dense_hf_dir,
+            "--dense-calibration": dense_calibration,
         },
     )
+    moments = InputMoments(dense_calibration) if dense_calibration is not None else None
 
     src_cfg_path = src_root / "genai_config.json"
     if not src_cfg_path.is_file():
         raise FileNotFoundError(f"Missing genai_config.json in {src_root}")
     src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+    if fused_kernels and runtime_profiles_json is None and src_cfg.get("runtime_profiles"):
+        runtime_profiles_json = src_cfg_path
     src_model_sec = src_cfg.get("model", {})
     dec_filename = package_relative_name(
         src_model_sec.get("decoder", {}).get("filename", "model.onnx"), "model.decoder.filename"
@@ -4828,20 +4896,50 @@ def export_clean_package(
     for rel in sorted(linked_rel_paths):
         link_file(src_files[rel], out_resolved / rel, copy=copy)
 
-    (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    apply_external_data_layout(
-        out_resolved,
-        external_data_layout=external_data_layout,
-        consolidate_data_files=bool(consolidate_data_files),
-        ple_num_files=ple_num_files,
-        include_bank_metadata=False,
-    )
-    finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
-    changed = sorted(
-        rel for rel, src_p in src_files.items() if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
-    )
-    if changed:
-        raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
+    try:
+        if fused_kernels:
+            quantize = _checkpoint_quantizer(int4_dense_hf_dir) if int4_dense_hf_dir is not None else None
+            fused = apply_fused_kernels(out_resolved, config, quantize, arch.full_attention_interval, moments)
+            # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
+            if "engine" in src_cfg:
+                config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
+            # The runtime rejects a package in which the eligibilities of two profiles overlap.
+            conflicts = [
+                current["id"]
+                for current in config["runtime_profiles"]
+                if current["id"] == SINGLE_REQUEST_PROFILE["id"]
+                or _profile_eligibilities_intersect(current["eligibility"], SINGLE_REQUEST_PROFILE["eligibility"])
+            ]
+            if not conflicts:
+                config["runtime_profiles"].append(json.loads(json.dumps(SINGLE_REQUEST_PROFILE)))
+            elif conflicts != [SINGLE_REQUEST_PROFILE["id"]]:
+                print(
+                    f"Not adding runtime profile {SINGLE_REQUEST_PROFILE['id']!r}: its eligibility overlaps "
+                    f"{', '.join(repr(c) for c in conflicts)}",
+                    flush=True,
+                )
+            print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
+
+        (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        apply_external_data_layout(
+            out_resolved,
+            external_data_layout=external_data_layout,
+            consolidate_data_files=bool(consolidate_data_files),
+            ple_num_files=ple_num_files,
+            include_bank_metadata=False,
+        )
+        finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
+        changed = sorted(
+            rel
+            for rel, src_p in src_files.items()
+            if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
+        )
+        if changed:
+            raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
+    except BaseException:
+        if fused_kernels:  # a failed rewrite leaves no package behind
+            shutil.rmtree(out_resolved)
+        raise
 
     if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)
@@ -5066,10 +5164,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export a clean runtime-only model package directly from an existing built package folder into --out (implies --clean-package)",
     )
     ap.add_argument(
+        "--fused-kernels",
+        action="store_true",
+        help="With --clean-from: rewrite the exported Qwen4-35B-A3B package for the fused CUDA kernels (recurrence, shared "
+        "expert and drafter operators, a smaller drafter head). The result needs an ONNX Runtime with these operators; see "
+        "README.md, section 3",
+    )
+    ap.add_argument(
+        "--int4-dense",
+        action="store_true",
+        help="With --fused-kernels: also convert the dense projections that tolerate it from INT8 to INT4. Decodes faster and "
+        "moves the logits away from those of the unquantized model; see README.md, section 3. Reads the weights from --hf-dir, "
+        "the checkpoint the package was built from",
+    )
+    ap.add_argument(
+        "--dense-calibration",
+        type=Path,
+        default=None,
+        help="With --int4-dense: the statistics that calibrate_qwen4_dense.py collected with the --clean-from package. The "
+        "rounding error of each weight column is then compensated in later ones, at the same size and speed",
+    )
+    ap.add_argument(
         "--runtime-profiles",
         type=Path,
         default=None,
         help="JSON file providing runtime_profiles (either a JSON array or an object/genai_config.json with a top-level 'runtime_profiles' array) instead of auto-generating them",
+    )
+    ap.add_argument(
+        "--tree-budget",
+        type=int,
+        default=None,
+        help=f"Export a package that verifies trees of this many drafts ({MIN_TREE_BUDGET}..{MAX_TREE_BUDGET}) of its "
+        "DFlash2 drafter instead of chains, for one request slot; needs --indexer-dtype fp32 or a profile with it",
     )
     add_precision_cli_args(ap)
     return ap
@@ -5131,6 +5257,15 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 
+    if args.tree_budget is not None:
+        if not MIN_TREE_BUDGET <= args.tree_budget <= MAX_TREE_BUDGET:
+            parser.error(f"--tree-budget must lie in [{MIN_TREE_BUDGET}, {MAX_TREE_BUDGET}]")
+        if args.base_pkg is not None or args.clean_from is not None:
+            parser.error(
+                "--tree-budget exports a new target graph; --base-pkg and --clean-from keep the one of the package. "
+                "Convert an exported package with tools/python/qwen4_ubtree/build_ubtree_package.py"
+            )
+
     stop_ids: list[int] | None = None
     if args.stop_token_ids is not None:
         stop_ids = [int(x.strip()) for x in args.stop_token_ids.split(",") if x.strip()]
@@ -5143,6 +5278,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--clean-package / --clean-from excludes bundled provider binaries; omit --provider-lib, --ort-lib-dir, and --plane-lib"
         )
+
+    if args.fused_kernels and args.clean_from is None:
+        parser.error("--fused-kernels rewrites an existing package; pass it with --clean-from")
+    if args.int4_dense and not args.fused_kernels:
+        parser.error("--int4-dense is an addition to --fused-kernels")
+    if args.int4_dense and args.hf_dir is None:
+        parser.error("--int4-dense needs --hf-dir, the checkpoint the package was built from")
+    if args.dense_calibration is not None and not args.int4_dense:
+        parser.error("--dense-calibration is an addition to --int4-dense")
 
     if args.clean_from is not None:
         if args.out is None:
@@ -5187,6 +5331,9 @@ def main(argv: list[str] | None = None) -> int:
                 consolidate_data_files=pcfg.consolidate_data_files,
                 ple_num_files=pcfg.ple_num_files,
                 runtime_profiles_json=args.runtime_profiles,
+                fused_kernels=args.fused_kernels,
+                int4_dense_hf_dir=args.hf_dir if args.int4_dense else None,
+                dense_calibration=args.dense_calibration,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
@@ -5292,6 +5439,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         parser.error(str(e))
 
+    if args.tree_budget is not None and any(pcfg.indexer_dtype != "fp32" for pcfg in job_pcfgs):
+        parser.error(
+            "--tree-budget needs float32 QSA index caches: use an fp32 precision profile such as "
+            "--precision-profile fp32_int8kv_v2, or --indexer-dtype fp32"
+        )
+
     any_clean_job = args.clean_package or any(bool(spec.get("clean_package")) for _, spec in build_jobs)
     if any_clean_job and any(p is not None for p in (args.provider_lib, args.ort_lib_dir, args.plane_lib)):
         parser.error(
@@ -5385,6 +5538,7 @@ def main(argv: list[str] | None = None) -> int:
                 _defer_clean_finalize=defer_clean,
                 ple_num_files=pcfg.effective_ple_num_files(),
                 runtime_profiles_json=args.runtime_profiles,
+                tree_budget=args.tree_budget,
             )
             staged = staged_outputs[out_dir]
             if pcfg.is_non_default():
@@ -5408,6 +5562,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if eff_clean and not multi_job_reuse:
                     finalize_clean_package_dir(staged, tactic_cache_dir=args.tactic_cache_dir)
+            if args.tree_budget is not None:
+                finish_tree_package(staged, args.tree_budget)
             if first_built_out is None:
                 first_built_out = out_dir
 

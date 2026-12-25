@@ -247,7 +247,11 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
     load_opt(dflash_select_req, "dflash_select_req");
+    load_opt(select_draft_inputs, "select_draft_inputs");
     load_opt(replay_state_updates, "replay_state_updates");
+    load_opt(tree_gather_rows, "tree_gather_rows");
+    load_opt(tree_pool_index_keys, "tree_pool_index_keys");
+    load_opt(prep_tree_staged, "prep_tree_staged");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
     load_opt(get_device_info, "get_device_info");
@@ -262,6 +266,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(vmm_free, "vmm_free");
     load_opt(vmm_map_page, "vmm_map_page");
     load_opt(vmm_unmap_page, "vmm_unmap_page");
+    load_opt(vmm_map_pages, "vmm_map_pages");
     load_opt(replay_state_updates_batched, "replay_state_updates_batched");
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     Qwen4PlaneCapabilitiesFn capabilities_export{};
@@ -388,7 +393,11 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
     load_opt(dflash_select_req, "dflash_select_req");
+    load_opt(select_draft_inputs, "select_draft_inputs");
     load_opt(replay_state_updates, "replay_state_updates");
+    load_opt(tree_gather_rows, "tree_gather_rows");
+    load_opt(tree_pool_index_keys, "tree_pool_index_keys");
+    load_opt(prep_tree_staged, "prep_tree_staged");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
     load_opt(get_device_info, "get_device_info");
@@ -403,6 +412,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(vmm_free, "vmm_free");
     load_opt(vmm_map_page, "vmm_map_page");
     load_opt(vmm_unmap_page, "vmm_unmap_page");
+    load_opt(vmm_map_pages, "vmm_map_pages");
     load_opt(replay_state_updates_batched, "replay_state_updates_batched");
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     Qwen4PlaneCapabilitiesFn capabilities_export{};
@@ -935,6 +945,7 @@ void* Qwen4FindCudaEpSymbol(const char* symbol) {
 
 bool Qwen4PleTableIsStaged(bool* automatic_pin) {
   if (automatic_pin) *automatic_pin = false;
+  const bool device_ple = GetQwen4Env("DEVICE_PLE") == "1";
 #if defined(_WIN32)
   bool pin_ple = false;
 #if !defined(QWEN4_GRAPH_NO_POSIX)
@@ -949,14 +960,22 @@ bool Qwen4PleTableIsStaged(bool* automatic_pin) {
     pin_ple = true;
   }
 #endif
-  if (automatic_pin)
-    *automatic_pin = pin_ple && GetEnv("ORT_QMOE_WIN_PIN_PLE").empty() && GetQwen4Env("PIN_PLE").empty();
+  const bool explicit_pin = !GetEnv("ORT_QMOE_WIN_PIN_PLE").empty() || !GetQwen4Env("PIN_PLE").empty();
+  if (automatic_pin) *automatic_pin = pin_ple && !explicit_pin;
   GetEnv("ORT_QMOE_WIN_PIN_PLE", pin_ple);
 #else
   bool pin_ple = true;
-  if (automatic_pin) *automatic_pin = GetQwen4Env("PIN_PLE").empty();
+  const bool explicit_pin = !GetQwen4Env("PIN_PLE").empty();
+  if (automatic_pin) *automatic_pin = !explicit_pin;
 #endif
   GetQwen4Env("PIN_PLE", pin_ple);
+  if (device_ple) {
+    // A device copy is resolved before the staged / pinned choice: it is never staged and has no staged fallback.
+    if (explicit_pin && !pin_ple)
+      throw std::runtime_error("qwen4_graph: ORT_QWEN4_DEVICE_PLE=1 cannot be combined with ORT_QWEN4_PIN_PLE=0");
+    if (automatic_pin) *automatic_pin = false;
+    return false;
+  }
   return !pin_ple;
 }
 
@@ -1313,28 +1332,59 @@ size_t PlaneVmmTensor::BytesForTokenWatermark(size_t token_watermark) const noex
   return needed_pages * granularity_;
 }
 
-void PlaneVmmTensor::EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks) {
+void PlaneVmmTensor::MapPages(Qwen4Plane& plane, std::span<const PlaneVmmPageRequest> requests) {
+  // One call per device and page size, in the order of the requests.
+  for (size_t begin = 0; begin < requests.size();) {
+    const int device = requests[begin].tensor->device_;
+    const size_t page_bytes = requests[begin].tensor->granularity_;
+    size_t end = begin;
+    std::vector<void*> pages;
+    for (; end < requests.size() && requests[end].tensor->device_ == device &&
+           requests[end].tensor->granularity_ == page_bytes;
+         ++end) {
+      pages.push_back(requests[end].tensor->ptr_ + requests[end].page * page_bytes);
+    }
+    std::vector<uint64_t> handles(pages.size(), 0);
+    auto keep = [&](size_t i) {
+      PlaneVmmTensor& tensor = *requests[begin + i].tensor;
+      tensor.page_handles_[requests[begin + i].page] = handles[i];
+      tensor.mapped_bytes_ += page_bytes;
+    };
+    if (plane.vmm_map_pages) {
+      plane.Check(plane.vmm_map_pages(pages.data(), static_cast<int>(pages.size()), page_bytes, device, handles.data()),
+                  "cuMemCreate+cuMemMap(KV pages)");
+      for (size_t i = 0; i < pages.size(); ++i) keep(i);
+    } else {  // a plane library that predates vmm_map_pages
+      for (size_t i = 0; i < pages.size(); ++i) {
+        plane.Check(plane.vmm_map_page(pages[i], page_bytes, device, &handles[i]), "cuMemCreate+cuMemMap(KV page)");
+        keep(i);
+      }
+    }
+    begin = end;
+  }
+}
+
+void PlaneVmmTensor::CollectMissingPages(std::span<const size_t> slot_watermarks,
+                                         std::vector<PlaneVmmPageRequest>& requests) {
   if (!ptr_ || !plane_) return;
   for (size_t p = 0; p < page_handles_.size(); ++p) {
-    if (page_handles_[p] != 0 || !PageNeededForSlots(p, slot_watermarks)) continue;
-    uint64_t h = 0;
-    plane_->Check(plane_->vmm_map_page(ptr_ + p * granularity_, granularity_, device_, &h),
-                  "cuMemCreate+cuMemMap(KV page)");
-    page_handles_[p] = h;
-    mapped_bytes_ += granularity_;
+    if (page_handles_[p] == 0 && PageNeededForSlots(p, slot_watermarks)) requests.push_back({this, p});
   }
+}
+
+void PlaneVmmTensor::EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks) {
+  std::vector<PlaneVmmPageRequest> requests;
+  CollectMissingPages(slot_watermarks, requests);
+  if (!requests.empty()) MapPages(*plane_, requests);
 }
 
 void PlaneVmmTensor::EnsureTokenWatermark(size_t token_watermark) {
   if (!ptr_ || !plane_) return;
+  std::vector<PlaneVmmPageRequest> requests;
   for (size_t p = 0; p < page_handles_.size(); ++p) {
-    if (page_handles_[p] != 0 || !PageNeededAtWatermark(p, token_watermark)) continue;
-    uint64_t h = 0;
-    plane_->Check(plane_->vmm_map_page(ptr_ + p * granularity_, granularity_, device_, &h),
-                  "cuMemCreate+cuMemMap(KV page)");
-    page_handles_[p] = h;
-    mapped_bytes_ += granularity_;
+    if (page_handles_[p] == 0 && PageNeededAtWatermark(p, token_watermark)) requests.push_back({this, p});
   }
+  if (!requests.empty()) MapPages(*plane_, requests);
 }
 
 void PlaneVmmTensor::ShrinkToSlotTokenWatermarks(std::span<const size_t> slot_watermarks) noexcept {
@@ -1725,6 +1775,71 @@ Qwen4QsaConstantsDescription ParseQwen4QsaConstantsIndex(const std::filesystem::
   return description;
 }
 
+Qwen4TreeQsaConstantsDescription ParseQwen4TreeQsaConstantsIndex(const std::filesystem::path& index_path,
+                                                                 size_t positions) {
+  std::ifstream in(index_path);
+  if (!in) throw std::runtime_error("qwen4_graph: tree verification needs " + index_path.string());
+  std::string line;
+  GetTextLine(in, line);
+  if (line != "qwen4_tree_qsa_consts 1")
+    throw std::runtime_error("qwen4_graph: unsupported tree QSA constants header: " + line);
+  Qwen4TreeQsaConstantsDescription description;
+  while (GetTextLine(in, line)) {
+    std::istringstream fields(line);
+    std::string key;
+    if (!(fields >> key)) continue;
+    if (key == "file") {
+      fields >> description.file;
+    } else if (key == "epsilon") {
+      fields >> description.epsilon;
+    } else if (key == "width") {
+      fields >> description.width;
+    } else if (key == "rows") {
+      fields >> description.rows;
+    } else if (key == "cos") {
+      fields >> description.cos_offset;
+    } else if (key == "sin") {
+      fields >> description.sin_offset;
+    } else if (key == "knorm") {
+      int layer = 0;
+      size_t offset = 0;
+      fields >> layer >> offset;
+      description.knorm_offsets[layer] = offset;
+    }
+    if (fields.fail()) throw std::runtime_error("qwen4_graph: malformed tree QSA constants line: " + line);
+  }
+  RequireInsideModelFolder(description.file, "the tree QSA constants file");
+  if (!(description.epsilon > 0.0f) || !std::isfinite(description.epsilon) || description.width <= 0 ||
+      description.width > 128 || description.width % 2 != 0 || description.rows == 0 || description.knorm_offsets.empty())
+    throw std::runtime_error("qwen4_graph: incomplete tree QSA constants index " + index_path.string());
+  // Block k covers the positions from 4k on and rotates with the row of its first one.
+  constexpr size_t kBlock = 4;
+  const size_t required_rows = positions < kBlock ? 0 : (positions / kBlock - 1) * kBlock + 1;
+  if (description.rows < required_rows)
+    throw std::runtime_error("qwen4_graph: the tree QSA rotary tables have " + std::to_string(description.rows) +
+                             " rows, but a context of " + std::to_string(positions) + " tokens needs " +
+                             std::to_string(required_rows));
+  return description;
+}
+
+Qwen4TreeRowsDesc Qwen4TreeKvRows(const std::string& name, void* base, const std::vector<int64_t>& shape,
+                                  size_t element_bytes) {
+  Qwen4TreeRowsDesc rows{};
+  if (shape.size() == 4) {
+    rows.base = base;
+    rows.row_stride = rows.row_bytes = static_cast<uint64_t>(shape[3]) * element_bytes;
+    rows.set_count = static_cast<uint64_t>(shape[1]);
+    rows.set_stride = static_cast<uint64_t>(shape[2]) * rows.row_stride;
+    rows.positional = 1;
+  }
+  // The kernel launches four row sets per descriptor and copies whole 32-bit words.
+  if (rows.set_count == 0 || rows.set_count > 4 || rows.row_bytes == 0 || rows.row_bytes % 4 != 0)
+    throw std::runtime_error("qwen4_graph: tree verification cannot move the rows of KV cache " + name + " (" +
+                             std::to_string(rows.set_count) + " sets of " + std::to_string(rows.row_bytes) +
+                             "-byte rows)");
+  return rows;
+}
+
 #if defined(QWEN4_GRAPH_NO_POSIX)
 
 Qwen4FileMapping::Qwen4FileMapping(Qwen4Plane& plane, const std::filesystem::path&, bool) : plane_{plane} {
@@ -1849,6 +1964,8 @@ Qwen4FileMapping::~Qwen4FileMapping() {
 Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& table_path,
                              const std::filesystem::path& root, int capacity, bool staged)
     : plane_{plane} {
+  if (GetQwen4Env("DEVICE_PLE") == "1")
+    throw std::runtime_error("qwen4_graph: ORT_QWEN4_DEVICE_PLE=1 is not supported by the Windows PLE loader");
   Qwen4PleDescription description = ParseQwen4PleDescription(table_path);
   RequireQwen4PleTableSupported(plane, description, table_path);
   params = description.params;
@@ -2112,8 +2229,13 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
   const size_t page_sz = page > 0 ? static_cast<size_t>(page) : size_t{4096};
   const uint64_t row_bytes = Qwen4PleShardRowBytes(description);
   const bool pin_ple = !staged;
+  // ORT_QWEN4_DEVICE_PLE=1 places the shards in VRAM; Qwen4PleTableIsStaged never stages such a table.
+  const bool device_ple = GetQwen4Env("DEVICE_PLE") == "1";
+  if (device_ple && staged)
+    throw std::runtime_error("qwen4_graph: ORT_QWEN4_DEVICE_PLE=1 cannot be combined with a staged PLE table");
   if (!pin_ple) params.pad_ |= QWEN4_PLANE_PLE_STAGED;
   long long first_row = 0;
+  bool pin_copies = false;  // the driver refused the read-only mapping: every shard is pinned as a private copy
   try {
     for (size_t i = 0; i < description.shards.size(); ++i) {
       const auto& shard = description.shards[i];
@@ -2158,17 +2280,56 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       }
       (void)madvise(base, map_len, MADV_WILLNEED);
       mappings_.push_back(Mapping{base, map_len, nullptr});
+      if (device_ple) {
+        // A device copy of the shard: the gather kernel reads VRAM.
+        void* device_rows = nullptr;
+        if (const int error = plane.device_alloc(&device_rows, bytes); error != 0)
+          throw std::runtime_error("qwen4_graph: cudaMalloc(PLE shard): " + std::string(plane.error_string(error)));
+        device_shards_.push_back(device_rows);
+        if (const int error = plane.memcpy_h2d(device_rows, rows, bytes, nullptr); error != 0)
+          throw std::runtime_error("qwen4_graph: copy of the PLE shard: " + std::string(plane.error_string(error)));
+        if (const int error = plane.stream_sync(nullptr); error != 0)
+          throw std::runtime_error("qwen4_graph: copy of the PLE shard: " + std::string(plane.error_string(error)));
+        params.shard_ptr[i] = static_cast<const unsigned char*>(device_rows);
+        first_row += shard.rows;
+        params.shard_end[i] = first_row;
+        continue;
+      }
       // cudaHostRegisterMapped | cudaHostRegisterReadOnly: the gather kernel reads the table zero-copy over PCIe.
-      if (const int error = plane.host_register(rows, bytes, 2 | 8); error != 0)
-        throw PlePinError("cudaHostRegister(PLE shard): " + std::string(plane.error_string(error)));
-      mappings_.back().registered = rows;
+      unsigned char* pinned = rows;
+      int error = pin_copies ? 801 : plane.host_register(rows, bytes, 2 | 8);
+      if (error == 1 || error == 801) {
+        // The driver limitation Qwen4FileMapping works around (e.g. the Linux open kernel modules 580): a read-only
+        // registration is cudaErrorNotSupported (801) and a writable pin of the read-only mapping cudaErrorInvalidValue
+        // (1). Pin a writable MAP_PRIVATE mapping of the shard instead: its copy-on-write pages become private copies
+        // (the same host memory as pinning the file's pages) and the file is not modified.
+        if (!pin_copies && g_log.enabled && g_log.warning) {
+          Log("warning") << "qwen4_graph: cudaHostRegister of the read-only PLE mapping failed ("
+                         << plane.error_string(error) << "); pinning private copies of the shards instead" << std::endl;
+        }
+        pin_copies = true;
+        const int rw_fd = open(full.c_str(), O_RDONLY);
+        if (rw_fd < 0) throw std::runtime_error("qwen4_graph: cannot reopen the PLE shard file " + full.string());
+        void* rw_base = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, rw_fd, static_cast<off_t>(aligned));
+        close(rw_fd);
+        if (rw_base == MAP_FAILED) throw PlePinError("qwen4_graph: private mapping of the PLE shard failed");
+        munmap(base, map_len);
+        mappings_.back() = Mapping{rw_base, map_len, nullptr};
+        // The write pin breaks copy-on-write: the driver pins private copies of the pages.
+        pinned = static_cast<unsigned char*>(rw_base) + delta;
+        error = plane.host_register(pinned, bytes, 2);
+      }
+      if (error != 0) throw PlePinError("cudaHostRegister(PLE shard): " + std::string(plane.error_string(error)));
+      mappings_.back().registered = pinned;
       void* dev_rows = nullptr;
-      if (const int error = plane.host_get_device_pointer(&dev_rows, rows, 0); error != 0)
-        throw PlePinError("cudaHostGetDevicePointer(PLE shard): " + std::string(plane.error_string(error)));
+      if (const int error_ptr = plane.host_get_device_pointer(&dev_rows, pinned, 0); error_ptr != 0)
+        throw PlePinError("cudaHostGetDevicePointer(PLE shard): " + std::string(plane.error_string(error_ptr)));
       params.shard_ptr[i] = static_cast<const unsigned char*>(dev_rows);
       first_row += shard.rows;
       params.shard_end[i] = first_row;
     }
+    pinned_copy = pin_copies;
+    device_copy = device_ple;
   } catch (...) {
     if (const int error = ReleaseMappings(); error != 0) {
       plane_.Check(error, "cudaHostUnregister(PLE shard) during load rollback");
@@ -2184,6 +2345,11 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
 #if !defined(QWEN4_GRAPH_NO_POSIX)
 int Qwen4PleTable::ReleaseMappings() noexcept {
   int first_error = 0;
+  for (void* device_rows : device_shards_) {
+    const int error = plane_.device_free(device_rows);
+    if (first_error == 0) first_error = error;
+  }
+  device_shards_.clear();
   for (const auto& mapping : mappings_) {
     const int error = mapping.registered ? plane_.host_unregister(mapping.registered) : 0;
     if (first_error == 0) first_error = error;

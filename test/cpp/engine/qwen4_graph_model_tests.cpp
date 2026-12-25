@@ -1900,6 +1900,22 @@ TEST(Qwen4ReplayCoverageTest, RequiresEveryBankedStateToHaveAStateUpdateOutput) 
   EXPECT_THROW(RequireQwen4ReplayCoverage({"past_key_values.1.unknown_state"}, complete_updates), std::runtime_error);
 }
 
+// The plane replays no recurrent state for a target that applies the pending updates itself, so a layer without the pending
+// input would keep a stale state after a partial acceptance.
+TEST(Qwen4GraphConfigTest, DeferredStateUpdatesNeedAnInputForEveryRecurrentState) {
+  const std::vector<std::string> updates = {"state_update.0.conv_value", "state_update.0.recurrent_capsule",
+                                            "state_update.1.conv_value", "state_update.1.recurrent_capsule",
+                                            "state_update.3.indexer_value"};
+  EXPECT_NO_THROW(RequireQwen4DeferredRecurrentStates(
+      updates, {"state_update.0.recurrent_capsule", "state_update.1.recurrent_capsule"}));
+  try {
+    RequireQwen4DeferredRecurrentStates(updates, {"state_update.0.recurrent_capsule", "state_update.1.conv_value"});
+    ADD_FAILURE() << "expected the target without pending_state_update.1.recurrent_capsule to be rejected";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("pending_state_update.1.recurrent_capsule"), std::string::npos) << e.what();
+  }
+}
+
 // Every graph the engine warms up (the single-slot target and head graphs and each batched target graph, one per batch size and
 // bank) gets one run when its session does not capture CUDA graphs, and enough runs to be captured and replayed when it does:
 // ORT captures a graph on its third run by default, so a single run would leave the capture to a live request.
@@ -3543,6 +3559,21 @@ TEST(Qwen4CacheShapeTest, MaterializesSymbolicCacheDimensionsAndPreservesStaticO
             (std::vector<int64_t>{1, 2, 262152, 256}));
   EXPECT_EQ(ResolveQwen4CacheSlotShape("head.past_key_values.0.index_key", {-1, -1, 128}, 262152),
             (std::vector<int64_t>{1, 65539, 128}));
+}
+
+TEST(Qwen4CacheShapeTest, PromptRunsBindTheIndexKeysTheyNeed) {
+  const auto blocks = [](int64_t slot_blocks, size_t end) {
+    const auto shape = Qwen4PromptIndexKeyShape({1, slot_blocks, 128}, end);
+    EXPECT_EQ(shape.at(0), 1);
+    EXPECT_EQ(shape.at(2), 128);
+    return shape.at(1);
+  };
+  EXPECT_EQ(blocks(65539, 37), 16384);
+  EXPECT_EQ(blocks(65539, 65535), 16384);
+  EXPECT_EQ(blocks(65539, 65536), 32768);
+  EXPECT_EQ(blocks(65539, 131072), 65536);
+  EXPECT_EQ(blocks(65539, 262144), 65539);
+  EXPECT_EQ(blocks(8259, 33000), 8259);
 }
 
 TEST(Qwen4DynamicBatchingConfigTest, DflashReservationScalesWithConfiguredBlockSizeAndSnapshots) {

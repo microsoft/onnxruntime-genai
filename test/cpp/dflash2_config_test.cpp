@@ -5,10 +5,13 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -1918,6 +1921,91 @@ TEST(Dflash2ConfigTest, RunsDrafterWithAnchorRowIndex) {
                                28 + 8 * (padding_enabled ? 8 : 2) + 1, 8 * 2 + 28, 10 + 32}));
     }
   }
+}
+
+// A step with select_inputs is launched before the number of committed rows is known: its inputs come from a template for
+// that number. It must propose what an ordinary step for these rows proposes, and it counts only after CommitAhead().
+TEST(Dflash2ConfigTest, StepsWithSelectedInputsMatchOrdinarySteps) {
+  if (Ort::runtime_api_version < 32) GTEST_SKIP() << "Padded decode steps need a newer ONNX Runtime";
+  constexpr size_t kBlock = 8;
+  const auto root = WriteAnchorRowIndexDrafterModel(kBlock);
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.string()};
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = 1;
+  draft.num_key_value_heads = 1;
+  draft.head_size = 1;
+  draft.block_size = kBlock;
+  draft.num_draft_tokens = kBlock - 1;
+  draft.selector_top_k = 2;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  draft.session_options.emplace();
+  draft.session_options->config_entries.emplace_back("session.paged_attention.skip_input_sanitizer", "1");
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  const size_t pool_blocks = Dflash2Drafter::PoolBlocks(config, 4, 1);
+  Dflash2Drafter ordinary{model, 4, pool_blocks, /*max_requests=*/1, /*fixed_single_request=*/true};
+  Dflash2Drafter ahead{model, 4, pool_blocks, /*max_requests=*/1, /*fixed_single_request=*/true};
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  int request_id = 0;
+  auto* request = reinterpret_cast<Request*>(&request_id);
+
+  using Select = std::function<void(int32_t*, std::span<const int32_t>)>;
+  const auto propose = [&](Dflash2Drafter& drafter, size_t valid_rows, size_t rows, size_t position, int32_t anchor,
+                           const Select* select) {
+    std::vector<float> values(rows, -1.0f);  // only the committed rows are valid
+    for (size_t i = 0; i < valid_rows; ++i) values[i] = static_cast<float>(10 * position + i + 1);
+    Tensor aux{device, Ort::TypeToTensorType<float>};
+    aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(rows), 1});
+    aux.GetDeviceSpan<float>().CopyFromCpu(values);
+    const std::array feeds{Dflash2Drafter::Feed{.request = request,
+                                                .aux_row_begin = 0,
+                                                .aux_row_count = rows,
+                                                .first_position = position,
+                                                .anchor_token = anchor,
+                                                .draft_eligible = true,
+                                                .wants_drafts = true,
+                                                .select_inputs = select}};
+    std::vector<std::vector<int32_t>> drafts;
+    EXPECT_TRUE(drafter.Propose(aux, feeds, drafts, nullptr, nullptr, /*device_selection=*/true));
+    const auto* ids = static_cast<const int32_t*>(drafter.CandidateIds().GetRawData());
+    std::vector<int32_t> proposal;
+    for (size_t i = 0; i + 1 < kBlock; ++i) proposal.push_back(ids[2 * i]);
+    return proposal;
+  };
+  const auto propose_ahead = [&](size_t committed, size_t position, int32_t anchor) {
+    const Select select = [&](int32_t* destination, std::span<const int32_t> templates) {
+      ASSERT_EQ(templates.size() % kBlock, 0u);
+      const size_t words = templates.size() / kBlock;
+      std::copy_n(templates.begin() + (committed - 1) * words, words, destination);
+      const int64_t id = anchor;
+      std::memcpy(destination, &id, sizeof(id));
+    };
+    return propose(ahead, committed, kBlock, position, /*anchor=*/0, &select);
+  };
+
+  EXPECT_EQ(propose(ordinary, 3, 3, 0, 20, nullptr), propose(ahead, 3, 3, 0, 20, nullptr));
+  size_t position = 3;
+  for (size_t committed = 1; committed <= kBlock; ++committed) {
+    SCOPED_TRACE(committed);
+    const int32_t anchor = static_cast<int32_t>(30 + committed);
+    EXPECT_EQ(propose_ahead(committed, position, anchor),
+              propose(ordinary, committed, committed, position, anchor, nullptr));
+    position += committed;
+    ahead.CommitAhead(request, position);
+  }
+
+  // A step that is not committed, because the turn has stopped, counts as never run. Only the third token of the next
+  // proposal shows it: there the test model reports the last anchor row that it has seen.
+  propose_ahead(5, position, 50);
+  const auto expected = propose(ordinary, 2, 2, position, 51, nullptr);
+  auto proposal = propose(ahead, 2, 2, position, 51, nullptr);
+  EXPECT_NE(proposal[2], expected[2]);
+  proposal[2] = expected[2];
+  EXPECT_EQ(proposal, expected);
+  position += 2;
+  EXPECT_EQ(propose_ahead(4, position, 52), propose(ordinary, 4, 4, position, 52, nullptr));
 }
 
 // Multi-slot padded decode (max_requests > 1, fixed_single_request = false, enable_cuda_graph = 1,
@@ -4920,6 +5008,42 @@ TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
   EXPECT_THROW(OverlayConfig(too_wide, R"({"model": {"ubtree": {"tree_budget": 7, "adaptive_tree_budget": 7,
                                                                  "adaptive_tree_cost_ratio": 1.2}}})"),
                std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, VerifyTreeNodeChildrenPreservesTargetDistribution) {
+  // A hybrid node: two deterministic children (point masses on 10 and 12) and a sampled child from a tail over
+  // {11, 13, 14}; the emitted token must follow p = {0.35, 0.30, 0.25, 0.10} over {10, 11, 12, 13} whichever child
+  // (or residual) produced it. Token 14 lies outside p's support.
+  const std::vector<int32_t> p_ids{10, 11, 12, 13};
+  const std::vector<float> p_probs{0.35f, 0.30f, 0.25f, 0.10f};
+  const TargetTokenSelection det_a{-1, {10}, {1.0f}};
+  const TargetTokenSelection det_b{-1, {12}, {1.0f}};
+  const TargetTokenSelection tail{-1, {11, 13, 14}, {0.2f, 0.5f, 0.3f}};
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+  const std::function<float()> uniform = [&]() { return unit(rng); };
+  constexpr int kTrials = 200000;
+  std::map<int32_t, int> counts;
+  int accepted = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    std::vector<int32_t> tokens{10, 12, 0};
+    tokens[2] = tail.indices[std::discrete_distribution<size_t>(tail.probs.begin(), tail.probs.end())(rng)];
+    const std::vector<const TargetTokenSelection*> proposals{&det_a, &det_b, &tail};
+    int child = -1;
+    const int32_t token = VerifyTreeNodeChildren(p_ids, p_probs, tokens, proposals, uniform, child);
+    if (child >= 0) {
+      EXPECT_EQ(token, tokens[static_cast<size_t>(child)]);
+      ++accepted;
+    }
+    ++counts[token];
+  }
+  EXPECT_EQ(counts.count(14), 0u);
+  for (size_t i = 0; i < p_ids.size(); ++i) {
+    EXPECT_NEAR(static_cast<double>(counts[p_ids[i]]) / kTrials, p_probs[i], 0.005) << "token " << p_ids[i];
+  }
+  // 0.35 + 0.25 from the point masses, then the sampled tail child against the residual {11: 0.75, 13: 0.25}:
+  // sum_x min(p_res(x), q(x)) = min(0.75, 0.2) + min(0.25, 0.5) = 0.45 of the remaining 0.40.
+  EXPECT_NEAR(static_cast<double>(accepted) / kTrials, 0.60 + 0.40 * 0.45, 0.005);
 }
 
 TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTargetDistribution) {

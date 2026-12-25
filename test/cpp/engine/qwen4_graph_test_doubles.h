@@ -136,6 +136,17 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
     slot_accepted_counts_[slot] = std::move(accepted_counts);
   }
 
+  // Every verify step runs this tree of drafts (row 0 is the root, `tokens[0]` unused) through the walk of the production
+  // device. The token after a row is the slot sampler's draw from `sampled_logits`, or TokenAt() of its position.
+  void SetTree(std::vector<int32_t> tokens, std::vector<int32_t> parents) {
+    SetDrafts(static_cast<int>(parents.size()) - 1, {0});
+    tree_tokens_ = std::move(tokens);
+    tree_parents_ = std::move(parents);
+  }
+  void SetTokenBudget(size_t slot, size_t tokens) override {
+    if (slot == 0) token_budget_ = tokens;
+  }
+
   // ---- observation ----
   struct PrefillPleHint {
     std::vector<int32_t> tokens;
@@ -512,6 +523,7 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
                                   size_t slot = 0) const {
     Qwen4CycleRecord record;
     const auto sampler = samplers.find(slot);
+    if (!tree_parents_.empty()) return TreeRecord(length, slot);
     if (sampler != samplers.end() && sampler->second) {
       const auto cb = sampled_draft_callbacks.find(slot);
       auto draft_tokens = sampled_draft_tokens;
@@ -588,6 +600,36 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
     return record;
   }
 
+  Qwen4CycleRecord TreeRecord(size_t length, size_t slot) const {
+    const auto sampler = samplers.find(slot);
+    const bool sampled = sampler != samplers.end() && sampler->second;
+    const auto callbacks = sampled_draft_callbacks.find(slot);
+    size_t position = length;
+    const auto walk = WalkQwen4Tree(
+        tree_parents_, token_budget_,
+        [&](int, std::span<const int> children, int& accepted) {
+          ++position;
+          const int32_t token = sampled ? sampler->second(sampled_logits) : TokenAt(position);
+          for (size_t c = 0; c < children.size() && accepted < 0; ++c) {
+            if (tree_tokens_[static_cast<size_t>(children[c])] == token) accepted = static_cast<int>(c);
+          }
+          return token;
+        },
+        sampled && callbacks != sampled_draft_callbacks.end() ? callbacks->second.is_stop : nullptr);
+    Qwen4CycleRecord record;
+    const std::array<int64_t*, 8> predictions{
+        &record.pred0, &record.pred1, &record.pred2, &record.pred3,
+        &record.pred4, &record.pred5, &record.pred6, &record.pred7};
+    for (size_t i = 0; i < walk.tokens.size(); ++i) *predictions[i] = walk.tokens[i];
+    record.accepted_count = static_cast<int>(walk.path.size()) - 1;
+    record.accepted = record.accepted_count > 0;
+    record.proposed_count = static_cast<int>(tree_parents_.size()) - 1;
+    record.new_pending = walk.tokens.back();
+    record.new_length = static_cast<int64_t>(length + walk.path.size());
+    record.tree = walk.verification;
+    return record;
+  }
+
   void Enqueue() {
     ledger_.RequireRoom(static_cast<size_t>(drafts_) + 1, "the next verify step");
     inflight_ = true;
@@ -611,6 +653,9 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
   int capacity_;
   bool mtp_;
   int drafts_{1};
+  std::vector<int32_t> tree_tokens_;  // SetTree
+  std::vector<int32_t> tree_parents_;
+  size_t token_budget_{8};
   std::vector<int> accepted_counts_;
   std::map<size_t, std::vector<int>> slot_accepted_counts_;  // SetSlotAcceptedCounts: a slot's own pattern
   size_t max_batch_size_{1};

@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #if defined(__GLIBCXX__)
@@ -835,6 +836,63 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
       }
     }
   }
+}
+
+int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<const float> target_probs,
+                               std::span<const int32_t> child_tokens,
+                               std::span<const TargetTokenSelection* const> children_q,
+                               const std::function<float()>& uniform, int& accepted_child) {
+  if (target_ids.empty() || target_ids.size() != target_probs.size() || child_tokens.size() != children_q.size()) {
+    throw std::invalid_argument("Tree node verification needs a target distribution and one proposal per child.");
+  }
+  std::vector<int32_t> ids(target_ids.begin(), target_ids.end());
+  std::vector<float> p(target_probs.begin(), target_probs.end());
+  std::vector<float> residual(p.size());
+  std::unordered_map<int32_t, float> q_mass;
+  accepted_child = -1;
+  for (size_t c = 0; c < child_tokens.size(); ++c) {
+    const TargetTokenSelection& q = *children_q[c];
+    const int32_t x = child_tokens[c];
+    q_mass.clear();
+    for (size_t i = 0; i < q.indices.size(); ++i) q_mass[q.indices[i]] += q.probs[i];
+    const auto drafted = q_mass.find(x);
+    const float q_x = drafted == q_mass.end() ? 0.0f : drafted->second;
+    float p_x = 0.0f;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (ids[i] == x) p_x += p[i];
+    }
+    if (q_x > 0.0f && uniform() < std::min(1.0f, p_x / q_x)) {
+      accepted_child = static_cast<int>(c);
+      return x;
+    }
+    float total = 0.0f;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      // Most children are point masses on x, and the target's support can be the whole vocabulary: skip the hashing.
+      float mass = 0.0f;
+      if (q_mass.size() == 1) {
+        if (ids[i] == q_mass.begin()->first) mass = q_mass.begin()->second;
+      } else if (const auto found = q_mass.find(ids[i]); found != q_mass.end()) {
+        mass = found->second;
+      }
+      residual[i] = std::max(0.0f, p[i] - mass);
+      total += residual[i];
+    }
+    // p == q (up to rounding) leaves no residual: a rejection then has probability zero, so keep p.
+    if (!(total > 0.0f)) continue;
+    for (size_t i = 0; i < ids.size(); ++i) p[i] = residual[i] / total;
+  }
+  float total = 0.0f;
+  for (const float mass : p) total += mass;
+  const float u = uniform() * total;
+  float cumulative = 0.0f;
+  size_t last = 0;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (!(p[i] > 0.0f)) continue;
+    last = i;
+    cumulative += p[i];
+    if (u < cumulative) return ids[i];
+  }
+  return ids[last];
 }
 
 size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
@@ -1899,6 +1957,20 @@ void BlockDrafter::ReleaseAll() {
   }
 }
 
+bool BlockDrafter::AcceptsSelectedInputs() const noexcept {
+  return fixed_single_request_ && fixed_padding_enabled_ && !model_->cpu_embedding_ &&
+         step_tensors_.packed_views.fixed_input_ids != nullptr &&
+         (context_window_ == 0 || context_window_ >= static_cast<size_t>(config_.block_size));
+}
+
+bool BlockDrafter::CanProposeAhead() const noexcept {
+  return graph_capture_enabled_ && AcceptsSelectedInputs();
+}
+
+void BlockDrafter::CommitAhead(const Request* request, size_t position) {
+  requests_.at(const_cast<Request*>(request)).cached_positions = position;
+}
+
 bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feeds,
                            std::vector<std::vector<int32_t>>& drafts,
                            std::vector<std::vector<TargetTokenSelection>>* draft_distributions,
@@ -2127,6 +2199,13 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   }
   const size_t num_tokens = layout.q_row_map.size();
   auto device = model_->p_device_inputs_;
+  const auto* select_inputs = feeds.size() == 1 ? feeds[0].select_inputs : nullptr;
+  if (select_inputs) {
+    if (!fixed_graph_step || !AcceptsSelectedInputs() || !device_selection || !drafts_wanted) {
+      throw std::logic_error("A block drafter step with device-selected inputs requires a fixed decode step.");
+    }
+    layout.min_kv_len = CheckedMetadataValue(feeds[0].first_position + 1 + block_size, "DFlash 2 KV length");
+  }
   // Bucketing the width lets a growing context keep replaying one captured graph instead of
   // retiring one at every block boundary; columns past the live KV length are never read. Steps
   // that cannot be captured keep the exact width so their bound inputs are unchanged. A pinned
@@ -2204,7 +2283,25 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
         layout.block_row_index, layout.cumulative_sequence_lengths, layout.past_sequence_lengths,
         layout.q_row_map, layout.qkv_row_map,
         input_ids_ptr, q_row_map, qkv_row_map_ptr, block_row_index_ptr,
-        anchor_row_index, cumulative_ptr, past_lengths_ptr);
+        anchor_row_index, cumulative_ptr, past_lengths_ptr, select_inputs == nullptr);
+    if (select_inputs) {
+      // One set of inputs per possible number of committed rows; the padding matches the fixed step above.
+      const auto packed = step_tensors_.packed_views.fixed_inputs_span.Span();
+      const int32_t block = static_cast<int32_t>(block_size);
+      std::vector<int32_t> templates(feed.aux_row_count * packed.size());
+      for (int32_t rows = 1; rows <= static_cast<int32_t>(feed.aux_row_count); ++rows) {
+        std::vector<int32_t> block_rows(block_size), q_rows(2 * block_size, 0), qkv_rows(2 * block_size, block);
+        for (int32_t row = 0; row < rows; ++row) qkv_rows[row] = block + row;
+        for (int32_t row = 0; row < block; ++row) block_rows[row] = rows + row;
+        for (int32_t row = 0; row < block; ++row) q_rows[rows + row] = qkv_rows[rows + row] = row;
+        const std::array<int32_t, 2> cumulative{0, rows + block};
+        DsparkPackedDecodeViews::FillInputs(
+            std::span<int32_t>(templates).subspan((rows - 1) * packed.size(), packed.size()), anchor_id,
+            config_.mask_token_id, block_size, rows - 1, block_rows, cumulative, layout.past_sequence_lengths, q_rows,
+            qkv_rows);
+      }
+      (*select_inputs)(packed.data(), templates);
+    }
 
     if (model_->cpu_embedding_) {
       embeddings = &StepTensor(step_tensors_.embeddings, device, model_->cpu_embedding_->type_,
@@ -2490,6 +2587,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     const auto& feed = feeds[i];
     auto& request_state = requests_.at(feed.request);
     request_state.adaptive_proposal = {};
+    if (select_inputs) continue;  // CommitAhead() advances the position
     request_state.cached_positions = CheckedAdd(
         feed.first_position, feed.aux_row_count, "DFlash 2 cached positions");
   }

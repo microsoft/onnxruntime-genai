@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -35,6 +36,16 @@ float Bf16ToFloat(uint16_t bits) {
   std::memcpy(&value, &widened, sizeof(value));
   return value;
 }
+
+// Waits for the stream when an exception leaves the scope: a run that returned early may still write to what the scope owns.
+struct DrainStreamOnException {
+  Qwen4Plane& plane;
+  void* stream;
+  int exceptions{std::uncaught_exceptions()};
+  ~DrainStreamOnException() {
+    if (std::uncaught_exceptions() > exceptions) (void)plane.stream_sync(stream);
+  }
+};
 
 // Expert-compaction wave of the ORT QMoE kernels for the dense prompt chunk of `m` rows that starts at `pos`.
 int PromptChunkCompactExperts(size_t pos, size_t m) {
@@ -674,6 +685,11 @@ void Qwen4GraphEngine::BuildFastPrefill() {
     SyncStream();
     fast->run_options = OrtRunOptions::Create();
     fast->run_options->AddConfigEntry("gpu_graph_id", "-1");
+    if (grow_kv_ahead_) {
+      fast->no_wait_run_options = OrtRunOptions::Create();
+      fast->no_wait_run_options->AddConfigEntry("gpu_graph_id", "-1");
+      fast->no_wait_run_options->AddConfigEntry("disable_synchronize_execution_providers", "1");
+    }
     fast_ = std::move(fast);
     return;
   }
@@ -777,6 +793,11 @@ void Qwen4GraphEngine::ShutdownFastPrefillPipeline() noexcept {
   fast_->ev_s0_embeds_uploaded.reset();
 }
 
+std::vector<int64_t> Qwen4GraphEngine::PromptIndexKeyShape(const std::string& name, size_t end) const {
+  const auto& slot_shape = shared_slot_shape_.at(name);
+  return symbolic_index_capacity_ && !stage0_ ? Qwen4PromptIndexKeyShape(slot_shape, end) : slot_shape;
+}
+
 void Qwen4GraphEngine::FastReset() {
   if (!fast_) return;
   fast_->states.clear();
@@ -803,8 +824,8 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
-  EnsureSlotKvPhysicalCapacity(slot, base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(static_cast<size_t>(slot), base, n);
+  MapKvForPromptChunk(slot, base + n, total_expected, grow_kv_ahead_);
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
   plane_.Check(plane_.memcpy_h2d(d_tokens_slot(slot) + 8 * base, chunk.data(), n * 8, stream_), "upload slot prompt");
@@ -893,6 +914,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
       return *views.back();
     };
     for (const auto& name : f.dense_inputs) {
+      if (BindPendingStateUpdateInput(*binding, name, slot, 1, 0, false)) continue;
       if (name == "input_ids")
         binding->BindInput(name.c_str(), view(d_tokens_slot(slot) + 8 * pos, {1, int64_t(m)}, i64));
       else if (name == "inputs_embeds")
@@ -901,7 +923,12 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         binding->BindInput(name.c_str(), view(f.ones.data(), {1, int64_t(m)}, i64));
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
-      else if (name == "committed_length")
+      else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
+      {
+        const int64_t tree_rows = static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "committed_length")
         binding->BindInput(name.c_str(), view(f.idx.data() + 0, {1}, i32));
       else if (name == "sequence_length_minus_one")
         binding->BindInput(name.c_str(), view(f.idx.data() + 4, {1}, i32));
@@ -928,7 +955,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         binding->BindInput(
             name.c_str(),
             view(shared_.at(name)->ptr + static_cast<size_t>(slot) * shared_slot_bytes_.at(name),
-                 shared_slot_shape_.at(name), shared_.at(name)->type));
+                 PromptIndexKeyShape(name, pos + m), shared_.at(name)->type));
       else if (banks_[cur_bank].tensors.count(name))
         binding->BindInput(
             name.c_str(),
@@ -973,7 +1000,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
           binding->BindOutput(
               name.c_str(),
               view(shared_.at(in_n)->ptr + static_cast<size_t>(slot) * shared_slot_bytes_.at(in_n),
-                   shared_slot_shape_.at(in_n), shared_.at(in_n)->type));
+                   PromptIndexKeyShape(in_n, pos + m), shared_.at(in_n)->type));
         } else {
           binding->BindOutput(
               name.c_str(),
@@ -984,7 +1011,10 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         binding->BindOutput(name.c_str(), *memory_info_);
       }
     }
-    RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, Qwen4SlotBit(static_cast<size_t>(slot)));
+    const DrainStreamOnException drain{plane_, stream_};
+    RunSession(*f.dense, (f.no_wait_run_options ? f.no_wait_run_options : f.run_options).get(), *binding, &prompt_run,
+               Qwen4SlotBit(static_cast<size_t>(slot)));
+    if (lo + m == n) GrowKvForNextPromptChunk(slot, base + n, total_expected);  // reading the logits below waits for the GPU
     if (lo + m == n) SaveSamplingLogits(*binding, static_cast<size_t>(slot),
                                         std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
     plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_slot(slot));
@@ -1085,7 +1115,8 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
   for (int b = 0; b < B_p; ++b) {
-    EnsureSlotKvPhysicalCapacity(first_slot + b, base + n + static_cast<size_t>(verify_rows_ + 8));
+    MapKvForPromptChunk(first_slot + b, base + n, run_hints_.ExpectedPrefillTokens(static_cast<size_t>(first_slot + b)),
+                        /*grows_ahead=*/false);
   }
 
   std::array<size_t, kMaxBatch> total_expected{};
@@ -1204,6 +1235,7 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
       return *views.back();
     };
     for (const auto& name : f.dense_inputs) {
+      if (BindPendingStateUpdateInput(*binding, name, first_slot, B_p, 0, false)) continue;
       if (name == "input_ids")
         binding->BindInput(name.c_str(), view(f.batch_ids.data(), {B_p, int64_t(m)}, i64));
       else if (name == "inputs_embeds")
@@ -1212,7 +1244,12 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
         binding->BindInput(name.c_str(), view(f.ones.data(), {B_p, int64_t(m)}, i64));
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(f.batch_pos.data(), {B_p, int64_t(m)}, i64));
-      else if (name == "committed_length")
+      else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
+      {
+        const int64_t tree_rows = static_cast<int64_t>(B_p) * static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "committed_length")
         binding->BindInput(name.c_str(), view(f.idx.data() + 0, {B_p}, i32));
       else if (name == "sequence_length_minus_one")
         binding->BindInput(name.c_str(), view(f.idx.data() + 8 * sizeof(int32_t), {1}, i32));
@@ -1386,8 +1423,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
-  EnsureKvPhysicalCapacity(base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(base, n);
+  for (int s = 0; s < max_batch_; ++s) MapKvForPromptChunk(s, base + n, total_expected, grow_kv_ahead_ && f.unified);
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
   plane_.Check(plane_.memcpy_h2d(d_tokens_.data() + 8 * base, chunk.data(), n * 8, stream_), "upload prompt");
@@ -1653,6 +1690,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           return *views.back();
         };
         for (const auto& name : f.dense_inputs) {
+          if (BindPendingStateUpdateInput(*binding, name, 0, 1, 0, false)) continue;
           if (name == "input_ids")
             binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
           else if (name == "inputs_embeds")
@@ -1661,7 +1699,12 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
             binding->BindInput(name.c_str(), view(f.ones.data(), {1, int64_t(m)}, i64));
           else if (name == "position_ids")
             binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
-          else if (name == "committed_length")
+          else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
+          {
+            const int64_t tree_rows = static_cast<int64_t>(m);
+            binding->BindInput(name.c_str(),
+                               view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+          } else if (name == "committed_length")
             binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 0, {1}, i32));
           else if (name == "sequence_length_minus_one")
             binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 4, {1}, i32));
@@ -1977,6 +2020,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         for (const auto& bspec : model_.bridge_specs_) s1_bspec_map.emplace(bspec.name, &bspec);
       }
       for (const auto& name : f.dense_inputs) {
+        if (BindPendingStateUpdateInput(*binding, name, 0, 1, 0, false)) continue;
         if (name == "input_ids")
           binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
         else if (name == "inputs_embeds")
@@ -1985,7 +2029,12 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindInput(name.c_str(), view(f.ones.data(), {1, int64_t(m)}, i64));
         else if (name == "position_ids")
           binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
-        else if (name == "committed_length")
+        else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
+        {
+          const int64_t tree_rows = static_cast<int64_t>(m);
+          binding->BindInput(name.c_str(),
+                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+        } else if (name == "committed_length")
           binding->BindInput(name.c_str(), view(f.idx.data() + 0, {1}, i32));
         else if (name == "sequence_length_minus_one")
           binding->BindInput(name.c_str(), view(f.idx.data() + 4, {1}, i32));
@@ -2004,7 +2053,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         } else if (store_.count(name))
           binding->BindInput(name.c_str(), *store_.at(name)->value);
         else if (shared_.count(name))
-          binding->BindInput(name.c_str(), *shared_.at(name)->value);
+          binding->BindInput(name.c_str(),
+                             view(shared_.at(name)->ptr, PromptIndexKeyShape(name, pos + m), shared_.at(name)->type));
         else if (banks_[0].tensors.count(name))
           binding->BindInput(name.c_str(), *banks_[0].tensors.at(name)->value);
         else if (auto bit = s1_bspec_map.find(name); bit != s1_bspec_map.end()) {
@@ -2047,9 +2097,10 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindOutput(name.c_str(), *state_update_tensors_.at(name)->value);
         } else if (name.rfind("present.", 0) == 0) {
           const std::string in_n = "past_key_values." + name.substr(8);
-          OrtValue& val = store_.count(in_n)    ? *store_.at(in_n)->value
-                          : shared_.count(in_n) ? *shared_.at(in_n)->value
-                                                : *banks_[1].tensors.at(in_n)->value;
+          OrtValue& val =
+              store_.count(in_n)    ? *store_.at(in_n)->value
+              : shared_.count(in_n) ? view(shared_.at(in_n)->ptr, PromptIndexKeyShape(in_n, pos + m), shared_.at(in_n)->type)
+                                    : *banks_[1].tensors.at(in_n)->value;
           binding->BindOutput(name.c_str(), val);
         } else if (name.rfind("head.present_mid.0.", 0) == 0) {
           const std::string sub = "past_key_values.0." + name.substr(19);
@@ -2071,15 +2122,15 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindOutput(name.c_str(), *memory_info_);
         }
       }
-      RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run);
+      const DrainStreamOnException drain{plane_, stream_};
+      RunSession(*f.dense, (f.no_wait_run_options ? f.no_wait_run_options : f.run_options).get(), *binding, &prompt_run);
+      if (lo + m == n) GrowKvForNextPromptChunk(0, base + n, total_expected);  // reading the logits below waits for the GPU
       if (lo + m == n) SaveSamplingLogits(*binding, 0,
                                           std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
       plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_.data());
       plane_.Check(plane_.memcpy_d2d(banks_[0].arena.data(), banks_[1].arena.data(), banks_[0].arena.size(), stream_),
                    "commit unified bank 0");
-      if (stage0_ || lo + m == n) {
-        SyncStream();
-      }
+      SyncStream();  // also before the next chunk reuses the pinned staging memory
       f.dense_length += m;
       max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
       if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {
@@ -2134,6 +2185,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       return *views.back();
     };
     for (const auto& name : f.dense_inputs) {
+      if (BindPendingStateUpdateInput(*binding, name, 0, 1, 0, false)) continue;
       if (name == "input_ids")
         binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
       else if (name == "inputs_embeds")
@@ -2142,7 +2194,12 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         binding->BindInput(name.c_str(), view(f.ones.data(), {1, int64_t(pos + m)}, i64));
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
-      else if (name == "logits_indices")
+      else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
+      {
+        const int64_t tree_rows = static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "logits_indices")
         binding->BindInput(name.c_str(), view(f.idx.data(), {1}, i64));
       else if (name == ple_name)
         binding->BindInput(name.c_str(), view(f.ples.data(), {1, int64_t(m), ple_width_}, bf16));
@@ -2318,7 +2375,12 @@ void Qwen4GraphEngine::FastHeadKvPrefill() {
           binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * (1 + lo), {1, int64_t(m)}, i64));
         else if (name == "position_ids")
           binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * (1 + lo), {1, int64_t(m)}, i64));
-        else if (name == "hidden_states")
+        else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
+        {
+          const int64_t tree_rows = static_cast<int64_t>(m);
+          binding->BindInput(name.c_str(),
+                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+        } else if (name == "hidden_states")
           binding->BindInput(name.c_str(), view(d_prompt_hidden_.data() + lo * row_bytes, {1, int64_t(m), hidden_width_}, bf16));
         else if (name == "committed_length")
           binding->BindInput(name.c_str(), view(f.idx.data(), {1}, i32));
@@ -2404,7 +2466,12 @@ void Qwen4GraphEngine::FastHeadKvPrefill() {
         binding->BindInput(name.c_str(), view(f.ones.data(), {1, int64_t(m)}, i64));
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * (1 + lo), {1, int64_t(m)}, i64));
-      else if (name == "past_position_ids")
+      else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
+      {
+        const int64_t tree_rows = static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "past_position_ids")
         binding->BindInput(name.c_str(), view(f.scratch.data(), {1, 0}, i64));
       else if (name == "past_key_values.0.index_key")
         binding->BindInput(name.c_str(), view(f.scratch.data(), {1, 0, 128}, bf16));

@@ -90,7 +90,7 @@ a text manifest) are loaded once to the device and handed to every session with 
 `prefill.enabled=false` keeps the bit-exact muted-fold S=2-step prompt path (the token gate reference); the fast prefill is
 tolerance level and not run-to-run reproducible. The test hook `ORT_QWEN4_FORCE_REJECT=1` (an environment variable of the process,
 read once when the Engine is constructed; it is not a `genai_config.json` key) replaces every draft, so the stream is the no-MTP greedy
-stream; `engine_gate.py --force-reject` and `mmlu_engine_eval.py --force-reject` set it for their Engine and clear an inherited value
+stream (a tree package verifies the root of its tree alone); `engine_gate.py --force-reject` and `mmlu_engine_eval.py --force-reject` set it for their Engine and clear an inherited value
 otherwise.
 
 ### DFlash2 S=8 packages (rc4): `SpeculativePrefixCommit` contract
@@ -165,6 +165,7 @@ completed zero-token turn with unavailable latency/throughput and raises on fail
 | --- | --- |
 | `qwen4_engine_util.py` | helpers shared by the scripts: CUDA EP registration and model loading with config overlays (`$QWEN4_OVERLAY_JSON`), the natural-text prompt pools, and `run_turn` (one greedy turn through `og.Engine`); registers the DLL directories on Windows |
 | `calibrate_qwen4_kv.py` | calibrate per-channel INT8 and FP8 KV-cache scales for the 12 target sparse-attention layers and 1 MTP-head sparse-attention layer; `--out` receives the `--quant-type` scales and the other quantization is written beside it under the name with the quantization token swapped (`kv_scales_int8_per_channel.json` -> `kv_scales_fp8_per_channel.json`, `scales.json` -> `scales.fp8_per_channel.json`), so the two files never collide (a collision is an error before any work) |
+| `calibrate_qwen4_dense.py` | collect the input statistics for `build_package.py --int4-dense --dense-calibration` from calibration texts (section 3 of the package builder); needs PyTorch with CUDA and the `onnxruntime` package, with a plugin CUDA EP in `--provider` or `$QWEN_PROVIDER` |
 | `smoke.py` | minimal example, prints the stream, speed and speculative statistics |
 | `engine_gate.py` | token-identity gate: greedy streams of the gate prompts against a `--reference` (a recording of `--no-mtp` or `--force-reject`, i.e. MTP == no-MTP, or another runner's streams); `--prefill steps` must be identical, `--prefill fast` is checked for an equal first token, equal prompt length and an identical prefix of at least `--min-fast-prefix` tokens and reported as agreement statistics; EOS mode and `--ignore-eos` fixed length |
 | `engine_behaviours.py` | (`--prefill steps\|fast`) stop tokens, limits, stop strings, cancel during prefill/decode, second request queued, continuation, rewind, capability errors, statistics |
@@ -197,6 +198,7 @@ the qualification scripts (acceptance histogram, calibration output names, the M
 `test/python/builder/test_qwen4_qualification_tools.py` (`cd test/python/builder && python -m pytest -q test_qwen4_qualification_tools.py`).
 `test/python/builder/test_qwen4_calibration_embeddings.py` additionally runs tiny CPU ONNX embedding graphs (including BF16)
 and checks dense/head-KV token and embedding bindings without a GPU or research checkpoint.
+`test_qwen4_dense_calibration.py` there covers the statistics and the rounding of calibrated INT4 projections.
 `engine_unit_tests --gtest_also_run_disabled_tests --gtest_filter='*RunOverhead*'` measures the host cost of one Engine step with
 an instantly answering device.
 
@@ -330,10 +332,23 @@ python tools/python/qwen4/build_package.py \
     - `separate` (`--no-consolidate-data-files`): keeps separate per-bank `.data` files and `10` `ple/ple_int8_00..09.data` shards.
 
 Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that graph exists; fresh builds, precision conversion and clean export use the base decoder otherwise. Clean export preserves attention operations rather than fusing a saved graph. New CUDA exports emit the fused DSA Q/K normalization, rotary inputs and output gate during graph construction and require ORT's fused `output_gate` ABI (ORT #34462).
+- **Tree verification (`--tree-budget N`)**: exports a target that verifies trees of `N` (2..7) drafts of the package's DFlash2 drafter instead of chains (UBTree, see `src/python/py/models/docs/qwen4.md`), writes `tree_qsa_constants.{txt,bin}` (`tree_package.py`) and configures one request slot in the base config and in every runtime profile. It needs float32 index caches (an `fp32*` precision profile or `--indexer-dtype fp32`); convert an existing package with `tools/python/qwen4_ubtree/build_ubtree_package.py` instead of `--base-pkg` / `--clean-from`.
 - **Clean Runtime-Only Model Packages (`--clean-package` / `--clean-from` / `rc8_*` presets)**:
   - Pass `--clean-package` to `build_package.py` or `build_package_gguf.py` (or `--clean-from <existing_pkg> --out <clean_pkg>` to `build_package.py`) to emit a clean model-data package without bundled `provider/*` runtime binaries, `*.matmulnbits_fpa_intb.tsv` / `*.lock` sidecars, `bank_metadata.json`, `qmoe_bank_metadata.json`, `package_manifest.json`, or `generation_config.json`.
   - `--clean-from` recovers the source target/drafter architecture, refreshes standard hardware tiers, and preserves custom profile IDs and their referenced graphs/data. Exported profiles win over source profiles with the same ID; a source-only profile whose eligibility overlaps an exported profile (the runtime would reject the ambiguity) is omitted, and each omitted ID is printed with the exported profile IDs it conflicts with and returned in `omitted_source_profiles`. Expert popularity files are optional; an existing source filename is reused when present. Qwen4 batched tiers use architecture-specific drafter reservations, not the Qwen3.8-only `6B + 7` formula.
   - `genai_config.json` sets `model.qwen4_graph.plane_library = ""` (selecting the plane built into `onnxruntime-genai-cuda`), sets `ep.cuda.gemm_tactic_cache_to_model = "0"` across `decoder` and `dflash2` sessions so inference leaves no `.tsv` / `.tsv.lock` sidecars in the model directory, and emits production-only monotonic `runtime_profiles` (omitting `32k` / `64k` / `128k` full-VRAM profiles so full-VRAM GPUs always get `256k` context across `B = 1, 2, 4, 8`, while routing `consumer-gpu-*` offload profiles to `model_int8kv.onnx` + `expert-profile.bin`).
+- **Fused CUDA kernels for Qwen4-35B-A3B (`--fused-kernels`)**: `--clean-from <package> --fused-kernels` also rewrites the exported graphs (`fused_kernels.py`). The weights of the target model stay the same:
+  - The drafter's LM head keeps the first 98,304 and the last 320 tokens.
+  - Verify steps compute only the rows of the drafted tokens.
+  - `GatedDeltaNetMixer` replaces the token mixer of a Gated DeltaNet layer and gets the `pending_state_update.*` inputs: the accepted transitions of a verify step are applied at the start of the next one, and the engine no longer replays them.
+  - `QMoE` with NVFP4 experts computes the shared expert: the `MatMulNBits` and `GatedAdd` behind it become its inputs 21 to 24 (INT8 weights). INT4 experts keep the separate nodes, which decode 1% faster.
+  - The drafter runs everything between two projections of a sublayer in one `ShiftMixTransition`.
+  - The source must be a package with one target graph and a DFlash2 drafter, without tree verification. The export fails without output when a graph does not have the expected form.
+  - `--int4-dense --hf-dir <checkpoint>` also converts 48 dense projections from INT8 to INT4, quantized from the checkpoint with a scale search: the LM head, the inputs of all token mixers (without the columns nothing reads), and the attention outputs except those of layers 11, 15 and 19. The recurrence outputs and the shared experts stay INT8. This is a trade: on an RTX 5090 a verify step takes 4.5 instead of 5.1 ms, and the KLD of the logits against the unquantized model rises from 0.05 to 0.08 in verify steps. The source package needs INT8 projections (the default `--linear-bits`), and `--hf-dir` must be the checkpoint it was built from: its INT8 weights are recomputed and compared first.
+  - `--dense-calibration <statistics.npz>` halves that loss at the same size and speed: the KLD in verify steps is 0.069 instead of 0.083. The columns of a weight are rounded one after the other, and the later ones compensate the error that each leaves in the output (GPTQ). This takes input statistics, which `calibrate_qwen4_dense.py` collects by running the source package over calibration texts. Use texts like those that the model will read and write, including its answers. The numbers are for 65,000 tokens of chats with answers of the model. 14,000 of them give most of the gain, 70,000 tokens of Markdown and source code about 60% of it. One file serves all packages of a checkpoint with INT8 projections, whatever the format of their experts. Statistics that were collected with other INT8 projections are rejected. If the GPU holds the source package only with offloaded experts, pass one of its runtime profiles to `calibrate_qwen4_dense.py`, for example `--runtime-profile consumer-gpu-16gb`.
+  - With INT4 projections the session option `ep.cuda.matmul_nbits_w8a8_prefill=2` selects their INT8 prompt kernel on SM 12.0. With the default of `1` only INT8 projections take it, and prompts run about 20% slower on an RTX 5090.
+  - The Engine section and, without `--runtime-profiles`, the runtime profiles of the source package are kept. The opt-in profile `gpu-single-request` is added, unless its eligibility overlaps that of another profile: with `max_batch_size` 1 the engine defers state updates and drafts ahead, which it does not do with more slots. Select it with `ORTGENAI_ENABLE_RUNTIME_PROFILE=gpu-single-request` when only one request runs at a time.
+  - The result needs an ONNX Runtime with these operators, inputs and option values. Prompts use the fused recurrence kernel when the session options set `ep.cuda.gated_delta_net_bf16_precision` to `bf16`. Set `ORT_CUDA_GEMM_TACTIC_CACHE_DIR` to a writable directory to keep the GEMM tuning results between processes: it cuts the load time and the first request of a process.
 - **Coexisting `model.onnx` (`256K` Standard RoPE) + `model_1m.onnx` (`1M` YaRN-4) (`--emit-1m-yarn-variant` / `rc8_*` presets)**:
   - Long-context capacity must be demonstrated by the selected graph's exported capacity metadata and bounded by its rotary tables. Renaming a legacy symbolic graph to `model_1m.onnx` does not qualify it for `512K` or `1M`.
   - The YaRN variant is constructed through shared `OnnxSourceModel`/`Model` emission: capacity, cache shapes, indexer attributes, and rotary initializers are supplied during construction, not patched into an exported graph. Existing weight slices retain their external references; saving the new header does not overwrite another component's `.onnx.data` file. This path requires the shared Python model-builder dependencies and uses the repository's `src/python/py/models` import path. CPU ORT rotary-table/capacity reload tests are not CUDA custom-op or full-model hardware parity evidence.
@@ -345,6 +360,30 @@ Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that gra
 python tools/python/qwen4/build_package.py \
   --clean-from /data/tlwu/qwen_flash_next_rc6_2b375_fp32 \
   --out /data/tlwu/qwen_flash_next_rc7_2b375_fp32
+
+# Rewrite a Qwen4-35B-A3B package for the fused CUDA kernels:
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_dflash2_fused \
+  --fused-kernels
+
+# The same with INT4 instead of INT8 weights in 48 dense projections:
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
+  --fused-kernels --int4-dense \
+  --hf-dir /data/tlwu/Qwen4-35B-A3B
+
+# The same with compensated rounding errors. Every line of texts.jsonl is a chat {"messages": [...]} or {"text": "..."}:
+python tools/python/qwen4/calibrate_qwen4_dense.py \
+  --package /data/tlwu/qmoe_nvfp4_dflash2 \
+  --texts texts.jsonl \
+  --out dense_statistics.npz
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
+  --fused-kernels --int4-dense --dense-calibration dense_statistics.npz \
+  --hf-dir /data/tlwu/Qwen4-35B-A3B
 
 # Or build a clean RC6 package directly from checkpoints:
 python tools/python/qwen4/build_package.py \
@@ -725,3 +764,7 @@ When MoE CPU/GPU offload is enabled on single-slot unified targets (`max_batch_s
 - **Resident in VRAM**: Fixed-size GDN recurrent/convolution banks (36 layers), QSA `PackedSparseAttentionIndexer` compressed `index_key`s (12 layers, still eligible for elastic VMM), `dflash2` sliding-window KV, and a fixed hot-block cache per streamed QSA layer (minimum `16,448` tokens / `4,112` 4-token blocks for zero-overflow `S=8` verification, default `32,768` tokens at `>= 64K`).
 - **Streamed from pinned host RAM**: Authoritative `past_key_values.<L>.key|value` buffers (`cudaHostAllocMapped`), avoiding long-context KV VRAM growth and MoE expert eviction at `100K`–`256K` context. On hosts with `< 48 GiB` physical RAM, `ResolveQwen4StreamedQsaLayers` caps pinned host KV at `~1/18` of physical RAM (accounting for `INT8` vs `FP16`/`BF16` KV element size) so cold MoE experts retain OS standby page-cache headroom.
 - **Activation & overrides**: Auto-activates at `kv_capacity >= 65536` when elastic VMM KV is unavailable; when elastic VMM KV is active, short-context `<= 32K` sessions keep elastic VMM by default and long-context streaming can be enabled explicitly via `ORT_QWEN4_KV_STREAMING=on` (or `ep.cuda.dsa_kv_hot_cache_tokens` / `ORT_QWEN4_KV_RESIDENT=<tokens>`), plus `ORT_QWEN4_KV_STREAM_LAYERS=<0..12>`.
+
+### Prefix snapshots of long prompts
+
+The engine saves the state of a prompt for later requests with the same prefix: 2.9 GB for 255K tokens of Qwen4-35B. The Qwen4-35B profile `consumer-gpu-32gb` keeps 1 GiB of device memory free when it saves one and moves a snapshot that does not fit to host memory (up to 4 GiB). Beyond about 170K tokens, a snapshot in device memory would fill the card, and Windows would page device memory while decoding.

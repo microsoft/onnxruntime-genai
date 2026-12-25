@@ -38,6 +38,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#include <iostream>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -187,6 +188,13 @@ std::vector<int64_t> ResolveQwen4CacheSlotShape(const std::string& name, std::ve
     if (shape[1] <= 0) shape[1] = (kv_capacity / kQwen4IndexKeyRatio) + 1;
   }
   return FixedShape(std::move(shape));
+}
+
+std::vector<int64_t> Qwen4PromptIndexKeyShape(std::vector<int64_t> slot_shape, size_t end) {
+  size_t blocks = 16384;
+  while (blocks < end / kQwen4IndexKeyRatio + 1) blocks *= 2;
+  slot_shape.at(1) = std::min(slot_shape.at(1), static_cast<int64_t>(blocks));
+  return slot_shape;
 }
 
 Qwen4CacheStateKind ClassifyQwen4CacheState(const std::string& name) {
@@ -1921,8 +1929,16 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
       throw std::runtime_error("DFlash experiment requires unified folded prefill");
     if (!model_.session_info_.HasOutput("aux_hidden_states"))
       throw std::runtime_error("DFlash experiment requires the target graph to expose aux_hidden_states");
-    if (model_.config_->model.dflash2.num_draft_tokens != verify_rows_ - 1)
+    // A linear DFlash step verifies the drafter's whole block; a UBTree step verifies a tree of at most
+    // verify_rows_ - 1 nodes drawn from the block's depths.
+    if (tree_mode_ ? model_.config_->model.dflash2.num_draft_tokens < 1
+                   : model_.config_->model.dflash2.num_draft_tokens != verify_rows_ - 1)
       throw std::runtime_error("DFlash draft count must match target prefix-state width");
+    // Sampled tree turns draft from the features prefill saves only for an active sampled proposal.
+    if (tree_mode_ &&
+        model_.config_->model.dflash2.sampled_proposal == Config::Model::Dflash2::SampledProposal::None)
+      throw std::runtime_error(
+          "qwen4_graph: tree verification needs a model.dflash2.sampled_proposal other than \"none\"");
     const bool skip_sanitizer = Qwen4DflashSkipsInputSanitizer();
     auto draft_config = CreateDflash2Config(*model_.config_);
     draft_config->model.embedding.filename.clear();
@@ -2028,16 +2044,23 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
         FastAppend(prompt);
         FastHandoff();
         size_t pos = 0;
+        // A tree step drafts through DraftTreeSlot (the lattice of every block depth), not a linear chain.
+        const auto warm_draft = [&](size_t rows, size_t position) {
+          if (tree_mode_)
+            DraftTreeSlot(d_dflash_prompt_.data(), rows, position, 1000);
+          else
+            Draft(d_dflash_prompt_.data(), rows, position, 1000, true);
+        };
         if (const auto saved = slot_dflash_prompt_[0].TakeSavedChunk()) {
           for (int rep = 0; rep < 5; ++rep) {
             dflash_->ReleaseAll();
-            Draft(d_dflash_prompt_.data(), saved->rows, saved->position, 1000, true);
+            warm_draft(saved->rows, saved->position);
           }
           pos = saved->position + saved->rows;
         }
         for (size_t r = 1; r <= (max_batch_ == 1 ? size_t{1} : static_cast<size_t>(verify_rows_)); ++r) {
           for (int rep = 0; rep < 5; ++rep) {
-            Draft(d_dflash_prompt_.data(), r, pos, 1000, true);
+            warm_draft(r, pos);
             pos += r;
           }
           // A drafter that pads its decode steps replays the one graph the first row width captured for every width.
@@ -2101,7 +2124,12 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   log_live_batch_runs_ = GetQwen4Env("TEST_LOG_BATCH_TARGET_RUNS") == "1";
   if (PrefixCachingEnabled()) DescribeState();
   if (g_log.enabled)
-    Log("qwen4_graph") << "engine ready: ple register " << ple_register_seconds << " s, warmup " << warmup_seconds
+    Log("qwen4_graph") << "engine ready: ple register " << ple_register_seconds << " s ("
+                       << (ple_staged_         ? "staged"
+                           : ple_->pinned_copy ? "pinned copy"
+                           : ple_->device_copy ? "device"
+                                               : "pinned")
+                       << "), warmup " << warmup_seconds
                        << " s, mtp=" << mtp_enabled_ << " fold=" << fold_ << " fast_prefill=" << (fast_ != nullptr) << std::endl;
 }
 
@@ -2267,18 +2295,20 @@ void Qwen4GraphEngine::EnsureSlotKvPhysicalCapacity(int slot, size_t required_po
     }
   }
 
+  std::vector<PlaneVmmPageRequest> missing_pages;
   for (auto* map_ptr : {&store_, &shared_}) {
     for (auto& [_, t] : *map_ptr) {
-      if (t->vmm.valid()) t->vmm.EnsureSlotTokenWatermarks(next_wms);
+      if (t->vmm.valid()) t->vmm.CollectMissingPages(next_wms, missing_pages);
     }
   }
   if (stage0_) {
     for (auto* map_ptr : {&stage0_->store, &stage0_->shared}) {
       for (auto& [_, t] : *map_ptr) {
-        if (t->vmm.valid()) t->vmm.EnsureSlotTokenWatermarks(next_wms);
+        if (t->vmm.valid()) t->vmm.CollectMissingPages(next_wms, missing_pages);
       }
     }
   }
+  PlaneVmmTensor::MapPages(plane_, missing_pages);
   slot_mapped_kv_watermarks_ = std::move(next_wms);
   mapped_kv_watermark_ = new_max_wm;
 }
@@ -2288,6 +2318,40 @@ void Qwen4GraphEngine::EnsureKvPhysicalCapacity(size_t required_positions) {
   for (int s = 0; s < max_batch_; ++s) {
     EnsureSlotKvPhysicalCapacity(s, required_positions);
   }
+}
+
+bool Qwen4GraphEngine::TryEnsureSlotKvPhysicalCapacity(int slot, size_t positions) {
+  try {
+    EnsureSlotKvPhysicalCapacity(slot, positions);
+    return true;
+  } catch (const std::exception&) {
+    // Some of the tensors can have got their pages.
+    for (auto* map_ptr : {&store_, &shared_}) {
+      for (auto& [_, t] : *map_ptr) {
+        if (t->vmm.valid()) t->vmm.ShrinkToSlotTokenWatermarks(slot_mapped_kv_watermarks_);
+      }
+    }
+    if (stage0_) {
+      for (auto* map_ptr : {&stage0_->store, &stage0_->shared}) {
+        for (auto& [_, t] : *map_ptr) {
+          if (t->vmm.valid()) t->vmm.ShrinkToSlotTokenWatermarks(slot_mapped_kv_watermarks_);
+        }
+      }
+    }
+    return false;
+  }
+}
+
+void Qwen4GraphEngine::MapKvForPromptChunk(int slot, size_t end, size_t total_expected, bool grows_ahead) {
+  const size_t tail = static_cast<size_t>(verify_rows_ + 8);
+  if (!grows_ahead && total_expected > end && TryEnsureSlotKvPhysicalCapacity(slot, total_expected + tail)) return;
+  EnsureSlotKvPhysicalCapacity(slot, end + tail);
+}
+
+void Qwen4GraphEngine::GrowKvForNextPromptChunk(int slot, size_t ingested, size_t total_expected) {
+  if (!grow_kv_ahead_ || total_expected <= ingested) return;
+  const size_t next = std::min(total_expected, ingested + static_cast<size_t>(fast_->chunk));
+  (void)TryEnsureSlotKvPhysicalCapacity(slot, next + static_cast<size_t>(verify_rows_ + 8));
 }
 
 void Qwen4GraphEngine::ShrinkKvPhysicalCapacityToFloor() {
@@ -2460,6 +2524,10 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   if (max_batch_ != 1 || verify_rows_ <= 3) {
     unavailable("it needs one slot and more than three verify rows (slots " + std::to_string(max_batch_) +
                 ", verify rows " + std::to_string(verify_rows_) + ")");
+    return;
+  }
+  if (tree_mode_) {
+    unavailable("tree verification runs every verify row");
     return;
   }
   if (!Qwen4PlaneSupportsActiveVerifyRows(plane_)) {
@@ -2651,6 +2719,9 @@ void Qwen4GraphEngine::BuildTarget() {
   const int dev_id = model_.p_device_->GetDeviceId(nullptr);
   const bool moe_offload_enabled =
       ParseQwen4MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
+  // With expert offload, also to a peer GPU, the pages come out of the expert cache, which the chunk on the GPU may still be
+  // reading.
+  grow_kv_ahead_ = vmm_kv_enabled_ && model_.expert_placement_ == Qwen4ExpertPlacement::kFullGpu;
   // The model enables at most one of the elastic KV store and the VMM KV tensors; a Stage 0 pipeline uses the latter.
   const bool use_elastic_kv =
       !model_.dual_gpu_ && !model_.vmm_kv_enabled_ &&
@@ -2734,7 +2805,9 @@ void Qwen4GraphEngine::BuildTarget() {
           name == "past_position_ids" ? tensor->shape.size() - 1 : tensor->shape.size() - 2,
           1, 0, name != "past_position_ids"};
     } else if (kinds[name] == Kind::kShared) {
-      const auto slot_shape = ResolveQwen4CacheSlotShape(name, info.GetInputShape(name), capacity_);
+      const auto graph_shape = info.GetInputShape(name);
+      symbolic_index_capacity_ = symbolic_index_capacity_ && graph_shape.size() == 3 && graph_shape[1] <= 0;
+      const auto slot_shape = ResolveQwen4CacheSlotShape(name, graph_shape, capacity_);
       const auto dtype = info.GetInputDataType(name);
       shared_slot_shape_[name] = slot_shape;
       shared_slot_bytes_[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
@@ -2763,6 +2836,24 @@ void Qwen4GraphEngine::BuildTarget() {
     }
   }
 
+  // A target with tree_parent_ids verifies UBTree trees: its compact captures cover every verify row (a tree can accept
+  // a path that ends at its last row), so it verifies `capacity` rows instead of capacity + 1.
+  tree_mode_ = info.HasInput(kQwen4TreeParentIds);
+  if (tree_mode_) {
+    if (model_.config_->model.dflash2.tree_budget <= 0 || model_.config_->model.dflash2.filename.empty())
+      throw std::runtime_error(
+          "qwen4_graph: a target with tree_parent_ids needs a UBTree drafter (model.dflash2.tree_budget > 0)");
+    if (max_batch_ != 1 || model_.dual_gpu_ || !fold_)
+      throw std::runtime_error(
+          "qwen4_graph: tree verification supports one request slot on one GPU with the fold stack");
+    if (!plane_.tree_gather_rows || !plane_.tree_pool_index_keys)
+      throw std::runtime_error("qwen4_graph: the plane library lacks the tree commit exports");
+    // The tree commit gathers and re-pools the resident QSA KV rows; streamed (hot-window) caches are not handled.
+    if (kv_streaming_)
+      throw std::runtime_error(
+          "qwen4_graph: tree verification does not support QSA KV streaming; set the session option "
+          "ep.cuda.dsa_kv_hot_cache_tokens=0");
+  }
   // Detect multi-draft verification width from target graph outputs (state_update.* -> S = capacity+1,
   // present_mid3 -> S=4, present_mid2 -> S=3, else S=2).
   verify_rows_ = 2;
@@ -2776,6 +2867,10 @@ void Qwen4GraphEngine::BuildTarget() {
       su_slot_shape_[name] = su_shape;
       su_slot_bytes_[name] = Elements(su_shape) * Ort::SizeOf(su_dtype);
       NewDeviceTensor(state_update_tensors_, name, with_batch(su_shape, max_batch_), su_dtype);
+      if (info.HasInput("pending_" + name)) {
+        deferred_state_updates_ = true;
+        NewDeviceTensor(state_update_alternate_tensors_, name, with_batch(su_shape, max_batch_), su_dtype);
+      }
       if (name.find(".conv_value") != std::string::npos || name.find(".indexer_value") != std::string::npos) {
         if (su_shape.size() >= 2 && su_shape[1] > 0) {
           state_update_capacity_ = std::max(state_update_capacity_, static_cast<int>(su_shape[1]));
@@ -2788,12 +2883,34 @@ void Qwen4GraphEngine::BuildTarget() {
     }
   }
   slot_ledgers_.assign(max_batch_, Qwen4DecodeLedger{capacity_});
+  if (deferred_state_updates_) {
+    if (!info.HasInput(kQwen4PendingStateUpdateCount))
+      throw std::runtime_error("qwen4_graph: pending_state_update inputs need pending_state_update_count");
+    if (model_.dual_gpu_ || tree_mode_)
+      throw std::runtime_error(
+          "qwen4_graph: deferred state updates support neither a split target nor tree verification");
+    const auto names_of = [](const auto& tensors) {
+      std::vector<std::string> names;
+      for (const auto& [name, _] : tensors) names.push_back(name);
+      return names;
+    };
+    RequireQwen4DeferredRecurrentStates(names_of(state_update_tensors_), names_of(state_update_alternate_tensors_));
+    std::vector<int32_t> counts(static_cast<size_t>(max_batch_) * 2 + kMaxVerifyRows + 2, -1);
+    for (int i = 0; i <= kMaxVerifyRows; ++i) counts[static_cast<size_t>(max_batch_) + 1 + i] = i;
+    pending_counts_ = PlaneBuffer(plane_, counts.size() * sizeof(int32_t), stream_);
+    plane_.Check(plane_.memcpy_h2d(pending_counts_.data(), counts.data(), counts.size() * sizeof(int32_t), stream_),
+                 "init pending state update counts");
+    SyncStream();
+  }
   if (compact_state_updates_) {
     RequireQwen4CompactReplayExecution(fold_, state_update_capacity_);
-    if (state_update_capacity_ <= 0 || state_update_capacity_ + 1 > kMaxVerifyRows)
+    // A step is deferred only when its captures cover every row, as in tree mode.
+    const int capture_rows =
+        tree_mode_ || deferred_state_updates_ ? state_update_capacity_ : state_update_capacity_ + 1;
+    if (state_update_capacity_ <= 0 || capture_rows > kMaxVerifyRows)
       throw std::runtime_error("qwen4_graph: invalid compact state_update_capacity " +
                                std::to_string(state_update_capacity_));
-    verify_rows_ = state_update_capacity_ + 1;
+    verify_rows_ = capture_rows;
     num_banks_ = 2;
     ledger_.SetCompactPingPong(true, verify_rows_);
     for (auto& sl : slot_ledgers_) sl.SetCompactPingPong(true, verify_rows_);
@@ -2853,9 +2970,10 @@ void Qwen4GraphEngine::BuildTarget() {
       for (int s = 0; s < max_batch_; ++s) {
         std::vector<Qwen4StateReplayDesc> fast_descs;
         std::vector<Qwen4StateReplayDesc> generic_descs;
+        std::vector<Qwen4StateReplayDesc> deferred_generic_descs;
         for (const auto& state_update : state_update_tensors_) {
           const auto& su_name = state_update.first;
-          const auto& su_tensor = state_update.second;
+          const DevTensor* su_tensor = &StateUpdateTensor(su_name, k);
           const size_t dot1 = su_name.find('.');
           const size_t dot2 = su_name.find('.', dot1 + 1);
           const std::string lid_str = su_name.substr(dot1 + 1, dot2 - dot1 - 1);
@@ -2917,8 +3035,9 @@ void Qwen4GraphEngine::BuildTarget() {
             request.state = state_of(state_name, src_t);
             request.update = update_of();
             // A history-first state needs the plane capability of its layout; a channel-first one keeps loading without it.
-            generic_descs.push_back(MakeQwen4ConvReplayDescriptor(plane_, request, src_t.ptr + st_off, dst_t.ptr + st_off,
-                                                                  su_tensor->ptr + su_off));
+            auto& descs = state_update_alternate_tensors_.count(su_name) ? deferred_generic_descs : generic_descs;
+            descs.push_back(MakeQwen4ConvReplayDescriptor(plane_, request, src_t.ptr + st_off, dst_t.ptr + st_off,
+                                                          su_tensor->ptr + su_off));
           } else if (kind_str == "indexer_value") {
             const std::string buf_name = "past_key_values." + lid_str + ".index_buffer";
             const std::string len_name = "past_key_values." + lid_str + ".index_lengths";
@@ -2960,6 +3079,8 @@ void Qwen4GraphEngine::BuildTarget() {
             throw std::runtime_error("qwen4_graph: unsupported state_update output " + su_name);
           }
         }
+        replay_deferred_generic_count_ = static_cast<int>(deferred_generic_descs.size());
+        generic_descs.insert(generic_descs.end(), deferred_generic_descs.begin(), deferred_generic_descs.end());
         replay_fast_count_ = static_cast<int>(fast_descs.size());
         replay_generic_count_ = static_cast<int>(generic_descs.size());
         std::vector<Qwen4StateReplayDesc> all_descs = std::move(fast_descs);
@@ -2976,6 +3097,10 @@ void Qwen4GraphEngine::BuildTarget() {
       }
     }
     SyncStream();
+  }
+  if (tree_mode_) {
+    if (!compact_state_updates_) throw std::runtime_error("qwen4_graph: tree verification needs compact state updates");
+    BuildTreeCommitDescs();
   }
 
   if (fold_) {
@@ -3138,9 +3263,15 @@ void Qwen4GraphEngine::BuildTarget() {
           {0, rows});
     if (info.HasInput("state_update_capture_count"))
       set32(NewDeviceTensor(in.tensors, "state_update_capture_count", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
-            {rows - 1});
+            {tree_mode_ || deferred_state_updates_ ? rows : rows - 1});
     if (info.HasInput("logits_indices"))
       set64(NewDeviceTensor(in.tensors, "logits_indices", {rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64), arange);
+    if (tree_mode_) {
+      DevTensor* parents =
+          NewDeviceTensor(in.tensors, kQwen4TreeParentIds, {rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+      set32(parents, std::vector<int32_t>(static_cast<size_t>(rows), -2));
+      in.tree_parents = parents->ptr;
+    }
   }
   SyncStream();
 
@@ -3256,6 +3387,7 @@ void Qwen4GraphEngine::BuildTarget() {
         return own[name].get();
       };
       for (const auto& name : in_names) {
+        if (BindPendingStateUpdateInput(*d.binding, name, 0, 1, k, true)) continue;
         DevTensor* t = nullptr;
         switch (kinds[name]) {
           case Kind::kStore:
@@ -3348,9 +3480,9 @@ void Qwen4GraphEngine::BuildTarget() {
         else if (StartsWith(name, "present_mid3."))
           t = state_for(name.substr(13), mid3_bank, name);
         else if (StartsWith(name, "state_update."))
-          t = max_batch_ == 1 ? state_update_tensors_.at(name).get()
-                              : add_view(name, state_update_tensors_.at(name)->ptr, su_slot_shape_.at(name),
-                                         state_update_tensors_.at(name)->type);
+          t = max_batch_ == 1 ? &StateUpdateTensor(name, k)
+                              : add_view(name, StateUpdateTensor(name, k).ptr, su_slot_shape_.at(name),
+                                         StateUpdateTensor(name, k).type);
         else if (StartsWith(name, "present."))
           t = state_for(name.substr(8), out_bank, name);
         else if (name == "logits")
@@ -3396,7 +3528,7 @@ void Qwen4GraphEngine::BuildTarget() {
         };
         std::vector<int64_t> ones(B * rows, 1), arange(B * rows);
         for (int r = 0; r < B * rows; ++r) arange[r] = r;
-        std::vector<int32_t> cu_seq(B + 1), cap_cnt(B, rows - 1);
+        std::vector<int32_t> cu_seq(B + 1), cap_cnt(B, deferred_state_updates_ ? rows : rows - 1);
         for (int b = 0; b <= B; ++b) cu_seq[b] = b * rows;
 
         in.input_ids = NewDeviceTensor(in.tensors, "input_ids", {B, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)->ptr;
@@ -3449,6 +3581,7 @@ void Qwen4GraphEngine::BuildTarget() {
           };
           const auto i64 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
           for (const auto& name : in_names) {
+            if (BindPendingStateUpdateInput(*d.binding, name, first_slot, B, k, false)) continue;
             DevTensor* t = nullptr;
             switch (kinds[name]) {
               case Kind::kStore:
@@ -3518,9 +3651,9 @@ void Qwen4GraphEngine::BuildTarget() {
               t = add_view(name, store_["past_position_ids"]->ptr + static_cast<size_t>(first_slot) * store_slot_bytes_.at("past_position_ids"),
                            with_batch(store_slot_shape_["past_position_ids"], B), store_["past_position_ids"]->type);
             else if (StartsWith(name, "state_update."))
-              t = add_view(name, state_update_tensors_.at(name)->ptr + static_cast<size_t>(first_slot) * su_slot_bytes_.at(name),
-                           with_batch(su_slot_shape_.at(name), B),
-                           state_update_tensors_.at(name)->type);
+              t = add_view(name,
+                           StateUpdateTensor(name, k).ptr + static_cast<size_t>(first_slot) * su_slot_bytes_.at(name),
+                           with_batch(su_slot_shape_.at(name), B), StateUpdateTensor(name, k).type);
             else if (StartsWith(name, "present."))
               t = state_for(name.substr(8), out_bank, name);
             else if (name == "logits")
@@ -4154,6 +4287,21 @@ void Qwen4GraphEngine::RestorePrefix(const Qwen4PrefixState& state, std::span<co
 
 void Qwen4GraphEngine::Reset() {
   SyncStream();
+  drafted_ahead_ = false;
+  tree_inflight_ = false;
+  tree_path_.clear();
+  tree_token_budget_ = kMaxVerifyRows;
+  if (tree_profile_ && tree_steps_ > 0) {
+    const double steps = static_cast<double>(tree_steps_);
+    std::cerr << "qwen4_graph tree profile: " << tree_steps_ << " steps, AL "
+              << 1.0 + static_cast<double>(tree_accepted_) / steps << ", ms/step draft "
+              << 1e3 * tree_seconds_[0] / steps << " enqueue " << 1e3 * tree_seconds_[1] / steps << " wait "
+              << 1e3 * tree_seconds_[2] / steps << " commit " << 1e3 * tree_seconds_[3] / steps << " (draft: sync "
+              << 1e3 * tree_seconds_[4] / steps << " propose " << 1e3 * tree_seconds_[5] / steps << " build "
+              << 1e3 * tree_seconds_[6] / steps << ")" << std::endl;
+    tree_steps_ = tree_accepted_ = 0;
+    for (double& seconds : tree_seconds_) seconds = 0.0;
+  }
   pending_prefill_ple_tokens_.clear();
   if (dflash_) dflash_->ReleaseAll();
   for (auto& features : slot_dflash_prompt_) features.Reset();
@@ -4209,6 +4357,7 @@ void Qwen4GraphEngine::Reset() {
     plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 reset");
   }
   plane_.Check(plane_.device_memset(ctl_.data(), 0, ctl_.size(), stream_), "clear ctl");
+  SetPendingStateUpdates(-1);
   std::memset(result_host_, 0, static_cast<size_t>(max_batch_) * kRing * 8 * sizeof(int64_t));
   stage_host_[0] = stage_host_[1] = ple_->params.eos;
   for (int s = 0; s < max_batch_; ++s) {
@@ -4447,6 +4596,59 @@ void Qwen4GraphEngine::ReplayStateUpdatesSlot(int src_bank, int slot, size_t kep
                "replay compact state updates");
 }
 
+DevTensor& Qwen4GraphEngine::StateUpdateTensor(const std::string& name, int bank) const {
+  if (bank % 2 == 1) {
+    if (const auto found = state_update_alternate_tensors_.find(name); found != state_update_alternate_tensors_.end())
+      return *found->second;
+  }
+  return *state_update_tensors_.at(name);
+}
+
+bool Qwen4GraphEngine::BindPendingStateUpdateInput(OrtIoBinding& binding, const std::string& name, int first_slot,
+                                                   int batch, int bank, bool may_defer) {
+  if (!StartsWith(name, "pending_state_update")) return false;
+  auto view = [&](uint8_t* ptr, std::vector<int64_t> shape, ONNXTensorElementDataType type) {
+    binding.BindInput(name.c_str(), *MakeTensor(ptr, std::move(shape), type)->value);
+  };
+  if (name == kQwen4PendingStateUpdateCount) {
+    const size_t word = may_defer && max_batch_ == 1 ? 0 : static_cast<size_t>(max_batch_ + kMaxVerifyRows + 2);
+    view(pending_counts_.data() + word * sizeof(int32_t), {batch}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+    return true;
+  }
+  const std::string update = name.substr(std::string("pending_").size());
+  if (!state_update_alternate_tensors_.count(update))
+    throw std::runtime_error("qwen4_graph: the target input " + name + " has no output " + update);
+  const DevTensor& pending = StateUpdateTensor(update, bank ^ 1);
+  std::vector<int64_t> shape = su_slot_shape_.at(update);
+  shape[0] = batch;
+  view(pending.ptr + static_cast<size_t>(first_slot) * su_slot_bytes_.at(update), std::move(shape), pending.type);
+  return true;
+}
+
+void Qwen4GraphEngine::SetPendingStateUpdates(int count) {
+  if (!deferred_state_updates_ || max_batch_ != 1) return;
+  deferral_active_ = count >= 0;
+  plane_.Check(plane_.memcpy_d2d(pending_counts_.data(), pending_counts_.data() + (2 + count) * sizeof(int32_t),
+                                 sizeof(int32_t), stream_),
+               "set pending state updates");
+}
+
+void Qwen4GraphEngine::CommitStateUpdates(int src_bank, size_t kept_count) {
+  if (!compact_state_updates_) return;
+  if (deferral_active_) {
+    const int generic_count = replay_generic_count_ - replay_deferred_generic_count_;
+    if (kept_count < static_cast<size_t>(verify_rows_) && generic_count > 0) {
+      const uint8_t* descs = slot_replay_descs_dev_[src_bank % 2][0].data();
+      plane_.Check(plane_.replay_state_updates(stream_, descs + replay_fast_count_ * sizeof(Qwen4StateReplayDesc), 0,
+                                               generic_count, 1, static_cast<int>(kept_count)),
+                   "replay compact state updates");
+    }
+    SetPendingStateUpdates(static_cast<int>(kept_count));
+    return;
+  }
+  ReplayStateUpdates(src_bank, kept_count);
+}
+
 int64_t Qwen4GraphEngine::ReadCtl(int index) {
   return ReadCtlSlot(0, index);
 }
@@ -4663,6 +4865,10 @@ void Qwen4GraphEngine::SetTokenSampler(size_t slot, TokenSampler sampler) {
     sampled_draft_callbacks_[slot] = {};
     ClearSampledDraftState(static_cast<int>(slot));
   }
+}
+
+void Qwen4GraphEngine::SetTokenBudget(size_t slot, size_t tokens) {
+  if (slot == 0) tree_token_budget_ = tokens;  // tree verification serves one slot
 }
 
 void Qwen4GraphEngine::SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) {
@@ -5214,6 +5420,11 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
     direction = &dirs_[verify_rows_ - 1][bank];
   } else {
     MutedPrefillSlot(slot, true);
+    // A linear run: replace the parents the last tree step left in the inputs.
+    if (tree_mode_)
+      plane_.Check(plane_.memcpy_d2d(inputs_[rows - 1].tree_parents, TreeLinearParents(rows),
+                                     static_cast<size_t>(rows) * sizeof(int32_t), stream_),
+                   "linear tree parents");
     for (int r = 0; r < rows; ++r) {
       PrepRow(rows, r, ctl_.data(), ctl_.data() + 8, r,
               r == 0 ? ctx_commit_.data() : ctx_a_.data() + 16 * (r - 1),
@@ -5321,6 +5532,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot), 16, stream_), "commit sampled context");
   MutedPrefillSlot(slot, false);
   sampled_inflight_[slot] = false;
+  tree_path_.clear();
   Qwen4CycleRecord record;
   record.pred0 = selected;
   record.new_pending = next;
@@ -5336,7 +5548,7 @@ void Qwen4GraphEngine::Draft(const uint8_t* features, size_t rows, size_t positi
 }
 
 void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position,
-                                 int32_t anchor, bool propose) {
+                                 int32_t anchor, bool propose, bool ahead) {
   if (!features || rows == 0) throw std::runtime_error("DFlash experiment requires committed feature rows");
   if (!plane_.dflash_select) SyncStream();
   const int64_t shape[2] = {int64_t(rows), int64_t(dflash_width_)};
@@ -5351,6 +5563,20 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
   feed.anchor_token = anchor;
   feed.draft_eligible = true;
   feed.wants_drafts = propose;
+  const std::function<void(int32_t*, std::span<const int32_t>)> select_inputs =
+      [this, slot, rows](int32_t* destination, std::span<const int32_t> templates) {
+        const size_t bytes = templates.size_bytes();
+        constexpr size_t kBufferBytes = size_t{32} << 10;
+        if (bytes > kBufferBytes) throw std::logic_error("DFlash draft input templates exceed their buffer");
+        if (!draft_inputs_.data()) draft_inputs_ = PlaneHostBuffer(plane_, kDraftInputBuffers * kBufferBytes);
+        auto* buffer = reinterpret_cast<uint8_t*>(draft_inputs_.data()) + draft_input_index_ * kBufferBytes;
+        draft_input_index_ = (draft_input_index_ + 1) % kDraftInputBuffers;
+        std::memcpy(buffer, templates.data(), bytes);
+        plane_.Check(plane_.select_draft_inputs(stream_, destination, buffer, static_cast<int>(templates.size() / rows),
+                                                static_cast<int>(rows), ctl_slot(slot)),
+                     "select the draft inputs on the device");
+      };
+  if (ahead) feed.select_inputs = &select_inputs;
   std::vector<std::vector<int32_t>> drafts;
   if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts, nullptr, nullptr, plane_.dflash_select != nullptr))
     throw std::runtime_error("DFlash experiment could not ingest the committed target features");
@@ -5364,7 +5590,7 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
           packed_req = -((static_cast<int64_t>(active_rows_rule_mode_ & 0x7) << 28) |
                          (static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
                          static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
-          stage_host_[16] = 0;
+          if (!ahead) stage_host_[16] = 0;  // the cycle in flight still delivers its row count there
           active_rows_inflight_ = true;
         } else if (slot == 0 && active_rows_inflight_) {
           packed_req = 1;
@@ -5407,11 +5633,43 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
   }
 }
 
+void Qwen4GraphEngine::DraftAhead() {
+  drafted_ahead_ = false;
+  static const bool enabled = [] {
+    bool value = true;
+    GetQwen4Env("DRAFT_AHEAD", value);
+    // The trace of a draft reports its anchor and its context, which are not known yet.
+    const std::string trace = GetEnv("ORT_GENAI_TRACE_SPECULATIVE");
+    return value && (trace.empty() || trace.front() != '1');
+  }();
+  // The row margin feeds the result of a cycle back into the selection of the next one, which the host does.
+  if (!enabled || !plane_.select_draft_inputs || !plane_.dflash_select_req || !dflash_->CanProposeAhead() ||
+      max_batch_ != 1 || token_samplers_[0] || force_reject_ || run_hints_.InWarmup() || active_rows_margin_ > 0 ||
+      ledger_.Length() + 4 * static_cast<size_t>(verify_rows_) + Qwen4DecodeDevice::kReservedTail >
+          static_cast<size_t>(capacity_)) {
+    return;
+  }
+  DraftSlot(0, slot_inflight_dirs_[0]->auxiliary, static_cast<size_t>(verify_rows_), ledger_.Length(), 0, true, true);
+  drafted_ahead_ = true;
+}
+
 void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
+  drafted_ahead_ = false;
   if (decode_started_) throw std::logic_error("qwen4_graph: decoding already started");
   if (ledger_.Length() == 0) throw std::logic_error("qwen4_graph: BeginDecode before the prompt was ingested");
   decode_started_ = true;
   run_hints_.ExpectPrefillTokens(0);
+  if (!tree_mode_) SetPendingStateUpdates(0);
+  if (tree_mode_) {
+    if (fast_) FastHandoff();
+    if (!run_cycle) return;
+    const int64_t state[2] = {pending_, static_cast<int64_t>(ledger_.Length())};
+    WriteCtl(0, std::span<const int64_t>(state, 2));
+    const auto last_chunk = slot_dflash_prompt_[0].TakeSavedChunk();
+    if (!last_chunk && !force_reject_) throw std::runtime_error("UBTree decode lacks prompt features");
+    EnqueueNextTreeStep(d_dflash_prompt_.data(), last_chunk ? last_chunk->rows : 0, last_chunk ? last_chunk->position : 0);
+    return;
+  }
   if (token_samplers_[0]) {
     if (fast_) FastHandoff();
     if (run_cycle) {
@@ -5435,6 +5693,7 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
     if (!last_chunk) throw std::runtime_error("DFlash experiment lacks prompt features");
     Draft(d_dflash_prompt_.data(), last_chunk->rows, last_chunk->position, pending_, true);
     EnqueueFold();
+    DraftAhead();
     return;
   }
   if (fold_) {
@@ -5476,6 +5735,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycle() {
 }
 
 Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
+  if (slot_idx == 0 && tree_inflight_) return WaitTreeStep();
   if (sampled_inflight_[slot_idx]) return WaitSampledStep(slot_idx);
   const uint64_t expected_seq = slot_seq_[slot_idx];
   const size_t ring_offset = ((expected_seq - 1) % kRing) * 8;
@@ -5758,7 +6018,9 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
   for (size_t i = 0; i < active_slots.size(); ++i) {
     const int s = static_cast<int>(active_slots[i]);
     const size_t step = records[i].TokenCount();
-    if (compact_state_updates_ && step < static_cast<size_t>(verify_rows_)) {
+    if (deferral_active_) {
+      CommitStateUpdates(prev_bank, step);
+    } else if (compact_state_updates_ && step < static_cast<size_t>(verify_rows_)) {
       if (plane_.replay_state_updates_batched) {
         replay_descs[replay_slot_count] = slot_replay_descs_dev_[prev_bank % 2][s].data();
         replay_kepts[replay_slot_count] = static_cast<int>(step);
@@ -5876,9 +6138,23 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
 void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
   const int prev_bank = ledger_.Bank();
   const size_t step = record.TokenCount();
-  if (compact_state_updates_ && step < static_cast<size_t>(verify_rows_)) {
+  if (tree_mode_) {
+    // Compact the accepted path into a prefix, then keep its transitions (a full chain keeps the graph's own state). A
+    // linear step already has its token in row 0, and the graph pooled the index block that token closed: its capture is
+    // then the finished index key, not the raw key a tree step captures.
+    if (!tree_path_.empty()) CommitTreePath(prev_bank, ledger_.Length());
     ReplayStateUpdates(prev_bank, step);
+    ledger_.Advance(step);
+    ledger_.CheckDeviceLength(record.new_length);
+    pending_ = slot_pending_[0] = static_cast<int32_t>(record.new_pending);
+    if (!want_more) return;
+    EnqueueNextTreeStep(dirs_[verify_rows_ - 1][prev_bank].auxiliary, step, ledger_.Length() - step);
+    return;
   }
+  // The drafter does not read the recurrent states, so a DFlash2 step launches it first: the device drafts while the
+  // host enqueues the state updates.
+  const bool commit_after_draft = dflash_ && want_more && (!token_samplers_[0] || SampledDflashActive(0));
+  if (!commit_after_draft) CommitStateUpdates(prev_bank, step);
   ledger_.Advance(step);
   ledger_.CheckDeviceLength(record.new_length);
   if (token_samplers_[0]) {
@@ -5886,6 +6162,7 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
     if (want_more) {
       if (SampledDflashActive(0)) {
         DraftSampledSlot(0, slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_);
+        CommitStateUpdates(prev_bank, step);
       }
       EnqueueSampledStep(0);
     }
@@ -5904,7 +6181,12 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
   if (!want_more) return;
   if (dflash_) {
     pending_ = static_cast<int32_t>(record.new_pending);
-    Draft(slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_, true);
+    if (std::exchange(drafted_ahead_, false)) {
+      dflash_->CommitAhead(SlotRequestKey(0), ledger_.Length());
+    } else {
+      Draft(slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_, true);
+    }
+    CommitStateUpdates(prev_bank, step);
     if (!force_reject_ && !run_hints_.InWarmup() &&
         (suffix_lookup_mode_ == 1 || suffix_lookup_mode_ == 3 ||
          (suffix_lookup_mode_ == 2 && !record.accepted))) {
@@ -5926,6 +6208,7 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
       }
     }
     EnqueueFold();
+    DraftAhead();
     return;
   }
   if (fold_) {
@@ -7407,7 +7690,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   // cache shapes (confirming symbolic cache dimensions before applying an explicit tier request), or the configured
   // fallback. SyncQwen4GraphContext below still derives the execution settings from the loaded graph.
   std::optional<std::vector<Qwen4CacheInput>> pre_session_cache_inputs;
-  std::optional<Qwen4GraphLimits> target_limits;
+  auto& target_limits = target_limits_;
   if (const auto model_data_it = config_->model_data_spans_.find(target_filename);
       model_data_it != config_->model_data_spans_.end() && !model_data_it->second.empty()) {
     pre_session_cache_inputs = ReadQwen4OnnxCacheInputs(model_data_it->second);

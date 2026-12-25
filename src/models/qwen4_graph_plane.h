@@ -159,7 +159,11 @@ struct Qwen4Plane {
   void (*release_ple_workspace)(void){};
   Qwen4PlaneDflashSelectFn dflash_select{};
   Qwen4PlaneDflashSelectReqFn dflash_select_req{};
+  Qwen4PlaneSelectDraftInputsFn select_draft_inputs{};
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
+  Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};
+  Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};
+  Qwen4PlanePrepTreeStagedFn prep_tree_staged{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};
   Qwen4PlaneGetDeviceInfoFn get_device_info{};
@@ -174,6 +178,7 @@ struct Qwen4Plane {
   Qwen4PlaneVmmFreeFn vmm_free{};
   Qwen4PlaneVmmMapPageFn vmm_map_page{};
   Qwen4PlaneVmmUnmapPageFn vmm_unmap_page{};
+  Qwen4PlaneVmmMapPagesFn vmm_map_pages{};
   Qwen4PlaneReplayStateUpdatesBatchedFn replay_state_updates_batched{};
 
   // The QWEN4_PLANE_CAP_* bits the library reports; 0 for a library that predates qwen4_plane_capabilities.
@@ -304,6 +309,14 @@ class Qwen4PinnedUploadFence {
   void* event_{};
 };
 
+struct PlaneVmmTensor;
+
+// One page a PlaneVmmTensor lacks for its next watermark.
+struct PlaneVmmPageRequest {
+  PlaneVmmTensor* tensor{};
+  size_t page{};
+};
+
 // Demand-paged CUDA Driver VMM device allocation for sequence-strided KV / index-key cache tensors
 // (`[outer_slices, seq_capacity, inner_stride_bytes]`). Reserves the full `seq_capacity` virtual address range up
 // front (`0 B` unmapped tail physical VRAM) so captured CUDA Graphs never change base pointer or stride, while
@@ -329,6 +342,10 @@ struct PlaneVmmTensor {
   size_t BytesForSlotTokenWatermarks(std::span<const size_t> slot_watermarks) const noexcept;
   void EnsureTokenWatermark(size_t token_watermark);
   void EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks);
+  // EnsureSlotTokenWatermarks for several tensors: collect what each of them lacks, then map all of it in one call, which
+  // waits for the zero fills once instead of once per page.
+  void CollectMissingPages(std::span<const size_t> slot_watermarks, std::vector<PlaneVmmPageRequest>& requests);
+  static void MapPages(Qwen4Plane& plane, std::span<const PlaneVmmPageRequest> requests);
   void ShrinkToTokenWatermark(size_t floor_watermark) noexcept;
   void ShrinkToSlotTokenWatermarks(std::span<const size_t> slot_watermarks) noexcept;
   void ClearMappedPages(void* stream);
@@ -576,6 +593,25 @@ struct Qwen4QsaConstantsDescription {
 
 Qwen4QsaConstantsDescription ParseQwen4QsaConstantsIndex(const std::filesystem::path& index_path);
 
+// Parsed "qwen4_tree_qsa_consts 1" index of the float32 key norms and rotary tables a tree commit re-pools index blocks with.
+struct Qwen4TreeQsaConstantsDescription {
+  std::string file;  // relative to the model folder
+  float epsilon{};
+  int width{};    // rotary width (leading channels)
+  size_t rows{};  // positions of the rotary tables
+  size_t cos_offset{};
+  size_t sin_offset{};
+  std::map<int, size_t> knorm_offsets;  // by layer
+};
+
+// Rejects rotary tables that cannot serve every index block a sequence of `positions` tokens closes.
+Qwen4TreeQsaConstantsDescription ParseQwen4TreeQsaConstantsIndex(const std::filesystem::path& index_path, size_t positions);
+
+// The rows of the KV cache tensor `name`, of shape [1, sets, capacity, width], as a tree commit gathers them. Throws for a
+// layout the gather kernel cannot copy.
+Qwen4TreeRowsDesc Qwen4TreeKvRows(const std::string& name, void* base, const std::vector<int64_t>& shape,
+                                  size_t element_bytes);
+
 // Host-registered FP8 PLE shards. The table file (written by tools/qwen4_graph/build_package.py) lists the shard files;
 // each is mapped read-only and registered with the CUDA driver so that the gather kernel reads it zero-copy over PCIe.
 struct Qwen4PleTable {
@@ -593,6 +629,8 @@ struct Qwen4PleTable {
 
   Qwen4PleParams params{};
   double register_seconds{};
+  bool pinned_copy{};  // pinned as private copies because the driver could not register the read-only mapping
+  bool device_copy{};  // ORT_QWEN4_DEVICE_PLE=1: the shards were copied into VRAM
 
  private:
   struct Mapping {
@@ -606,6 +644,9 @@ struct Qwen4PleTable {
   int ReleaseMappings() noexcept;
   Qwen4Plane& plane_;
   std::vector<Mapping> mappings_;
+  // ORT_QWEN4_DEVICE_PLE=1: device copies of the shards (the gather kernels read VRAM instead of mapped host memory,
+  // for drivers that cannot register the mapping and would otherwise stage every lookup through the host).
+  std::vector<void*> device_shards_;
 };
 
 }  // namespace Generators
