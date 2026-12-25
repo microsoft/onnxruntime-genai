@@ -537,6 +537,7 @@ typedef struct Qwen4PlaneTestStats {
   long long unfenced_drains;          // waits for a stream because its completion event could not be recorded
   long long gather_pool_threads;      // live worker threads of the staged PLE gather
   long long ple_cache_slots;          // PLE n-gram cache slots summed over the staged workspaces
+  long long environment_reads;        // environment variables that the staged PLE path looked up
 } Qwen4PlaneTestStats;
 
 // Arms one fault: the (skip + 1)-th execution of `site` from now on fails with `error` instead of calling CUDA, once. A site
