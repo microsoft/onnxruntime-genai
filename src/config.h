@@ -637,6 +637,10 @@ struct Config {
         bool enabled{true};
         int key_head_count{};
         int compress_ratio{};
+        // Recurrence transitions per token in a fixed_recurrent capsule. A model that runs several delta steps per
+        // token (gated DeltaProduct expanded into consecutive GatedDeltaNet rows) captures capacity * this many
+        // transitions, and a kept prefix of n tokens replays n * this many of them.
+        int transitions_per_token{1};
       };
 
       struct StateGroup {
@@ -1104,6 +1108,7 @@ struct Config {
         std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
         std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
+        std::optional<bool> mtp_enabled;
         struct Qwen4GraphPrefill {
           std::optional<int> chunk;
           std::optional<int> max_chunk;

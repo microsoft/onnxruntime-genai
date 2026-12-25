@@ -311,6 +311,10 @@ effective host memory, a `minimum_available_host_memory_bytes` above another pro
   the base `model.decoder.session_options`. A path-valued entry is resolved the same way as in the base
   `session_options`. The typed session options (for example `intra_op_num_threads` or
   `graph_optimization_level`) are rejected here.
+- `model.mtp.enabled`: a boolean that turns the base config's MTP drafter off (or back on) for the
+  profile, for example to give its device memory to offloaded MoE experts on a smaller GPU. The rest of
+  the base `model.mtp` section is unchanged; `true` has no effect when the base config has no
+  `model.mtp.filename`.
 - `engine.dynamic_batching.num_blocks`
 - `engine.dynamic_batching.max_batch_size`
 - `engine.dynamic_batching.max_scheduled_tokens`
