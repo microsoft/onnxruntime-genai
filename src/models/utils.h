@@ -25,6 +25,7 @@ struct OrtxPtr {
 };
 
 const char* TypeToString(ONNXTensorElementDataType type);
+const OrtMemoryInfo* GetDeviceInputMemory(const OrtSession& session, const char* name);
 
 int64_t ElementCountFromShape(std::span<const int64_t> shape);
 

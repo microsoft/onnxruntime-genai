@@ -15,6 +15,7 @@ namespace Generators::AMDGPU {
 inline constexpr char kArgMaxMaskInput[] = "__oga_argmax_mask_eos";
 inline constexpr char kArgMaxTokenOutput[] = "__oga_argmax_token";
 inline constexpr char kArgMaxScoreOutput[] = "__oga_argmax_score";
+inline constexpr char kArgMaxDeviceTokenOutput[] = "__oga_argmax_device_token";
 
 // Adds a greedy selection tail to a decoder that already returns its last logits row.
 std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T* path,

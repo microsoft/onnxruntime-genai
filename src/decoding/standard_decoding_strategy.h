@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #pragma once
+#include <array>
 #include "decoding/decoding_strategy.h"
 
 namespace Generators {
@@ -23,6 +24,7 @@ struct StandardDecodingStrategy final : DecodingStrategy {
   size_t amdgpu_selection_attempts_{};
   size_t amdgpu_selection_commits_{};
   size_t amdgpu_in_graph_commits_{};
+  std::array<size_t, 3> amdgpu_token_handoffs_{};
 };
 
 }  // namespace Generators

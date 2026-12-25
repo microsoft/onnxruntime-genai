@@ -55,9 +55,10 @@ std::optional<int32_t> SelectTokenFromDevice(DeviceInterface& device, const OrtV
 StandardDecodingStrategy::~StandardDecodingStrategy() {
   const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
   if (diagnostics && std::string_view(diagnostics) == "1" && amdgpu_selection_attempts_ > 0)
-    std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu in_graph=%zu\n",
+    std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu in_graph=%zu decoder_handoffs=%zu embedding_handoffs=%zu engram_handoffs=%zu\n",
                  amdgpu_selection_attempts_, amdgpu_selection_commits_,
-                 amdgpu_selection_attempts_ - amdgpu_selection_commits_, amdgpu_in_graph_commits_);
+                 amdgpu_selection_attempts_ - amdgpu_selection_commits_, amdgpu_in_graph_commits_,
+                 amdgpu_token_handoffs_[0], amdgpu_token_handoffs_[1], amdgpu_token_handoffs_[2]);
 }
 
 void RunStandardDecodingStep(Generator& g) {
@@ -154,14 +155,18 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
   const bool in_graph = greedy && g.model_->HasInGraphArgMax();
   const bool mask_eos = length < search.min_length;
   ++amdgpu_selection_attempts_;
-  if (!(in_graph ? logits->BeginInGraphArgMax(mask_eos) : logits->BeginDeviceSelection(candidate_count)))
+  auto next_tokens = g.search_->GetNextTokens();
+  if (!(in_graph ? logits->BeginInGraphArgMax(mask_eos, length, next_tokens) : logits->BeginDeviceSelection(candidate_count)))
     return false;
   struct Reset {
     Logits& logits;
     ~Reset() { logits.EndDeviceSelection(); }
   } reset{*logits};
 
-  const auto cpu_logits = g.RunWithRopeCache(g.search_->GetNextTokens());
+  const auto bindings_before = logits->TokenHandoffs();
+  const auto cpu_logits = g.RunWithRopeCache(next_tokens);
+  for (size_t i = 0; i < amdgpu_token_handoffs_.size(); ++i)
+    amdgpu_token_handoffs_[i] += logits->TokenHandoffs()[i] - bindings_before[i];
   if (!cpu_logits.empty()) {
     g.SetLogits(cpu_logits);
     return false;
@@ -174,6 +179,8 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
   if (token) {
     g.last_action_ = Generator::Action::generated;
     g.search_->CommitToken(*token);
+    if (in_graph)
+      logits->RetainInGraphToken(g.search_->GetSequenceLength(), *token);
     ++amdgpu_selection_commits_;
     amdgpu_in_graph_commits_ += in_graph;
     return true;

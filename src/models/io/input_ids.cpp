@@ -1,6 +1,9 @@
 #include "generator/generators.h"
 #include "models/model.h"
 #include "models/io/input_ids.h"
+#include "models/io/logits.h"
+#include "models/utils.h"
+#include "ep/amdgpu/logit_reductions.h"
 
 namespace Generators {
 
@@ -77,7 +80,20 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
   if (is_prompt_ && state_.params_->search.num_beams > 1)
     sequence_length = static_cast<size_t>(new_tokens.size()) / state_.params_->search.batch_size;
 
-  if (static_cast<size_t>(shape_[1]) != sequence_length) {
+  if (token_logits_) {
+    if (auto* device_token = token_logits_->DeviceInputToken();
+        device_token && shape_[0] == 1 && sequence_length == 1 &&
+        device_token->GetTensorMemoryInfo().GetDeviceId() == device_token_memory_->GetDeviceId()) {
+      shape_[1] = sequence_length;
+      state_.inputs_[input_index_] = device_token;
+      device_token_bound_ = true;
+      is_prompt_ = false;
+      token_logits_->RecordTokenHandoff(token_consumer_, true);
+      return;
+    }
+  }
+
+  if (std::exchange(device_token_bound_, false) || static_cast<size_t>(shape_[1]) != sequence_length) {
     shape_[1] = sequence_length;
     const int max_cap = state_.params_->max_graph_capture_length;
     const bool use_static = state_.params_->use_graph_capture && shape_[1] >= 1 && shape_[1] <= max_cap;
@@ -113,6 +129,17 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
   }
 
   is_prompt_ = false;
+}
+
+void DefaultInputIDs::ConfigureDeviceTokenInput(const OrtSession& session, Logits& logits, TokenConsumer consumer) {
+  if (type_ == Ort::TypeToTensorType<int64_t> && state_.p_session_device_ == model_.p_device_ &&
+      model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
+    device_token_memory_ = GetDeviceInputMemory(session, name_);
+    if (device_token_memory_) {
+      token_logits_ = &logits;
+      token_consumer_ = consumer;
+    }
+  }
 }
 
 WindowedInputIDs::WindowedInputIDs(State& state) : state_{state} {

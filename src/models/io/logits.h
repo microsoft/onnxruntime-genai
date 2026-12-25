@@ -15,8 +15,14 @@ struct Logits {
   DeviceSpan<float> Get(bool all_tokens_valid = false);
 
   bool BeginDeviceSelection(int candidate_count);
-  bool BeginInGraphArgMax(bool mask_eos);
+  bool BeginInGraphArgMax(bool mask_eos, int length, DeviceSpan<int32_t> next_tokens);
   std::optional<int32_t> InGraphArgMaxToken() const;
+  void RetainInGraphToken(int length, int32_t token);
+  OrtValue* DeviceInputToken() const { return device_input_token_; }
+  void RecordTokenHandoff(TokenConsumer consumer, bool used) {
+    token_handoffs_[static_cast<size_t>(consumer)] += used;
+  }
+  const std::array<size_t, 3>& TokenHandoffs() const { return token_handoffs_; }
   void EndDeviceSelection();
   const OrtValue& DeviceSelectionRow() const { return *device_selection_row_->GetOrtTensor(); }
   DeviceSpan<float> CopyDeviceSelectionRowToCpu();
@@ -51,6 +57,13 @@ struct Logits {
   std::unique_ptr<OrtValue> argmax_mask_input_;
   std::unique_ptr<OrtValue> argmax_token_output_;
   std::unique_ptr<OrtValue> argmax_score_output_;
+  std::array<std::unique_ptr<OrtValue>, 2> device_token_slots_;
+  size_t device_token_output_index_{};
+  size_t device_token_slot_{};
+  OrtValue* device_input_token_{};
+  int retained_length_{-1};
+  int32_t retained_token_{};
+  std::array<size_t, 3> token_handoffs_{};
 
   std::vector<int> input_sequence_lengths;
   // OrtValue wrapped in a DeviceMemory object to make it universal

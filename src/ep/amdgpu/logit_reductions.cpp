@@ -111,6 +111,8 @@ std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T
                                                     const OrtSessionOptions& options, const char* logits_name,
                                                     int vocab_size, std::span<const int32_t> eos_ids) {
   const auto& editor = Ort::GetModelEditorApi();
+  const char* handoff = std::getenv("ORTGENAI_ENABLE_AMDGPU_TOKEN_HANDOFF");
+  const bool enable_handoff = handoff && std::string_view(handoff) == "1";
   auto gpu_options = options.Clone();
   gpu_options->AddConfigEntry("session.disable_cpu_ep_fallback", "1");
   const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
@@ -160,6 +162,8 @@ std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T
   append_tensor(inputs, kArgMaxMaskInput, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, flag_shape);
   append_tensor(outputs, kArgMaxTokenOutput, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, result_shape);
   append_tensor(outputs, kArgMaxScoreOutput, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, result_shape);
+  if (enable_handoff)
+    append_tensor(outputs, kArgMaxDeviceTokenOutput, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, std::array<int64_t, 2>{shape[0], 1});
   auto set_values = [&](auto setter, auto& owned_values) {
     std::vector<OrtValueInfo*> values;
     for (auto& value : owned_values)
@@ -199,6 +203,15 @@ std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T
   // HIP ArgMax's NaN ordering differs from CPU search. Read the winning score
   // so GenAI can fall back on non-finite rows without another full scan.
   AddNode(*graph, "GatherElements", "__oga_argmax_winner", {"__oga_argmax_scores", kArgMaxTokenOutput}, {kArgMaxScoreOutput}, {{"axis", 2}});
+  if (enable_handoff) {
+    // Expose the same token in the rank-2 input_ids shape. Bind this output
+    // to GPU memory and retain the existing scalar for host search accounting.
+    auto axis = OrtValue::CreateTensor<int64_t>(allocator, flag_shape);
+    *axis->GetTensorMutableData<int64_t>() = 2;
+    Ort::ThrowOnError(editor.AddInitializerToGraph(graph.get(), "__oga_argmax_handoff_axis", axis.get(), false));
+    axis.release();
+    AddNode(*graph, "Squeeze", "__oga_argmax_handoff", {kArgMaxTokenOutput, "__oga_argmax_handoff_axis"}, {kArgMaxDeviceTokenOutput});
+  }
   const char* domain = "";
   auto model = OrtModel::Create(&domain, &opset, 1);
   model->AddGraph(graph.get());
@@ -208,7 +221,8 @@ std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T
 
   const auto names = session->GetOutputNames();
   if (std::find(names.begin(), names.end(), kArgMaxTokenOutput) == names.end() ||
-      std::find(names.begin(), names.end(), kArgMaxScoreOutput) == names.end())
+      std::find(names.begin(), names.end(), kArgMaxScoreOutput) == names.end() ||
+      (enable_handoff && std::find(names.begin(), names.end(), kArgMaxDeviceTokenOutput) == names.end()))
     throw std::runtime_error("the model editor did not expose the in-graph ArgMax outputs");
   if (report) {
     // Inspect the operators themselves. The output-device API can describe a

@@ -46,6 +46,7 @@ Logits::Logits(State& state)
 }
 
 bool Logits::BeginDeviceSelection(int candidate_count) {
+  retained_length_ = -1;
   if (shape_[0] != 1 || !state_.IsRunSynchronous() ||
       !PrepareAMDGPUFullRowReduction(*model_.p_device_, type_, static_cast<int>(shape_[2]), candidate_count))
     return false;
@@ -53,12 +54,26 @@ bool Logits::BeginDeviceSelection(int candidate_count) {
   return true;
 }
 
-bool Logits::BeginInGraphArgMax(bool mask_eos) {
+bool Logits::BeginInGraphArgMax(bool mask_eos, int length, DeviceSpan<int32_t> next_tokens) {
   if (!argmax_mask_input_ || shape_[0] != 1 || !state_.IsRunSynchronous())
     return false;
   mask_eos_ = mask_eos;
+  device_input_token_ = nullptr;
+  if (device_token_slots_[0]) {
+    if (retained_length_ == length && next_tokens.size() == 1 && next_tokens.CpuSpan()[0] == retained_token_)
+      device_input_token_ = device_token_slots_[device_token_slot_].get();
+    // Never bind the same allocation as both this step's input and output.
+    device_token_slot_ ^= 1;
+    state_.outputs_[device_token_output_index_] = device_token_slots_[device_token_slot_].get();
+  }
+  retained_length_ = -1;
   BindDeviceSelectionRow();
   return true;
+}
+
+void Logits::RetainInGraphToken(int length, int32_t token) {
+  retained_length_ = length;
+  retained_token_ = token;
 }
 
 std::optional<int32_t> Logits::InGraphArgMaxToken() const {
@@ -80,6 +95,7 @@ void Logits::BindDeviceSelectionRow() {
 void Logits::EndDeviceSelection() {
   state_.device_logits_selection_ = false;
   mask_eos_ = false;
+  device_input_token_ = nullptr;
 }
 
 DeviceSpan<float> Logits::CopyDeviceSelectionRowToCpu() {
@@ -161,6 +177,8 @@ void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length
     new_kv_length = 1;
   }
 
+  if (!state_.device_logits_selection_)
+    retained_length_ = -1;
   if (state_.device_logits_selection_ && new_kv_length == 1) {
     state_.outputs_[output_index_] = device_selection_row_->GetOrtTensor();
     return;
@@ -257,6 +275,13 @@ void Logits::Add() {
       state_.outputs_.push_back(argmax_token_output_.get());
       state_.output_names_.push_back(AMDGPU::kArgMaxScoreOutput);
       state_.outputs_.push_back(argmax_score_output_.get());
+      if (model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
+        for (auto& slot : device_token_slots_)
+          slot = OrtValue::CreateTensor<int64_t>(model_.p_device_->GetAllocator(), std::array<int64_t, 2>{1, 1});
+        device_token_output_index_ = state_.outputs_.size();
+        state_.output_names_.push_back(AMDGPU::kArgMaxDeviceTokenOutput);
+        state_.outputs_.push_back(device_token_slots_[0].get());
+      }
     }
   }
 }

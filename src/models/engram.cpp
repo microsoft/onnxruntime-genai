@@ -1,6 +1,8 @@
 #include "generator/generators.h"
 #include "engram.h"
+#include "io/logits.h"
 #include "utils.h"
+#include "ep/amdgpu/logit_reductions.h"
 
 namespace Generators {
 
@@ -52,12 +54,19 @@ EngramState::EngramState(const Model& model, OrtSession& session, const Generato
 void EngramState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens) {
   const int64_t batch_size = params_->BatchBeamSize();
   const int64_t sequence_length = static_cast<int64_t>(next_tokens.size()) / batch_size;
-  input_ids_ = OrtValue::CreateTensor(model_.allocator_cpu_,
-                                      std::array<int64_t, 2>{batch_size, sequence_length}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+  auto* device_token = token_logits_ ? token_logits_->DeviceInputToken() : nullptr;
+  const bool use_device_token = device_token && device_token_memory_ && batch_size == 1 && sequence_length == 1 &&
+                                device_token->GetTensorMemoryInfo().GetDeviceId() == device_token_memory_->GetDeviceId();
   const auto tokens_cpu = next_tokens.CpuSpan();
-  std::transform(tokens_cpu.begin(), tokens_cpu.end(), input_ids_->GetTensorMutableData<int64_t>(),
-                 [](int32_t token) { return static_cast<int64_t>(token); });
-  inputs_[input_ids_index_] = input_ids_.get();
+  if (use_device_token) {
+    inputs_[input_ids_index_] = device_token;
+  } else {
+    input_ids_ = OrtValue::CreateTensor(model_.allocator_cpu_,
+                                        std::array<int64_t, 2>{batch_size, sequence_length}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+    std::transform(tokens_cpu.begin(), tokens_cpu.end(), input_ids_->GetTensorMutableData<int64_t>(),
+                   [](int32_t token) { return static_cast<int64_t>(token); });
+    inputs_[input_ids_index_] = input_ids_.get();
+  }
   embeddings_output_ = OrtValue::CreateTensor(model_.allocator_cpu_,
                                               std::array<int64_t, 3>{batch_size, sequence_length, embeddings_width_}, embeddings_type_);
   outputs_[embeddings_output_index_] = embeddings_output_.get();
@@ -75,8 +84,7 @@ void EngramState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens) {
     const size_t past_count = past_info->GetElementCount();
     const auto* past_data = past_tokens_->GetTensorData<int64_t>();
     key.assign(past_data, past_data + past_count);
-    const auto* current_tokens = input_ids_->GetTensorData<int64_t>();
-    key.insert(key.end(), current_tokens, current_tokens + batch_size);
+    key.insert(key.end(), tokens_cpu.begin(), tokens_cpu.end());
     auto cached = cache_.find(key);
     if (cached != cache_.end()) {
       const auto output_info = embeddings_output_->GetTensorTypeAndShapeInfo();
@@ -90,6 +98,18 @@ void EngramState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens) {
       }
     }
     active_cache_key_ = std::move(key);
+  }
+  if (token_logits_)
+    token_logits_->RecordTokenHandoff(TokenConsumer::Engram, use_device_token && !cache_hit_);
+}
+
+void EngramState::ConfigureDeviceTokenInput(Logits& logits) {
+  if (std::exchange(device_token_input_configured_, true))
+    return;
+  if (model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
+    device_token_memory_ = GetDeviceInputMemory(session_, input_names_[input_ids_index_]);
+    if (device_token_memory_)
+      token_logits_ = &logits;
   }
 }
 

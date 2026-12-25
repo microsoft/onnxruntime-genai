@@ -2,6 +2,9 @@
 
 namespace Generators {
 
+struct Logits;
+enum class TokenConsumer;
+
 struct InputIDs {
   virtual ~InputIDs() = default;
   virtual void Add() = 0;
@@ -30,6 +33,7 @@ struct DefaultInputIDs : InputIDs {
   const char* name_;
 
   OrtValue* Get() override { return value_->GetOrtTensor(); }
+  void ConfigureDeviceTokenInput(const OrtSession& session, Logits& logits, TokenConsumer consumer);
 
  private:
   State& state_;
@@ -45,6 +49,10 @@ struct DefaultInputIDs : InputIDs {
 
   std::unique_ptr<OrtValue> current_sequence_length_;
   std::unique_ptr<OrtValue> past_sequence_length_;
+  const OrtMemoryInfo* device_token_memory_{};
+  Logits* token_logits_{};
+  TokenConsumer token_consumer_{};
+  bool device_token_bound_{};
 };
 
 // Certain models can only process a fixed number of tokens at a time.

@@ -23,6 +23,9 @@ namespace Generators {
 struct Tokenizer;
 struct MultiModalProcessor;
 struct Logits;
+enum class TokenConsumer { Decoder,
+                           Embedding,
+                           Engram };
 class ThreadPool;
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);

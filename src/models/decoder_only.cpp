@@ -214,6 +214,7 @@ DecoderOnly_State::DecoderOnly_State(const DecoderOnly_Model& model, DeviceSpan<
     }
   }
   input_ids_.Add();
+  input_ids_.ConfigureDeviceTokenInput(*model_.session_decoder_, logits_, TokenConsumer::Decoder);
   position_inputs_->Add();
   const auto& rope_context_name = model_.rope_context_input_;
   if (!rope_context_name.empty()) {
@@ -323,6 +324,7 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
   UpdateInputsOutputs(next_tokens, next_indices, total_length, valid_range,
                       /*is_sliding_prefill=*/false, row_valid_lengths, is_prefill);
   if (engram_state_) {
+    engram_state_->ConfigureDeviceTokenInput(logits_);
     engram_state_->UpdateInputsOutputs(next_tokens);
     engram_state_->Run(total_length, next_tokens, next_indices);
     engram_embeddings_->UpdateSequenceLength(num_tokens / params_->BatchBeamSize());
