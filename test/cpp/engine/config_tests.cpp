@@ -342,6 +342,50 @@ TEST(ConfigTest, RuntimeProfileSwitchesPrecisionDependentGraphFilenames) {
   EXPECT_EQ(config.model.dflash2.filename, "dflash2.onnx");
 }
 
+// A dense graph that names the base decoder means unified prefill, which a profile's decoder variant must not turn into
+// separate prefill sessions.
+TEST(ConfigTest, RuntimeProfileDecoderSwitchKeepsUnifiedPrefillUnified) {
+  for (const bool unified : {true, false}) {
+    SCOPED_TRACE(unified);
+    Config config;
+    OverlayConfig(config, std::string{R"({
+      "model":{"type":"qwen4_graph","decoder":{"filename":"model.onnx"},
+               "qwen4_graph":{"prefill":{"enabled":true,"dense":{"filename":")"} +
+                              (unified ? "model.onnx" : "dense.onnx") + R"("}}}},
+      "runtime_profiles":[{
+        "id":"k8v4","eligibility":{"minimum_total_device_memory_bytes":0},
+        "overlay":{"model":{"decoder":{"filename":"model_k8v4.onnx"}}}
+      }]
+    })");
+    ApplyRuntimeProfile(config, 1);
+    EXPECT_EQ(config.model.decoder.filename, "model_k8v4.onnx");
+    EXPECT_EQ(config.model.qwen4_graph.prefill.dense.filename, unified ? "model_k8v4.onnx" : "dense.onnx");
+  }
+}
+
+TEST(ConfigTest, RuntimeProfileCannotSwitchDecoderPipelineGraphs) {
+  for (const std::string decoder : {R"("filename":"model_k8v4.onnx")",
+                                    R"("kv_cache":{"format":{"preset":"k8v4","strict":false}})"}) {
+    SCOPED_TRACE(decoder);
+    Config config;
+    OverlayConfig(config, R"({
+      "model":{"decoder":{"pipeline":[{"stage":{"filename":"stage.onnx"}}]}},
+      "runtime_profiles":[{
+        "id":"k8v4","eligibility":{"minimum_total_device_memory_bytes":100},
+        "overlay":{"model":{"decoder":{)" +
+                              decoder + R"(}}}
+      }]
+    })");
+    EXPECT_NO_THROW(ApplyRuntimeProfile(config, 99));  // not selected
+    try {
+      ApplyRuntimeProfile(config, 100);
+      FAIL() << "the profile was applied to a pipeline";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string{error.what()}.find("model.decoder.pipeline"), std::string::npos) << error.what();
+    }
+  }
+}
+
 TEST(ConfigTest, RuntimeProfileAppliesDecoderKvCacheOverlayAndRejectsScalesFile) {
   Config config;
   OverlayConfig(config, R"({

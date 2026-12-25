@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "engine/fixed_state_pool.h"
+#include "state_update_replay.h"
 #include "engine/prefix_cache.h"
 #include "dflash2_drafter.h"
 #include "engine_test_helpers.h"
@@ -1009,6 +1010,237 @@ TEST(FixedStateReplayTest, CpuReplayOverlapCheckRejectsOverlapsAndAllowsAdjacent
     alias_delta.back().delta =
         gdn_dst_bytes.subspan((kGdnStateFloats - 1) * sizeof(float), sizeof(float));
     EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, alias_delta));
+  }
+}
+
+TEST_F(FixedStatePoolTest, MixedSnapshotAndIndexerParallelReplayRespectsAliasingOrderingAndInactiveRows) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  ASSERT_NE(cpu, nullptr);
+
+  constexpr size_t kSnapshotCount = 8;
+  constexpr size_t kIndexerCount = 8;
+  constexpr size_t kSnapshotWidth = 16;
+  constexpr size_t kIndexerCapacity = 8;
+  constexpr size_t kIndexerAuxCapacity = 3;
+  constexpr uint32_t kCompressRatio = 4;
+  constexpr size_t kIndexerRowWidth = 4;
+  constexpr size_t kIndexerStateFloats = kIndexerCapacity * kIndexerRowWidth;
+  constexpr size_t kIndexerAuxFloats = kIndexerAuxCapacity * kIndexerRowWidth;
+  constexpr size_t kKeptTokens = 2;
+
+  // Disjoint mixed Snapshot + Indexer batch must parallelize and match sequential replay on every
+  // element, including inactive Indexer key/aux rows beyond the active lengths.
+  {
+    std::vector<float> snap_val(kSnapshotCount * kKeptTokens * kSnapshotWidth);
+    for (size_t i = 0; i < snap_val.size(); ++i) {
+      snap_val[i] = static_cast<float>(i + 1) * 0.25f;
+    }
+    std::vector<float> snap_dst_par(kSnapshotCount * kSnapshotWidth, -99.0f);
+    std::vector<float> snap_dst_seq(kSnapshotCount * kSnapshotWidth, -99.0f);
+
+    std::vector<float> idx_src_state(kIndexerCount * kIndexerStateFloats);
+    std::vector<float> idx_src_aux(kIndexerCount * kIndexerAuxFloats);
+    for (size_t i = 0; i < idx_src_state.size(); ++i) {
+      idx_src_state[i] = 100.0f + static_cast<float>(i);
+    }
+    for (size_t i = 0; i < idx_src_aux.size(); ++i) {
+      idx_src_aux[i] = 500.0f + static_cast<float>(i);
+    }
+    // Pre-fill destination buffers with distinct sentinels so stale inactive rows would be caught.
+    std::vector<float> idx_dst_state_par(kIndexerCount * kIndexerStateFloats, -777.0f);
+    std::vector<float> idx_dst_aux_par(kIndexerCount * kIndexerAuxFloats, -888.0f);
+    std::vector<float> idx_dst_state_seq(kIndexerCount * kIndexerStateFloats, -777.0f);
+    std::vector<float> idx_dst_aux_seq(kIndexerCount * kIndexerAuxFloats, -888.0f);
+
+    std::vector<int32_t> idx_src_lengths(kIndexerCount * 2);
+    for (size_t i = 0; i < kIndexerCount; ++i) {
+      idx_src_lengths[i * 2 + 0] = 2;  // old_key_length (< capacity=8)
+      idx_src_lengths[i * 2 + 1] = 3;  // old_buffer_length (next token flushes into key row 2!)
+    }
+    std::vector<int32_t> idx_dst_lengths_par(kIndexerCount * 2, -1);
+    std::vector<int32_t> idx_dst_lengths_seq(kIndexerCount * 2, -1);
+
+    std::vector<float> idx_values(kIndexerCount * kKeptTokens * kIndexerRowWidth);
+    for (size_t i = 0; i < idx_values.size(); ++i) {
+      idx_values[i] = 1000.0f + static_cast<float>(i);
+    }
+
+    auto build_batch = [&](std::vector<float>& snap_dst,
+                           std::vector<float>& idx_dst_state,
+                           std::vector<float>& idx_dst_aux,
+                           std::vector<int32_t>& idx_dst_lengths) {
+      std::vector<StateUpdateReplayDesc> batch;
+      batch.reserve(kSnapshotCount + kIndexerCount);
+      auto snap_val_b = HostReplayBytes(snap_val);
+      auto snap_dst_b = HostReplayBytes(snap_dst);
+      auto idx_src_s_b = HostReplayBytes(idx_src_state);
+      auto idx_dst_s_b = HostReplayBytes(idx_dst_state);
+      auto idx_src_a_b = HostReplayBytes(idx_src_aux);
+      auto idx_dst_a_b = HostReplayBytes(idx_dst_aux);
+      auto idx_src_l_b = HostReplayBytes(idx_src_lengths);
+      auto idx_dst_l_b = HostReplayBytes(idx_dst_lengths);
+      auto idx_val_b = HostReplayBytes(idx_values);
+
+      for (size_t i = 0; i < kSnapshotCount; ++i) {
+        StateUpdateReplayDesc s{};
+        s.kind = StateUpdateReplayKind::Snapshot;
+        s.element_size = sizeof(float);
+        s.state_width = kSnapshotWidth;
+        s.kept_count = kKeptTokens;
+        s.value = snap_val_b.subspan(i * kKeptTokens * kSnapshotWidth * sizeof(float),
+                                     kKeptTokens * kSnapshotWidth * sizeof(float));
+        s.destination_state = snap_dst_b.subspan(i * kSnapshotWidth * sizeof(float),
+                                                 kSnapshotWidth * sizeof(float));
+        batch.push_back(std::move(s));
+
+        StateUpdateReplayDesc idx{};
+        idx.kind = StateUpdateReplayKind::Indexer;
+        idx.element_size = sizeof(float);
+        idx.state_width = kIndexerRowWidth;
+        idx.state_capacity = kIndexerCapacity;
+        idx.aux_capacity = kIndexerAuxCapacity;
+        idx.compress_ratio = kCompressRatio;
+        idx.kept_count = kKeptTokens;
+        idx.source_state = idx_src_s_b.subspan(i * kIndexerStateFloats * sizeof(float),
+                                               kIndexerStateFloats * sizeof(float));
+        idx.destination_state = idx_dst_s_b.subspan(i * kIndexerStateFloats * sizeof(float),
+                                                    kIndexerStateFloats * sizeof(float));
+        idx.source_aux_state = idx_src_a_b.subspan(i * kIndexerAuxFloats * sizeof(float),
+                                                   kIndexerAuxFloats * sizeof(float));
+        idx.destination_aux_state = idx_dst_a_b.subspan(i * kIndexerAuxFloats * sizeof(float),
+                                                        kIndexerAuxFloats * sizeof(float));
+        idx.source_lengths = idx_src_l_b.subspan(i * 2 * sizeof(int32_t), 2 * sizeof(int32_t));
+        idx.destination_lengths = idx_dst_l_b.subspan(i * 2 * sizeof(int32_t), 2 * sizeof(int32_t));
+        idx.value = idx_val_b.subspan(i * kKeptTokens * kIndexerRowWidth * sizeof(float),
+                                      kKeptTokens * kIndexerRowWidth * sizeof(float));
+        batch.push_back(std::move(idx));
+      }
+      return batch;
+    };
+
+    auto par_batch = build_batch(snap_dst_par, idx_dst_state_par, idx_dst_aux_par, idx_dst_lengths_par);
+    auto seq_batch = build_batch(snap_dst_seq, idx_dst_state_seq, idx_dst_aux_seq, idx_dst_lengths_seq);
+    EXPECT_TRUE(CanParallelizeFixedStateCpuReplay(cpu, par_batch));
+
+    ExecuteFixedStateCpuReplay(*cpu, par_batch);
+    ReplayStateUpdatesOnCpu(seq_batch.data(), seq_batch.size());
+
+    EXPECT_EQ(snap_dst_par, snap_dst_seq);
+    EXPECT_EQ(idx_dst_state_par, idx_dst_state_seq);
+    EXPECT_EQ(idx_dst_aux_par, idx_dst_aux_seq);
+    EXPECT_EQ(idx_dst_lengths_par, idx_dst_lengths_seq);
+    // Explicitly confirm inactive key rows [3, kIndexerCapacity) and aux rows [1, kIndexerAuxCapacity)
+    // were copied from source rather than retaining the -777/-888 destination sentinel.
+    for (size_t i = 0; i < kIndexerCount; ++i) {
+      EXPECT_EQ(idx_dst_lengths_par[i * 2 + 0], 3);
+      EXPECT_EQ(idx_dst_lengths_par[i * 2 + 1], 1);
+      for (size_t row = 3; row < kIndexerCapacity; ++row) {
+        for (size_t col = 0; col < kIndexerRowWidth; ++col) {
+          const size_t offset = (i * kIndexerCapacity + row) * kIndexerRowWidth + col;
+          EXPECT_FLOAT_EQ(idx_dst_state_par[offset], idx_src_state[offset]);
+        }
+      }
+      for (size_t row = 1; row < kIndexerAuxCapacity; ++row) {
+        for (size_t col = 0; col < kIndexerRowWidth; ++col) {
+          const size_t offset = (i * kIndexerAuxCapacity + row) * kIndexerRowWidth + col;
+          EXPECT_FLOAT_EQ(idx_dst_aux_par[offset], idx_src_aux[offset]);
+        }
+      }
+    }
+  }
+
+  // Aliasing & ordering: overlapping Snapshot->Indexer->Snapshot chain must reject parallel
+  // execution and preserve exact sequential descriptor ordering.
+  {
+    std::vector<float> buf_a(kIndexerStateFloats, 1.0f);
+    std::vector<float> buf_b(kIndexerStateFloats, 2.0f);
+    std::vector<float> buf_c(kIndexerStateFloats, 3.0f);
+    std::vector<float> aux_a(kIndexerAuxFloats, 10.0f);
+    std::vector<float> aux_b(kIndexerAuxFloats, 20.0f);
+    std::vector<int32_t> len_a{1, 3};
+    std::vector<int32_t> len_b{-1, -1};
+    std::vector<float> idx_upd(kIndexerRowWidth, 99.0f);
+    std::vector<float> pad_val(13 * kSnapshotWidth, 7.0f);
+    std::vector<float> pad_dst(13 * kSnapshotWidth, 0.0f);
+
+    auto make_chained = [&](std::vector<float>& a, std::vector<float>& b, std::vector<float>& c,
+                            std::vector<float>& aa, std::vector<float>& ab,
+                            std::vector<int32_t>& lb, std::vector<float>& pdst) {
+      std::vector<StateUpdateReplayDesc> batch;
+      // Descriptor 0 (Snapshot): writes buf_a -> buf_b.
+      StateUpdateReplayDesc s0{};
+      s0.kind = StateUpdateReplayKind::Snapshot;
+      s0.element_size = sizeof(float);
+      s0.state_width = kIndexerStateFloats;
+      s0.kept_count = 1;
+      s0.value = HostReplayBytes(a);
+      s0.destination_state = HostReplayBytes(b);
+      batch.push_back(s0);
+
+      // Descriptor 1 (Indexer): reads buf_b written by Descriptor 0 and flushes idx_upd into row 1 of buf_c.
+      StateUpdateReplayDesc idx{};
+      idx.kind = StateUpdateReplayKind::Indexer;
+      idx.element_size = sizeof(float);
+      idx.state_width = kIndexerRowWidth;
+      idx.state_capacity = kIndexerCapacity;
+      idx.aux_capacity = kIndexerAuxCapacity;
+      idx.compress_ratio = kCompressRatio;
+      idx.kept_count = 1;
+      idx.source_state = HostReplayBytes(b);
+      idx.destination_state = HostReplayBytes(c);
+      idx.source_aux_state = HostReplayBytes(aa);
+      idx.destination_aux_state = HostReplayBytes(ab);
+      idx.source_lengths = HostReplayBytes(len_a);
+      idx.destination_lengths = HostReplayBytes(lb);
+      idx.value = HostReplayBytes(idx_upd);
+      batch.push_back(idx);
+
+      // Descriptor 2 (Snapshot): copies buf_c written by Descriptor 1 back into buf_a.
+      StateUpdateReplayDesc s2{};
+      s2.kind = StateUpdateReplayKind::Snapshot;
+      s2.element_size = sizeof(float);
+      s2.state_width = kIndexerStateFloats;
+      s2.kept_count = 1;
+      s2.value = HostReplayBytes(c);
+      s2.destination_state = HostReplayBytes(a);
+      batch.push_back(s2);
+
+      auto pval_b = HostReplayBytes(pad_val);
+      auto pdst_b = HostReplayBytes(pdst);
+      for (size_t i = 0; i < 13; ++i) {
+        StateUpdateReplayDesc p{};
+        p.kind = StateUpdateReplayKind::Snapshot;
+        p.element_size = sizeof(float);
+        p.state_width = kSnapshotWidth;
+        p.kept_count = 1;
+        p.value = pval_b.subspan(i * kSnapshotWidth * sizeof(float), kSnapshotWidth * sizeof(float));
+        p.destination_state =
+            pdst_b.subspan(i * kSnapshotWidth * sizeof(float), kSnapshotWidth * sizeof(float));
+        batch.push_back(p);
+      }
+      return batch;
+    };
+
+    auto a_par = buf_a, b_par = buf_b, c_par = buf_c, aa_par = aux_a, ab_par = aux_b, pd_par = pad_dst;
+    auto lb_par = len_b;
+    auto a_seq = buf_a, b_seq = buf_b, c_seq = buf_c, aa_seq = aux_a, ab_seq = aux_b, pd_seq = pad_dst;
+    auto lb_seq = len_b;
+    auto batch_par = make_chained(a_par, b_par, c_par, aa_par, ab_par, lb_par, pd_par);
+    auto batch_seq = make_chained(a_seq, b_seq, c_seq, aa_seq, ab_seq, lb_seq, pd_seq);
+
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, batch_par));
+    ExecuteFixedStateCpuReplay(*cpu, batch_par);
+    ReplayStateUpdatesOnCpu(batch_seq.data(), batch_seq.size());
+
+    EXPECT_EQ(a_par, a_seq);
+    EXPECT_EQ(b_par, b_seq);
+    EXPECT_EQ(c_par, c_seq);
+    EXPECT_EQ(ab_par, ab_seq);
+    EXPECT_EQ(lb_par, lb_seq);
+    EXPECT_EQ(pd_par, pd_seq);
+    for (size_t col = 0; col < kIndexerRowWidth; ++col) {
+      EXPECT_FLOAT_EQ(a_par[1 * kIndexerRowWidth + col], 99.0f);
+    }
   }
 }
 

@@ -334,8 +334,9 @@ std::string EncodeTensorF32(const std::string& name, const std::vector<int64_t>&
 // Builds a minimal valid 2-layer Qwen4 ONNX target graph whose two QSA KV caches (`past_key_values.{0,1}.key`)
 // increment by +1 on every run and determine the greedy output token (`2` on step 1, `4` on step 2), exposing any
 // host-mapped streaming or Reset() bug across consecutive requests. The counter is read at sequence position
-// `read_position` of the caches (every position holds the same count).
-std::string BuildSyntheticTwoLayerKvOnnx(int kv_elem_type, int64_t read_position = 0) {
+// `read_position` of the caches (every position holds the same count). `increment` replaces the +1, so that the tokens
+// tell which graph ran.
+std::string BuildSyntheticTwoLayerKvOnnx(int kv_elem_type, int64_t read_position = 0, float increment = 1.0f) {
   std::string graph;
   // Nodes
   graph += EncodeBytesField(1, EncodeNode("Identity", {"past_position_ids"}, {"present_position_ids"}));
@@ -377,7 +378,7 @@ std::string BuildSyntheticTwoLayerKvOnnx(int kv_elem_type, int64_t read_position
   graph += EncodeBytesField(5, EncodeTensorI64("zero_i64", {}, {0}));
   graph += EncodeBytesField(5, EncodeTensorI64("read_pos_i64", {}, {read_position}));
   graph += EncodeBytesField(5, EncodeTensorI64("axis2", {1}, {2}));
-  graph += EncodeBytesField(5, EncodeTensorF32("one_f", {1}, {1.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("one_f", {1}, {increment}));
   graph += EncodeBytesField(5, EncodeTensorF32("vocab_ids", {128}, vocab));
 
   // Inputs
@@ -544,10 +545,10 @@ TEST_F(Qwen4GraphNativeTest, StrictKvLayoutChecksTheSelectedTargetGraph) {
     config->model.decoder.num_hidden_layers = 2;
     config->model.decoder.head_size = 256;
     config->model.decoder.kv_cache.emplace();
-    config->model.decoder.kv_cache->format.preset = "int8_token_head";
+    config->model.decoder.kv_cache->format.preset = "int8";
     try {
       static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
-      FAIL() << "The selected graph's untransformed layout must be rejected";
+      FAIL() << "The selected graph's float16 layout must be rejected";
     } catch (const std::runtime_error& error) {
       EXPECT_NE(std::string{error.what()}.find("declares float16 storage instead of int8"), std::string::npos)
           << error.what();
@@ -555,28 +556,204 @@ TEST_F(Qwen4GraphNativeTest, StrictKvLayoutChecksTheSelectedTargetGraph) {
   }
 }
 
-TEST_F(Qwen4GraphNativeTest, RuntimeProfileKvFormatReachesSessionOptions) {
-  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "kv-profile"};
-  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-qwen4");
-  OverlayConfig(*config, R"({"runtime_profiles":[{
-    "id":"kv-profile","eligibility":{"minimum_total_device_memory_bytes":0},
-    "overlay":{"model":{"decoder":{"kv_cache":{"format":{"preset":"fp16","strict":false}}}}}
+namespace {
+
+constexpr const char* kStaticInt8Pair =
+    "k=linear;elem=int8;scale=channel;st=f32|v=linear;elem=int8;scale=channel;st=f32";
+
+// Selects `filename` through a runtime profile that also declares its KV cache format.
+void AddKvVariantProfile(Config& config, const std::string& filename, const std::string& preset) {
+  OverlayConfig(config, R"({"runtime_profiles":[{
+    "id":"kv-variant","eligibility":{"minimum_total_device_memory_bytes":0},
+    "overlay":{"model":{"decoder":{"filename":")" +
+                            filename + R"(","kv_cache":{"format":{"preset":")" + preset + R"("}}}}}
   }]})");
-  auto model = CreateModel(GetOrtEnv(), std::move(config));
-  EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.preset"));
-  EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.strict"));
+}
+
+// The tokens of one greedy request: a prefill of `prompt` and `generated` decoded tokens.
+std::vector<int32_t> GenerateGreedy(const std::shared_ptr<Model>& model, const std::vector<int32_t>& prompt,
+                                    int generated) {
+  auto engine = std::make_shared<Engine>(model);
+  TurnOptions options;
+  options.max_generated_tokens = generated;
+  const auto request = CreateRequestWithPrompt(engine, prompt, options);
+  std::vector<int32_t> tokens;
+  std::array<EngineEvent, 8> events;
+  for (int run = 0; run < 1024 && engine->HasPendingRequests(); ++run) {
+    const size_t count = engine->Run(events);
+    for (size_t i = 0; i < count; ++i) {
+      EXPECT_EQ(events[i].error_code, EngineErrorCode::None);
+      if (events[i].flags & EngineEventFlagToken) tokens.push_back(events[i].token);
+    }
+  }
+  EXPECT_FALSE(engine->HasPendingRequests());
+  request->Close();
+  return tokens;
+}
+
+std::vector<int32_t> GenerateGreedyOnAnotherThread(const std::shared_ptr<Model>& model,
+                                                   const std::vector<int32_t>& prompt, int generated) {
+  return std::async(std::launch::async, [&] { return GenerateGreedy(model, prompt, generated); }).get();
+}
+
+}  // namespace
+
+// The profile's graph counts by 2 and the others by 1, so the tokens show that prefill and decode ran the profile's
+// graph, before and after a thread handoff recreates its session.
+TEST_F(Qwen4GraphNativeTest, RuntimeProfileRunsTheGraphVariantItSelects) {
+  const ScopedTempDir dir{"genai_qwen4_profile_variant_"};
+  WriteSyntheticKvPackage(dir.path(), BuildSyntheticTwoLayerKvOnnx(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+  std::filesystem::copy_file(dir.path() / "decoder.onnx", dir.path() / "model_s2.onnx");
+  {
+    const std::string variant = BuildSyntheticTwoLayerKvOnnx(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, 0, 2.0f);
+    std::ofstream out{dir.path() / "decoder_int8.onnx", std::ios::binary};
+    out.write(variant.data(), static_cast<std::streamsize>(variant.size()));
+  }
+  const std::vector<int32_t> prompt{0, 0};
+  // ORT_QWEN4_MTP_DRAFTS=1 offers model_s2.onnx, which stores FP16 caches and must not replace the variant.
+  for (const std::string drafts : {"0", "1"}) {
+    for (const bool selected : {false, true}) {
+      SCOPED_TRACE("drafts=" + drafts + " selected=" + std::to_string(selected));
+      const ScopedEnvironmentVariable env{"ORT_QWEN4_MTP_DRAFTS", drafts};
+      const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE",
+                                              std::string{selected ? "kv-variant" : "none"}};
+      auto config = CreateConfig(GetOrtEnv(), dir.path().string().c_str());
+      config->model.decoder.num_hidden_layers = 2;
+      config->model.decoder.head_size = 256;
+      AddKvVariantProfile(*config, "decoder_int8.onnx", kStaticInt8Pair);
+      const auto model = CreateModel(GetOrtEnv(), std::move(config));
+      const auto expected = selected ? std::vector<int32_t>{4, 8} : std::vector<int32_t>{2, 4};
+      EXPECT_EQ(model->session_info_.GetInputDataType("past_key_values.0.key"),
+                selected ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+      EXPECT_EQ(GenerateGreedy(model, prompt, 2), expected);
+      EXPECT_EQ(GenerateGreedyOnAnotherThread(model, prompt, 2), expected);
+    }
+  }
+}
+
+// A thread handoff reopens the package file, which can differ from the bytes the caller loaded the model from.
+TEST_F(Qwen4GraphNativeTest, HandoffRejectsAPackageFileWithAnotherCacheContract) {
+  const std::string int8 = BuildSyntheticTwoLayerKvOnnx(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8);
+  const std::string fp16 = BuildSyntheticTwoLayerKvOnnx(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+  const std::vector<int32_t> prompt{0, 0};
+  for (const bool same_file : {true, false}) {
+    SCOPED_TRACE(same_file);
+    const ScopedTempDir dir{"genai_qwen4_handoff_"};
+    WriteSyntheticKvPackage(dir.path(), same_file ? int8 : fp16);
+    auto config = CreateConfig(GetOrtEnv(), dir.path().string().c_str());
+    config->model_data_spans_["decoder.onnx"] = std::as_bytes(std::span<const char>(int8.data(), int8.size()));
+    const auto model = CreateModel(GetOrtEnv(), std::move(config));
+    EXPECT_EQ(GenerateGreedy(model, prompt, 2), (std::vector<int32_t>{2, 4}));
+    if (same_file) {
+      EXPECT_EQ(GenerateGreedyOnAnotherThread(model, prompt, 2), (std::vector<int32_t>{2, 4}));
+      continue;
+    }
+    try {
+      static_cast<void>(GenerateGreedyOnAnotherThread(model, prompt, 2));
+      FAIL() << "the FP16 file replaced the INT8 graph";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string{error.what()}.find("other KV cache formats"), std::string::npos) << error.what();
+    }
+  }
+}
+
+// The S=1 and S=2 heads bind one INT8 cache, so the model must not load when they quantize it with other scales. The
+// check runs before a head session is created.
+TEST_F(Qwen4GraphNativeTest, HeadGraphsWithOtherStaticScalesDoNotLoad) {
+  const auto head_graph = [](float value_scale) {
+    std::vector<std::string> inputs(20);
+    inputs[3] = "past_key_values.0.key";
+    inputs[4] = "past_key_values.0.value";
+    inputs[18] = "k_scale";
+    inputs[19] = "v_scale";
+    std::string graph = EncodeBytesField(1, EncodeNode("DynamicSparseAttention", inputs, {"output"}));
+    graph += EncodeBytesField(5, EncodeTensorF32("k_scale", {512}, std::vector<float>(512, 0.5f)));
+    graph += EncodeBytesField(5, EncodeTensorF32("v_scale", {512}, std::vector<float>(512, value_scale)));
+    for (const char* name : {"past_key_values.0.key", "past_key_values.0.value"}) {
+      graph += EncodeBytesField(11, EncodeValueInfo(name, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {1, 2, 32, 256}));
+    }
+    return EncodeVarintField(1, 8) + EncodeBytesField(7, graph);
+  };
+  const ScopedTempDir dir{"genai_qwen4_head_scales_"};
+  WriteSyntheticKvPackage(dir.path(), BuildSyntheticTwoLayerKvOnnx(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+  for (const auto& [name, value_scale] : {std::pair("head_s1.onnx", 0.25f), std::pair("head_s2.onnx", 0.125f)}) {
+    const std::string head = head_graph(value_scale);
+    std::ofstream out{dir.path() / name, std::ios::binary};
+    out.write(head.data(), static_cast<std::streamsize>(head.size()));
+  }
+  auto config = CreateConfig(GetOrtEnv(), dir.path().string().c_str());
+  config->model.qwen4_graph.mtp.enabled = true;
+  config->model.qwen4_graph.head.filename_s1 = "head_s1.onnx";
+  config->model.qwen4_graph.head.filename_s2 = "head_s2.onnx";
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+    FAIL() << "head graphs with other value scales share a cache";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("static value scales for 'past_key_values.0.value' differ"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
+// Runs a variant that onnxruntime.tools.kv_cache_format_variant wrote into a real package: selected through a profile,
+// prefill plus decode, then again after a thread handoff recreates the session.
+TEST_F(Qwen4GraphNativeTest, RuntimeProfileRunsARealKvFormatVariant) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_MODEL");
+  const char* variant = std::getenv("ORT_QWEN4_TEST_KV_VARIANT");
+  if (!package || !variant) {
+    GTEST_SKIP() << "Set ORT_QWEN4_TEST_MODEL to a real QSA package and ORT_QWEN4_TEST_KV_VARIANT to its k8v4 graph "
+                    "variant";
+  }
+  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", std::nullopt};
+  auto config = CreateConfig(GetOrtEnv(), package);
+  if (config->runtime_profiles.empty()) {
+    AddKvVariantProfile(*config, variant, "k8v4");
+  } else {
+    // Keep the memory settings the package has for this device: whichever profile matches it selects the variant.
+    for (auto& runtime_profile : config->runtime_profiles) {
+      auto& overlay = runtime_profile.overlay.model;
+      overlay.decoder_filename = variant;
+      overlay.decoder_kv_cache.emplace().format.preset = "k8v4";
+    }
+  }
+  const auto model = CreateModel(GetOrtEnv(), std::move(config));
+  ASSERT_EQ(model->config_->model.decoder.filename, variant) << "no runtime profile matched the device";
+  const auto expect_k8v4 = [&] {
+    size_t caches = 0;
+    for (const auto& name : model->session_info_.GetInputNames()) {
+      if (name.rfind("past_key_values.", 0) != 0 || !name.ends_with(".key")) continue;
+      ++caches;
+      EXPECT_EQ(model->session_info_.GetInputDataType(name), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN) << name;
+      EXPECT_TRUE(model->session_info_.HasInput(name + "_side")) << name;
+    }
+    EXPECT_GT(caches, 0u);
+  };
+  expect_k8v4();
+  const auto text = model->CreateTokenizer()->Encode("The quick brown fox visits a different city every day. ");
+  ASSERT_FALSE(text.empty());
+  std::vector<int32_t> prompt(293);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = text[i % text.size()];
+  const auto tokens = GenerateGreedy(model, prompt, 16);
+  EXPECT_EQ(tokens.size(), 16u);
+  EXPECT_EQ(GenerateGreedyOnAnotherThread(model, prompt, 16), tokens);
+  expect_k8v4();
 }
 
 TEST_F(Qwen4GraphNativeTest, CudaPluginStage0AttentionUpdatesTheNextDecodeSidePlaneInput) {
   const char* package = std::getenv("ORT_QWEN4_TEST_MODEL");
+  const char* variant = std::getenv("ORT_QWEN4_TEST_KV_VARIANT");
   const char* devices = std::getenv("ORT_QWEN4_TEST_PIPELINE_DEVICES");
-  if (!package || !devices) GTEST_SKIP() << "Set a real QSA package and ORT_QWEN4_TEST_PIPELINE_DEVICES=1,0";
+  if (!package || !variant || !devices) {
+    GTEST_SKIP() << "Set ORT_QWEN4_TEST_MODEL to a real QSA package, ORT_QWEN4_TEST_KV_VARIANT to its k8v4 graph "
+                    "variant, and ORT_QWEN4_TEST_PIPELINE_DEVICES=1,0";
+  }
   const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
   const ScopedEnvironmentVariable pipeline{"ORT_QWEN4_PIPELINE_DEVICES", devices};
   const ScopedEnvironmentVariable streaming{"ORT_QWEN4_KV_STREAMING", "off"};
   // Isolate the binding from speculative acceptance while still running successive target decodes.
   const ScopedEnvironmentVariable reject{"ORT_QWEN4_FORCE_REJECT", "1"};
   auto config = CreateConfig(GetOrtEnv(), package);
+  config->model.decoder.filename = variant;  // the graph stores the format; the declaration alone converts nothing
   OverlayConfig(*config, R"({
     "model": {
       "decoder": {
@@ -600,7 +777,7 @@ TEST_F(Qwen4GraphNativeTest, CudaPluginStage0AttentionUpdatesTheNextDecodeSidePl
   ASSERT_NE(qwen, nullptr);
   ASSERT_TRUE(qwen->dual_gpu_);
   auto before = Qwen4GraphEngineTestPeer::Stage0SidePlanes(*qwen->engine_);
-  ASSERT_FALSE(before.empty()) << "The CUDA Plugin must transform real Stage 0 attention and emit side planes";
+  ASSERT_FALSE(before.empty()) << "The k8v4 variant must have side planes in Stage 0";
   const auto text = model->CreateTokenizer()->Encode("The quick brown fox visits a different city every day. ");
   ASSERT_FALSE(text.empty());
   std::vector<int32_t> prompt(293);

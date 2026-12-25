@@ -24,8 +24,8 @@ namespace Generators {
 
 inline constexpr size_t kMinGraphBlockTableColumns = 8;
 
-// The per-layer key or value side buffer the paged cache binds next to the payload: the "<cache>_side" plane that ORT's
-// KvCacheLayoutTransformer adds for a runtime KV format, or else the configured past/present scale cache. Throws when
+// The per-layer key or value side buffer the paged cache binds next to the payload: the "<cache>_side" plane a graph
+// declares for a runtime KV format, or else the configured past/present scale cache. Throws when
 // only one half of a side-plane pair is declared, or when a configured scale cache input or output is missing.
 struct PagedSideBinding {
   std::string input_name;
@@ -35,6 +35,10 @@ struct PagedSideBinding {
 };
 PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
                                                  const ModelStateMetadata& metadata, int layer_id, bool is_key);
+
+// Values one (token, kv_head) row of a side buffer holds: 1 for rank 3 [num_blocks, block_size, kv_heads], the last
+// dimension for rank 4. Throws for another rank or a last dimension that is not static and positive.
+int64_t PagedSideExtent(const std::vector<int64_t>& shape, const std::string& name);
 
 // Owns the transient tensor handles; the cache owns the storage they alias.
 class PagedHostPayloadViews {
