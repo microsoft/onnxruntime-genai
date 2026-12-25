@@ -2947,7 +2947,14 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_publish_tree(void* s, const void* 
   BeginLaunch();
   k_publish_tree<<<1, 32, 0, (cudaStream_t)s>>>((const int*)status, status_count, (i64*)state, (const i64*)next_tokens,
                                                 rows, (i64*)result, sequence);
-  return LaunchStatus();
+  const int launched = LaunchStatus();
+  if (launched != 0) return launched;
+  // The caller polls the result without another CUDA call, but a Windows driver may hold launches back until one. A
+  // query submits them.
+  const cudaError_t query = cudaStreamQuery((cudaStream_t)s);
+  if (query != cudaErrorNotReady) return static_cast<int>(query);
+  static_cast<void>(cudaGetLastError());
+  return 0;
 }
 static_assert(std::is_same<decltype(&qwen4_plane_publish_tree), Qwen4PlanePublishTreeFn>::value,
               "qwen4_plane_publish_tree must match Qwen4PlanePublishTreeFn");

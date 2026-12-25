@@ -266,8 +266,8 @@ typedef int (*Qwen4PlanePrepTreeFn)(void* stream, const void* P, const Qwen4Tree
                                     const Qwen4TreeStepBuffers* buffers);
 // Follows the target graph of a tree step: accumulates the status words like or_status, sets the control words 3 and
 // QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD back to 0, and writes the int64 words result[1] = control word 5, result[2 + r] =
-// next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write. Returns 0
-// or a cudaError_t.
+// next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write, and all work
+// on the stream is submitted, so the caller can poll result[0]. Returns 0 or a cudaError_t.
 typedef int (*Qwen4PlanePublishTreeFn)(void* stream, const void* status, int status_count, void* state,
                                        const void* next_tokens, int rows, void* result, int64_t sequence);
 
