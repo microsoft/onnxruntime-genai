@@ -165,6 +165,7 @@ completed zero-token turn with unavailable latency/throughput and raises on fail
 | --- | --- |
 | `qwen4_engine_util.py` | helpers shared by the scripts: CUDA EP registration and model loading with config overlays (`$QWEN4_OVERLAY_JSON`), the natural-text prompt pools, and `run_turn` (one greedy turn through `og.Engine`); registers the DLL directories on Windows |
 | `calibrate_qwen4_kv.py` | calibrate per-channel INT8 and FP8 KV-cache scales for the 12 target sparse-attention layers and 1 MTP-head sparse-attention layer; `--out` receives the `--quant-type` scales and the other quantization is written beside it under the name with the quantization token swapped (`kv_scales_int8_per_channel.json` -> `kv_scales_fp8_per_channel.json`, `scales.json` -> `scales.fp8_per_channel.json`), so the two files never collide (a collision is an error before any work) |
+| `calibrate_qwen4_dense.py` | collect the input statistics for `build_package.py --int4-dense --dense-calibration` from calibration texts (section 3 of the package builder); needs PyTorch with CUDA and the `onnxruntime` package, with a plugin CUDA EP in `--provider` or `$QWEN_PROVIDER` |
 | `smoke.py` | minimal example, prints the stream, speed and speculative statistics |
 | `engine_gate.py` | token-identity gate: greedy streams of the gate prompts against a `--reference` (a recording of `--no-mtp` or `--force-reject`, i.e. MTP == no-MTP, or another runner's streams); `--prefill steps` must be identical, `--prefill fast` is checked for an equal first token, equal prompt length and an identical prefix of at least `--min-fast-prefix` tokens and reported as agreement statistics; EOS mode and `--ignore-eos` fixed length |
 | `engine_behaviours.py` | (`--prefill steps\|fast`) stop tokens, limits, stop strings, cancel during prefill/decode, second request queued, continuation, rewind, capability errors, statistics |
@@ -197,6 +198,7 @@ the qualification scripts (acceptance histogram, calibration output names, the M
 `test/python/builder/test_qwen4_qualification_tools.py` (`cd test/python/builder && python -m pytest -q test_qwen4_qualification_tools.py`).
 `test/python/builder/test_qwen4_calibration_embeddings.py` additionally runs tiny CPU ONNX embedding graphs (including BF16)
 and checks dense/head-KV token and embedding bindings without a GPU or research checkpoint.
+`test_qwen4_dense_calibration.py` there covers the statistics and the rounding of calibrated INT4 projections.
 `engine_unit_tests --gtest_also_run_disabled_tests --gtest_filter='*RunOverhead*'` measures the host cost of one Engine step with
 an instantly answering device.
 
@@ -343,6 +345,7 @@ Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that gra
   - The drafter runs everything between two projections of a sublayer in one `ShiftMixTransition`.
   - The source must be a package with one target graph and a DFlash2 drafter, without tree verification. The export fails without output when a graph does not have the expected form.
   - `--int4-dense --hf-dir <checkpoint>` also converts 48 dense projections from INT8 to INT4, quantized from the checkpoint with a scale search: the LM head, the inputs of all token mixers (without the columns nothing reads), and the attention outputs except those of layers 11, 15 and 19. The recurrence outputs and the shared experts stay INT8. This is a trade: on an RTX 5090 a verify step takes 4.5 instead of 5.1 ms, and the KLD of the logits against the unquantized model rises from 0.05 to 0.08 in verify steps. The source package needs INT8 projections (the default `--linear-bits`), and `--hf-dir` must be the checkpoint it was built from: its INT8 weights are recomputed and compared first.
+  - `--dense-calibration <statistics.npz>` halves that loss at the same size and speed: the KLD in verify steps is 0.069 instead of 0.083. The columns of a weight are rounded one after the other, and the later ones compensate the error that each leaves in the output (GPTQ). This takes input statistics, which `calibrate_qwen4_dense.py` collects by running the source package over calibration texts. Use texts like those that the model will read and write, including its answers. The numbers are for 65,000 tokens of chats with answers of the model. 14,000 of them give most of the gain, 70,000 tokens of Markdown and source code about 60% of it. One file serves all packages of a checkpoint with INT8 projections, whatever the format of their experts. Statistics that were collected with other INT8 projections are rejected. If the GPU holds the source package only with offloaded experts, pass one of its runtime profiles to `calibrate_qwen4_dense.py`, for example `--runtime-profile consumer-gpu-16gb`.
   - With INT4 projections the session option `ep.cuda.matmul_nbits_w8a8_prefill=2` selects their INT8 prompt kernel on SM 12.0. With the default of `1` only INT8 projections take it, and prompts run about 20% slower on an RTX 5090.
   - The Engine section and, without `--runtime-profiles`, the runtime profiles of the source package are kept. The opt-in profile `gpu-single-request` is added, unless its eligibility overlaps that of another profile: with `max_batch_size` 1 the engine defers state updates and drafts ahead, which it does not do with more slots. Select it with `ORTGENAI_ENABLE_RUNTIME_PROFILE=gpu-single-request` when only one request runs at a time.
   - The result needs an ONNX Runtime with these operators, inputs and option values. Prompts use the fused recurrence kernel when the session options set `ep.cuda.gated_delta_net_bf16_precision` to `bf16`. Set `ORT_CUDA_GEMM_TACTIC_CACHE_DIR` to a writable directory to keep the GEMM tuning results between processes: it cuts the load time and the first request of a process.
@@ -369,6 +372,17 @@ python tools/python/qwen4/build_package.py \
   --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
   --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
   --fused-kernels --int4-dense \
+  --hf-dir /data/tlwu/Qwen4-35B-A3B
+
+# The same with compensated rounding errors. Every line of texts.jsonl is a chat {"messages": [...]} or {"text": "..."}:
+python tools/python/qwen4/calibrate_qwen4_dense.py \
+  --package /data/tlwu/qmoe_nvfp4_dflash2 \
+  --texts texts.jsonl \
+  --out dense_statistics.npz
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
+  --fused-kernels --int4-dense --dense-calibration dense_statistics.npz \
   --hf-dir /data/tlwu/Qwen4-35B-A3B
 
 # Or build a clean RC6 package directly from checkpoints:
