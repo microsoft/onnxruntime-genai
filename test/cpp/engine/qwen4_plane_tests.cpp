@@ -6050,6 +6050,40 @@ class HashedPleTable {
     return Read();
   }
 
+  // The rows of a tree step prepared one call at a time, as the engine prepares them for a plane without prep_tree_staged: row
+  // r takes its token from its state word, runs at the position word plus its depth, and starts from the context its parent
+  // left.
+  FoldPrepOutputs PrepEveryTreeRowSeparately(const FoldState& state, const FoldContext& context,
+                                             const std::vector<int32_t>& parents, const std::vector<int32_t>& depths) {
+    Reset(state, context);
+    for (size_t r = 0; r < parents.size(); ++r) {
+      const uint8_t* token = state_.data() + StagedPleRig::kFoldTokenWords[r] * sizeof(int64_t);
+      const uint8_t* context_in =
+          r == 0 ? context_in_.data() : contexts_.data() + 2 * static_cast<size_t>(parents[r]) * sizeof(int64_t);
+      EXPECT_EQ(Prepare(token, depths[r], context_in, contexts_.data() + 2 * r * sizeof(int64_t),
+                        input_ids_.data() + r * sizeof(int64_t), position_ids_.data() + r * sizeof(int64_t),
+                        r == 0 ? committed_.data() : spare_committed_.data(),
+                        ple_.data() + r * row_values_ * sizeof(uint16_t)),
+                0)
+          << "row " << r;
+    }
+    return Read();
+  }
+
+  // The same rows prepared by one call of prep_tree_staged.
+  FoldPrepOutputs PrepTreeInOneCall(const FoldState& state, const FoldContext& context,
+                                    const std::vector<int32_t>& parents, const std::vector<int32_t>& depths) {
+    Reset(state, context);
+    std::vector<int64_t> tokens;
+    for (size_t r = 0; r < parents.size(); ++r) tokens.push_back(state[StagedPleRig::kFoldTokenWords[r]]);
+    EXPECT_EQ(plane_.prep_tree_staged(device_.stream(), device_params_.data(), static_cast<int>(parents.size()),
+                                      tokens.data(), parents.data(), depths.data(), context_in_.data(), contexts_.data(),
+                                      2 * sizeof(int64_t), input_ids_.data(), position_ids_.data(), committed_.data(),
+                                      past_pos_.data(), ple_.data(), row_values_ * sizeof(uint16_t), state_.data()),
+              0);
+    return Read();
+  }
+
   // Starts qwen4_plane_prep_fold_async on the same device buffers used by PrepInOneCall, writing BF16 PLE rows into
   // `mapped_ple` and releasing `*ready` to 1. Returns the submission status and populates `*job`.
   int StartFoldAsync(const FoldState& state, const FoldContext& context, int rows, std::vector<uint16_t>& mapped_ple,
@@ -7585,6 +7619,33 @@ TEST_F(Qwen4PlaneStagedPleTest, ATreeStepPreparesEveryRowAfterItsParentsContextA
   EXPECT_EQ(after.staged_launches, before.staged_launches + 4);
   EXPECT_EQ(after.gather_rows, before.gather_rows + 4);
   rig.ExpectTreeResult(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths, kTreeTokens.size());
+}
+
+// The one gather of a tree step against a prep per row, on tables of their own so that neither path reads what the other one
+// cached. The two padding rows repeat the token and context of each other, as the engine pads a step, and the steps move the
+// seven rows around the ring of 64 staging rows more than twice.
+TEST_F(Qwen4PlaneStagedPleTest, TheBatchedGatherOfATreeStepMatchesAPrepPerRow) {
+  ASSERT_TRUE(plane_->prep_tree_staged != nullptr) << "the plane library has no qwen4_plane_prep_tree_staged";
+  if ((plane_->capabilities & QWEN4_PLANE_CAP_IQ4_NL_PLE) == 0) GTEST_SKIP() << "the plane library has no IQ4_NL PLE";
+  KernelTestDevice device{*plane_};
+  HashedPleTable batched{*plane_, device, QWEN4_PLANE_PLE_FORMAT_IQ4_NL, /*staged=*/true};
+  HashedPleTable separate{*plane_, device, QWEN4_PLANE_PLE_FORMAT_IQ4_NL, /*staged=*/true};
+  constexpr int64_t kEos = HashedPleTable::kEos;
+  // The root's children: a token with a child, an end of sequence with a child, and the padding.
+  const std::vector<int32_t> parents = {-1, 0, 0, 1, 2, 0, 0};
+  const std::vector<int32_t> depths = {0, 1, 1, 2, 2, 1, 1};
+  for (int64_t step = 0; step < 20; ++step) {
+    const int64_t root = 100 + step;
+    const std::array<int64_t, 7> tokens = {root, 200 + step % 3, kEos, 300 + step, 300 + step, root, root};
+    FoldState state{};
+    state[1] = 5;
+    for (size_t r = 0; r < tokens.size(); ++r) state[StagedPleRig::kFoldTokenWords[r]] = tokens[r];
+    const FoldContext context = {step % 5 == 0 ? kEos : 7 + step, step % 4 == 0 ? kEos : 9};
+    const std::string what = "step " + std::to_string(step);
+    const FoldPrepOutputs expected = separate.PrepEveryTreeRowSeparately(state, context, parents, depths);
+    ExpectSameFoldPrepOutputs(expected, batched.PrepTreeInOneCall(state, context, parents, depths), what);
+    ExpectSameFoldPrepOutputs(expected, batched.PrepTreeInOneCall(state, context, parents, depths), what + ", cached");
+  }
 }
 
 TEST_F(Qwen4PlaneStagedPleTest, ATreeStepWithAnInvalidShapeIsRefusedBeforeItPreparesAnyRow) {
