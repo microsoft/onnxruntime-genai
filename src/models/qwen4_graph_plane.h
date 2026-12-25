@@ -170,6 +170,9 @@ struct Qwen4Plane {
   Qwen4PlanePrepTreeFn prep_tree{};
   Qwen4PlanePublishTreeFn publish_tree{};
   Qwen4PlaneTopLogitsFn top_logits{};
+  Qwen4PlaneWalkTreeFn walk_tree{};
+  Qwen4PlaneBuildTreeFn build_tree{};
+  Qwen4PlanePrepTreeRowsFn prep_tree_rows{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};
   Qwen4PlaneGetDeviceInfoFn get_device_info{};
