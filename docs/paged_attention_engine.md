@@ -560,7 +560,9 @@ unleased least-recently-used payloads are demoted from VRAM to RAM to disk;
 when no lower tier can retain them they are evicted. Committed restoration
 refreshes eviction recency; it does not promote a payload to a faster tier.
 At the count cap, the oldest unleased snapshot is replaced, reusing compatible
-storage in its current tier without reusing the old checkpoint identity. A leased snapshot cannot
+storage in its current tier without reusing the old checkpoint identity. On a CUDA device a snapshot
+is one block of memory, and a smaller snapshot takes over the block too, unless it needs less than a
+quarter of it. The whole block counts against its tier. A leased snapshot cannot
 move or be overwritten, and its bytes continue counting against its tier.
 If all suitable capacity is leased, publication is refused and counted in the
 existing prefix-publication refusal metric.

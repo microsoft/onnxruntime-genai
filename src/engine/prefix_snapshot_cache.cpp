@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <utility>
 
 #ifndef _WIN32
 #include <cerrno>
@@ -23,6 +24,7 @@ namespace Generators {
 namespace {
 
 constexpr size_t kTransferBytes = 1024 * 1024;
+constexpr size_t kLargestReuse = 4;  // a snapshot does not take over a block of more than 4 times the size it needs
 
 size_t TensorBytes(const std::vector<int64_t>& shape, ONNXTensorElementDataType type) {
   size_t bytes = Ort::SizeOf(type);
@@ -154,21 +156,57 @@ PrefixSnapshotCache::Entry::~Entry() { Release(); }
 
 void PrefixSnapshotCache::Entry::Release() noexcept {
   caches.clear();
-  host_buffers.clear();
+  block.reset();
   disk.reset();
   if (accounting) {
-    accounting->used[static_cast<size_t>(tier)] -= bytes;
+    accounting->used[static_cast<size_t>(tier)] -= storage_bytes;
     accounting.reset();
   }
+  storage_bytes = 0;
 }
 
 void PrefixSnapshotCache::Entry::TakeStorage(Entry& source) noexcept {
   Release();
   tier = source.tier;
+  storage_bytes = std::exchange(source.storage_bytes, 0);
   accounting = std::move(source.accounting);
-  host_buffers = std::move(source.host_buffers);
+  block = std::move(source.block);
   caches = std::move(source.caches);
   disk = std::move(source.disk);
+}
+
+size_t PrefixSnapshotCache::Entry::NextBlockOffset(size_t end, size_t layer) const {
+  // Large tensors start at a cache line of the device.
+  constexpr size_t kAlignment = 256, kAlignedBytes = 64 * 1024;
+  const size_t count = layer_offsets[layer + 1] - layer_offsets[layer];
+  return count < kAlignedBytes ? end : (end + kAlignment - 1) / kAlignment * kAlignment;
+}
+
+size_t PrefixSnapshotCache::Entry::BlockBytes() const {
+  size_t end = 0;
+  for (size_t layer = 0; layer < shapes.size(); ++layer)
+    end = NextBlockOffset(end, layer) + layer_offsets[layer + 1] - layer_offsets[layer];
+  return end;
+}
+
+void PrefixSnapshotCache::Entry::BindBlock(DeviceInterface* device) {
+  auto* storage_device = tier == Tier::Vram ? device : GetDeviceInterface(DeviceType::CPU);
+  caches.clear();
+  size_t end = 0;
+  for (size_t layer = 0; layer < shapes.size(); ++layer) {
+    const size_t offset = NextBlockOffset(end, layer), count = layer_offsets[layer + 1] - layer_offsets[layer];
+    auto* address = static_cast<uint8_t*>(block.get()) + offset;
+    auto tensor = std::make_unique<Tensor>(storage_device, type);
+    tensor->ort_tensor_ =
+        OrtValue::CreateTensor(storage_device->GetAllocator().GetInfo(), address, count, shapes[layer], type);
+    caches.push_back(std::move(tensor));
+    end = offset + count;
+  }
+}
+
+void PrefixSnapshotCache::Entry::TakeBlock(Entry& source, DeviceInterface* device) {
+  TakeStorage(source);
+  BindBlock(device);
 }
 
 void* PrefixSnapshotCache::Entry::TransferBuffer(DeviceInterface* device) const {
@@ -372,7 +410,7 @@ bool PrefixSnapshotCache::EvictOldest(std::string_view component) {
   return true;
 }
 
-bool PrefixSnapshotCache::ReuseOldest(Entry& destination, std::string_view component) {
+bool PrefixSnapshotCache::ReuseOldest(Entry& destination, DeviceInterface* device, std::string_view component) {
   std::weak_ptr<Entry>* selected = nullptr;
   uint64_t oldest = std::numeric_limits<uint64_t>::max();
   for (auto& weak : entries_) {
@@ -387,8 +425,15 @@ bool PrefixSnapshotCache::ReuseOldest(Entry& destination, std::string_view compo
   if (!selected) return false;
   auto source = selected->lock();
   if (source->tier == Tier::Disk && disk_writes_disabled_) return false;
-  if (source->type != destination.type || source->shapes != destination.shapes) return false;
-  destination.TakeStorage(*source);
+  if (source->type == destination.type && source->shapes == destination.shapes) {
+    destination.TakeStorage(*source);
+  } else {
+    const size_t needed = destination.BlockBytes();
+    if (!source->block || needed > source->storage_bytes || source->storage_bytes / kLargestReuse > needed) return false;
+    // A block in host memory must not keep a snapshot from the device memory.
+    if (source->tier != Tier::Vram && (device_resident_ || needed <= Limit(Tier::Vram))) return false;
+    destination.TakeBlock(*source, device);
+  }
   source->state = State::Evicted;
   LogEvent("reused", &destination, "count");
   Prune();
@@ -426,7 +471,7 @@ bool PrefixSnapshotCache::MakeRoom(Tier tier, size_t bytes, DeviceInterface* dev
     auto victim = selected->lock();
     bool moved = false;
     for (size_t lower = index + 1; lower < limits_.size(); ++lower) {
-      if (MakeRoom(static_cast<Tier>(lower), victim->bytes, device)) {
+      if (MakeRoom(static_cast<Tier>(lower), victim->block ? victim->BlockBytes() : victim->bytes, device)) {
         try {
           Move(*victim, static_cast<Tier>(lower), device);
         } catch (const std::bad_alloc&) {
@@ -483,6 +528,7 @@ void PrefixSnapshotCache::Entry::AllocateStorage(
     const std::shared_ptr<Accounting>& owner) {
   auto& entry = *this;
   entry.tier = storage_tier;
+  entry.storage_bytes = entry.bytes;
   if (storage_tier == Tier::Disk) {
     if (entry.bytes > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
       throw std::overflow_error("Prefix snapshot exceeds the disk stream offset range.");
@@ -535,43 +581,38 @@ void PrefixSnapshotCache::Entry::AllocateStorage(
     spill->file.put('\0');
     spill->file.flush();
     entry.disk = std::move(spill);
+  } else if (device->GetType() == DeviceType::CUDA) {
+    entry.storage_bytes = entry.BlockBytes();
+    if (storage_tier == Tier::Vram) {
+      // Arena Alloc retains backing after demotion. Reserve bypasses that pool and Free
+      // releases the allocation, so logical snapshot reclamation also reclaims device memory.
+      auto& allocator = device->GetAllocator();
+      if (!allocator.Reserve) throw std::bad_alloc{};
+      auto* memory = allocator.Reserve(&allocator, entry.storage_bytes);
+      if (!memory) throw std::bad_alloc{};
+      entry.block = std::shared_ptr<void>(memory, [&allocator](void* pointer) { allocator.Free(pointer); });
+    } else {
+      entry.block = device->AllocatePinnedHost(entry.storage_bytes);
+    }
+    entry.BindBlock(device);
   } else {
     auto* storage_device = storage_tier == Tier::Vram ? device : GetDeviceInterface(DeviceType::CPU);
     for (const auto& shape : entry.shapes) {
       auto tensor = std::make_unique<Tensor>(storage_device, entry.type);
-      if ((storage_tier == Tier::Ram || storage_tier == Tier::Vram) && device->GetType() == DeviceType::CUDA) {
-        const size_t tensor_bytes = TensorBytes(shape, entry.type);
-        auto& allocator = storage_device->GetAllocator();
-        std::shared_ptr<void> buffer;
-        if (storage_tier == Tier::Vram) {
-          // Arena Alloc retains backing after demotion. Reserve bypasses that pool and Free
-          // releases the allocation, so logical snapshot reclamation also reclaims device memory.
-          if (!allocator.Reserve) throw std::bad_alloc{};
-          auto* memory = allocator.Reserve(&allocator, tensor_bytes);
-          if (!memory) throw std::bad_alloc{};
-          buffer = std::shared_ptr<void>(memory, [&allocator](void* pointer) { allocator.Free(pointer); });
-        } else {
-          buffer = device->AllocatePinnedHost(tensor_bytes);
+      try {
+        tensor->CreateTensor(shape);
+      } catch (const Ort::Exception& error) {
+        // ORT reports allocator failures through its status API, not std::bad_alloc.
+        if (error.GetOrtErrorCode() != ORT_FAIL &&
+            error.GetOrtErrorCode() != ORT_RUNTIME_EXCEPTION) {
+          throw;
         }
-        tensor->ort_tensor_ = OrtValue::CreateTensor(storage_device->GetAllocator().GetInfo(), buffer.get(),
-                                                     tensor_bytes, shape, entry.type);
-        entry.host_buffers.push_back(std::move(buffer));
-      } else {
-        try {
-          tensor->CreateTensor(shape);
-        } catch (const Ort::Exception& error) {
-          // ORT reports allocator failures through its status API, not std::bad_alloc.
-          if (error.GetOrtErrorCode() != ORT_FAIL &&
-              error.GetOrtErrorCode() != ORT_RUNTIME_EXCEPTION) {
-            throw;
-          }
-          throw std::bad_alloc{};
-        }
+        throw std::bad_alloc{};
       }
       entry.caches.push_back(std::move(tensor));
     }
   }
-  owner->used[static_cast<size_t>(storage_tier)] += entry.bytes;
+  owner->used[static_cast<size_t>(storage_tier)] += entry.storage_bytes;
   entry.accounting = owner;
 }
 
@@ -637,20 +678,21 @@ bool PrefixSnapshotCache::Allocate(const std::shared_ptr<Entry>& entry, DeviceIn
     return true;
   };
   while (!component.empty() && Count(component) >= component_max_entries) {
-    if (ReuseOldest(*entry, component)) {
+    if (ReuseOldest(*entry, device, component)) {
       return publish();
     }
     if (!EvictOldest(component)) return refuse("component_count_leased");
   }
   while (entries_.size() >= max_entries_) {
-    if (ReuseOldest(*entry)) {
+    if (ReuseOldest(*entry, device)) {
       return publish();
     }
     if (!EvictOldest()) return refuse("shared_count_leased");
   }
+  const size_t needed = device->GetType() == DeviceType::CUDA ? entry->BlockBytes() : entry->bytes;
   for (size_t index = 0; index < limits_.size(); ++index) {
     if ((!device_resident || device_memory_limit_) &&
-        !MakeRoom(static_cast<Tier>(index), entry->bytes, device)) continue;
+        !MakeRoom(static_cast<Tier>(index), needed, device)) continue;
     Entry staged;
     staged.shapes = entry->shapes;
     staged.type = entry->type;

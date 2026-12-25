@@ -3112,19 +3112,19 @@ TEST(Dflash2ConfigTest, HostSnapshotProtectsLeasesAndOutlivesDrafter) {
     device.fail_host_allocation = false;
     checkpoint = drafter.CapturePrefix(request, 8);
     ASSERT_NE(checkpoint, nullptr);
-    ASSERT_EQ(checkpoint->host_buffers.size(), 2u);
+    ASSERT_EQ(checkpoint->caches.size(), 2u);
     EXPECT_EQ(checkpoint->caches.front()->p_device_->GetType(), DeviceType::CPU);
-    memory = checkpoint->host_buffers.front();
-    const auto* address = checkpoint->host_buffers.front().get();
+    memory = checkpoint->block;
+    const auto* address = checkpoint->block.get();
     const auto allocations = device.host_allocations;
     auto lease = checkpoint;
     EXPECT_EQ(drafter.CapturePrefix(request, 8), nullptr);
     lease.reset();
     checkpoint = drafter.CapturePrefix(request, 8);
     ASSERT_NE(checkpoint, nullptr);
-    EXPECT_EQ(checkpoint->host_buffers.front().get(), address);
+    EXPECT_EQ(checkpoint->block.get(), address);
     EXPECT_EQ(device.host_allocations, allocations);
-    memory = checkpoint->host_buffers.front();
+    memory = checkpoint->block;
     model->p_device_kvcache_ = cpu;
   }
   EXPECT_FALSE(memory.expired());
@@ -3430,6 +3430,76 @@ TEST(PrefixSnapshotCacheTest, LegacyDeviceStorageReusesSnapshotsWithoutTierBudge
     EXPECT_EQ(first->state, PrefixSnapshotCache::State::Evicted);
     CheckStorageEntry(*replacement);
     EXPECT_EQ(device.host_allocations, 0u);
+  }
+}
+
+TEST(PrefixSnapshotCacheTest, ACudaSnapshotTakesOverTheBlockOfThePreviousOneIfItFits) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  constexpr int64_t kib = 1024;
+  for (const bool vram : {false, true}) {
+    SCOPED_TRACE(vram);
+    CheckpointAllocationDevice device{*cpu, true};
+    PrefixSnapshotCache cache{{vram ? size_t{1} << 20 : 0, vram ? 0 : size_t{1} << 20, 0}, 1};
+    const size_t tier = vram ? 0 : 1;
+    std::shared_ptr<PrefixSnapshotCache::Entry> previous;
+    const auto capture = [&](std::vector<std::vector<int64_t>> shapes, bool takes_over, int64_t used) {
+      auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
+      entry->type = Ort::TypeToTensorType<uint8_t>;
+      entry->shapes = std::move(shapes);
+      const void* block = previous ? previous->block.get() : nullptr;
+      const std::weak_ptr<void> owner = previous ? previous->block : nullptr;
+      ASSERT_TRUE(cache.Allocate(entry, &device));
+      EXPECT_EQ(block != nullptr && !owner.expired() && entry->block.get() == block, takes_over);
+      EXPECT_EQ(cache.Used()[tier], static_cast<size_t>(used));
+      if (previous) {
+        EXPECT_EQ(previous->state, PrefixSnapshotCache::State::Evicted);
+      }
+      // Every tensor has a place of its own.
+      for (size_t layer = 0; layer < entry->shapes.size(); ++layer) {
+        Tensor source{cpu, entry->type};
+        source.CreateTensor(std::array<int64_t, 1>{1});
+        *source.GetMutableData<uint8_t>() = static_cast<uint8_t>(layer + 1);
+        for (const int64_t offset : {int64_t{0}, entry->shapes[layer][0] - 1})
+          entry->Write(layer, static_cast<size_t>(offset), source, 0, 1);
+      }
+      for (size_t layer = 0; layer < entry->shapes.size(); ++layer) {
+        const auto stored = entry->caches[layer]->GetByteSpan().CpuSpan();
+        ASSERT_EQ(stored.size(), static_cast<size_t>(entry->shapes[layer][0]));
+        EXPECT_EQ(stored.front(), layer + 1);
+        EXPECT_EQ(stored.back(), layer + 1);
+        EXPECT_TRUE(stored.size() < 64 * kib || reinterpret_cast<uintptr_t>(stored.data()) % 256 ==
+                                                    reinterpret_cast<uintptr_t>(entry->block.get()) % 256);
+      }
+      previous = std::move(entry);
+    };
+    constexpr int64_t first = 256 + 70 * kib + 256 + 80 * kib;
+    capture({{100}, {70 * kib}, {3}, {80 * kib}}, false, first);
+    capture({{100}, {60 * kib}, {3}, {64 * kib}, {5}}, true, first);
+    capture({{first + 1}}, false, first + 1);  // too long for the block
+    capture({{first / 4 + 1}}, true, first + 1);
+    capture({{first / 4 - 1}}, false, first / 4 - 1);  // too short for so much memory
+  }
+}
+
+TEST(PrefixSnapshotCacheTest, ACudaSnapshotDoesNotFollowThePreviousOneToHostMemoryWithoutNeed) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  CheckpointAllocationDevice device{*cpu, true};
+  for (const bool device_is_full : {false, true}) {
+    SCOPED_TRACE(device_is_full);
+    PrefixSnapshotCache cache{{64, 64, 0}, 1};
+    auto previous = MakeStorageEntry(cache, &device);
+    ASSERT_NE(previous, nullptr);
+    ASSERT_TRUE(cache.SetDeviceMemoryLimit(0, &device));
+    ASSERT_EQ(previous->tier, PrefixSnapshotCache::Tier::Ram);
+    if (!device_is_full) {
+      ASSERT_TRUE(cache.SetDeviceMemoryLimit(64, &device));
+    }
+    auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
+    entry->type = Ort::TypeToTensorType<uint8_t>;
+    entry->shapes = {{8}, {4}};
+    ASSERT_TRUE(cache.Allocate(entry, &device));
+    EXPECT_EQ(entry->tier, device_is_full ? PrefixSnapshotCache::Tier::Ram : PrefixSnapshotCache::Tier::Vram);
+    EXPECT_EQ(cache.Used(), (device_is_full ? std::array<size_t, 3>{0, 16, 0} : std::array<size_t, 3>{12, 0, 0}));
   }
 }
 
