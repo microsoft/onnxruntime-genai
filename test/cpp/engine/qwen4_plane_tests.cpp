@@ -2985,7 +2985,7 @@ TEST(Qwen4PlaneTest, MultiGpuDeviceQueryScopedDeviceAndPeerEventRoundTrip) {
   vmm_kv.ShrinkToTokenWatermark(8456);
   EXPECT_EQ(vmm_kv.mapped_bytes(), init_mapped);
   EXPECT_EQ(vmm_kv.data(), base_va);
-  vmm_kv.ClearMappedPages(s_vmm);
+  vmm_kv.ClearSlotPositions(/*slot=*/0, /*positions=*/8456, s_vmm);
   plane.Check(plane.memcpy_d2h(&r0, base_va + 100 * 512, sizeof(r0), s_vmm), "read cleared h0");
   plane.Check(plane.stream_sync(s_vmm), "sync clear");
   EXPECT_EQ(r0, 0ULL);
@@ -3046,7 +3046,7 @@ TEST(Qwen4PlaneTest, PlaneVmmMapPagesSpansTensorsAndRollsBack) {
   plane.stream_destroy(stream);
 }
 
-TEST(Qwen4PlaneTest, PlaneVmmTensorPerSlotWatermarksAndRangeClear) {
+TEST(Qwen4PlaneTest, PlaneVmmTensorPerSlotWatermarksAndClear) {
   const std::filesystem::path plane_lib = GetBuiltPlaneLibraryPath();
   if (!std::filesystem::exists(plane_lib)) {
     GTEST_SKIP() << plane_lib.string() << " not present";
@@ -3099,16 +3099,25 @@ TEST(Qwen4PlaneTest, PlaneVmmTensorPerSlotWatermarksAndRangeClear) {
               "write s1 far");
   plane.Check(plane.stream_sync(stream), "sync writes");
 
-  // Clear only slot 0's mapped byte range and verify slot 1 is completely untouched.
-  vmm.ClearMappedPagesRange(/*byte_offset=*/0, /*byte_len=*/slot_stride, stream);
+  // Clear only slot 0 and verify slot 1 is completely untouched.
+  vmm.ClearSlotPositions(/*slot=*/0, kFloor, stream);
   uint64_t r0 = 0, r1_near = 0, r1_far = 0;
   plane.Check(plane.memcpy_d2h(&r0, base_va + 100 * kInner, sizeof(r0), stream), "read s0");
   plane.Check(plane.memcpy_d2h(&r1_near, base_va + slot_stride + 100 * kInner, sizeof(r1_near), stream), "read s1 near");
   plane.Check(plane.memcpy_d2h(&r1_far, base_va + slot_stride + head_stride + 40000 * kInner, sizeof(r1_far), stream),
               "read s1 far");
-  plane.Check(plane.stream_sync(stream), "sync range clear reads");
+  plane.Check(plane.stream_sync(stream), "sync slot clear reads");
   EXPECT_EQ(r0, 0ULL);
   EXPECT_EQ(r1_near, s1_near);
+  EXPECT_EQ(r1_far, s1_far);
+
+  // The first positions of slot 1 span many pages. The rows after them stay.
+  vmm.ClearSlotPositions(/*slot=*/1, 30000, stream);
+  plane.Check(plane.memcpy_d2h(&r1_near, base_va + slot_stride + 100 * kInner, sizeof(r1_near), stream), "read s1 near");
+  plane.Check(plane.memcpy_d2h(&r1_far, base_va + slot_stride + head_stride + 40000 * kInner, sizeof(r1_far), stream),
+              "read s1 far");
+  plane.Check(plane.stream_sync(stream), "sync position clear reads");
+  EXPECT_EQ(r1_near, 0ULL);
   EXPECT_EQ(r1_far, s1_far);
 
   // Shrink slot 1 back to floor and confirm mapped bytes return to the initial floor.

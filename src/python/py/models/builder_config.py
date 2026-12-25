@@ -1758,9 +1758,9 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
                     pf_path = f"{qg_path}.prefill"
                     if not isinstance(pf, dict):
                         raise ValueError(f"{pf_path} must be an object")
-                    check_fields(pf, {"chunk", "max_chunk"}, pf_path)
+                    check_fields(pf, {"chunk", "max_chunk", "min_chunk"}, pf_path)
                     int32_max = 2**31 - 1
-                    for field_name, minimum in (("chunk", 0), ("max_chunk", 1)):
+                    for field_name, minimum in (("chunk", 0), ("max_chunk", 1), ("min_chunk", 1)):
                         if field_name not in pf:
                             continue
                         value = pf[field_name]

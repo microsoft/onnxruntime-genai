@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation. All rights reserved.
+// Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 // Modifications Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Portions of this file consist of AI generated content.
@@ -2994,6 +2994,10 @@ struct Qwen4GraphPrefill_Element : JSON::Element {
       const int max_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (max_chunk <= 0) throw std::out_of_range("prefill.max_chunk must be > 0");
       v_.max_chunk = max_chunk;
+    } else if (name == "min_chunk") {
+      const int min_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (min_chunk <= 0) throw std::out_of_range("prefill.min_chunk must be > 0");
+      v_.min_chunk = min_chunk;
     } else if (name == "weights_pool") {
       v_.weights_pool = JSON::Get<std::string_view>(value);
     } else if (name == "constants") {
@@ -3831,6 +3835,10 @@ struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
       const int max_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (max_chunk <= 0) throw std::out_of_range("prefill.max_chunk must be > 0");
       v_.max_chunk = max_chunk;
+    } else if (name == "min_chunk") {
+      const int min_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (min_chunk <= 0) throw std::out_of_range("prefill.min_chunk must be > 0");
+      v_.min_chunk = min_chunk;
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -4170,8 +4178,9 @@ void ValidateRuntimeProfiles(const Config& config) {
       }
       ValidateConfigPath(*filename, path);
     }
-    if ((profile.overlay.model.qwen4_graph_prefill.chunk || profile.overlay.model.qwen4_graph_prefill.max_chunk) &&
-        !ModelType::IsQwen4Graph(config.model.type)) {
+    const auto& prefill = profile.overlay.model.qwen4_graph_prefill;
+    const bool has_prefill_overlay = prefill.chunk || prefill.max_chunk || prefill.min_chunk;
+    if (has_prefill_overlay && !ModelType::IsQwen4Graph(config.model.type)) {
       throw std::runtime_error("runtime profile '" + profile.id +
                                "' model.qwen4_graph applies only to model.type qwen4_graph, not '" +
                                config.model.type + "'");
@@ -4179,9 +4188,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
-        !profile.overlay.model.decoder_kv_cache && !profile.overlay.model.mtp_enabled &&
-        !profile.overlay.model.qwen4_graph_prefill.chunk &&
-        !profile.overlay.model.qwen4_graph_prefill.max_chunk &&
+        !profile.overlay.model.decoder_kv_cache && !profile.overlay.model.mtp_enabled && !has_prefill_overlay &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
         !batching.max_scheduled_tokens && !batching.prefix_caching &&
         !batching.max_snapshots && !batching.snapshot_cache && !search.chunk_size &&
@@ -4855,6 +4862,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.qwen4_graph_prefill.max_chunk) {
     candidate.model.qwen4_graph.prefill.max_chunk = *selected->overlay.model.qwen4_graph_prefill.max_chunk;
+  }
+  if (selected->overlay.model.qwen4_graph_prefill.min_chunk) {
+    candidate.model.qwen4_graph.prefill.min_chunk = *selected->overlay.model.qwen4_graph_prefill.min_chunk;
   }
   for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
     // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale

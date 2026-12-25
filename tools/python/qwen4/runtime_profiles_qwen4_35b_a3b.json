@@ -79,7 +79,8 @@
           },
           "qwen4_graph": {
             "prefill": {
-              "max_chunk": 4096
+              "max_chunk": 8192,
+              "min_chunk": 2048
             }
           }
         },
@@ -87,7 +88,7 @@
           "dynamic_batching": {
             "num_blocks": 1028,
             "max_batch_size": 1,
-            "max_scheduled_tokens": 4096,
+            "max_scheduled_tokens": 8192,
             "device_memory_headroom_bytes": 1073741824,
             "max_snapshots": 1,
             "snapshot_cache": {
@@ -114,7 +115,8 @@
           },
           "qwen4_graph": {
             "prefill": {
-              "max_chunk": 8192
+              "max_chunk": 8192,
+              "min_chunk": 2048
             }
           }
         },
@@ -142,7 +144,8 @@
           },
           "qwen4_graph": {
             "prefill": {
-              "max_chunk": 8192
+              "max_chunk": 8192,
+              "min_chunk": 2048
             }
           }
         },

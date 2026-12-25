@@ -351,8 +351,8 @@ struct PlaneVmmTensor {
   static void MapPages(Qwen4Plane& plane, std::span<const PlaneVmmPageRequest> requests);
   void ShrinkToTokenWatermark(size_t floor_watermark) noexcept;
   void ShrinkToSlotTokenWatermarks(std::span<const size_t> slot_watermarks) noexcept;
-  void ClearMappedPages(void* stream);
-  void ClearMappedPagesRange(size_t byte_offset, size_t byte_len, void* stream);
+  // Zeroes the first `positions` tokens of a slot. They must have pages.
+  void ClearSlotPositions(size_t slot, size_t positions, void* stream);
 
  private:
   bool PageNeededAtWatermark(size_t page_idx, size_t token_watermark) const noexcept;

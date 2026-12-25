@@ -51,7 +51,7 @@ import numpy as np
 import onnx
 import torch
 from dense_calibration import InputMoments, best_scales, feedback_factor, round_with_feedback
-from fused_kernels import SINGLE_REQUEST_PROFILE, apply_fused_kernels
+from fused_kernels import SINGLE_REQUEST_PROFILE, adapt_prompt_chunks, apply_fused_kernels
 from onnx import TensorProto, helper, numpy_helper
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section
 from package_io import (
@@ -4922,6 +4922,8 @@ def export_clean_package(
                     f"{', '.join(repr(c) for c in conflicts)}",
                     flush=True,
                 )
+            if adapted := adapt_prompt_chunks(config):
+                print("Prompt chunks adapt to the free memory in " + ", ".join(adapted), flush=True)
             print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
 
         (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")

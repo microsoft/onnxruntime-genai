@@ -142,11 +142,25 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   Reuse beyond the first chunk requires an effective `prefill.chunk >= sliding_window + block_size`
   for the DFlash drafter; unified prefill otherwise defaults to 2,048 tokens. For a 2,048-token sliding
   window, that default is too small, so a repeated long prompt reuses only the first chunk.
-  Unified prefill caps chunks at 8,192 tokens (4,096 when KV capacity exceeds 65,536); setting a larger
-  configured value cannot bypass that cap. With warning logging enabled, Engine initialization warns
+  Unified prefill caps chunks at 8,192 tokens (4,096 when KV capacity exceeds 65,536) unless `prefill.max_chunk` sets
+  another cap. With warning logging enabled, Engine initialization warns
   once when the effective chunk is smaller than the drafter context window.
   The H100 prefix-reuse checks reported in #2937 used an explicit 8,192-token prefill chunk, including
   the 8,192- and 10,450-token checkpoint results; those are not results for the default chunk.
+- Large prompt chunks are faster but need more device memory for their buffers. Qwen4-35B-A3B holds 1.9 GB for chunks of
+  8,192 tokens on an RTX 5090, 1.0 GB for 4,096 and 0.7 GB for 2,048, and a prompt is 6 to 8% faster with 8,192 than with
+  4,096. The KV cache of a long context needs that memory, and Windows then pages device memory out instead of refusing an
+  allocation, which makes every step many times slower. With `model.qwen4_graph.prefill.min_chunk` below the chunk, the
+  engine therefore chooses the chunk for each prompt call: the largest of chunk, chunk / 2, ... whose buffers fit into the
+  free memory besides the KV pages that the call and the next one need and a reserve of 512 MiB. When the KV pages need the
+  memory of buffers, a short run gives them back to the driver, also while an answer grows. Before a chunk gets smaller, the
+  engine gives up pages that a longer context left behind and moves snapshots out of the device memory, if
+  `device_memory_headroom_bytes` or another memory setting bounds them. It measures the buffers when it is created, which
+  takes a third of a second and leaves those of the largest chunk ready for the first prompt. This needs every expert on one
+  GPU and an ONNX Runtime CUDA EP whose arena keeps the memory of captured graphs when it shrinks. A profile can set
+  `min_chunk`. Another chunk size rounds differently, so the text of a greedy answer can depend on the free memory.
+- `enable_mem_pattern: false` in the session options of the decoder saves as much memory again as the buffers of a chunk
+  take: with the pattern, ORT allocates them a second time, in one block, when a prompt length repeats.
 - MoE offload requires an explicit `session.moe.offload.mode` of `required`, `auto`, `1` or `on` (case-insensitive).
   A budget alone does not enable offload, matching ORT's disabled default; `disabled`, `0` and `off` preserve that behavior.
   Only enabled offload changes target-graph selection, synthetic warmup options or session budgets.

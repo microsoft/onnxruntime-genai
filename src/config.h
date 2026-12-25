@@ -910,6 +910,10 @@ struct Config {
         // prefill defaults to 2048 under elastic MoE offload, 4096 when kv_capacity > 65536, and 8192 otherwise, and
         // separate prefill is bounded only by kv_capacity. Can be overridden per runtime profile.
         std::optional<int> max_chunk;
+        // With a value below the chunk, unified prefill halves the chunk down to this when the device memory that is free
+        // does not hold the buffers of a larger one besides the KV cache of the prompt. Needs every expert on one GPU. Can be
+        // overridden per runtime profile.
+        std::optional<int> min_chunk;
         std::string weights_pool;  // text manifest of the shared initializers (qwen4_weights_pool 1)
         std::string constants;     // text index + binary of the QSA hand-off constants (qwen4_qsa_consts 1)
         struct Model {
@@ -1129,6 +1133,7 @@ struct Config {
         struct Qwen4GraphPrefill {
           std::optional<int> chunk;
           std::optional<int> max_chunk;
+          std::optional<int> min_chunk;
         } qwen4_graph_prefill;
       } model;
 

@@ -22,6 +22,7 @@ Weights that change go to new files. The result needs an ONNX Runtime with these
 
 from __future__ import annotations
 
+import copy
 import re
 from pathlib import Path
 
@@ -43,11 +44,20 @@ DRAFT_HEAD_TOKENS = 98304
 DRAFT_HEAD_SPECIAL_TOKENS = 320
 
 FUSED_SESSION_OPTIONS = {
+    "enable_mem_pattern": False,  # with it, the buffers of a prompt are allocated twice once a length repeats
     "ep.cuda.fpa_intb_short_gemm": "1",  # the tensor-core kernels for the rows of a verify step
     "ep.cuda.fpa_intb_large_m_reuse_min_m": "2048",  # no tuning stall in the first long prompt
 }
 INT4_SESSION_OPTIONS = {
     "ep.cuda.matmul_nbits_w8a8_prefill": "2",  # INT4 weights take the INT8 prompt kernel of SM 12.0 like INT8 ones
+}
+# Prompts are fastest in chunks of 8,192 tokens. The engine takes smaller ones when a long context needs the memory of their
+# buffers, and moves the snapshot of a prompt to host memory rather than using up the headroom.
+PROMPT_CHUNKS = {"max_chunk": 8192, "min_chunk": 2048}
+SNAPSHOT_MEMORY = {
+    "device_memory_headroom_bytes": 1 << 30,
+    "max_snapshots": 1,
+    "snapshot_cache": {"vram_bytes": 4 << 30, "ram_bytes": 4 << 30},
 }
 # With one slot the engine defers the state updates and queues the next draft early; with more it does neither. The
 # eligibility matches no device, so the profile applies only when ORTGENAI_ENABLE_RUNTIME_PROFILE names it.
@@ -62,6 +72,26 @@ SINGLE_REQUEST_PROFILE = {
         "engine": {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1, "max_scheduled_tokens": 8192}},
     },
 }
+
+
+def adapt_prompt_chunks(config):
+    """Sets PROMPT_CHUNKS in the runtime profiles that keep every expert and the whole KV cache on the GPU, and the memory
+    settings of snapshots, unless they have their own, in those of them with one slot. Returns the IDs of the profiles."""
+    adapted = []
+    base = config.get("engine", {}).get("dynamic_batching", {})
+    for profile in config.get("runtime_profiles", []):
+        overlay = profile.get("overlay", {})
+        options = overlay.get("model", {}).get("decoder", {}).get("session_options", {})
+        if options.get("session.moe.offload.mode") != "disabled" or "ep.cuda.dsa_kv_hot_cache_tokens" in options:
+            continue
+        overlay["model"].setdefault("qwen4_graph", {}).setdefault("prefill", {}).update(PROMPT_CHUNKS)
+        batching = overlay.setdefault("engine", {}).setdefault("dynamic_batching", {})
+        batching["max_scheduled_tokens"] = max(batching.get("max_scheduled_tokens", 0), PROMPT_CHUNKS["max_chunk"])
+        if batching.get("max_batch_size", base.get("max_batch_size")) == 1:
+            for name, value in SNAPSHOT_MEMORY.items():
+                batching.setdefault(name, copy.deepcopy(value))
+        adapted.append(profile["id"])
+    return adapted
 
 
 def _attributes(node):

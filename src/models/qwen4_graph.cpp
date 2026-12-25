@@ -2117,6 +2117,11 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
     Warmup();
     warmup_seconds = SecondsSince(start);
   }
+  {
+    // After the decode graphs were captured: the arena never gives the buffers of a captured graph back.
+    const WarmupFlag warmup_flag{run_hints_};
+    MeasurePromptMemory();
+  }
   // Fault injection must happen after captures exist to exercise initialization rollback.
   if (const std::string fail = GetQwen4Env("TEST_FAIL_AFTER_WARMUP"); fail == "1") {
     throw std::runtime_error("qwen4_graph: injected initialization failure after warmup");
@@ -2230,28 +2235,33 @@ DevTensor* Qwen4GraphEngine::NewVmmOrDeviceTensor(std::map<std::string, std::uni
   return owner[name].get();
 }
 
-void Qwen4GraphEngine::ClearTensorData(DevTensor& tensor, void* stream) {
+void Qwen4GraphEngine::ClearTensorData(DevTensor& tensor, size_t positions, void* stream) {
   if (tensor.vmm.valid()) {
-    tensor.vmm.ClearMappedPages(stream);
+    for (size_t slot = 0; slot < static_cast<size_t>(max_batch_); ++slot) ClearSlotTensorData(tensor, slot, 0, positions, stream);
     return;
   }
   plane_.Check(plane_.device_memset(tensor.ptr, 0, tensor.Bytes(), stream), "clear tensor");
 }
 
-void Qwen4GraphEngine::ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream) {
+void Qwen4GraphEngine::ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, size_t positions,
+                                           void* stream) {
   if (tensor.vmm.valid()) {
-    // Multi-slot VMM tensor: clear only mapped segments overlapping `[slot * slot_bytes, (slot + 1) * slot_bytes)`.
-    tensor.vmm.ClearMappedPagesRange(slot * slot_bytes, slot_bytes, stream);
+    // The muted runs of a warmup write their first rows without announcing them.
+    constexpr size_t kWarmupRows = 64;
+    tensor.vmm.ClearSlotPositions(slot, std::min(std::max(positions, kWarmupRows), slot_mapped_kv_watermarks_[slot]), stream);
     return;
   }
   plane_.Check(plane_.device_memset(tensor.ptr + slot * slot_bytes, 0, slot_bytes, stream), "clear slot tensor");
 }
 
+size_t Qwen4GraphEngine::KvWatermark(size_t positions) const {
+  return std::min<size_t>(static_cast<size_t>(capacity_), AlignUp(positions + 256, 8192));
+}
+
 void Qwen4GraphEngine::EnsureSlotKvPhysicalCapacity(int slot, size_t required_positions) {
   if (!vmm_kv_enabled_ || slot < 0 || static_cast<size_t>(slot) >= slot_mapped_kv_watermarks_.size()) return;
   if (required_positions <= slot_mapped_kv_watermarks_[slot]) return;
-  const size_t new_slot_wm =
-      std::min<size_t>(static_cast<size_t>(capacity_), AlignUp(required_positions + 256, 8192));
+  const size_t new_slot_wm = KvWatermark(required_positions);
   if (new_slot_wm <= slot_mapped_kv_watermarks_[slot]) return;
 
   std::vector<size_t> next_wms = slot_mapped_kv_watermarks_;
@@ -2312,6 +2322,7 @@ void Qwen4GraphEngine::EnsureSlotKvPhysicalCapacity(int slot, size_t required_po
   PlaneVmmTensor::MapPages(plane_, missing_pages);
   slot_mapped_kv_watermarks_ = std::move(next_wms);
   mapped_kv_watermark_ = new_max_wm;
+  if (max_batch_ == 1 ? decode_started_ : slot_decode_started_[slot]) KeepDeviceMemoryReserve();
 }
 
 void Qwen4GraphEngine::EnsureKvPhysicalCapacity(size_t required_positions) {
@@ -2355,15 +2366,23 @@ void Qwen4GraphEngine::GrowKvForNextPromptChunk(int slot, size_t ingested, size_
   (void)TryEnsureSlotKvPhysicalCapacity(slot, next + static_cast<size_t>(verify_rows_ + 8));
 }
 
-void Qwen4GraphEngine::ShrinkKvPhysicalCapacityToFloor() {
-  if (!vmm_kv_enabled_ || mapped_kv_watermark_ <= vmm_initial_kv_tokens_) return;
-  std::vector<size_t> target_wms(static_cast<size_t>(max_batch_), vmm_initial_kv_tokens_);
+void Qwen4GraphEngine::ReleaseIdleKvPages() {
+  // Taking pages away and mapping them again costs the next prompt several milliseconds per 8192 tokens. Offloaded experts
+  // can use the memory, though. Without offload, a prompt that needs it asks for it (PromptChunkTokens); an engine whose
+  // prompts do not look at the memory keeps the pages of an ordinary context.
+  constexpr size_t kKeptTokens = 65536;
+  if (prompt_memory_.enabled) return;
+  ShrinkKvPhysicalCapacity(grow_kv_ahead_ ? kKeptTokens : 0);
+}
+
+void Qwen4GraphEngine::ShrinkKvPhysicalCapacity(size_t kept_positions) {
+  const size_t floor_wm = std::max(vmm_initial_kv_tokens_, kept_positions);
+  if (!vmm_kv_enabled_ || mapped_kv_watermark_ <= floor_wm) return;
+  std::vector<size_t> target_wms(static_cast<size_t>(max_batch_), floor_wm);
   bool any_shrink = false;
   for (int s = 0; s < max_batch_; ++s) {
     const size_t active_len = (max_batch_ == 1) ? ledger_.Length() : slot_ledgers_[s].Length();
-    target_wms[s] = (active_len == 0)
-                        ? vmm_initial_kv_tokens_
-                        : std::max<size_t>(vmm_initial_kv_tokens_, AlignUp(active_len + 256, 8192));
+    target_wms[s] = (active_len == 0) ? floor_wm : std::max<size_t>(floor_wm, AlignUp(active_len + 256, 8192));
     target_wms[s] = std::min<size_t>(target_wms[s], slot_mapped_kv_watermarks_[s]);
     if (target_wms[s] < slot_mapped_kv_watermarks_[s]) any_shrink = true;
   }
@@ -4209,7 +4228,7 @@ std::shared_ptr<const Qwen4PrefixState> Qwen4GraphEngine::CapturePrefix() {
     plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 before capture");
   }
   SyncStream();
-  model_.memory_budget_.Refresh();
+  model_.memory_budget_.RefreshForCapture();
   try {
     if (!state_description_->Capture(snapshot, cache, model_.p_device_, ledger_.Length(), "qwen4")) return nullptr;
     if (stage0_) {
@@ -4337,7 +4356,7 @@ void Qwen4GraphEngine::Reset() {
     } else if (auto eit = elastic_store_kv_.find(entry.first); eit != elastic_store_kv_.end()) {
       eit->second.ClearPositions(dirty_kv, stream_);
     } else {
-      ClearTensorData(*entry.second, stream_);
+      ClearTensorData(*entry.second, dirty_kv, stream_);
     }
   }
   max_dirty_kv_positions_ = 0;
@@ -4345,7 +4364,7 @@ void Qwen4GraphEngine::Reset() {
     if (auto it = elastic_shared_index_.find(entry.first); it != elastic_shared_index_.end()) {
       it->second.ClearPositions(dirty_idx, stream_);
     } else {
-      ClearTensorData(*entry.second, stream_);
+      ClearTensorData(*entry.second, dirty_kv, stream_);
     }
   }
   if (stage0_) {
@@ -4357,10 +4376,10 @@ void Qwen4GraphEngine::Reset() {
       }
     }
     for (auto& entry : stage0_->store) {
-      ClearTensorData(*entry.second, stage0_->stream);
+      ClearTensorData(*entry.second, dirty_kv, stage0_->stream);
     }
     for (auto& entry : stage0_->shared) {
-      ClearTensorData(*entry.second, stage0_->stream);
+      ClearTensorData(*entry.second, dirty_kv, stage0_->stream);
     }
     plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 reset");
   }
@@ -4408,7 +4427,7 @@ void Qwen4GraphEngine::Reset() {
   suffix_drafter_.Reset();
   last_hidden_ptr_ = nullptr;
   ShrinkStoreKvCapacityToFloor();
-  ShrinkKvPhysicalCapacityToFloor();
+  ReleaseIdleKvPages();
 }
 
 void Qwen4GraphEngine::ResetSlot(size_t slot_idx) {
@@ -4436,7 +4455,7 @@ void Qwen4GraphEngine::ResetSlot(size_t slot_idx) {
                                      elastic_store_heads_per_slot_, max_dirty_kv_positions_, stream_);
     } else {
       const size_t sb = store_slot_bytes_.at(name);
-      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, stream_);
+      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, max_dirty_kv_positions_, stream_);
     }
   }
   for (const auto& [name, t] : shared_) {
@@ -4445,7 +4464,7 @@ void Qwen4GraphEngine::ResetSlot(size_t slot_idx) {
       it->second.ClearPlanePositions(static_cast<size_t>(s), 1, dirty_idx, stream_);
     } else {
       const size_t sb = shared_slot_bytes_.at(name);
-      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, stream_);
+      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, max_dirty_kv_positions_, stream_);
     }
   }
   if (stage0_) {
@@ -4459,11 +4478,11 @@ void Qwen4GraphEngine::ResetSlot(size_t slot_idx) {
     }
     for (const auto& [name, t] : stage0_->store) {
       const size_t sb = stage0_->store_slot_bytes.at(name);
-      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, stage0_->stream);
+      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, max_dirty_kv_positions_, stage0_->stream);
     }
     for (const auto& [name, t] : stage0_->shared) {
       const size_t sb = stage0_->shared_slot_bytes.at(name);
-      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, stage0_->stream);
+      ClearSlotTensorData(*t, static_cast<size_t>(s), sb, max_dirty_kv_positions_, stage0_->stream);
     }
     plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 slot reset");
   }
@@ -4498,7 +4517,7 @@ void Qwen4GraphEngine::ResetSlot(size_t slot_idx) {
     Qwen4ForgetPromptTokens(prompt_tokens_);
     decode_started_ = false;
   }
-  ShrinkKvPhysicalCapacityToFloor();
+  ReleaseIdleKvPages();
 }
 
 void Qwen4GraphEngine::PrepRow(int rows, int row, const void* tok, const void* pos, int add, const void* ctx_in,
@@ -4569,8 +4588,11 @@ void Qwen4GraphEngine::RunTarget(Direction& direction, const Qwen4PromptRunHints
     // 3. Stage 1 GPU waits on Stage 0 bridge event before launching Stage 1 session.
     plane_.Check(plane_.stream_wait_event(stream_, stage0_->ev_stage0_done), "stage1 wait stage0");
   }
-  OrtRunOptions* options = SelectQwen4TargetRunOptions(
-      run_hints_, direction.run_options.get(), offload_warmup_run_options_.get(), direction.warmup_captured);
+  OrtRunOptions* options = TakeReleaseRunOptions();
+  if (!options) {
+    options = SelectQwen4TargetRunOptions(run_hints_, direction.run_options.get(), offload_warmup_run_options_.get(),
+                                          direction.warmup_captured);
+  }
   RunSession(*model_.session_target_, options, *direction.binding, prompt, participants);
 }
 

@@ -346,6 +346,45 @@ TEST(Qwen4GraphConfigTest, ParsesPrefillMaxChunkAndRuntimeProfileOverlay) {
                std::exception);
 }
 
+TEST(Qwen4GraphConfigTest, ParsesPrefillMinChunkAndRuntimeProfileOverlay) {
+  Config config;
+  EXPECT_FALSE(config.model.qwen4_graph.prefill.min_chunk.has_value());
+  EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen4_graph":{"prefill":{"min_chunk":0}}}})"), std::exception);
+  // The overlay of a profile may consist of the setting alone.
+  OverlayConfig(config, R"({
+    "model":{"type":"qwen4_graph","qwen4_graph":{"prefill":{"enabled":true,"min_chunk":4096}}},
+    "runtime_profiles":[{
+      "id":"consumer-gpu-32gb",
+      "eligibility":{"minimum_total_device_memory_bytes":30000000001},
+      "overlay":{"model":{"qwen4_graph":{"prefill":{"min_chunk":2048}}}}
+    }]
+  })");
+  EXPECT_EQ(config.model.qwen4_graph.prefill.min_chunk, 4096);
+  ApplyRuntimeProfile(config, 34000000000ULL);
+  EXPECT_EQ(config.model.qwen4_graph.prefill.min_chunk, 2048);
+}
+
+TEST(Qwen4PromptMemoryTest, AChunkUsesTheMemoryBesidesTheKvCache) {
+  // In MiB: 1878 for 8192 tokens, 1078 for 4096 and 678 for 2048
+  constexpr Qwen4PromptBuffers buffers{278ULL << 20, 200ULL << 10};
+  const auto choose = [&](uint64_t free_mib, uint64_t needed_mib, uint64_t held_mib, int min_chunk = 2048) {
+    const auto choice = ChooseQwen4PromptChunk(8192, min_chunk, buffers,
+                                               {free_mib << 20, needed_mib << 20, held_mib << 20});
+    return std::pair{choice.chunk, choice.release};
+  };
+  EXPECT_EQ(choose(6000, 600, 0), (std::pair{8192, false}));
+  EXPECT_EQ(choose(600, 600, 1878), (std::pair{8192, false}));  // with the buffers of the last chunk
+  EXPECT_EQ(choose(500, 600, 1878), (std::pair{4096, true}));   // the KV cache has grown
+  EXPECT_EQ(choose(1300, 600, 1078), (std::pair{4096, false}));
+  EXPECT_EQ(choose(0, 600, 1078), (std::pair{2048, true}));
+  // The memory came back. Larger buffers are new ones, so the old ones go first unless both fit.
+  EXPECT_EQ(choose(2478, 600, 1078), (std::pair{8192, false}));
+  EXPECT_EQ(choose(2477, 600, 1078), (std::pair{8192, true}));
+  // Nothing is gained by giving back what the smallest chunk allocates again.
+  EXPECT_EQ(choose(0, 600, 678), (std::pair{2048, false}));
+  EXPECT_EQ(choose(0, 600, 0, 3000), (std::pair{3000, false}));
+}
+
 TEST(Qwen4GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
   Config config;
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen4_graph":{"verify_active_rows_margin":-1}}})"),

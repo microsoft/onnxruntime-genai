@@ -1415,37 +1415,16 @@ void PlaneVmmTensor::ShrinkToTokenWatermark(size_t floor_watermark) noexcept {
   }
 }
 
-void PlaneVmmTensor::ClearMappedPages(void* stream) {
-  if (!ptr_ || !plane_) return;
-  ScopedPlaneDevice dev_guard{*plane_, device_, "cudaSetDevice(ClearMappedPages)"};
-  for (size_t p = 0; p < page_handles_.size(); ++p) {
-    if (page_handles_[p] != 0) {
-      plane_->Check(plane_->device_memset(ptr_ + p * granularity_, 0, granularity_, stream),
-                    "cudaMemsetAsync(VMM KV page)");
-    }
+void PlaneVmmTensor::ClearSlotPositions(size_t slot, size_t positions, void* stream) {
+  if (!ptr_ || !plane_ || positions == 0) return;
+  ScopedPlaneDevice dev_guard{*plane_, device_, "cudaSetDevice(ClearSlotPositions)"};
+  const size_t rows = std::min<size_t>(seq_capacity_, positions / seq_ratio_ + 2);
+  const size_t slices = outer_slices_ / batch_slots_;
+  for (size_t s = slot * slices; s < (slot + 1) * slices; ++s) {
+    plane_->Check(plane_->device_memset(ptr_ + s * seq_capacity_ * inner_stride_bytes_, 0, rows * inner_stride_bytes_, stream),
+                  "cudaMemsetAsync(VMM KV rows)");
   }
 }
-
-void PlaneVmmTensor::ClearMappedPagesRange(size_t byte_offset, size_t byte_len, void* stream) {
-  if (!ptr_ || !plane_ || byte_len == 0 || granularity_ == 0 || page_handles_.empty()) return;
-  const size_t range_end = std::min(va_bytes_, byte_offset + byte_len);
-  if (byte_offset >= range_end) return;
-  ScopedPlaneDevice dev_guard{*plane_, device_, "cudaSetDevice(ClearMappedPagesRange)"};
-  const size_t first_page = byte_offset / granularity_;
-  const size_t last_page = std::min(page_handles_.size() - 1, (range_end - 1) / granularity_);
-  for (size_t p = first_page; p <= last_page; ++p) {
-    if (page_handles_[p] == 0) continue;
-    const size_t p_lo = p * granularity_;
-    const size_t p_hi = p_lo + granularity_;
-    const size_t lo = std::max(p_lo, byte_offset);
-    const size_t hi = std::min(p_hi, range_end);
-    if (lo < hi) {
-      plane_->Check(plane_->device_memset(ptr_ + lo, 0, hi - lo, stream),
-                    "cudaMemsetAsync(VMM KV slot range)");
-    }
-  }
-}
-
 void PlaneVmmTensor::ReleaseAll() noexcept {
   if (!ptr_ || !plane_) return;
   for (size_t p = 0; p < page_handles_.size(); ++p) {

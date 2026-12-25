@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -431,6 +432,31 @@ def test_the_configured_graphs_are_rewritten(tool, package):
     # The drafter's head is no longer the one of the pool.
     assert (path / "weights_pool.txt").read_text() == "session target head 5\nsession dflash2 cos 6\n"
     assert config["model"]["decoder"]["session_options"] == tool.FUSED_SESSION_OPTIONS
+
+
+def test_prompt_chunks_adapt_only_where_everything_stays_on_the_gpu(tool):
+    def profile(name, options, **batching):
+        overlay = {"model": {"decoder": {"session_options": options}}}
+        return {"id": name, "overlay": {**overlay, "engine": {"dynamic_batching": batching}} if batching else overlay}
+
+    resident = {"session.moe.offload.mode": "disabled"}
+    unchanged = [
+        profile("offload", {"session.moe.offload.mode": "required"}, max_scheduled_tokens=2048),
+        profile("streaming", {**resident, "ep.cuda.dsa_kv_hot_cache_tokens": "32768"}),
+        {"id": "empty", "overlay": {}},
+    ]
+    profiles = [
+        profile("one slot", resident, max_scheduled_tokens=4096, max_snapshots=2),
+        profile("slots", resident, max_batch_size=4, max_scheduled_tokens=16384),
+        *json.loads(json.dumps(unchanged)),
+    ]
+    config = {"engine": {"dynamic_batching": {"max_batch_size": 1}}, "runtime_profiles": profiles}
+    assert tool.adapt_prompt_chunks(config) == ["one slot", "slots"]
+    one, several = (p["overlay"] for p in profiles[:2])
+    assert one["model"]["qwen4_graph"]["prefill"] == several["model"]["qwen4_graph"]["prefill"] == tool.PROMPT_CHUNKS
+    assert one["engine"]["dynamic_batching"] == {**tool.SNAPSHOT_MEMORY, "max_snapshots": 2, "max_scheduled_tokens": 8192}
+    assert several["engine"]["dynamic_batching"] == {"max_batch_size": 4, "max_scheduled_tokens": 16384}
+    assert profiles[2:] == unchanged
 
 
 def test_a_target_that_verifies_trees_decides_on_its_rows(tool, package):

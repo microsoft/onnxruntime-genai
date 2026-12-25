@@ -135,6 +135,30 @@ size_t EffectiveQwen4PrefillChunkTokens(const Config::Model::Qwen4Graph& q);
 int ResolveQwen4FastPrefillChunk(const Config::Model::Qwen4Graph& q, int kv_capacity, bool unified,
                                  bool offload_elastic, int env_chunk);
 
+// The device memory that the buffers of a prompt chunk take.
+struct Qwen4PromptBuffers {
+  uint64_t fixed_bytes{};
+  uint64_t bytes_per_token{};
+  uint64_t Bytes(int chunk) const noexcept { return fixed_bytes + static_cast<uint64_t>(chunk) * bytes_per_token; }
+};
+
+// The device memory around a prompt chunk: what is free, what must be free besides the buffers (for the KV pages of the
+// prompt and as a reserve), and what the arena of the target session still holds of earlier buffers.
+struct Qwen4PromptMemory {
+  uint64_t free_bytes{};
+  uint64_t needed_bytes{};
+  uint64_t held_bytes{};
+};
+
+struct Qwen4PromptChunkChoice {
+  int chunk{};
+  bool release{};  // the arena has to give the buffers it holds back
+};
+
+// The largest of chunk, chunk / 2, ... whose buffers fit into the memory, at least min_chunk.
+Qwen4PromptChunkChoice ChooseQwen4PromptChunk(int chunk, int min_chunk, const Qwen4PromptBuffers& buffers,
+                                              const Qwen4PromptMemory& memory);
+
 // Throws a std::runtime_error unless the effective prompt chunk lies in [1, kv_capacity] (dense prefill) or, when the
 // prompt is ingested by the decode graphs (prefill.enabled false), is even so that S=2 pairs stay aligned. The model calls it
 // with the kv_capacity of its configuration, before it has loaded its graph.
@@ -1205,9 +1229,45 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // Maps the KV pages of the prompt chunk after `ingested` tokens. Called while the GPU still computes the chunk before it,
   // which would otherwise have to finish first. Pages that do not fit are left to the next chunk.
   void GrowKvForNextPromptChunk(int slot, size_t ingested, size_t total_expected);
-  void ShrinkKvPhysicalCapacityToFloor();
-  void ClearTensorData(DevTensor& tensor, void* stream);
-  void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream);
+  // After a reset: gives back the pages that nothing uses. ShrinkKvPhysicalCapacity() keeps those of `kept_positions` in
+  // every slot, and those that a slot uses.
+  void ReleaseIdleKvPages();
+  void ShrinkKvPhysicalCapacity(size_t kept_positions);
+  // The positions of a slot that have pages once `positions` of them are needed.
+  size_t KvWatermark(size_t positions) const;
+  // Zeroes a tensor, or of a KV cache with pages only the first `positions` of every slot (of one slot).
+  void ClearTensorData(DevTensor& tensor, size_t positions, void* stream);
+  void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, size_t positions, void* stream);
+
+  // ---- prompt chunks that fit into the free device memory (prefill.min_chunk) ----
+  // Larger chunks are faster but need more buffers, which the arena of the target session keeps. A long context needs that
+  // memory for its KV pages, and the driver may page memory out instead of refusing an allocation, which makes every step many
+  // times slower. So the engine measures the buffers at the start, chooses the chunk for each call by the memory that is
+  // free, and lets a run of the target give the buffers back when the KV pages need them. For experts that all stay on the
+  // one GPU; the offload has budgets of its own.
+  struct PromptMemory {
+    bool enabled{};
+    Qwen4PromptBuffers buffers;
+    size_t arena_bytes{};  // of the arena without the buffers of prompts
+    bool release{};        // the next run of the target gives the buffers back
+    std::unique_ptr<OrtRunOptions> release_run_options;
+  } prompt_memory_;
+  void MeasurePromptMemory();
+  // The tokens of a target run for a prompt call, before which the slot must have the KV pages of `positions`.
+  size_t PromptChunkTokens(int slot, size_t positions);
+  // After KV pages were mapped for an answer.
+  void KeepDeviceMemoryReserve();
+  // The positions that need pages for a prompt call that ends at token `end` and the one after it, whose pages are mapped
+  // while this one computes.
+  size_t NextPromptPositions(size_t end, size_t total_expected) const;
+  // The options for a target run that has to give the buffers back, or null.
+  OrtRunOptions* TakeReleaseRunOptions();
+  OrtRunOptions* PromptRunOptions();
+  size_t FreeDeviceMemory() const;
+  size_t TargetArenaBytes() const;  // 0: unknown
+  size_t HeldPromptBytes() const;
+  // The pages that a slot still lacks for `positions`.
+  size_t KvBytesToMap(int slot, size_t positions) const;
   bool CanUseDevicePrefillEmbedding() const noexcept;
   void StepPrefill(std::span<const int32_t> tokens);
   std::vector<float> ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row);
@@ -1620,6 +1680,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     OrtSession* head_kv{};
     SessionInfo head_kv_info;
     int chunk{8192};
+    int min_chunk{8192};  // equal to chunk unless chunks adapt to the free memory (see PromptMemory)
     Qwen4QsaConstants* consts{};
 
     PlaneBuffer ones, idx, ples, raw_keys, scratch;  // ones: attention mask; idx: logits_indices; ples: PLE rows of a chunk
