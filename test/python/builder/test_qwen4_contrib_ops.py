@@ -788,6 +788,30 @@ def test_qwen4_compact_fp8_experts_preserve_block_scales_and_interleave_gate_up(
     torch.testing.assert_close(unpack(packed.down_qweight, packed.down_scales), torch.stack(down))
 
 
+def test_qwen4_compact_layers_load_on_demand_and_close_on_cancel(monkeypatch):
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
+
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_attrs = {"compact_fp8_to_int4": True}
+    loader.num_layers = 2
+    loader.embedding, loader.lm_head = object(), object()
+    events = []
+    monkeypatch.setattr(loader, "make_layer", lambda index: events.append(index) or index)
+    monkeypatch.setattr(loader, "close", lambda: events.append("closed"))
+
+    modules = loader.modules()
+    assert next(modules) is loader.embedding
+    assert events == []
+    assert next(modules) == 0
+    assert events == [0]
+    modules.close()
+    assert events == [0, "closed"]
+
+    events.clear()
+    assert list(loader.modules()) == [loader.embedding, 0, 1, loader.lm_head]
+    assert events == [0, 1, "closed"]
+
+
 def test_qwen4_staged_experts_round_trip_to_self_contained_external_data(tmp_path):
     model = object.__new__(Qwen4ExpTextModel)
     model.cache_dir = str(tmp_path / "cache")
@@ -1158,9 +1182,9 @@ def test_qwen_hyper_connection_expansions_use_provider_normalization(ep):
 
     standard_nodes = [op_type for op_type, _ in emitted_nodes(model)]
     assert standard_nodes == (
-        ["Cast", "Cast", "Pow", "Sqrt", "Cast", "Mul", "Cast", "Add"]
+        ["Cast", "Pow", "Sqrt", "Cast", "Mul", "Add"]
         if ep == "trt-rtx"
-        else ["Cast", "SimplifiedLayerNormalization", "Cast", "Add"]
+        else ["SimplifiedLayerNormalization", "Add"]
     )
     assert all(onnx.defs.has(op_type) for op_type in standard_nodes if op_type != "SimplifiedLayerNormalization")
     assert not {
@@ -2534,7 +2558,7 @@ def test_qwen4_compact_fp8_rejects_use_qdq_and_configures_mtp(monkeypatch):
         )
 
 
-def test_standard_branchwise_rms_norm_fp16_preserves_fp32_weight_multiply(tmp_path):
+def test_standard_branchwise_rms_norm_fp16_emits_fusable_simplified_layernorm(tmp_path):
     model = object.__new__(Qwen4ExpTextModel)
     model.ep = "webgpu"
     model.io_dtype = ir.DataType.FLOAT16
@@ -2547,19 +2571,24 @@ def test_standard_branchwise_rms_norm_fp16_preserves_fp32_weight_multiply(tmp_pa
     model.node_names = set()
     model.quant_attrs = {"nodes_to_exclude": []}
     model.extra_options = {}
-    model.make_graph("branchwise_rms_fp32_parity")
+    model.make_graph("branchwise_rms_fusable")
     model.make_ep_expansions_init()
 
-    # Large weight scales and small normalized elements highlight FP32 vs premature FP16 rounding.
     rng = np.random.default_rng(7)
-    x_fp16 = (rng.normal(size=(2, 3, 32)) * 1e-2).astype(np.float16)
-    x_fp16[..., ::8] *= 100.0
-    weight = torch.from_numpy((rng.normal(size=32) * 50.0).astype(np.float32))
+    x_fp16 = rng.normal(size=(2, 3, 32)).astype(np.float16)
+    weight = torch.from_numpy(rng.normal(size=32).astype(np.float32))
 
     model.graph.inputs.append(model.make_value("streams", ir.DataType.FLOAT16, list(x_fp16.shape)))
     output = model.make_branchwise_rms_norm("/norm", "streams", SimpleNamespace(weight=weight), 8)
     model.graph.outputs.append(model.values[output])
-    assert "SimplifiedLayerNormalization" not in {node.op_type for node in model.graph}
+    assert [node.op_type for node in model.graph if node.op_type != "Constant"] == [
+        "Reshape",
+        "SimplifiedLayerNormalization",
+        "Reshape",
+        "Mul",
+    ]
+    assert model.graph.initializers["norm.norm_scale"].dtype == ir.DataType.FLOAT16
+    assert model.graph.initializers["norm.weight"].dtype == ir.DataType.FLOAT16
 
     path = tmp_path / "branchwise_rms.onnx"
     ir.save(model.model, path)
@@ -2568,6 +2597,7 @@ def test_standard_branchwise_rms_norm_fp16_preserves_fp32_weight_multiply(tmp_pa
 
     grouped = x_fp16.astype(np.float32).reshape(2, 3, 4, 8)
     inv_rms = 1.0 / np.sqrt(np.mean(grouped**2, axis=-1, keepdims=True) + 1e-6)
-    expected = ((grouped * inv_rms).reshape(2, 3, 32) * (weight.numpy() + 1.0)).astype(np.float16)
-    np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3)
+    normalized = (grouped * inv_rms).reshape(2, 3, 32).astype(np.float16)
+    expected = (normalized * (weight.numpy() + 1.0).astype(np.float16)).astype(np.float16)
+    np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3)
 

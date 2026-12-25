@@ -264,10 +264,6 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
         super().make_ep_expansions_init()
         if getattr(self, "compact_fp8_export", False):
             for name in (
-                "make_layernorm_subgraph",
-                "make_skip_simplified_layer_norm",
-                "make_skip_layer_norm",
-                "make_simplified_layer_norm",
                 "make_branchwise_rms_norm",
                 "make_scaled_silu",
                 "make_hyper_connection_pre_mix",

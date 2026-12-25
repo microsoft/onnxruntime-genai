@@ -111,7 +111,9 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
                 raise ValueError("Native Qwen3.8 FP8 export requires weight_block_size=[128, 128].")
             if quantization.get("activation_scheme") != "dynamic":
                 raise ValueError("Native Qwen3.8 FP8 export requires dynamic activation quantization.")
-        super().__init__(quant_type, input_path, **kwargs)
+        super().__init__(
+            quant_type, input_path, defer_layers=kwargs["quant_attrs"].get("compact_fp8_to_int4", False), **kwargs
+        )
         try:
             language_model = SimpleNamespace(
                 embed_tokens=self.embedding,
@@ -263,4 +265,14 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
             raise ValueError("Qwen3.8 FP8 scales must be finite and positive.")
 
     def modules(self):
-        return [self.embedding, *self.layers, self.lm_head]
+        yield self.embedding
+        if self.quant_attrs.get("compact_fp8_to_int4", False):
+            try:
+                # The builder stages each packed expert bank before pulling the next layer.
+                for layer_id in range(self.num_layers):
+                    yield self.make_layer(layer_id)
+            finally:
+                self.close()
+        else:
+            yield from self.layers
+        yield self.lm_head

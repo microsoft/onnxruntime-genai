@@ -410,37 +410,29 @@ class Standard:
         self.make_reshape(
             f"{name}/Reshape", [root_input, f"/model/constants/INT64/{grouped_dims}"], self.io_dtype, grouped_shape
         )
-        norm_input = f"{name}/Reshape/output_0"
-        if self.io_dtype != ir.DataType.FLOAT:
-            self.make_cast(f"{name}/Cast", norm_input, ir.DataType.FLOAT, grouped_shape)
-            norm_input = f"{name}/Cast/output_0"
         norm_scale_name = f"{name[1:].replace('/', '.')}.norm_scale"
-        self.make_initializer(norm.weight.new_ones(hidden_size), norm_scale_name, to=ir.DataType.FLOAT)
+        self.make_initializer(norm.weight.new_ones(hidden_size), norm_scale_name, to=self.io_dtype)
         normalized = f"{name}/SimplifiedLayerNormalization/output_0"
         self.make_layernorm_subgraph(
             f"{name}/SimplifiedLayerNormalization",
             op_type="SimplifiedLayerNormalization",
-            inputs=[norm_input, norm_scale_name],
+            inputs=[f"{name}/Reshape/output_0", norm_scale_name],
             outputs=[normalized],
             skip=False,
-            new_io_dtype=ir.DataType.FLOAT,
+            new_io_dtype=self.io_dtype,
             axis=-1,
             stash_type=1,
             epsilon=self.layernorm_attrs["epsilon"],
         )
-        self.make_value(normalized, ir.DataType.FLOAT, grouped_shape)
+        self.make_value(normalized, self.io_dtype, grouped_shape)
         flat_shape = [*token_shape, branches * hidden_size]
         flat_dims = [-1, branches * hidden_size] if self.use_paged_attention else [0, 0, branches * hidden_size]
         self.make_reshape(
-            f"{name}/Flatten", [normalized, f"/model/constants/INT64/{flat_dims}"], ir.DataType.FLOAT, flat_shape
+            f"{name}/Flatten", [normalized, f"/model/constants/INT64/{flat_dims}"], self.io_dtype, flat_shape
         )
         scale_name = f"{name[1:].replace('/', '.')}.weight"
-        self.make_initializer(norm.weight.float() + 1.0, scale_name, to=ir.DataType.FLOAT)
-        if self.io_dtype == ir.DataType.FLOAT:
-            self.make_mul(name, [f"{name}/Flatten/output_0", scale_name], ir.DataType.FLOAT, flat_shape)
-            return f"{name}/output_0"
-        self.make_mul(f"{name}/Mul", [f"{name}/Flatten/output_0", scale_name], ir.DataType.FLOAT, flat_shape)
-        self.make_cast(name, f"{name}/Mul/output_0", self.io_dtype, flat_shape)
+        self.make_initializer(norm.weight + 1.0, scale_name, to=self.io_dtype)
+        self.make_mul(name, [f"{name}/Flatten/output_0", scale_name], self.io_dtype, flat_shape)
         return f"{name}/output_0"
 
     def make_scaled_silu(self, name, root_input, shape, branches):
