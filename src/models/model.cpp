@@ -821,7 +821,7 @@ int State::GraphIdForLength(int graph_capture_length, int graph_capture_variant)
   // Replaying an older adapter set would bypass the new inputs and kernel selection.
   const auto known_ids = graph_ids_.size();
   const int id = graph_ids_.Id({static_cast<size_t>(graph_capture_length), static_cast<size_t>(graph_capture_variant),
-                                adapter_names_.size()});
+                                adapter_names_.size(), static_cast<size_t>(device_logits_selection_)});
   if (g_log.enabled && g_log.graph_capture) {
     if (graph_ids_.size() != known_ids) {
       Log("graph_capture") << "State graph id=" << id << " length=" << graph_capture_length
@@ -947,6 +947,13 @@ void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* val
     return;
   }
   run_options.AddConfigEntry(key, value);
+}
+
+bool State::IsRunSynchronous() const {
+  if (!run_options_)
+    return true;
+  const char* value = Ort::api->GetRunConfigEntry(run_options_.get(), "disable_synchronize_execution_providers");
+  return !value || std::string_view(value) != "1";
 }
 
 void State::SetRunOption(const char* key, const char* value) {

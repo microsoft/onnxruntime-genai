@@ -14,6 +14,11 @@ struct Logits {
   // For first iteration, find last token of each beam and store it in output_last_tokens_.
   DeviceSpan<float> Get(bool all_tokens_valid = false);
 
+  bool BeginDeviceSelection(int candidate_count);
+  void EndDeviceSelection();
+  const OrtValue& DeviceSelectionRow() const { return *device_selection_row_->GetOrtTensor(); }
+  DeviceSpan<float> CopyDeviceSelectionRowToCpu();
+
   // Resize logits to [bz, token_count, vocab_size] if necessary.
   void Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length,
               std::optional<ValidTokenRange> valid_token_range = std::nullopt,
@@ -34,6 +39,9 @@ struct Logits {
   std::unique_ptr<OrtValue> logits_of_last_token_fp32_;
 
   std::unique_ptr<Tensor> output_raw_;  // Raw logits output from model
+  std::unique_ptr<Tensor> device_selection_row_;  // Stable single-row binding for decode.
+  DeviceSpan<uint8_t> device_selection_bytes_;   // Keeps the CPU staging buffer alive across fallbacks.
+  DeviceSpan<float> device_selection_cpu_fallback_;
 
   std::vector<int> input_sequence_lengths;
   // OrtValue wrapped in a DeviceMemory object to make it universal

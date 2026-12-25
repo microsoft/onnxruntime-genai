@@ -234,6 +234,25 @@ inline int32_t SampleCategoricalToken(std::span<const int32_t> indices,
   return indices[static_cast<size_t>(distribution(rng))];
 }
 
+// Compact the unmasked candidates in place. Keep one candidate beyond k to
+// detect a cutoff tie. CPU partial_sort can order tied IDs differently, so
+// ties within top-k also require the full-row reference path for seeded draws.
+inline bool FilterTopKCandidatesForSampling(std::span<int32_t> ids, std::span<float> scores,
+                                            size_t k, std::span<const int32_t> masked_ids) {
+  if (k == 0 || ids.size() != scores.size() || ids.size() <= k)
+    return false;
+  size_t kept = 0;
+  for (size_t i = 0; i < ids.size() && kept <= k; ++i) {
+    if (std::find(masked_ids.begin(), masked_ids.end(), ids[i]) != masked_ids.end())
+      continue;
+    if (!std::isfinite(scores[i]) || (kept > 0 && !(scores[kept - 1] > scores[i])))
+      return false;
+    ids[kept] = ids[i];
+    scores[kept++] = scores[i];
+  }
+  return kept > k;
+}
+
 // Build a distribution from a nonempty list of token IDs in descending score order.
 // score_at_rank reads the raw logit for that rank, independently of the token ID.
 // The caller owns candidate membership and tie ordering.

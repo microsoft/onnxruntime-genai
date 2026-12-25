@@ -22,6 +22,7 @@ namespace Generators {
 
 struct Tokenizer;
 struct MultiModalProcessor;
+struct Logits;
 class ThreadPool;
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
@@ -51,6 +52,7 @@ struct State {
   virtual ~State();
 
   virtual DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices = {}) = 0;
+  bool IsRunSynchronous() const;
   virtual void Finalize(int current_length) {}
 
   virtual bool SupportsRewind() const { return true; }
@@ -160,6 +162,8 @@ struct State {
   OrtSession* graph_capture_session_{nullptr};
   std::shared_ptr<Adapters> adapters_;
   ExtraOutputs extra_outputs_;
+  bool device_logits_selection_{};
+  friend struct Logits;
 };
 
 struct SessionInfo : ModelStateMetadata {

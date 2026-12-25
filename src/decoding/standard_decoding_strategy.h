@@ -15,7 +15,13 @@ void RunStandardDecodingStep(Generator& g);
 // The classic single-token GenerateNextToken body (greedy / top-k / top-p).
 // Commits exactly one token per Step.
 struct StandardDecodingStrategy final : DecodingStrategy {
+  ~StandardDecodingStrategy() override;
   void Step(Generator& g) override;
+
+ private:
+  bool TryAMDGPUTokenSelection(Generator& g);
+  size_t amdgpu_selection_attempts_{};
+  size_t amdgpu_selection_commits_{};
 };
 
 }  // namespace Generators

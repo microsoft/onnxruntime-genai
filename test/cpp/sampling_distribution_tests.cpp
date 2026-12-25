@@ -67,5 +67,25 @@ TEST(SamplingDistributionTests, KeepsSuppliedTieOrderAtTheNucleusBoundary) {
   EXPECT_EQ(out.probs, (std::vector<float>{1.0f}));
 }
 
+TEST(SamplingDistributionTests, FiltersEveryMaskedEosBeforeCheckingTopKCutoff) {
+  std::array<int32_t, 6> ids{31, 4, 32, 2, 7, 3};
+  std::array<float, 6> scores{16, 9, 7, 5, 4, 2};
+  const std::array<int32_t, 2> eos{31, 32};
+  ASSERT_TRUE(FilterTopKCandidatesForSampling(ids, scores, 3, eos));
+  EXPECT_EQ((std::vector<int32_t>(ids.begin(), ids.begin() + 3)), (std::vector<int32_t>{4, 2, 7}));
+  EXPECT_EQ(scores[3], 2.0f);
+}
+
+TEST(SamplingDistributionTests, CompactCandidatesWithTiesOrInvalidScoresRequireFullRow) {
+  std::array<int32_t, 4> ids{4, 6, 3, 1};
+  std::array<float, 4> tied_cutoff{7, 6, 6, 2};
+  std::array<float, 4> tied_rank{7, 7, 5, 2};
+  std::array<float, 4> nonfinite{std::numeric_limits<float>::infinity(), 6, 5, 2};
+  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, tied_cutoff, 2, {}));
+  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, tied_rank, 2, {}));
+  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, nonfinite, 2, {}));
+  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, tied_rank, 4, {}));
+}
+
 }  // namespace
 }  // namespace Generators

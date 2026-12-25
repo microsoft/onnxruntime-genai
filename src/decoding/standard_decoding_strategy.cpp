@@ -6,8 +6,59 @@
 #include "logging.h"
 #include "search.h"
 #include "constrained_logits_processor.h"
+#include "models/decoder_only.h"
+#include "models/multi_modal.h"
+#include "models/io/logits.h"
+#include "sampling_distribution.h"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
 
 namespace Generators {
+
+namespace {
+
+constexpr int kMaxTopK = 64;
+constexpr int kMaxEosIds = 16;
+constexpr int kMaxCandidates = kMaxTopK + kMaxEosIds + 1;
+
+std::optional<int32_t> SelectTokenFromDevice(DeviceInterface& device, const OrtValue& row, int vocab_size,
+                                             int k, int candidate_count, float top_p, float temperature,
+                                             std::span<const int32_t> masked_eos, std::mt19937& rng) {
+  const auto type = row.GetTensorTypeAndShapeInfo()->GetElementType();
+  const auto masked = [&](int32_t id) { return std::find(masked_eos.begin(), masked_eos.end(), id) != masked_eos.end(); };
+  if (k == 0) {
+    int32_t token = -1;
+    if (device.ArgMax(row.GetTensorRawData(), type, 1, vocab_size, &token) && !masked(token))
+      return token;
+    return std::nullopt;
+  }
+
+  std::array<int32_t, kMaxCandidates> ids{};
+  std::array<float, kMaxCandidates> scores{};
+  if (!device.TopKScores(row.GetTensorRawData(), type, 1, vocab_size, candidate_count, ids.data(), scores.data()))
+    return std::nullopt;
+  const size_t top_k = static_cast<size_t>(k);
+  const auto count = static_cast<size_t>(candidate_count);
+  if (!FilterTopKCandidatesForSampling({ids.data(), count}, {scores.data(), count}, top_k, masked_eos))
+    return std::nullopt;
+  SampledCategorical distribution;
+  ComputeSampledCategoricalFromSortedTopK(
+      {ids.data(), top_k}, [&](size_t i) { return scores[i]; },
+      top_p, temperature, distribution);
+  return SampleCategoricalToken(distribution.indices, distribution.probs, rng);
+}
+
+}  // namespace
+
+StandardDecodingStrategy::~StandardDecodingStrategy() {
+  const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
+  if (diagnostics && std::string_view(diagnostics) == "1" && amdgpu_selection_attempts_ > 0)
+    std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu\n",
+                 amdgpu_selection_attempts_, amdgpu_selection_commits_,
+                 amdgpu_selection_attempts_ - amdgpu_selection_commits_);
+}
 
 void RunStandardDecodingStep(Generator& g) {
   if (g.search_->GetSequenceLength() == 0 && !g.computed_logits_)
@@ -60,6 +111,72 @@ void RunStandardDecodingStep(Generator& g) {
   }
 }
 
+bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
+  const auto& search = g.search_->params_->search;
+  const auto& decoder = g.model_->config_->model.decoder;
+  if (g.model_->p_device_->GetType() != DeviceType::AMDGPU || g.computed_logits_ || g.search_->IsDone() ||
+      g.last_action_ != Generator::Action::generated || g.state_->params_->BatchBeamSize() != 1 ||
+      g.guidance_logits_processor_ || g_log.enabled || search.repetition_penalty != 1.0f ||
+      search.no_repeat_ngram_size != 0 || g.sampling_method_ == Generator::SamplingMethod::kTopP)
+    return false;
+  const char* enabled = std::getenv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION");
+  if (!enabled || std::string_view(enabled) != "1")
+    return false;
+  const bool hip_profile = std::any_of(decoder.session_options.provider_options.begin(),
+                                       decoder.session_options.provider_options.end(), [](const auto& options) {
+                                         return options.name == "AMDGPU" && std::any_of(options.options.begin(), options.options.end(), [](const auto& option) {
+                                                  return option.first == "profile" && option.second == "hip";
+                                                });
+                                       });
+  const int length = g.search_->GetSequenceLength();
+  if (!hip_profile || (g.rope_context_threshold_ != 0 && g.rope_cache_length_ > 0 &&
+                       (g.rope_cache_length_ >= g.rope_context_threshold_) != (length >= g.rope_context_threshold_)))
+    return false;
+
+  const int vocab_size = g.model_->config_->model.vocab_size;
+  const bool greedy = g.sampling_method_ == Generator::SamplingMethod::kGreedy;
+  const int k = greedy ? 0 : search.top_k;
+  const auto& eos = g.model_->config_->model.eos_token_id;
+  if (eos.size() > kMaxEosIds || (!greedy && (k < 2 || k > kMaxTopK || !std::isfinite(search.temperature) ||
+                                              search.temperature <= 0.0f || !std::isfinite(search.top_p))))
+    return false;
+  const int candidate_count = greedy ? 0 : k + static_cast<int>(eos.size()) + 1;
+  if (candidate_count > vocab_size)
+    return false;
+
+  Logits* logits = nullptr;
+  if (auto* decoder_state = dynamic_cast<DecoderOnly_State*>(g.state_.get()))
+    logits = decoder_state->GetTokenSelectionLogits();
+  else if (auto* multimodal_state = dynamic_cast<MultiModalPipelineState*>(g.state_.get()))
+    logits = multimodal_state->GetTokenSelectionLogits();
+  if (!logits)
+    return false;
+  ++amdgpu_selection_attempts_;
+  if (!logits->BeginDeviceSelection(candidate_count))
+    return false;
+  struct Reset {
+    Logits& logits;
+    ~Reset() { logits.EndDeviceSelection(); }
+  } reset{*logits};
+
+  const auto cpu_logits = g.RunWithRopeCache(g.search_->GetNextTokens());
+  if (!cpu_logits.empty()) {
+    g.SetLogits(cpu_logits);
+    return false;
+  }
+  const auto masked_eos = length < search.min_length ? std::span<const int32_t>(eos) : std::span<const int32_t>{};
+  const float top_p = g.sampling_method_ == Generator::SamplingMethod::kTopK ? 0.0f : search.top_p;
+  if (auto token = SelectTokenFromDevice(*g.model_->p_device_, logits->DeviceSelectionRow(), vocab_size,
+                                         k, candidate_count, top_p, search.temperature, masked_eos, g.rng_)) {
+    g.last_action_ = Generator::Action::generated;
+    g.search_->CommitToken(*token);
+    ++amdgpu_selection_commits_;
+    return true;
+  }
+  g.SetLogits(logits->CopyDeviceSelectionRowToCpu());
+  return false;
+}
+
 void StandardDecodingStrategy::Step(Generator& g) {
   // Phi3 models switch rope factors at a threshold token; recompute position
   // IDs and KV cache by rewinding and re-appending the sequence.
@@ -72,7 +189,8 @@ void StandardDecodingStrategy::Step(Generator& g) {
       g.AppendTokens(current_seq);
     }
   }
-  RunStandardDecodingStep(g);
+  if (!TryAMDGPUTokenSelection(g))
+    RunStandardDecodingStep(g);
 }
 
 }  // namespace Generators
