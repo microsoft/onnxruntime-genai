@@ -2520,12 +2520,14 @@ class Model:
                 if os.path.exists(staged_path):
                     os.remove(staged_path)
 
-    def save_model(self, out_dir):
+    def save_model(self, out_dir, *, nbits_model=None):
         print(f"Saving ONNX model in {out_dir}")
 
         # Skip quantizing `MatMul` in `DequantizeLinear --> Transpose --> MatMul` path
         already_quantized_in_qdq_format = self.quant_type is not None and self.quant_attrs["use_qdq"]
-        if self.onnx_dtype in {ir.DataType.INT4, ir.DataType.UINT4, ir.DataType.INT8, ir.DataType.UINT8} and not already_quantized_in_qdq_format:
+        if nbits_model is not None:
+            model = nbits_model
+        elif self.onnx_dtype in {ir.DataType.INT4, ir.DataType.UINT4, ir.DataType.INT8, ir.DataType.UINT8} and not already_quantized_in_qdq_format:
             model = self.to_nbits()
         else:
             model = self.model
@@ -6177,15 +6179,24 @@ class Model:
             else:
                 axis, left, right = tensor
                 name = f"{fused_name[1:].replace('/', '.')}.input_{index}"
-                arr = np.concatenate((left.const_value.numpy(), right.const_value.numpy()), axis=axis)
-                if left.dtype == ir.DataType.FLOAT8E4M3FN:
-                    self.make_initializer(
-                        torch.from_numpy(arr.view(np.uint8)).view(torch.float8_e4m3fn),
-                        name,
-                        to=ir.DataType.FLOAT8E4M3FN,
-                    )
+                if self.ep == "mlx" and not nbits and not fp8_block and left.dtype != ir.DataType.FLOAT8E4M3FN:
+                    shape = list(left.shape)
+                    shape[axis] += right.shape[axis]
+
+                    def concatenate(lhs=left.const_value, rhs=right.const_value, dim=axis):
+                        return ir.tensor(np.concatenate((lhs.numpy(), rhs.numpy()), axis=dim))
+
+                    self.make_initializer(ir.LazyTensor(concatenate, left.dtype, ir.Shape(shape), name=name), name)
                 else:
-                    self.make_initializer(arr, name)
+                    arr = np.concatenate((left.const_value.numpy(), right.const_value.numpy()), axis=axis)
+                    if left.dtype == ir.DataType.FLOAT8E4M3FN:
+                        self.make_initializer(
+                            torch.from_numpy(arr.view(np.uint8)).view(torch.float8_e4m3fn),
+                            name,
+                            to=ir.DataType.FLOAT8E4M3FN,
+                        )
+                    else:
+                        self.make_initializer(arr, name)
                 inputs.append(name)
         attributes = {name: attribute.value for name, attribute in gate.attributes.items()}
         if nbits:

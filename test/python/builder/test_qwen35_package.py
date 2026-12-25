@@ -14,6 +14,74 @@ from _builder_test_utils import load_builder_module
 from huggingface_hub import split_torch_state_dict_into_shards
 
 
+@pytest.mark.parametrize("chunk_bytes", [512, 1 << 20])
+def test_qwen35_streamed_mlx_weights_match_default_quantizer(tmp_path, monkeypatch, chunk_bytes):
+    module = load_builder_module("qwen3_5.text")
+    quantize_streamed = module.quantize_streamed
+    monkeypatch.setattr(
+        module, "quantize_streamed", lambda *args: quantize_streamed(*args, chunk_bytes=chunk_bytes)
+    )
+    builder_class = module.Qwen35TextModel
+    builder = builder_class.__new__(builder_class)
+    builder.ep = "mlx"
+    builder.onnx_dtype = ir.DataType.INT4
+    builder.quantization_algo = "default"
+    builder.quant_type = None
+    builder.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul", "Gather"),
+        "nodes_to_exclude": ["keep_dense"],
+        "use_qdq": False,
+    }
+    builder.matmul_attrs = {"weights_prepacked": 0}
+    builder.filename = "model.onnx"
+    builder.cache_dir = tmp_path / "unused-cache"
+    x = ir.Value(name="x", shape=ir.Shape([1, 32]), type=ir.TensorType(ir.DataType.FLOAT16))
+    idx = ir.Value(name="idx", shape=ir.Shape([1]), type=ir.TensorType(ir.DataType.INT64))
+    graph = ir.Graph([x, idx], [], nodes=[], opset_imports={"": 21}, name="fixture")
+    builder.model = ir.Model(graph, ir_version=10)
+    rng = np.random.default_rng(42)
+    for name, op, shape in [
+        ("quantize", "MatMul", (32, 64)),
+        ("gather", "Gather", (16, 64)),
+        ("keep_dense", "MatMul", (32, 64)),
+    ]:
+        weight_name = f"{name}.weight"
+        tensor = ir.tensor(rng.standard_normal(shape).astype(np.float16), name=weight_name)
+        weight = ir.Value(
+            name=weight_name,
+            shape=tensor.shape,
+            type=ir.TensorType(tensor.dtype),
+            const_value=ir.LazyTensor(lambda t=tensor: t, tensor.dtype, tensor.shape, name=weight_name),
+        )
+        graph.register_initializer(weight)
+        node = ir.Node("", op, [weight, idx] if op == "Gather" else [x, weight], name=name)
+        node.outputs[0].name = f"{name}.out"
+        graph.append(node)
+        graph.outputs.append(node.outputs[0])
+
+    reference = builder.to_nbits()
+    builder.save_model(tmp_path)
+    saved = ir.load(tmp_path / builder.filename)
+    assert {file.name for file in tmp_path.iterdir()} == {"model.onnx", "model.onnx.data"}
+    assert [ir.serde.serialize_node(node) for node in saved.graph] == [
+        ir.serde.serialize_node(node) for node in reference.graph
+    ]
+    assert saved.graph.initializers.keys() == reference.graph.initializers.keys()
+    for name in saved.graph.initializers:
+        actual = saved.graph.initializers[name].const_value
+        expected = reference.graph.initializers[name].const_value
+        assert actual.location == "model.onnx.data"
+        assert (actual.dtype, actual.shape, actual.tobytes()) == (
+            expected.dtype,
+            expected.shape,
+            expected.tobytes(),
+        )
+
+
 @pytest.mark.parametrize(
     ("component", "class_name"),
     [

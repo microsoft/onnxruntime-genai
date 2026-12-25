@@ -2,9 +2,11 @@
 # Licensed under the MIT License
 
 import math
+import tempfile
 
 import onnx_ir as ir
 import torch
+from quantization.streamed_nbits import quantize_streamed
 
 from ..base import Model
 from ..expansions.standard import Standard
@@ -12,6 +14,23 @@ from ..expansions.standard import Standard
 
 class Qwen35TextModel(Model):
     make_l2_normalize = Standard.make_l2_normalize
+
+    def save_model(self, out_dir):
+        if (
+            self.ep != "mlx"
+            or self.onnx_dtype != ir.DataType.INT4
+            or self.quantization_algo != "default"
+            or self.quant_attrs["use_qdq"]
+            or getattr(self, "int4_customized_weight_config", None)
+            or getattr(self, "exact_quant_override_names", None)
+            or any(value.const_value is None for value in self.model.graph.initializers.values())
+            or self.model.functions
+            or any(self.model.graph.subgraphs())
+        ):
+            return super().save_model(out_dir)
+        with tempfile.TemporaryDirectory(dir=out_dir) as directory:
+            model = quantize_streamed(self.model, directory, self.quant_attrs, self.repack_mlx_gather_block_quantized)
+            return super().save_model(out_dir, nbits_model=model)
 
     def validate_gated_delta_net_options(self, state_window, ep):
         if self.use_paged_attention and ep not in {"cuda", "webgpu", "amdgpu", "mlx"}:
