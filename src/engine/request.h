@@ -256,7 +256,9 @@ struct Request : std::enable_shared_from_this<Request>,
    * @brief The generation policy the currently admitted turn resolved to.
    */
   const EffectiveTurnPolicy& TurnPolicy() const noexcept { return turn_policy_; }
-  int32_t SampleExternalLogits(std::span<const float> logits);
+  // The External* functions sample from the target logits of one row that an executor provides: all of them or, with
+  // `tokens`, only the largest ones in decreasing order, at least the turn's top_k.
+  int32_t SampleExternalLogits(std::span<const float> logits, std::span<const int32_t> tokens = {});
 
   struct ExternalDraftVerification {
     int32_t token{};
@@ -272,10 +274,11 @@ struct Request : std::enable_shared_from_this<Request>,
                                           std::span<const float> probs);
   ExternalDraftVerification VerifyExternalSampledDraftRow(
       std::span<const float> logits, int32_t draft_token,
-      std::span<const int32_t> draft_indices, std::span<const float> draft_probs);
-  // The turn's sampled distribution of one vocabulary-sized logits row (temperature, top-k, top-p), sparse.
+      std::span<const int32_t> draft_indices, std::span<const float> draft_probs,
+      std::span<const int32_t> tokens = {});
+  // The turn's sampled distribution of the row (temperature, top-k, top-p), sparse.
   void ExternalTargetDistribution(std::span<const float> logits, std::vector<int32_t>& indices,
-                                  std::vector<float>& probs);
+                                  std::vector<float>& probs, std::span<const int32_t> tokens = {});
   // A uniform draw in [0, 1) from the turn's sampling generator.
   float SampleExternalUniform();
   // The request's draft generator, for draft proposals an executor samples itself (an active sampled turn only).
@@ -732,6 +735,8 @@ struct Request : std::enable_shared_from_this<Request>,
   // The committed turn's resolved policy. The constructor resolves it from the model's own search
   // defaults so an unadmitted Request already has a complete one.
   EffectiveTurnPolicy turn_policy_;
+  // The turn's sampled distribution of a row of external logits (see SampleExternalLogits).
+  TargetTokenSelection ExternalRowDistribution(std::span<const float> logits, std::span<const int32_t> tokens) const;
   size_t turn_prompt_tokens_{};
   size_t turn_generated_tokens_{};
   const size_t max_session_tokens_;

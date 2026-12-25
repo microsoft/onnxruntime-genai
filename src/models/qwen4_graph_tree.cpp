@@ -224,11 +224,6 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
     tree_rows_descs_dev_[b] = PlaneBuffer(plane_, max_descs * sizeof(Qwen4TreeRowsDesc), stream_);
   }
   tree_desc_host_ = PlaneHostBuffer(plane_, max_descs * sizeof(Qwen4TreeRowsDesc));
-  tree_host_ = PlaneHostBuffer(plane_, (kTreeResultWords + 6 + kMaxVerifyRows) * sizeof(int64_t));
-  tree_host_.data()[0] = tree_sequence_ = 0;
-  const auto logits_type = model_.session_info_.GetOutputDataType("logits");
-  tree_logits_host_ = PlaneHostBuffer(plane_, static_cast<size_t>(verify_rows_) * static_cast<size_t>(vocab_) *
-                                                  Qwen4DenseLogitsElementBytes(logits_type));
   SyncStream();
   const std::string profile = GetQwen4Env("TREE_PROFILE");
   tree_profile_ = profile == "1" || profile == "2";
@@ -355,56 +350,25 @@ void Qwen4GraphEngine::EnqueueNextTreeStep(const uint8_t* features, size_t rows,
 }
 
 void Qwen4GraphEngine::PrepTreeRows(int active_rows) {
+  if (PrepHostRows({tree_tokens_, tree_parents_, tree_depths_, active_rows})) return;
+  if (!plane_.prep_tree_staged) throw std::runtime_error("qwen4_graph: the plane library cannot stage the rows of a tree");
+  // The host gathers the rows of a staged PLE table, which takes synchronizations anyway.
   const int rows = verify_rows_;
   const RowInputs& in = inputs_[rows - 1];
-  Qwen4TreeStep step{};
-  step.length = static_cast<int64_t>(ledger_.Length());
-  std::copy(tree_context_.begin(), tree_context_.end(), step.context);
-  step.rows = rows;
-  step.active_rows = active_rows;
-  step.pending_updates = tree_pending_updates_;
-  std::copy_n(tree_tokens_.begin(), rows, step.tokens);
-  std::copy_n(tree_parents_.begin(), rows, step.parents);
-  std::copy_n(tree_depths_.begin(), rows, step.depths);
-  const auto words = [](void* p) { return static_cast<int64_t*>(p); };
-  const Qwen4TreeStepBuffers buffers{words(ctl_slot(0)),
-                                     words(ctx_commit_slot(0)),
-                                     words(ctx_a_slot(0)),
-                                     words(in.input_ids),
-                                     words(in.position_ids),
-                                     reinterpret_cast<int32_t*>(in.tree_parents),
-                                     reinterpret_cast<int32_t*>(in.committed),
-                                     words(past_pos_),
-                                     in.ple,
-                                     deferral_active_ ? reinterpret_cast<int32_t*>(pending_counts_.data()) : nullptr};
-  int status = plane_.prep_tree(stream_, params_dev_.data(), &step, &buffers);
-  constexpr int kCudaErrorNotSupported = 801;
-  if (status == kCudaErrorNotSupported && plane_.prep_tree_staged) {
-    // The host gathers the rows of a staged PLE table, which costs a synchronization anyway.
-    int64_t* staged = tree_host_.data() + kTreeResultWords;
-    staged[0] = step.tokens[0];
-    staged[1] = step.length;
-    staged[2] = 1;
-    staged[3] = active_rows;
-    staged[4] = step.context[0];
-    staged[5] = step.context[1];
-    std::memcpy(staged + 6, step.parents, static_cast<size_t>(rows) * sizeof(int32_t));
-    const auto upload = [&](void* destination, int word, size_t bytes) {
-      plane_.Check(plane_.memcpy_h2d(destination, staged + word, bytes, stream_), "inputs of a staged tree step");
-    };
-    upload(buffers.state, 0, 2 * sizeof(int64_t));
-    upload(buffers.state + 3, 2, sizeof(int64_t));
-    upload(buffers.state + QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD, 3, sizeof(int64_t));
-    upload(buffers.ctx_commit, 4, 2 * sizeof(int64_t));
-    upload(buffers.tree_parents, 6, static_cast<size_t>(rows) * sizeof(int32_t));
-    if (deferral_active_) SetPendingStateUpdates(tree_pending_updates_);
-    const std::vector<int64_t> tokens(step.tokens, step.tokens + rows);
-    status = plane_.prep_tree_staged(stream_, params_dev_.data(), rows, tokens.data(), step.parents, step.depths,
-                                     buffers.ctx_commit, buffers.ctx_out, 16, in.input_ids, in.position_ids,
-                                     in.committed, past_pos_, in.ple, 2 * static_cast<size_t>(ple_width_),
-                                     buffers.state);
-  }
-  plane_.Check(status, "prepare the rows of a tree step");
+  WriteHostState();
+  MutedPrefillSlot(0, true);
+  const int64_t active = active_rows;
+  WriteCtlSlot(0, QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD, {&active, 1});
+  std::memcpy(stage_host_, tree_parents_.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+  plane_.Check(plane_.memcpy_h2d(in.tree_parents, stage_host_, static_cast<size_t>(rows) * sizeof(int32_t), stream_),
+               "tree parents");
+  SyncStream();
+  const std::vector<int64_t> tokens(tree_tokens_.begin(), tree_tokens_.end());
+  plane_.Check(plane_.prep_tree_staged(stream_, params_dev_.data(), rows, tokens.data(), tree_parents_.data(),
+                                       tree_depths_.data(), ctx_commit_.data(), ctx_a_.data(), 16, in.input_ids,
+                                       in.position_ids, in.committed, past_pos_, in.ple,
+                                       2 * static_cast<size_t>(ple_width_), ctl_.data()),
+               "prepare the staged tree rows");
   if (in.inputs_embeds) plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, rows);
 }
 
@@ -421,15 +385,7 @@ void Qwen4GraphEngine::EnqueueTreeStep() {
   const int bank = ledger_.Bank();
   RunTarget(rows, bank);
   Direction& d = dirs_[rows - 1][bank];
-  if (token_samplers_[0]) {
-    const auto logits_type = model_.session_info_.GetOutputDataType("logits");
-    const size_t bytes =
-        static_cast<size_t>(tree_nodes_ + 1) * static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type);
-    plane_.Check(plane_.memcpy_d2h(tree_logits_host_.data(), d.logits, bytes, stream_), "read tree logits");
-  }
-  plane_.Check(plane_.publish_tree(stream_, d.status, static_cast<int>(d.status_count), ctl_slot(0), d.tokens, rows,
-                                   tree_host_.data(), ++tree_sequence_),
-               "publish the result of a tree step");
+  PublishHostRows(d, token_samplers_[0] ? tree_nodes_ + 1 : 0);
   last_hidden_ptr_ = d.hidden;
   slot_inflight_dirs_[0] = &d;
   slot_target_group_[0] = 0;
@@ -439,22 +395,12 @@ void Qwen4GraphEngine::EnqueueTreeStep() {
 
 Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   const TreePhaseTimer timer{tree_profile_, tree_seconds_[2]};
-  const int64_t* result = tree_host_.data();
-  WaitForSequence(result, tree_sequence_, 0);
-  if (result[1] != 0) CheckDeviceStatus("tree decode", slot_inflight_dirs_[0]);
+  const int64_t* argmax_rows = WaitHostRows();
   const bool sampled = static_cast<bool>(token_samplers_[0]);
   const bool hybrid = sampled && !tree_distributions_.empty();
-  const auto logits_type = model_.session_info_.GetOutputDataType("logits");
-  const size_t row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type);
-  const int64_t* argmax_rows = result + 2;
-  std::vector<float>& logits = sampling_logits_[0];
   const auto verify_node = [&](int row, std::span<const int> children, int& child) {
-    if (sampled) {
-      ConvertLogitsRow(reinterpret_cast<const uint8_t*>(tree_logits_host_.data()) + static_cast<size_t>(row) * row_bytes,
-                       logits_type, logits);
-    }
-    if (hybrid) return HybridTreeNodeStep(logits, children, child);
-    const int32_t token = sampled ? token_samplers_[0](logits) : static_cast<int32_t>(argmax_rows[row]);
+    if (hybrid) return HybridTreeNodeStep(HostRowLogits(row), children, child);
+    const int32_t token = sampled ? token_samplers_[0](HostRowLogits(row)) : static_cast<int32_t>(argmax_rows[row]);
     const auto found = std::find_if(children.begin(), children.end(),
                                     [&](int c) { return tree_tokens_[static_cast<size_t>(c)] == token; });
     child = found == children.end() ? -1 : static_cast<int>(found - children.begin());
@@ -469,9 +415,9 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   std::copy(walk.tokens.begin(), walk.tokens.end(), preds.begin());
   const size_t step = static_cast<size_t>(accepted) + 1;
   const int64_t new_pending = preds[static_cast<size_t>(accepted)];
-  const size_t last = static_cast<size_t>(tree_path_.back());
-  tree_context_ = {last == 0 ? tree_context_[1] : tree_tokens_[static_cast<size_t>(tree_parents_[last])],
-                   tree_tokens_[last]};
+  std::vector<int32_t> committed;
+  for (const int32_t row : tree_path_) committed.push_back(tree_tokens_[static_cast<size_t>(row)]);
+  CommitHostTokens(committed);
   tree_inflight_ = false;
   ++tree_steps_;
   tree_accepted_ += static_cast<uint64_t>(accepted);
@@ -528,7 +474,7 @@ Qwen4TreeWalk WalkQwen4Tree(std::span<const int32_t> parents, size_t max_tokens,
   }
 }
 
-int32_t Qwen4GraphEngine::HybridTreeNodeStep(std::span<const float> logits, std::span<const int> children, int& child) {
+int32_t Qwen4GraphEngine::HybridTreeNodeStep(const LogitsRow& logits, std::span<const int> children, int& child) {
   const auto& sampling = sampled_draft_callbacks_[0];
   std::vector<int32_t> ids;
   std::vector<float> probs;
@@ -540,14 +486,6 @@ int32_t Qwen4GraphEngine::HybridTreeNodeStep(std::span<const float> logits, std:
     proposals.push_back(&tree_distributions_[static_cast<size_t>(c) - 1]);
   }
   return VerifyTreeNodeChildren(ids, probs, tokens, proposals, sampling.uniform, child);
-}
-
-void Qwen4GraphEngine::WriteTreeState() {
-  const int64_t state[2] = {pending_, static_cast<int64_t>(ledger_.Length())};
-  WriteCtlSlot(0, 0, {state, 2});
-  std::copy(tree_context_.begin(), tree_context_.end(), stage_host_);
-  plane_.Check(plane_.memcpy_h2d(ctx_commit_slot(0), stage_host_, 16, stream_), "commit the context of a tree turn");
-  SyncStream();
 }
 
 void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) {

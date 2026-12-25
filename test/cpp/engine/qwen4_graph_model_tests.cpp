@@ -4490,6 +4490,21 @@ Qwen4ActiveVerifyRowsInputs FullGpuActiveRowsInputs() {
 
 }  // namespace
 
+TEST(Qwen4ActiveVerifyRowsTest, ASampledChainVerifiesTheDraftsThatItsDistributionsPromise) {
+  const std::vector<float> certain{1.0f}, likely{0.8f, 0.2f}, open{0.2f, 0.2f, 0.2f, 0.2f, 0.2f};
+  const auto rows = [](const std::vector<std::vector<float>>& distributions, float row_cost) {
+    return BestQwen4SampledChainRows(distributions, distributions.size(), row_cost);
+  };
+  EXPECT_EQ(rows({certain, certain, certain, certain}, 0.03f), 5);
+  EXPECT_EQ(rows({certain, certain, open, open}, 0.05f), 4);
+  EXPECT_EQ(rows({certain, certain, open, open}, 0.1f), 3);
+  EXPECT_EQ(rows({open, certain, certain, certain}, 0.3f), 2);  // the first draft is always verified
+  EXPECT_EQ(rows({likely, likely, likely, likely}, 0.0f), 5);
+  EXPECT_GE(rows({likely, likely, likely, likely}, 0.05f), rows({likely, likely, likely, likely}, 0.2f));
+  EXPECT_EQ(BestQwen4SampledChainRows({}, 4, 0.2f), 5);  // a greedy path has no distributions
+  EXPECT_EQ(BestQwen4SampledChainRows({}, 0, 0.2f), 1);
+}
+
 TEST(Qwen4ActiveVerifyRowsPolicyTest, ResolvedPlacementChoosesTheDefaultRuleAndCost) {
   auto inputs = FullGpuActiveRowsInputs();
   // A package that configures offload but whose session resolved to the full GPU takes the full-GPU default.

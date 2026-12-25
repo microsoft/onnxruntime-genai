@@ -61,8 +61,8 @@ def check_chain_target(graph: ir.Graph) -> int:
     for node in graph:
         if node.op_type == "GatedDeltaNetMixer":
             raise ValueError(
-                f"{node.name}: the fused GatedDeltaNetMixer takes no tree parents and would verify siblings as a "
-                "chain; build the source package without --gdn-mixer"
+                f"{node.name}: the target already has fused GatedDeltaNetMixer nodes; build the source package without "
+                "--gdn-mixer and fuse the mixers of the tree package (build_package.py --clean-from ... --fused-kernels)"
             )
         if node.op_type == "PackedSparseAttentionIndexer":
             policy = _attribute(node, "policy_mode", "qsa")

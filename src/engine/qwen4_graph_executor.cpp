@@ -958,13 +958,13 @@ void Qwen4GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Execution
     step.session_budget = used < session_limit ? session_limit - used : 0;
     if (request->HasGuidance()) {
       step.guided = true;
-      step.sampler = [owner = request.get()](std::span<const float> logits) {
-        return owner->SelectGuidedExternalToken(logits);
+      step.sampler = [owner = request.get()](const Qwen4DecodeDevice::LogitsRow& row) {
+        return owner->SelectGuidedExternalToken(row.logits);
       };
     } else if (!request->TurnPolicy().IsGreedy()) {
       Request* owner = request.get();
-      step.sampler = [owner](std::span<const float> logits) {
-        return owner->SampleExternalLogits(logits);
+      step.sampler = [owner](const Qwen4DecodeDevice::LogitsRow& row) {
+        return owner->SampleExternalLogits(row.logits, row.tokens);
       };
       step.sampled_draft_callbacks.sample_lattice =
           [owner](size_t top_k, std::span<const int32_t> candidate_ids, std::span<const float> scores,
@@ -981,14 +981,15 @@ void Qwen4GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Execution
             return RecoverableDraftProposal([&] { return owner->SampleExternalDraftDistribution(indices, probs); });
           };
       step.sampled_draft_callbacks.verify_draft =
-          [owner](std::span<const float> logits, int32_t draft_token,
+          [owner](const Qwen4DecodeDevice::LogitsRow& row, int32_t draft_token,
                   std::span<const int32_t> draft_indices, std::span<const float> draft_probs) {
-            const auto v = owner->VerifyExternalSampledDraftRow(logits, draft_token, draft_indices, draft_probs);
+            const auto v =
+                owner->VerifyExternalSampledDraftRow(row.logits, draft_token, draft_indices, draft_probs, row.tokens);
             return Qwen4DecodeDevice::SampledDraftVerification{v.token, v.accepted, v.is_stop};
           };
       step.sampled_draft_callbacks.target_distribution =
-          [owner](std::span<const float> logits, std::vector<int32_t>& indices, std::vector<float>& probs) {
-            owner->ExternalTargetDistribution(logits, indices, probs);
+          [owner](const Qwen4DecodeDevice::LogitsRow& row, std::vector<int32_t>& indices, std::vector<float>& probs) {
+            owner->ExternalTargetDistribution(row.logits, indices, probs, row.tokens);
           };
       step.sampled_draft_callbacks.uniform = [owner]() { return owner->SampleExternalUniform(); };
       step.sampled_draft_callbacks.draft_rng = [owner]() -> std::mt19937& { return owner->ExternalDraftRng(); };

@@ -1652,7 +1652,7 @@ __global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* P, Qwen4Tre
   if (threadIdx.x == 0) {
     out.input_ids[row] = tok;
     out.position_ids[row] = pos;
-    out.tree_parents[row] = parent;
+    if (out.tree_parents != nullptr) out.tree_parents[row] = parent;
     out.ctx_out[2 * row + 0] = c1;
     out.ctx_out[2 * row + 1] = tok;
     if (pos >= 0 && pos < P->capacity)
@@ -1824,6 +1824,88 @@ __global__ void k_publish_tree(const int* status, int status_count, i64* state, 
   for (int r = 0; r < rows; ++r) result[2 + r] = next_tokens[r];
   __threadfence_system();
   result[0] = sequence;
+}
+
+/* ---- the largest logits of a row (qwen4_plane_top_logits) ----
+ * A thread is responsible for a group of values. The count-th largest of the groups' maxima is a threshold that at least
+ * `count` values reach, and hardly more. Then only the threads whose maximum reaches it look at their values again. */
+constexpr int kTopLogitsThreads = 512;
+constexpr int kTopLogitsSlices = QWEN4_PLANE_TOP_LOGITS_GROUPS / kTopLogitsThreads;
+
+struct TopLogitsWorkspace {
+  unsigned short maxima[QWEN4_PLANE_TOP_LOGITS_GROUPS];
+  int threshold;
+  int count;
+  int finished_slices;
+  int reserved;
+};
+static_assert(sizeof(TopLogitsWorkspace) == QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(1), "the ABI's workspace size");
+
+// The bits of a bfloat16 in the order of its values, 0 for a NaN.
+__device__ __forceinline__ int bf16_order(unsigned short bits) {
+  if ((bits & 0x7fff) > 0x7f80) return 0;
+  return (bits & 0x8000) ? 0xffff - bits : bits + 0x8000;
+}
+
+__global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_maxima(const unsigned short* logits, int vocab,
+                                                                         TopLogitsWorkspace* work) {
+  const int group = blockIdx.x * kTopLogitsThreads + threadIdx.x;
+  const unsigned short* row = logits + (size_t)blockIdx.y * vocab;
+  int best = 0;
+#pragma unroll 4
+  for (int i = group; i < vocab; i += QWEN4_PLANE_TOP_LOGITS_GROUPS) best = max(best, bf16_order(row[i]));
+  work[blockIdx.y].maxima[group] = (unsigned short)best;
+}
+
+__global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_threshold(int count, TopLogitsWorkspace* work) {
+  __shared__ int s_reached[2];
+  TopLogitsWorkspace& row = work[blockIdx.x];
+  int value[kTopLogitsSlices];
+#pragma unroll
+  for (int s = 0; s < kTopLogitsSlices; ++s) value[s] = row.maxima[s * kTopLogitsThreads + threadIdx.x];
+  int threshold = 0;
+#pragma unroll
+  for (int bit = 15; bit >= 0; --bit) {
+    int& reached = s_reached[bit & 1];
+    if (threadIdx.x == 0) reached = 0;
+    __syncthreads();
+    int mine = 0;
+#pragma unroll
+    for (int s = 0; s < kTopLogitsSlices; ++s) mine += value[s] >= (threshold | (1 << bit)) ? 1 : 0;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mine += __shfl_xor_sync(0xffffffffu, mine, off);
+    if (threadIdx.x % 32 == 0 && mine > 0) atomicAdd(&reached, mine);
+    __syncthreads();
+    if (reached >= count) threshold |= 1 << bit;
+  }
+  if (threadIdx.x == 0) {
+    row.threshold = threshold;
+    row.count = 0;
+    row.finished_slices = 0;
+  }
+}
+
+__global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_collect(const unsigned short* logits, int vocab,
+                                                                          TopLogitsWorkspace* work,
+                                                                          Qwen4TopLogits* results) {
+  const int group = blockIdx.x * kTopLogitsThreads + threadIdx.x;
+  const unsigned short* row = logits + (size_t)blockIdx.y * vocab;
+  TopLogitsWorkspace& w = work[blockIdx.y];
+  const int threshold = max(w.threshold, 1);
+  if (w.maxima[group] >= threshold) {
+    for (int i = group; i < vocab; i += QWEN4_PLANE_TOP_LOGITS_GROUPS) {
+      const unsigned short bits = row[i];
+      if (bf16_order(bits) < threshold) continue;
+      const int entry = atomicAdd(&w.count, 1);
+      if (entry < QWEN4_PLANE_TOP_LOGITS_CAPACITY) {
+        results[blockIdx.y].entries[entry].token = i;
+        results[blockIdx.y].entries[entry].logit = __int_as_float((int)bits << 16);
+      }
+    }
+  }
+  __syncthreads();
+  // The slice that finishes last knows the final count.
+  if (threadIdx.x == 0 && atomicAdd(&w.finished_slices, 1) == (int)gridDim.x - 1) results[blockIdx.y].count = w.count;
 }
 
 /* ---- fast prefill support (v12): batched PLE rows for the dense prompt chunks, dense -> packed state hand-off ---- */
@@ -2958,6 +3040,27 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_publish_tree(void* s, const void* 
 }
 static_assert(std::is_same<decltype(&qwen4_plane_publish_tree), Qwen4PlanePublishTreeFn>::value,
               "qwen4_plane_publish_tree must match Qwen4PlanePublishTreeFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_top_logits(void* s, const void* logits, int rows, int vocab, int count,
+                                                         void* workspace, Qwen4TopLogits* results) {
+  if (logits == nullptr || workspace == nullptr || results == nullptr || rows <= 0 || rows > QWEN4_PLANE_MAX_TREE_ROWS ||
+      vocab <= 0 || count <= 0 || count > QWEN4_PLANE_MAX_TOP_LOGITS) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  cudaStream_t stream = (cudaStream_t)s;
+  const auto* values = (const unsigned short*)logits;
+  auto* work = (TopLogitsWorkspace*)workspace;
+  const dim3 slices(kTopLogitsSlices, static_cast<unsigned>(rows));
+  BeginLaunch();
+  k_top_logits_maxima<<<slices, kTopLogitsThreads, 0, stream>>>(values, vocab, work);
+  if (const int status = LaunchStatus()) return status;
+  k_top_logits_threshold<<<rows, kTopLogitsThreads, 0, stream>>>(count, work);
+  if (const int status = LaunchStatus()) return status;
+  k_top_logits_collect<<<slices, kTopLogitsThreads, 0, stream>>>(values, vocab, work, results);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_top_logits), Qwen4PlaneTopLogitsFn>::value,
+              "qwen4_plane_top_logits must match Qwen4PlaneTopLogitsFn");
 
 QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int n, void* outv, void* outi, int nblocks) {
   BeginLaunch();

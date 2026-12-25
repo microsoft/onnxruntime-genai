@@ -170,7 +170,18 @@ struct Qwen4DecodeStats {
 // The loop the Engine executor drives. Single-threaded: every method runs on the Engine owner thread.
 class Qwen4DecodeDevice {
  public:
-  using TokenSampler = std::function<int32_t(std::span<const float>)>;
+  // The target logits of a row: all of them in token order, or, with `tokens`, only the largest ones in decreasing order.
+  // The device passes the latter to sampled turns alone, and then at least their top_k entries.
+  struct LogitsRow {
+    LogitsRow(std::span<const float> row) : logits{row} {}
+    LogitsRow(const std::vector<float>& row) : logits{row} {}
+    LogitsRow(std::span<const float> largest, std::span<const int32_t> tokens_of_largest)
+        : logits{largest}, tokens{tokens_of_largest} {}
+    operator std::span<const float>() const noexcept { return logits; }
+    std::span<const float> logits;
+    std::span<const int32_t> tokens;
+  };
+  using TokenSampler = std::function<int32_t(const LogitsRow&)>;
   struct SampledDraftVerification {
     int32_t token{};
     bool accepted{};
@@ -184,11 +195,11 @@ class Qwen4DecodeDevice {
   using DistributionDraftSampler = std::function<int32_t(
       std::span<const int32_t> indices, std::span<const float> probs)>;
   using DraftVerifier = std::function<SampledDraftVerification(
-      std::span<const float> logits, int32_t draft_token,
+      const LogitsRow& logits, int32_t draft_token,
       std::span<const int32_t> draft_indices, std::span<const float> draft_probs)>;
   // The turn's sampled target distribution of one logits row (after temperature, top-k and top-p): sparse ids and
   // probabilities summing to one.
-  using TargetDistribution = std::function<void(std::span<const float> logits, std::vector<int32_t>& indices,
+  using TargetDistribution = std::function<void(const LogitsRow& logits, std::vector<int32_t>& indices,
                                                 std::vector<float>& probs)>;
   // A uniform draw in [0, 1) from the turn's sampling generator.
   using UniformSampler = std::function<float()>;

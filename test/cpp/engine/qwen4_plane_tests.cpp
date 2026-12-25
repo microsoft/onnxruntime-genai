@@ -6084,6 +6084,42 @@ class HashedPleTable {
     return Read();
   }
 
+  // The same rows prepared by prep_tree, which takes them as arguments. Its other outputs go to `step_outputs`: the 16
+  // control words (the last one starts as -15), then the committed context, the pending count and the parents of the
+  // rows. A chain passes no buffers for the latter two.
+  FoldPrepOutputs PrepTreeByValue(const FoldState& state, const FoldContext& context, const std::vector<int32_t>& parents,
+                                  const std::vector<int32_t>& depths, bool chain, std::vector<int64_t>& step_outputs,
+                                  int expected_error = 0) {
+    Reset(state, context);
+    std::vector<int64_t> control(state.begin(), state.end());
+    control.resize(16, -15);
+    const PlaneBuffer control_dev = device_.Upload(control);
+    const PlaneBuffer context_dev = device_.Upload(std::vector<int64_t>{-1, -1});
+    const PlaneBuffer counts_dev = device_.Upload(std::vector<int32_t>(1 + kMaxRows, -9));
+    Qwen4TreeStep step{};
+    step.length = state[1];
+    std::copy(context.begin(), context.end(), step.context);
+    step.rows = static_cast<int32_t>(parents.size());
+    step.active_rows = 3;
+    step.pending_updates = 5;
+    for (size_t r = 0; r < parents.size(); ++r) {
+      step.tokens[r] = static_cast<int32_t>(state[StagedPleRig::kFoldTokenWords[r]]);
+      step.parents[r] = parents[r];
+      step.depths[r] = depths[r];
+    }
+    const auto words = [](const PlaneBuffer& buffer) { return reinterpret_cast<int64_t*>(buffer.data()); };
+    auto* counts = reinterpret_cast<int32_t*>(counts_dev.data());
+    const Qwen4TreeStepBuffers buffers{
+        words(control_dev), words(context_dev), words(contexts_), words(input_ids_), words(position_ids_),
+        chain ? nullptr : counts + 1, reinterpret_cast<int32_t*>(committed_.data()), words(past_pos_), ple_.data(),
+        chain ? nullptr : counts};
+    EXPECT_EQ(plane_.prep_tree(device_.stream(), device_params_.data(), &step, &buffers), expected_error);
+    step_outputs = device_.template Download<int64_t>(control_dev, 16);
+    for (const int64_t token : device_.template Download<int64_t>(context_dev, 2)) step_outputs.push_back(token);
+    for (const int32_t count : device_.template Download<int32_t>(counts_dev, 1 + kMaxRows)) step_outputs.push_back(count);
+    return Read();
+  }
+
   // Starts qwen4_plane_prep_fold_async on the same device buffers used by PrepInOneCall, writing BF16 PLE rows into
   // `mapped_ple` and releasing `*ready` to 1. Returns the submission status and populates `*job`.
   int StartFoldAsync(const FoldState& state, const FoldContext& context, int rows, std::vector<uint16_t>& mapped_ple,
@@ -6488,6 +6524,59 @@ class Qwen4PlaneFoldPrepTest : public PlaneKernelFixture<::testing::Test> {
 
 TEST_F(Qwen4PlaneFoldPrepTest, FusedPrepMatchesEveryRowSeparatelyForAnFp8DeviceTable) {
   ExpectTheFusedPrepToMatchEveryRowSeparately(/*staged=*/false, 0.3f);
+}
+
+// The rows of a tree, and of a chain, that prep_tree takes as arguments, against the prep of the same rows one call at a
+// time, and what the call stores besides them.
+TEST_F(Qwen4PlaneFoldPrepTest, ATreeStepOfArgumentsMatchesAPrepPerRow) {
+  ASSERT_TRUE(plane_->prep_tree != nullptr) << "the plane library has no qwen4_plane_prep_tree";
+  KernelTestDevice device{*plane_};
+  HashedPleTable table{*plane_, device, 0.3f, /*staged=*/false};
+  struct Shape {
+    std::vector<int32_t> parents, depths;
+    bool chain;
+  };
+  const std::vector<Shape> shapes = {{{-1, 0, 0, 1, 2, 0, 5}, {0, 1, 1, 2, 2, 1, 2}, false},
+                                     {{-1, 0, 1, 2, 3, 4, 5, 6}, {0, 1, 2, 3, 4, 5, 6, 7}, true}};
+  for (const FoldScenario& scenario : FoldScenarios()) {
+    for (const auto& [parents, depths, chain] : shapes) {
+      const std::string what = std::string{scenario.name} + (chain ? ", chain" : ", tree");
+      SCOPED_TRACE(what);
+      const FoldPrepOutputs separate =
+          table.PrepEveryTreeRowSeparately(scenario.state, scenario.context, parents, depths);
+      std::vector<int64_t> stored;
+      FoldPrepOutputs fused = table.PrepTreeByValue(scenario.state, scenario.context, parents, depths, chain, stored);
+      std::vector<int64_t> expected(separate.state.begin(), separate.state.end());  // with its error bit
+      expected[3] = 1;
+      expected[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 3;
+      expected.insert(expected.end(), {-15, scenario.context[0], scenario.context[1], chain ? -9 : 5});
+      for (size_t r = 0; r < HashedPleTable::kMaxRows; ++r)
+        expected.push_back(chain || r >= parents.size() ? -9 : parents[r]);
+      EXPECT_EQ(stored, expected);
+      fused.state = separate.state;  // the control words of this call are the ones above
+      ExpectSameFoldPrepOutputs(separate, fused, what);
+    }
+  }
+}
+
+TEST_F(Qwen4PlaneFoldPrepTest, ATreeStepOfArgumentsRefusesMalformedTreesAndStagedTables) {
+  ASSERT_TRUE(plane_->prep_tree != nullptr) << "the plane library has no qwen4_plane_prep_tree";
+  KernelTestDevice device{*plane_};
+  const FoldScenario& scenario = FoldScenarios().front();
+  for (const bool staged : {false, true}) {
+    HashedPleTable table{*plane_, device, 0.3f, staged};
+    const std::vector<std::pair<std::vector<int32_t>, std::vector<int32_t>>> trees = {
+        {{0, 0}, {0, 1}}, {{-1, 2, 0}, {0, 2, 1}}, {{-1, -1}, {0, 1}}, {{-1, 0, 1}, {0, 1, 3}}, {{-1}, {1}}, {{}, {}}};
+    std::vector<int64_t> stored;
+    for (const auto& [parents, depths] : trees) {
+      table.PrepTreeByValue(scenario.state, scenario.context, parents, depths, false, stored,
+                            /*expected_error=*/1 /*cudaErrorInvalidValue*/);
+      EXPECT_EQ(stored[3], scenario.state[3]);
+    }
+    if (staged)
+      table.PrepTreeByValue(scenario.state, scenario.context, {-1, 0}, {0, 1}, false, stored,
+                            /*expected_error=*/801 /*cudaErrorNotSupported*/);
+  }
 }
 
 TEST_F(Qwen4PlaneFoldPrepTest, FusedPrepMatchesEveryRowSeparatelyForAnFp8StagedTable) {
@@ -8962,6 +9051,104 @@ TEST_F(Qwen4PlaneTreeCommitTest, PoolIndexKeysPoolsEveryBlockTheBufferedTokensAn
   }
   EXPECT_EQ(plane_->tree_pool_index_keys(stream_->get(), d_descs.data(), 1, 0), 1 /*cudaErrorInvalidValue*/);
   EXPECT_EQ(plane_->tree_pool_index_keys(stream_->get(), d_descs.data(), 1, QWEN4_PLANE_MAX_TREE_ROWS + 1), 1);
+}
+
+// The host polls the result without another CUDA call, which would submit work that the driver holds back.
+TEST_F(Qwen4PlaneTreeCommitTest, PublishStoresTheResultInHostMemoryWithoutAnotherCall) {
+  ASSERT_TRUE(plane_->publish_tree != nullptr) << "the plane library has no qwen4_plane_publish_tree";
+  PlaneHostBuffer host{*plane_, 8 * sizeof(int64_t)};
+  volatile int64_t* result = host.data();
+  std::vector<int64_t> control(16);
+  std::iota(control.begin(), control.end(), int64_t{100});
+  control[5] = 0;
+  const PlaneBuffer d_control = Upload(control);
+  const PlaneBuffer d_tokens = Upload(std::vector<int64_t>{7, 248319, 9, 11});
+  const PlaneBuffer d_passed = Upload(std::vector<int32_t>{0, 0, 0});
+  const PlaneBuffer d_failed = Upload(std::vector<int32_t>{0, 4, 0});
+  int64_t sequence = 40;
+  for (const PlaneBuffer* status : {&d_passed, &d_failed}) {
+    ASSERT_EQ(plane_->publish_tree(stream_->get(), status->data(), 3, d_control.data(), d_tokens.data(), 4, host.data(),
+                                   ++sequence),
+              0);
+    const auto start = std::chrono::steady_clock::now();
+    while (result[0] != sequence && std::chrono::steady_clock::now() - start < std::chrono::seconds(20)) {
+      std::this_thread::yield();
+    }
+    ASSERT_EQ(result[0], sequence);
+    control[5] = status == &d_failed ? 2 : 0;
+    EXPECT_EQ(result[1], control[5]);
+    EXPECT_EQ((std::vector<int64_t>{result[2], result[3], result[4], result[5]}), (std::vector<int64_t>{7, 248319, 9, 11}));
+    control[3] = control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+    EXPECT_EQ(Read<int64_t>(d_control), control);
+  }
+}
+
+TEST_F(Qwen4PlaneTreeCommitTest, TopLogitsListsTheLargestValuesOfEveryRow) {
+  ASSERT_TRUE(plane_->top_logits != nullptr) << "the plane library has no qwen4_plane_top_logits";
+  constexpr int kRows = 4;
+  std::mt19937 rng{77};
+  std::normal_distribution<float> value{-2.0f, 3.0f};
+  PlaneHostBuffer host{*plane_, kRows * sizeof(Qwen4TopLogits)};
+  const auto* results = reinterpret_cast<const Qwen4TopLogits*>(host.data());
+  const PlaneBuffer workspace{*plane_, QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(kRows), stream_->get()};
+  const auto as_float = [](uint16_t bits) {
+    const uint32_t expanded = static_cast<uint32_t>(bits) << 16;
+    float result;
+    std::memcpy(&result, &expanded, sizeof(result));
+    return result;
+  };
+  for (const int vocab : {150, 8192, 20011}) {
+    // Few distinct values, so many tie; the last row has only one. NaN and infinities are among the first rows.
+    std::vector<uint16_t> logits(static_cast<size_t>(kRows * vocab));
+    for (size_t i = 0; i < logits.size(); ++i) {
+      const float v = i / static_cast<size_t>(vocab) == kRows - 1 ? -1.5f : value(rng);
+      uint32_t bits;
+      std::memcpy(&bits, &v, sizeof(bits));
+      logits[i] = static_cast<uint16_t>(bits >> 16);
+    }
+    logits[3] = 0x7fc0;                                    // NaN
+    logits[static_cast<size_t>(vocab) + 5] = 0x7f80;       // infinity
+    logits[2 * static_cast<size_t>(vocab) + 7] = 0xff80;   // -infinity
+    const PlaneBuffer d_logits = Upload(logits);
+    for (const int count : {1, 20, QWEN4_PLANE_MAX_TOP_LOGITS}) {
+      SCOPED_TRACE("vocab " + std::to_string(vocab) + ", count " + std::to_string(count));
+      ASSERT_EQ(plane_->top_logits(stream_->get(), d_logits.data(), kRows, vocab, count, workspace.data(),
+                                   reinterpret_cast<Qwen4TopLogits*>(host.data())),
+                0);
+      ASSERT_EQ(plane_->stream_sync(stream_->get()), 0);
+      for (int r = 0; r < kRows; ++r) {
+        SCOPED_TRACE("row " + std::to_string(r));
+        std::map<int32_t, float> row;
+        std::vector<float> sorted;
+        for (int i = 0; i < vocab; ++i) {
+          const float v = as_float(logits[static_cast<size_t>(r * vocab + i)]);
+          if (std::isnan(v)) continue;
+          row[i] = v;
+          sorted.push_back(v);
+        }
+        std::sort(sorted.begin(), sorted.end(), std::greater<>{});
+        const float last = sorted[static_cast<size_t>(count) - 1];
+        if (r == kRows - 1 && vocab > QWEN4_PLANE_TOP_LOGITS_CAPACITY) {
+          EXPECT_EQ(results[r].count, vocab) << "all values tie";
+          continue;
+        }
+        ASSERT_LE(results[r].count, QWEN4_PLANE_TOP_LOGITS_CAPACITY);
+        std::set<int32_t> listed;
+        for (int i = 0; i < results[r].count; ++i) {
+          const auto& entry = results[r].entries[i];
+          ASSERT_TRUE(row.count(entry.token));
+          EXPECT_EQ(entry.logit, row[entry.token]);
+          EXPECT_TRUE(listed.insert(entry.token).second) << "token " << entry.token << " is listed twice";
+        }
+        for (const auto& [token, v] : row) {
+          if (v >= last) EXPECT_TRUE(listed.count(token)) << "token " << token << " with " << v << " is missing";
+        }
+      }
+    }
+  }
+  EXPECT_EQ(plane_->top_logits(stream_->get(), workspace.data(), 1, 10, QWEN4_PLANE_MAX_TOP_LOGITS + 1, workspace.data(),
+                               reinterpret_cast<Qwen4TopLogits*>(host.data())),
+            1 /*cudaErrorInvalidValue*/);
 }
 
 }  // namespace

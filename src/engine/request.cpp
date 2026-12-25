@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "engine.h"
+#include "scheduled_requests.h"
 #include "sequence_positions.h"
 #include "../block_drafter.h"
 #include "../constrained_logits_processor.h"
@@ -1739,14 +1740,29 @@ RequestStepResult Request::CompleteGeneration() {
   return result;
 }
 
-int32_t Request::SampleExternalLogits(std::span<const float> logits) {
-  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
-      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+TargetTokenSelection Request::ExternalRowDistribution(std::span<const float> logits,
+                                                      std::span<const int32_t> tokens) const {
+  const auto vocab_size = static_cast<size_t>(params_->config.model.vocab_size);
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_) || (tokens.empty() && logits.size() != vocab_size)) {
     throw std::logic_error("External sampling requires an active sampled turn and one vocabulary-sized logits row.");
   }
+  if (!tokens.empty()) {
+    const size_t top_k = std::min(static_cast<size_t>(std::max(turn_policy_.top_k, 0)), vocab_size);
+    if (top_k <= 1 || tokens.size() < top_k || logits.size() != tokens.size()) {
+      throw std::logic_error("The largest logits of a row only determine a turn whose top_k they cover.");
+    }
+    return BuildTopKTargetSelection(tokens.first(top_k), logits.first(top_k), turn_policy_);
+  }
   SampledCategorical distribution;
-  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p,
-                            turn_policy_.temperature, distribution);
+  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p, turn_policy_.temperature, distribution);
+  TargetTokenSelection selection;
+  selection.indices = std::move(distribution.indices);
+  selection.probs = std::move(distribution.probs);
+  return selection;
+}
+
+int32_t Request::SampleExternalLogits(std::span<const float> logits, std::span<const int32_t> tokens) {
+  const auto distribution = ExternalRowDistribution(logits, tokens);
   return SampleCategoricalToken(distribution.indices, distribution.probs, rng_);
 }
 
@@ -1785,14 +1801,9 @@ int32_t Request::SampleExternalDraftDistribution(std::span<const int32_t> indice
 
 Request::ExternalDraftVerification Request::VerifyExternalSampledDraftRow(
     std::span<const float> logits, int32_t draft_token,
-    std::span<const int32_t> draft_indices, std::span<const float> draft_probs) {
-  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
-      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
-    throw std::logic_error("External sampled draft verification requires an active sampled turn and one vocabulary-sized logits row.");
-  }
-  SampledCategorical distribution;
-  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p,
-                            turn_policy_.temperature, distribution);
+    std::span<const int32_t> draft_indices, std::span<const float> draft_probs,
+    std::span<const int32_t> tokens) {
+  const auto distribution = ExternalRowDistribution(logits, tokens);
   ExternalDraftVerification out{};
   if (!draft_indices.empty() && draft_indices.size() == draft_probs.size()) {
     const float p_target = GetSparseTokenProbability(distribution.indices, distribution.probs, draft_token);
@@ -1812,16 +1823,10 @@ Request::ExternalDraftVerification Request::VerifyExternalSampledDraftRow(
 }
 
 void Request::ExternalTargetDistribution(std::span<const float> logits, std::vector<int32_t>& indices,
-                                         std::vector<float>& probs) {
-  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
-      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
-    throw std::logic_error(
-        "An external target distribution requires an active sampled turn and one vocabulary-sized logits row.");
-  }
-  SampledCategorical distribution;
-  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p, turn_policy_.temperature, distribution);
-  indices.assign(distribution.indices.begin(), distribution.indices.end());
-  probs.assign(distribution.probs.begin(), distribution.probs.end());
+                                         std::vector<float>& probs, std::span<const int32_t> tokens) {
+  auto distribution = ExternalRowDistribution(logits, tokens);
+  indices = std::move(distribution.indices);
+  probs = std::move(distribution.probs);
 }
 
 float Request::SampleExternalUniform() {

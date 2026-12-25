@@ -53,8 +53,9 @@ candidate lattice becomes a pruned tree of `tree_budget` nodes (`supertree_width
 `verify rows - 1`), the target verifies it in one step (row 0 the pending token, parents in `tree_parent_ids`, row
 depth added to the position), the host walks it (greedy: the argmax; sampled: the target's sample, following the
 matching child, or with `sampled_proposal` `lattice` a hybrid tree checked by recursive rejection), and the plane copies
-the accepted path's captured rows, QSA KV rows and re-pooled index keys into place before replaying the kept state
-updates. `tools/python/qwen4/build_package.py --tree-budget N` exports such a package from the checkpoints: the exporter
+the accepted path's captured rows, QSA KV rows and re-pooled index keys into place before it replays the kept state
+updates or, for a target with `pending_state_update.*` inputs, leaves them to the next step.
+`tools/python/qwen4/build_package.py --tree-budget N` exports such a package from the checkpoints: the exporter
 emits the tree inputs and one capture row per verify row, and the package drafts with its DFlash2 drafter.
 `tools/python/qwen4_ubtree/build_ubtree_package.py` builds one from a DFlash2 package, optionally with a trained UBTree
 drafter; a chain target of an older package is migrated to the same graph (`make_tree_target.py`). The tree operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
@@ -70,9 +71,10 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   INT4 LM head when it has one, otherwise the target's INT8 head. QSA key norms and rotary tables may be float32,
   float16 or bfloat16 (written as float32), and every indexer must use the same epsilon and tables; the index caches must
   be float32, as an fp32 precision profile of `build_package.py` exports them (for example `fp32_int8kv_v2`).
-- `build_ubtree_package.py` refuses a source target with fused `GatedDeltaNetMixer` nodes (`--gdn-mixer`), which take no
-  tree parents, and a `--drafter` checkpoint trained on other target layers or another vocabulary. It builds the package in
-  a sibling staging folder and replaces a previous package at `--out` as a whole once the new one is complete.
+- `build_ubtree_package.py` refuses a source target with fused `GatedDeltaNetMixer` nodes (fuse them afterwards, with
+  `build_package.py --clean-from <tree package> --fused-kernels`) and a `--drafter` checkpoint trained on other target
+  layers or another vocabulary. It builds the package in a sibling staging folder and replaces a previous package at
+  `--out` as a whole once the new one is complete.
 - A pool of several slots (`num_blocks`) is cut to one slot's share plus the drafter's reservation, so the slot keeps its
   context. Each runtime profile is resolved with the settings it inherits first: a profile that already served one slot from
   the base `num_blocks` gets those blocks written out.
@@ -84,6 +86,12 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   be dropped, so a later turn of the request continues the random stream where the output ended.
 - `ORT_QWEN4_FORCE_REJECT=1` verifies the root of every tree alone and does not run the drafter, in greedy and sampled
   turns.
+- The host knows the rows of a tree step, and those of a chain whose drafts it sampled, before the step starts. With one
+  request slot and a PLE table on the GPU, the plane therefore takes the rows as kernel arguments (`prep_tree`) and writes
+  the result to pinned host memory from a kernel (`publish_tree`). Such a step needs no copies between host and GPU:
+  each of them leaves the GPU idle for about 40 us, because it has to change from its compute to its copy engine and back.
+- A sampled turn whose policy has a `top_k` of 2 to 128 reads only the `top_k` largest BFLOAT16 logits of every verify row
+  (`top_logits`), which the GPU selects. Every other sampled turn reads the rows as a whole.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
   committed length and root context. Each row's context follows its parent. What the call batches is host work: it
   gathers the table rows of all tree rows together through the decode PLE cache, and on Windows it prefetches the pages of
@@ -215,7 +223,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   can set it for its device; `ORT_QWEN4_VERIFY_ROW_COST` overrides it. A UBTree package uses the same cost to size its
   trees: the host keeps the n best nodes for which (1 + the sum of their path probabilities) / (1 + n * cost) is
   largest, and the verify kernels skip the rows after them. A tree has no other rule, no margin and no curve scale;
-  `ORT_QWEN4_VERIFY_ACTIVE_ROWS=off` verifies all of its rows.
+  `ORT_QWEN4_VERIFY_ACTIVE_ROWS=off` verifies all of its rows. A chain of drafts that were sampled from their
+  distributions (`sampled_proposal` `lattice` or `independent`) also uses the same cost, whatever the rule: it ends before
+  the first draft whose chance of being accepted, estimated from its distribution, is not worth another row.
 
   `model.qwen4_graph.verify_active_rows_margin` (a non-negative integer, applied only under offload) adds an acceptance
   feedback: the next cycle computes at most the accepted length plus the margin, plus two when the cycle accepted every

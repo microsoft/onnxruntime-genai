@@ -28,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <new>
+#include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
@@ -4293,6 +4294,8 @@ void Qwen4GraphEngine::RestorePrefix(const Qwen4PrefixState& state, std::span<co
 void Qwen4GraphEngine::Reset() {
   SyncStream();
   drafted_ahead_ = false;
+  host_state_ahead_ = false;
+  host_chain_inflight_ = false;
   tree_inflight_ = false;
   tree_path_.clear();
   tree_token_budget_ = kMaxVerifyRows;
@@ -4638,7 +4641,7 @@ void Qwen4GraphEngine::SetPendingStateUpdates(int count) {
                "set pending state updates");
 }
 
-void Qwen4GraphEngine::CommitStateUpdates(int src_bank, size_t kept_count, bool tree_step_follows) {
+void Qwen4GraphEngine::CommitStateUpdates(int src_bank, size_t kept_count, bool host_rows_follow) {
   if (!compact_state_updates_) return;
   if (deferral_active_) {
     const int generic_count = replay_generic_count_ - replay_deferred_generic_count_;
@@ -4648,8 +4651,9 @@ void Qwen4GraphEngine::CommitStateUpdates(int src_bank, size_t kept_count, bool 
                                                generic_count, 1, static_cast<int>(kept_count)),
                    "replay compact state updates");
     }
-    if (tree_step_follows) {
-      tree_pending_updates_ = static_cast<int>(kept_count);
+    if (host_rows_follow) {
+      host_pending_updates_ = static_cast<int>(kept_count);
+      host_state_ahead_ = true;
     } else {
       SetPendingStateUpdates(static_cast<int>(kept_count));
     }
@@ -4907,16 +4911,20 @@ void Qwen4GraphEngine::ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElemen
 // Waits for the rows. They stay valid until the next call: sampled steps read several MB each time, and a new pageable
 // buffer for every step costs more than the copy.
 const uint8_t* Qwen4GraphEngine::CopyLogitsRowsToHost(const void* logits, size_t rows, size_t row_bytes, const char* what) {
-  const size_t bytes = rows * row_bytes;
-  if (logits_host_bytes_ < bytes) {
+  uint8_t* host = EnsureLogitsHost(rows, row_bytes);
+  plane_.Check(plane_.memcpy_d2h(host, logits, rows * row_bytes, stream_), what);
+  SyncStream();
+  return host;
+}
+
+uint8_t* Qwen4GraphEngine::EnsureLogitsHost(size_t rows, size_t row_bytes) {
+  if (logits_host_bytes_ < rows * row_bytes) {
     const size_t capacity = std::max(rows, static_cast<size_t>(verify_rows_)) * row_bytes;
     logits_host_bytes_ = 0;
     logits_host_ = PlaneHostBuffer(plane_, capacity);
     logits_host_bytes_ = capacity;
   }
-  plane_.Check(plane_.memcpy_d2h(logits_host_.data(), logits, bytes, stream_), what);
-  SyncStream();
-  return reinterpret_cast<const uint8_t*>(logits_host_.data());
+  return reinterpret_cast<uint8_t*>(logits_host_.data());
 }
 
 std::vector<float> Qwen4GraphEngine::ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row) {
@@ -5327,7 +5335,7 @@ void Qwen4GraphEngine::DraftSampledSlot(int slot, const uint8_t* features, size_
   if (num_spec == 0 || num_spec > 7) {
     throw std::runtime_error("DFlash sampled decode requires 1..7 speculative draft slots");
   }
-  SyncStream();
+  if (max_batch_ > 1) SyncStream();
   const int64_t shape[2] = {int64_t(rows), int64_t(dflash_width_)};
   Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   auxiliary.ort_tensor_ = OrtValue::CreateTensor(*memory_info_, const_cast<uint8_t*>(features),
@@ -5371,11 +5379,6 @@ void Qwen4GraphEngine::DraftSampledSlot(int slot, const uint8_t* features, size_
     return;
   }
   slot_draft_shared_[slot] = false;
-  constexpr int kDraftCtlSlots[7] = {2, 8, 9, 10, 11, 12, 13};
-  for (size_t i = 0; i < num_spec; ++i) {
-    const int64_t d = out_tokens[i];
-    WriteCtlSlot(slot, kDraftCtlSlots[i], {&d, 1});
-  }
 }
 
 void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
@@ -5385,9 +5388,55 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
   ledger.RequireRoom(rows, "the next sampled step");
   EnsureStoreKvCapacity(ledger.Length() + static_cast<size_t>(rows) + 16);
   EnsureSlotKvPhysicalCapacity(slot, ledger.Length() + static_cast<size_t>(rows) + 8);
-  const int64_t state[2] = {PendingTokenSlot(static_cast<size_t>(slot)), static_cast<int64_t>(ledger.Length())};
-  WriteCtlSlot(slot, 0, {state, 2});
   const int bank = max_batch_ == 1 ? ledger.Bank() : bank_phase_;
+  auto& drafts = sampled_draft_tokens_[slot];
+  slot_target_group_[slot] = static_cast<size_t>(slot);
+  sampled_inflight_[slot] = true;
+  inflight_ = true;
+  if (max_batch_ == 1 && with_drafts) {
+    // A chain is a tree in which every row has one child.
+    std::array<int32_t, kMaxVerifyRows> tokens{}, parents{}, depths{};
+    tokens[0] = PendingTokenSlot(0);
+    std::copy(drafts.begin(), drafts.end(), tokens.begin() + 1);
+    std::iota(parents.begin(), parents.end(), -1);
+    std::iota(depths.begin(), depths.end(), 0);
+    const size_t count = static_cast<size_t>(rows);
+    const int active_rows =
+        active_verify_rows_ > 0
+            ? std::max(BestQwen4SampledChainRows(sampled_draft_dist_probs_[0], drafts.size(),
+                                                 static_cast<float>(active_rows_cost_milli_) / 1000.0f),
+                       active_rows_floor_)
+            : rows;
+    if (PrepHostRows({{tokens.data(), count},
+                      {parents.data(), count},
+                      {depths.data(), count},
+                      active_rows < rows ? active_rows : 0})) {
+      if (active_rows < rows) {
+        // The step decides on the drafts of its active rows only.
+        const size_t verified = static_cast<size_t>(active_rows) - 1;
+        drafts.resize(std::min(drafts.size(), verified));
+        sampled_draft_dist_indices_[0].resize(std::min(sampled_draft_dist_indices_[0].size(), verified));
+        sampled_draft_dist_probs_[0].resize(std::min(sampled_draft_dist_probs_[0].size(), verified));
+      }
+      RunTarget(rows, bank);
+      slot_inflight_dirs_[0] = &dirs_[rows - 1][bank];
+      PublishHostRows(*slot_inflight_dirs_[0], static_cast<int>(drafts.size()) + 1);
+      host_chain_inflight_ = true;
+      return;
+    }
+  }
+  if (host_state_ahead_) {
+    WriteHostState();
+  } else {
+    const int64_t state[2] = {PendingTokenSlot(static_cast<size_t>(slot)), static_cast<int64_t>(ledger.Length())};
+    WriteCtlSlot(slot, 0, {state, 2});
+  }
+  if (with_drafts) {
+    // Control word 2 holds the first draft and the words from 8 on the others.
+    const std::vector<int64_t> words(drafts.begin(), drafts.end());
+    WriteCtlSlot(slot, 2, {words.data(), 1});
+    if (words.size() > 1) WriteCtlSlot(slot, 8, {words.data() + 1, words.size() - 1});
+  }
   Direction* direction;
   if (max_batch_ > 1) {
     // A guided slot can miss a bank rotation while its previous token is being committed.
@@ -5460,14 +5509,16 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
   }
   plane_.or_status(stream_, direction->status, static_cast<int>(direction->status_count), ctl_slot(slot));
   slot_inflight_dirs_[slot] = direction;
-  slot_target_group_[slot] = static_cast<size_t>(slot);
-  sampled_inflight_[slot] = true;
-  inflight_ = true;
 }
 
 Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   const auto* direction = slot_inflight_dirs_[slot];
-  if (ReadCtlSlot(slot, 5) != 0) CheckDeviceStatus("sampled decode", direction);
+  const bool host_rows = std::exchange(host_chain_inflight_, false);
+  if (host_rows) {
+    static_cast<void>(WaitHostRows());
+  } else if (ReadCtlSlot(slot, 5) != 0) {
+    CheckDeviceStatus("sampled decode", direction);
+  }
   const auto& ledger = max_batch_ == 1 ? ledger_ : slot_ledgers_[slot];
   const auto logits_type = model_.session_info_.GetOutputDataType("logits");
   const void* logits_data = max_batch_ == 1 ? direction->logits : sampled_logits_device_[slot].data();
@@ -5480,21 +5531,26 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
     const size_t k = drafts.size();
     const size_t total_rows = k + 1;
     const size_t row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type);
-    const uint8_t* raw = CopyLogitsRowsToHost(logits_data, total_rows, row_bytes, "read sampled verify logits");
+    const uint8_t* raw =
+        host_rows ? nullptr : CopyLogitsRowsToHost(logits_data, total_rows, row_bytes, "read sampled verify logits");
 
     std::vector<float> logits;
+    const auto row_logits = [&](size_t row) -> LogitsRow {
+      if (host_rows) return HostRowLogits(static_cast<int>(row));
+      ConvertLogitsRow(raw + row * row_bytes, logits_type, logits);
+      return logits;
+    };
     std::array<int64_t, 8> preds{};
     int accepted_count = 0;
     bool ended_early = false;
     for (size_t j = 0; j < k; ++j) {
-      ConvertLogitsRow(raw + j * row_bytes, logits_type, logits);
       std::span<const int32_t> q_idx;
       std::span<const float> q_prob;
       if (j < dist_indices.size() && j < dist_probs.size()) {
         q_idx = dist_indices[j];
         q_prob = dist_probs[j];
       }
-      const auto ver = sampled_draft_callbacks_[slot].verify_draft(logits, drafts[j], q_idx, q_prob);
+      const auto ver = sampled_draft_callbacks_[slot].verify_draft(row_logits(j), drafts[j], q_idx, q_prob);
       preds[j] = ver.token;
       if (!ver.accepted || ver.is_stop) {
         ended_early = true;
@@ -5502,18 +5558,21 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
       }
       ++accepted_count;
     }
-    if (!ended_early) {
-      ConvertLogitsRow(raw + k * row_bytes, logits_type, logits);
-      preds[k] = token_samplers_[slot](logits);
-    }
+    if (!ended_early) preds[k] = token_samplers_[slot](row_logits(k));
 
     const size_t step = static_cast<size_t>(accepted_count + 1);
     const int64_t new_pending = preds[step - 1];
     const int64_t state[2] = {new_pending, static_cast<int64_t>(ledger.Length() + step)};
-    WriteCtlSlot(slot, 0, {state, 2});
-    plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot) + 16 * (step - 1), 16, stream_),
-                 "commit sampled speculative context");
-    MutedPrefillSlot(slot, false);
+    if (host_rows) {
+      std::vector<int32_t> tokens{PendingTokenSlot(static_cast<size_t>(slot))};
+      tokens.insert(tokens.end(), drafts.begin(), drafts.begin() + accepted_count);
+      CommitHostTokens(tokens);
+    } else {
+      WriteCtlSlot(slot, 0, {state, 2});
+      plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot) + 16 * (step - 1), 16, stream_),
+                   "commit sampled speculative context");
+      MutedPrefillSlot(slot, false);
+    }
     sampled_inflight_[slot] = false;
 
     Qwen4CycleRecord record;
@@ -5681,10 +5740,7 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
   if (tree_mode_) {
     if (fast_) FastHandoff();
     if (!run_cycle) return;
-    tree_pending_updates_ = 0;
-    plane_.Check(plane_.memcpy_d2h(stage_host_, ctx_commit_slot(0), 16, stream_), "read the context of the prompt");
-    SyncStream();
-    tree_context_ = {stage_host_[0], stage_host_[1]};
+    ReadHostContext();
     const auto last_chunk = slot_dflash_prompt_[0].TakeSavedChunk();
     if (!last_chunk && !force_reject_) throw std::runtime_error("UBTree decode lacks prompt features");
     EnqueueNextTreeStep(d_dflash_prompt_.data(), last_chunk ? last_chunk->rows : 0, last_chunk ? last_chunk->position : 0);
@@ -5694,8 +5750,7 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
     if (fast_) FastHandoff();
     if (run_cycle) {
       if (SampledDflashActive(0)) {
-        const int64_t state[2] = {pending_, static_cast<int64_t>(ledger_.Length())};
-        WriteCtl(0, std::span<const int64_t>(state, 2));
+        ReadHostContext();
         const auto last_chunk = slot_dflash_prompt_[0].TakeSavedChunk();
         if (!last_chunk) throw std::runtime_error("DFlash sampled decode lacks prompt features");
         DraftSampledSlot(0, d_dflash_prompt_.data(), last_chunk->rows, last_chunk->position, pending_);
@@ -6168,12 +6223,12 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
     // then the finished index key, not the raw key a tree step captures.
     const bool linear = tree_path_.empty();
     if (!linear) CommitTreePath(prev_bank, ledger_.Length());
-    CommitStateUpdates(prev_bank, step, /*tree_step_follows=*/!linear && want_more);
+    CommitStateUpdates(prev_bank, step, /*host_rows_follow=*/!linear && want_more);
     ledger_.Advance(step);
     ledger_.CheckDeviceLength(record.new_length);
     pending_ = slot_pending_[0] = static_cast<int32_t>(record.new_pending);
     if (!want_more) {
-      if (!linear) WriteTreeState();
+      if (host_state_ahead_) WriteHostState();
       return;
     }
     EnqueueNextTreeStep(dirs_[verify_rows_ - 1][prev_bank].auxiliary, step, ledger_.Length() - step);
@@ -6190,9 +6245,11 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
     if (want_more) {
       if (SampledDflashActive(0)) {
         DraftSampledSlot(0, slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_);
-        CommitStateUpdates(prev_bank, step);
+        CommitStateUpdates(prev_bank, step, /*host_rows_follow=*/!sampled_draft_tokens_[0].empty());
       }
       EnqueueSampledStep(0);
+    } else if (host_state_ahead_) {
+      WriteHostState();
     }
     return;
   }

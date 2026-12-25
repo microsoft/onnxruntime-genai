@@ -253,7 +253,7 @@ typedef struct Qwen4TreeStepBuffers {
   int64_t* ctx_out;          // [rows, 2]: the context after each row
   int64_t* input_ids;        // [rows]
   int64_t* position_ids;     // [rows]
-  int32_t* tree_parents;     // [rows]
+  int32_t* tree_parents;     // [rows], or null when the target takes none (a chain: parents[r] = r - 1)
   int32_t* committed;        // [1]: receives the committed length
   int64_t* past_pos;         // as for prep
   void* ple_out;             // [rows, PLE width] bfloat16
@@ -270,6 +270,28 @@ typedef int (*Qwen4PlanePrepTreeFn)(void* stream, const void* P, const Qwen4Tree
 // on the stream is submitted, so the caller can poll result[0]. Returns 0 or a cudaError_t.
 typedef int (*Qwen4PlanePublishTreeFn)(void* stream, const void* status, int status_count, void* state,
                                        const void* next_tokens, int rows, void* result, int64_t sequence);
+
+// The largest logits of the rows of a step, for a host that samples with top-k (optional export "qwen4_plane_top_logits").
+// `logits` holds `rows` (1 .. QWEN4_PLANE_MAX_TREE_ROWS) rows of `vocab` bfloat16 values. Row r gets, in host memory that the
+// device can write, results[r].count entries in any order: the `count` (1 .. QWEN4_PLANE_MAX_TOP_LOGITS) largest values of the
+// row, all values that tie with the last of them, and possibly a few more. A results[r].count above
+// QWEN4_PLANE_TOP_LOGITS_CAPACITY means that not all of them fit: the entries are then of no use. A NaN is never an entry.
+// `workspace` is device memory of QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(rows) bytes, 16-byte aligned. The host may read the
+// results after publish_tree has stored the sequence number of the step. Returns 0 or a cudaError_t.
+#define QWEN4_PLANE_MAX_TOP_LOGITS 128
+#define QWEN4_PLANE_TOP_LOGITS_CAPACITY 511
+typedef struct Qwen4TopLogits {
+  int32_t count;
+  int32_t reserved;
+  struct {
+    int32_t token;
+    float logit;
+  } entries[QWEN4_PLANE_TOP_LOGITS_CAPACITY];
+} Qwen4TopLogits;
+#define QWEN4_PLANE_TOP_LOGITS_GROUPS 8192  // groups of values per row, one per thread
+#define QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(rows) ((size_t)(rows) * (QWEN4_PLANE_TOP_LOGITS_GROUPS * 2 + 16))
+typedef int (*Qwen4PlaneTopLogitsFn)(void* stream, const void* logits, int rows, int vocab, int count, void* workspace,
+                                     Qwen4TopLogits* results);
 
 // Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN4_PLANE_ABI_VERSION).
 typedef int (*Qwen4PlaneGetDeviceFn)(int* device);

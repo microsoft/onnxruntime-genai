@@ -495,6 +495,14 @@ bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, 
                               std::vector<int32_t>& out_tokens, std::vector<std::vector<int32_t>>& out_indices,
                               std::vector<std::vector<float>>& out_probs, std::string& failure);
 
+// The verify rows (2 .. drafts + 1) that a chain of drafts is worth when every row costs `row_cost` of a step with one row:
+// the most expected tokens per time. `draft_probs` holds the distribution that each draft was sampled from. The more certain
+// it is, the likelier the target accepts the draft; how likely was measured with DFlash2 for temperature 1, top-k 20 and
+// top-p 0.95. Whether a draft gets a row depends on its distribution and on the drafts before it, never on its own token or
+// a later one: dropping a draft because of its token would change the distribution of the output. Drafts without a
+// distribution are not judged: all rows.
+int BestQwen4SampledChainRows(std::span<const std::vector<float>> draft_probs, size_t drafts, float row_cost);
+
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
 
@@ -1204,6 +1212,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void StepPrefill(std::span<const int32_t> tokens);
   std::vector<float> ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row);
   const uint8_t* CopyLogitsRowsToHost(const void* logits, size_t rows, size_t row_bytes, const char* what);
+  uint8_t* EnsureLogitsHost(size_t rows, size_t row_bytes);
   void ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElementDataType type, std::vector<float>& out) const;
   void SaveSamplingLogits(OrtIoBinding& binding, size_t slot, size_t row);
   bool SampledDflashActive(int slot) const;
@@ -1217,6 +1226,39 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::array<std::vector<std::vector<int32_t>>, kMaxBatch> sampled_draft_dist_indices_;
   std::array<std::vector<std::vector<float>>, kMaxBatch> sampled_draft_dist_probs_;
   std::array<bool, kMaxBatch> sampled_inflight_{};
+  // ---- verify steps whose rows the host knows: trees, and chains of drafts sampled from their distributions ----
+  // The plane takes the rows as kernel arguments and stores the results in host memory, so a step needs none of the small
+  // copies and synchronizations that writing and reading control words takes. One request slot.
+  struct HostRows {
+    std::span<const int32_t> tokens, parents, depths;  // verify_rows_ entries each
+    int active_rows{};                                 // for the active-row control word; 0: all rows count
+  };
+  // At the start of decoding: reads the context of the prompt.
+  void ReadHostContext();
+  // Prepares the rows and brings the state that the host committed to the device. False when the plane cannot, because
+  // its PLE table is staged: the caller then calls WriteHostState() and prepares the rows itself.
+  bool PrepHostRows(const HostRows& rows);
+  // After the target run: requests its status, the argmax tokens and, for a sampler, the logits of the first rows.
+  void PublishHostRows(const Direction& direction, int sampled_rows);
+  // Waits for them and returns the argmax token of every row.
+  const int64_t* WaitHostRows();
+  // The logits of a row for the turn's sampler; they stay valid until the next call.
+  LogitsRow HostRowLogits(int row);
+  // Advances the context by the accepted tokens. The state on the device follows with the next step or WriteHostState().
+  void CommitHostTokens(std::span<const int32_t> tokens);
+  void WriteHostState();
+  std::array<int64_t, 2> host_context_{};  // the two committed tokens before the pending one, the older one first
+  int host_pending_updates_{0};            // accepted transitions the next step applies first (deferred updates)
+  bool host_state_ahead_{false};           // of the control words, the context and the pending count on the device
+  int64_t host_sequence_{0};               // of the step in flight (see Qwen4PlanePublishTreeFn)
+  bool host_chain_inflight_{false};        // that step is a chain
+  int host_top_logits_{0};                 // logits per row the device selects for it; 0: it copies whole rows
+  const Direction* host_direction_{};
+  PlaneHostBuffer host_result_;
+  PlaneHostBuffer top_logits_;  // Qwen4TopLogits [verify_rows_]
+  PlaneBuffer top_logits_workspace_;
+  std::vector<std::pair<float, int32_t>> row_candidates_;
+  std::vector<int32_t> row_tokens_;
   // ---- speculative tree (UBTree) verification: model.dflash2.tree_budget > 0, a target with tree_parent_ids ----
   // One request slot. Every step verifies the root (pending token) plus up to verify_rows_ - 1 tree nodes in
   // topological rows, walks the tree on the host (greedy: argmax rows; sampled: the request's sampler at each visited
@@ -1232,11 +1274,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // Prepares the rows and the control words of a tree step; active_rows is 0 when all of them count.
   void PrepTreeRows(int active_rows);
   Qwen4CycleRecord WaitTreeStep();
-  // The next tree step brings the committed length, the pending token and the context to the device; after the last one
-  // of a turn, this does.
-  void WriteTreeState();
   // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
-  int32_t HybridTreeNodeStep(std::span<const float> logits, std::span<const int> children, int& child);
+  int32_t HybridTreeNodeStep(const LogitsRow& logits, std::span<const int> children, int& child);
   void CommitTreePath(int source_bank, size_t committed_length);
   void BuildTreeCommitDescs();
   Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
@@ -1248,17 +1287,12 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::vector<int32_t> tree_depths_;
   // Accepted rows of the step to commit, root first; empty when that step was linear (a guided turn).
   std::vector<int32_t> tree_path_;
-  std::array<int64_t, 2> tree_context_{};  // the two committed tokens before the next root, the older one first
-  int tree_pending_updates_{0};            // accepted transitions the next tree step applies first (deferred updates)
-  int64_t tree_sequence_{0};               // of the tree step in flight, see Qwen4PlanePublishTreeFn
   size_t tree_token_budget_{kMaxVerifyRows};  // SetTokenBudget: tokens the next walk may produce
   // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
   // the sampled one), indexed by row - 1; empty when the tree is deterministic.
   std::vector<TargetTokenSelection> tree_distributions_;
   PlaneBuffer tree_linear_parents_;
-  PlaneHostBuffer tree_host_;         // the result of publish_tree, then the uploads for a staged PLE table
-  PlaneHostBuffer tree_logits_host_;  // logits rows of a sampled walk
-  PlaneHostBuffer tree_desc_host_;    // uploads of tree_rows_descs_
+  PlaneHostBuffer tree_desc_host_;  // uploads of tree_rows_descs_
   // Per source bank: the captures of the target, the row sets that move with an accepted path (the captures, the KV rows
   // and the drafter features), as the device has them, and the QSA blocks to pool.
   std::vector<Qwen4TreeRowsDesc> tree_capture_descs_[2];
@@ -1332,8 +1366,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void ClearHead();
   void ReplayStateUpdates(int src_bank, size_t kept_count);
   // Keeps the first kept_count rows of the verify step that read src_bank: replays them, or leaves the deferred ones to
-  // the next step. A tree step brings their count along itself (tree_step_follows).
-  void CommitStateUpdates(int src_bank, size_t kept_count, bool tree_step_follows = false);
+  // the next step. A step of HostRows brings their count along itself (host_rows_follow).
+  void CommitStateUpdates(int src_bank, size_t kept_count, bool host_rows_follow = false);
   // count: the pending rows of the next target run; -1 turns deferral off for it.
   void SetPendingStateUpdates(int count);
   DevTensor& StateUpdateTensor(const std::string& name, int bank) const;
@@ -1423,7 +1457,6 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   static constexpr int kBanks = Qwen4DecodeLedger::kBanks;
   static constexpr int kMaxBanks = 5;
   static constexpr int kMaxVerifyRows = 8;
-  static constexpr int kTreeResultWords = 2 + kMaxVerifyRows;  // of publish_tree
   static_assert(kMaxBanks <= kQwen4GraphIdMaxPhases && kMaxVerifyRows <= kQwen4GraphIdMaxRows &&
                     kMaxBatch <= kQwen4GraphIdMaxBatch,
                 "every (row count, ring phase, request slots) of the decode graphs needs a CUDA graph id");
