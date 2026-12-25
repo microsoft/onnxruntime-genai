@@ -5597,6 +5597,11 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
     assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
     cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
     cfg["engine"] = {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1}}
+    # A package that verifies trees: the drafts of a step come from the speculative section, 4 by default.
+    cfg["speculative"] = {"max_draft_tokens": 7}
+    cfg["model"]["dflash2"] = {"tree_budget": 7}
+    for suffix in ("txt", "bin"):
+        (src / f"tree_qsa_constants.{suffix}").write_text(suffix)
     calls = []
     monkeypatch.setattr(pkg, "_checkpoint_quantizer", lambda hf_dir: f"quantizer of {hf_dir}")
     monkeypatch.setattr(
@@ -5610,7 +5615,8 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
         (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
         assert pkg.main(args) == 0
         exported = json.loads((out / "genai_config.json").read_text(encoding="utf-8"))
-        assert exported["engine"] == cfg["engine"]
+        assert exported["engine"] == cfg["engine"] and exported["speculative"] == cfg["speculative"]
+        assert (out / "tree_qsa_constants.bin").read_text() == "bin"
         assert [p["id"] for p in exported["runtime_profiles"]] == profiles
         assert ("Not adding runtime profile 'gpu-single-request'" in capsys.readouterr().out) == (minimum == 1)
     int4 = ["--clean-from", str(src), "--out", str(tmp_path / "int4"), "--fused-kernels", "--copy"]

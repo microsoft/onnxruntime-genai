@@ -47,8 +47,10 @@ def _layer_model(
     expose_grid_shape: bool = False,
     late_z_proj: bool = False,
     rng: np.random.Generator | None = None,
+    trees: tuple[str, str] = ("", ""),
 ):
-    """One Gated DeltaNet layer as the Qwen3.8 packages export it."""
+    """One Gated DeltaNet layer as the Qwen3.8 packages export it. `trees` names the parent rows of the convolution and of
+    the recurrence of a target that verifies trees."""
     inits = [
         _floats("w_conv", [CONV, 1, K], rng),
         _floats("a_log", [HV], rng),
@@ -86,7 +88,7 @@ def _layer_model(
     nodes += [
         helper.make_node(
             "CausalConvWithState",
-            ["qkv", "w_conv", "", "past_conv"],
+            ["qkv", "w_conv", "", "past_conv", *([trees[0]] if trees[0] else [])],
             conv_outputs,
             name="layers.0/conv",
             domain="com.microsoft",
@@ -101,7 +103,8 @@ def _layer_model(
         helper.make_node(
             "GatedDeltaNet",
             ["conv_out", "", "", "", "decay", "beta", "past_state", "a_log", "dt_bias"]
-            + (["capture_count"] if capacity else []),
+            + (["capture_count"] if capacity else [])
+            + (["", "", "", trees[1]] if trees[1] else []),
             gdn_outputs,
             name="layers.0/GatedDeltaNet",
             domain="com.microsoft",
@@ -160,6 +163,7 @@ def _layer_model(
     ]
     if capacity:
         inputs.append(helper.make_tensor_value_info("capture_count", TensorProto.INT32, ["batch"]))
+    inputs += [helper.make_tensor_value_info(name, TensorProto.INT32, ["rows"]) for name in sorted(set(trees) - {""})]
     graph = helper.make_graph(nodes, "gdn_layer", inputs, outputs, inits)
     return helper.make_model(
         graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
@@ -226,6 +230,16 @@ def test_separate_projections_without_capture_or_transpose(gdn_mixer):
     assert attrs["state_update_capacity"] == 0
     assert "MatMul" in [n.op_type for n in model.graph.node]
     _topologically_valid(model)
+
+
+def test_tree_parents_reach_the_mixer(gdn_mixer):
+    model = _layer_model(merged=True, transpose=False, trees=("parents", "parents"))
+    assert gdn_mixer.fuse_gated_delta_net_mixer(model) == 1
+    _topologically_valid(model)
+    mixer = next(n for n in model.graph.node if n.op_type == "GatedDeltaNetMixer")
+    assert list(mixer.input[11:]) == ["capture_count", "", "", "", "parents"]
+    for trees in (("parents", ""), ("", "parents"), ("parents", "other")):
+        assert gdn_mixer.fuse_gated_delta_net_mixer(_layer_model(merged=True, transpose=False, trees=trees)) == 0
 
 
 def test_layers_with_other_users_of_intermediates_are_left_alone(gdn_mixer):

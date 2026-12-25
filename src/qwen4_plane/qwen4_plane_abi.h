@@ -233,6 +233,44 @@ typedef int (*Qwen4PlanePrepTreeStagedFn)(void* stream, const void* P, int rows,
                                           void* committed, void* past_pos, void* ple_out, size_t ple_stride,
                                           void* state);
 
+// A tree-verify step without copies (optional exports "qwen4_plane_prep_tree" and "qwen4_plane_publish_tree"): its inputs
+// are kernel arguments, and a kernel writes its results to host memory. Around a small copy the device can be idle for tens
+// of microseconds, because another engine executes it.
+typedef struct Qwen4TreeStep {
+  int64_t length;           // committed tokens: the position of row 0
+  int64_t context[2];       // the two committed tokens before row 0, the older one first
+  int32_t rows;             // 1 .. QWEN4_PLANE_MAX_TREE_ROWS
+  int32_t active_rows;      // for control word QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD; 0 when all rows count
+  int32_t pending_updates;  // for Qwen4TreeStepBuffers::pending_updates
+  int32_t reserved;
+  int32_t tokens[QWEN4_PLANE_MAX_TREE_ROWS];
+  int32_t parents[QWEN4_PLANE_MAX_TREE_ROWS];  // parents[0] = -1, otherwise 0 <= parents[r] < r
+  int32_t depths[QWEN4_PLANE_MAX_TREE_ROWS];   // depths[0] = 0, otherwise depths[parents[r]] + 1
+} Qwen4TreeStep;
+typedef struct Qwen4TreeStepBuffers {
+  int64_t* state;            // the control words of the slot
+  int64_t* ctx_commit;       // [2]: receives Qwen4TreeStep::context
+  int64_t* ctx_out;          // [rows, 2]: the context after each row
+  int64_t* input_ids;        // [rows]
+  int64_t* position_ids;     // [rows]
+  int32_t* tree_parents;     // [rows]
+  int32_t* committed;        // [1]: receives the committed length
+  int64_t* past_pos;         // as for prep
+  void* ple_out;             // [rows, PLE width] bfloat16
+  int32_t* pending_updates;  // [1], or null when the target defers no state updates
+} Qwen4TreeStepBuffers;
+// Prepares the rows of a tree and the control words 0 (the token of row 0), 1 (the committed length), 3 (1: the graph does
+// not commit a prefix) and QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD in one launch. Returns cudaErrorNotSupported for a staged PLE
+// table (see prep_tree_staged), cudaErrorInvalidValue for a malformed tree, otherwise 0 or a cudaError_t.
+typedef int (*Qwen4PlanePrepTreeFn)(void* stream, const void* P, const Qwen4TreeStep* step,
+                                    const Qwen4TreeStepBuffers* buffers);
+// Follows the target graph of a tree step: accumulates the status words like or_status, sets the control words 3 and
+// QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD back to 0, and writes the int64 words result[1] = control word 5, result[2 + r] =
+// next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write. Returns 0
+// or a cudaError_t.
+typedef int (*Qwen4PlanePublishTreeFn)(void* stream, const void* status, int status_count, void* state,
+                                       const void* next_tokens, int rows, void* result, int64_t sequence);
+
 // Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN4_PLANE_ABI_VERSION).
 typedef int (*Qwen4PlaneGetDeviceFn)(int* device);
 typedef int (*Qwen4PlaneGetDeviceCountFn)(int* count);

@@ -6,6 +6,8 @@ Target graph:
   * GatedDeltaNetMixer: the state updates of a verify step become inputs of the next one (deferred state updates), so the
     engine does not replay them.
   * QMoE: takes over the second projection and the gate of the shared expert (MatMulNBits and GatedAdd).
+  * A verify step of a chain computes only the rows of the tokens that were drafted. A target that verifies trees decides on
+    the rows of every step itself.
   * The recurrence's gate projection runs before the large projection that shares its input, which then directly precedes
     the mixer: the mixer loads its states while that projection runs.
   * With --int4-dense, the dense projections that tolerate it become INT4, without the columns nothing reads. A
@@ -28,6 +30,7 @@ import onnx
 from gdn_mixer import _topological_sort, fuse_gated_delta_net_mixer
 from onnx import TensorProto, helper, numpy_helper
 from package_io import write_text_replacing
+from tree_package import TREE_INPUT
 
 _MS = "com.microsoft"
 _ALIGNMENT = 4096
@@ -115,15 +118,18 @@ def _dims(value_info):
 def defer_state_updates(model, capacity):
     """Adds pending_<state update> inputs and pending_state_update_count to every GatedDeltaNetMixer.
 
-    A deferred step needs room for all rows of a verify step (capacity), one more than the replay of a rejected one does.
-    The engine defers the recurrent states of all layers or of none.
+    A deferred step needs room for all rows of a verify step (capacity), one more than the replay of a rejected one does;
+    a target that verifies trees has it already. The engine defers the recurrent states of all layers or of none.
     """
     graph = model.graph
-    mixers = [n for n in graph.node if n.op_type == "GatedDeltaNetMixer" and len(n.input) <= 12 and len(n.output) >= 5]
+    mixers = [
+        n for n in graph.node if n.op_type == "GatedDeltaNetMixer" and not any(n.input[12:15]) and len(n.output) >= 5
+    ]
     count = next((i for i in graph.input if i.name == "state_update_capture_count"), None)
     if not mixers or count is None:
         return 0
     old = _attributes(mixers[0])["state_update_capacity"]
+    capacity = max(capacity, old)
     for node in graph.node:
         if _attributes(node).get("state_update_capacity") == old:
             _set_int(node, "state_update_capacity", capacity)
@@ -137,14 +143,14 @@ def defer_state_updates(model, capacity):
         dim.dim_value = dim.dim_value // old * capacity
         outputs[output.name] = output
     for node in mixers:
-        node.input.extend([""] * (12 - len(node.input)))
-        for name in node.output[3:5]:
+        node.input.extend([""] * (15 - len(node.input)))
+        for i, name in enumerate(node.output[3:5]):
             output = outputs[name]
             graph.input.append(
                 helper.make_tensor_value_info(f"pending_{name}", output.type.tensor_type.elem_type, _dims(output))
             )
-            node.input.append(f"pending_{name}")
-        node.input.append("pending_state_update_count")
+            node.input[12 + i] = f"pending_{name}"
+        node.input[14] = "pending_state_update_count"
     graph.input.append(helper.make_tensor_value_info("pending_state_update_count", TensorProto.INT32, _dims(count)))
     inputs = {i.name for i in graph.input}
     if kept := [n for n in outputs if n.endswith(".recurrent_capsule") and f"pending_{n}" not in inputs]:
@@ -152,15 +158,8 @@ def defer_state_updates(model, capacity):
     return len(mixers)
 
 
-def _has_nvfp4_experts(node):
-    return node.op_type == "QMoE" and _attributes(node).get("quant_type") == b"nvfp4"
-
-
 def fuse_shared_experts(model):
-    """GatedAdd(QMoE(x), MatMulNBits(activation), x, gate_weight) -> QMoE with the shared expert inputs.
-
-    Only for NVFP4 experts: the kernels of other experts gain nothing, and INT4 experts decode 1% slower.
-    """
+    """GatedAdd(QMoE(x), MatMulNBits(activation), x, gate_weight) -> QMoE with the shared expert inputs."""
     graph = model.graph
     index = _Index(graph)
     dead = set()
@@ -168,7 +167,7 @@ def fuse_shared_experts(model):
         if add.op_type != "GatedAdd" or len(add.input) < 4:
             continue
         moe, dense = index.producer.get(add.input[0]), index.producer.get(add.input[1])
-        if moe is None or dense is None or not _has_nvfp4_experts(moe) or dense.op_type != "MatMulNBits":
+        if moe is None or dense is None or moe.op_type != "QMoE" or dense.op_type != "MatMulNBits":
             continue
         attributes = _attributes(dense)
         if (
@@ -680,19 +679,18 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
     counts = {}
     weights = _Weights(target.parent)
     model = onnx.load(target, load_external_data=False)
-    if any(i.name == "tree_parent_ids" for i in model.graph.input):
-        raise ValueError("the target graph verifies trees; the engine cannot defer their state updates")
     if quantize is not None:
         counts["INT4 dense projections"] = requantize_dense_projections(
             model, weights, quantize, full_attention_interval, moments
         )
     order_decay_before_beta(model, weights)
     counts["fused mixers"] = fuse_gated_delta_net_mixer(model, base_dir=target.parent)
-    counts["active verify rows"] = use_active_verify_rows(model)
+    if not any(i.name == TREE_INPUT for i in model.graph.input):
+        counts["active verify rows"] = use_active_verify_rows(model)
     counts["deferred mixers"] = defer_state_updates(model, rows)
-    if any(_has_nvfp4_experts(node) for node in model.graph.node):
-        counts["shared experts"] = fuse_shared_experts(model)
     order_gate_projections(model)
+    if any(node.op_type == "QMoE" for node in model.graph.node):
+        counts["shared experts"] = fuse_shared_experts(model)
     if quantize is not None:
         counts["separated projections"] = 0
         while separated := separate_split_projections(model, weights):

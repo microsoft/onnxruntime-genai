@@ -339,11 +339,11 @@ Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that gra
   - `genai_config.json` sets `model.qwen4_graph.plane_library = ""` (selecting the plane built into `onnxruntime-genai-cuda`), sets `ep.cuda.gemm_tactic_cache_to_model = "0"` across `decoder` and `dflash2` sessions so inference leaves no `.tsv` / `.tsv.lock` sidecars in the model directory, and emits production-only monotonic `runtime_profiles` (omitting `32k` / `64k` / `128k` full-VRAM profiles so full-VRAM GPUs always get `256k` context across `B = 1, 2, 4, 8`, while routing `consumer-gpu-*` offload profiles to `model_int8kv.onnx` + `expert-profile.bin`).
 - **Fused CUDA kernels for Qwen4-35B-A3B (`--fused-kernels`)**: `--clean-from <package> --fused-kernels` also rewrites the exported graphs (`fused_kernels.py`). The weights of the target model stay the same:
   - The drafter's LM head keeps the first 98,304 and the last 320 tokens.
-  - Verify steps compute only the rows of the drafted tokens.
+  - Verify steps compute only the rows of the drafted tokens. The engine decides on them for a target that verifies trees, so only the graph of a chain gets this change.
   - `GatedDeltaNetMixer` replaces the token mixer of a Gated DeltaNet layer and gets the `pending_state_update.*` inputs: the accepted transitions of a verify step are applied at the start of the next one, and the engine no longer replays them.
-  - `QMoE` with NVFP4 experts computes the shared expert: the `MatMulNBits` and `GatedAdd` behind it become its inputs 21 to 24 (INT8 weights). INT4 experts keep the separate nodes, which decode 1% faster.
+  - `QMoE` computes the shared expert: the `MatMulNBits` and `GatedAdd` behind it become its inputs 21 to 24 (INT8 weights).
   - The drafter runs everything between two projections of a sublayer in one `ShiftMixTransition`.
-  - The source must be a package with one target graph and a DFlash2 drafter, without tree verification. The export fails without output when a graph does not have the expected form.
+  - The source must be a package with one target graph and a DFlash2 or UBTree drafter. The export fails without output when a graph does not have the expected form.
   - `--int4-dense --hf-dir <checkpoint>` also converts 48 dense projections from INT8 to INT4, quantized from the checkpoint with a scale search: the LM head, the inputs of all token mixers (without the columns nothing reads), and the attention outputs except those of layers 11, 15 and 19. The recurrence outputs and the shared experts stay INT8. This is a trade: on an RTX 5090 a verify step takes 4.5 instead of 5.1 ms, and the KLD of the logits against the unquantized model rises from 0.05 to 0.08 in verify steps. The source package needs INT8 projections (the default `--linear-bits`), and `--hf-dir` must be the checkpoint it was built from: its INT8 weights are recomputed and compared first.
   - `--dense-calibration <statistics.npz>` halves that loss at the same size and speed: the KLD in verify steps is 0.069 instead of 0.083. The columns of a weight are rounded one after the other, and the later ones compensate the error that each leaves in the output (GPTQ). This takes input statistics, which `calibrate_qwen4_dense.py` collects by running the source package over calibration texts. Use texts like those that the model will read and write, including its answers. The numbers are for 65,000 tokens of chats with answers of the model. 14,000 of them give most of the gain, 70,000 tokens of Markdown and source code about 60% of it. One file serves all packages of a checkpoint with INT8 projections, whatever the format of their experts. Statistics that were collected with other INT8 projections are rejected. If the GPU holds the source package only with offloaded experts, pass one of its runtime profiles to `calibrate_qwen4_dense.py`, for example `--runtime-profile consumer-gpu-16gb`.
   - With INT4 projections the session option `ep.cuda.matmul_nbits_w8a8_prefill=2` selects their INT8 prompt kernel on SM 12.0. With the default of `1` only INT8 projections take it, and prompts run about 20% slower on an RTX 5090.
@@ -382,6 +382,18 @@ python tools/python/qwen4/calibrate_qwen4_dense.py \
 python tools/python/qwen4/build_package.py \
   --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
   --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
+  --fused-kernels --int4-dense --dense-calibration dense_statistics.npz \
+  --hf-dir /data/tlwu/Qwen4-35B-A3B
+
+# The same with a UBTree drafter. The first command makes the source package verify trees of up to 7 drafts:
+python tools/python/qwen4_ubtree/build_ubtree_package.py \
+  --source /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_ubtree \
+  --drafter /data/tlwu/Qwen4-35B-A3B-UBTree \
+  --tree-budget 7 --supertree-width 7 --selector-top-k 16
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_ubtree \
+  --out /data/tlwu/qmoe_nvfp4_ubtree_fused_int4 \
   --fused-kernels --int4-dense --dense-calibration dense_statistics.npz \
   --hf-dir /data/tlwu/Qwen4-35B-A3B
 

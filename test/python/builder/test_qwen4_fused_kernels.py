@@ -144,8 +144,7 @@ def test_shared_expert_moves_into_qmoe(tool, tmp_path, bits, quant_type):
     package.dense("shared", "activation", HIDDEN, bits)
     package.node("GatedAdd", ["routed", "shared", "x", "gate_weight"], ["y"])
     model = package.model(["x", "router", "activation"], ["y"])
-    # The operator takes INT8 weights only, and only NVFP4 experts have a kernel that computes the shared expert too.
-    fused = bits == 8 and quant_type == "nvfp4"
+    fused = bits == 8  # the operator takes INT8 weights only
     assert tool.fuse_shared_experts(model) == fused
     if fused:
         (node,) = model.graph.node
@@ -434,7 +433,16 @@ def test_the_configured_graphs_are_rewritten(tool, package):
     assert config["model"]["decoder"]["session_options"] == tool.FUSED_SESSION_OPTIONS
 
 
-@pytest.mark.parametrize("problem", ["profile", "companion", "tree", "file"])
+def test_a_target_that_verifies_trees_decides_on_its_rows(tool, package):
+    path, config, calls = package
+    model = onnx.load(path / "target" / "decoder.onnx", load_external_data=False)
+    model.graph.input.append(helper.make_tensor_value_info("tree_parent_ids", TensorProto.INT32, None))
+    (path / "target" / "decoder.onnx").write_bytes(model.SerializeToString())
+    assert "active verify rows" not in tool.apply_fused_kernels(path, config)
+    assert "use_active_verify_rows" not in calls and "defer_state_updates" in calls
+
+
+@pytest.mark.parametrize("problem", ["profile", "companion", "file"])
 def test_packages_that_cannot_be_rewritten_are_rejected(tool, package, problem):
     path, config, _ = package
     error, message = ValueError, "one target graph and a DFlash2 drafter"
@@ -442,11 +450,6 @@ def test_packages_that_cannot_be_rewritten_are_rejected(tool, package, problem):
         config["runtime_profiles"][0]["overlay"]["model"]["decoder"]["filename"] = "model.onnx"
     elif problem == "companion":
         (path / "target" / "decoder_64k.onnx").write_bytes((path / "target" / "decoder.onnx").read_bytes())
-    elif problem == "tree":
-        model = onnx.load(path / "target" / "decoder.onnx", load_external_data=False)
-        model.graph.input.append(helper.make_tensor_value_info("tree_parent_ids", TensorProto.INT32, None))
-        (path / "target" / "decoder.onnx").write_bytes(model.SerializeToString())
-        message = "verifies trees"
     else:
         # The source package may have a weight file of this name, and the export links to it.
         (path / "fused_drafter.data").write_bytes(b"source")
@@ -457,14 +460,14 @@ def test_packages_that_cannot_be_rewritten_are_rejected(tool, package, problem):
         assert (path / "fused_drafter.data").read_bytes() == b"source"
 
 
-@pytest.mark.parametrize("complete", [True, False])
-def test_mixers_defer_their_state_updates(tool, tmp_path, complete):
+@pytest.mark.parametrize("complete, trees", [(True, []), (True, ["", "", "", "tree_parent_ids"]), (False, [])])
+def test_mixers_defer_their_state_updates(tool, tmp_path, complete, trees):
     package = _Package(tmp_path)
     package.dense("projected", "x", 32, 4)
     package.node("MatMul", ["x", "gate_weight"], ["gates"])
     package.node(
         "GatedDeltaNetMixer",
-        ["projected", "", "gates", "", "cw", "", "pc", "pr", "a", "d", "n", "state_update_capture_count"],
+        ["projected", "", "gates", "", "cw", "", "pc", "pr", "a", "d", "n", "state_update_capture_count", *trees],
         ["y", "nc", "nr", "state_update.0.conv_state", "state_update.0.recurrent_capsule"],
         state_update_capacity=7,
     )
@@ -492,7 +495,7 @@ def test_mixers_defer_their_state_updates(tool, tmp_path, complete):
         "pending_state_update.0.recurrent_capsule",
         "pending_state_update_count",
     ]
-    assert list(mixer.input[12:]) == pending
+    assert list(mixer.input[12:]) == pending + trees[3:]
     shapes = {v.name: tool._dims(v) for v in [*model.graph.input, *model.graph.output]}
     assert shapes[pending[0]] == shapes["state_update.0.conv_state"] == ["batch", 8, 32]
     assert shapes[pending[1]] == shapes["state_update.0.recurrent_capsule"] == ["batch", 80]

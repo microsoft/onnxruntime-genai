@@ -93,7 +93,7 @@ from precision_options import (
     resolve_precision_config,
 )
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
-from tree_package import MAX_TREE_BUDGET, MIN_TREE_BUDGET, finish_tree_package
+from tree_package import MAX_TREE_BUDGET, MIN_TREE_BUDGET, QSA_CONSTANTS, finish_tree_package
 
 PLE_INT8_SCALE = 0.000703105776
 DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON = Path(__file__).resolve().parent / "runtime_profiles_qwen4_35b_a3b.json"
@@ -4540,6 +4540,8 @@ def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str 
             if len(parts) >= 4 and parts[0] == "shard":
                 linked.add(package_relative_name(parts[1], f"ple_table {rel} shard"))
 
+    if any(section(model_sec, "dflash2").get("tree_budget") for model_sec in model_views):
+        linked |= {f"{QSA_CONSTANTS}.txt", f"{QSA_CONSTANTS}.bin"}
     linked |= popularity_files
     if not popularity_files and existing(EXPERT_PROFILE_NAME):
         linked.add(EXPERT_PROFILE_NAME)
@@ -4707,6 +4709,8 @@ def export_clean_package(
         config["model"]["dflash2"] = json.loads(json.dumps(src_model_sec["dflash2"]))
     else:
         config["model"].pop("dflash2", None)
+    if "speculative" in src_cfg:
+        config["speculative"] = json.loads(json.dumps(src_cfg["speculative"]))
     src_model_sec = json.loads(json.dumps(src_model_sec))
     normalize_qwen4_graph_section(src_model_sec)
     src_qwen = src_model_sec.get("qwen4_graph")

@@ -252,6 +252,8 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(tree_gather_rows, "tree_gather_rows");
     load_opt(tree_pool_index_keys, "tree_pool_index_keys");
     load_opt(prep_tree_staged, "prep_tree_staged");
+    load_opt(prep_tree, "prep_tree");
+    load_opt(publish_tree, "publish_tree");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
     load_opt(get_device_info, "get_device_info");
@@ -398,6 +400,8 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(tree_gather_rows, "tree_gather_rows");
     load_opt(tree_pool_index_keys, "tree_pool_index_keys");
     load_opt(prep_tree_staged, "prep_tree_staged");
+    load_opt(prep_tree, "prep_tree");
+    load_opt(publish_tree, "publish_tree");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
     load_opt(get_device_info, "get_device_info");

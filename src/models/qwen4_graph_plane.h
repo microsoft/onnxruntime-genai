@@ -164,6 +164,8 @@ struct Qwen4Plane {
   Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};
   Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};
   Qwen4PlanePrepTreeStagedFn prep_tree_staged{};
+  Qwen4PlanePrepTreeFn prep_tree{};
+  Qwen4PlanePublishTreeFn publish_tree{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};
   Qwen4PlaneGetDeviceInfoFn get_device_info{};

@@ -572,6 +572,28 @@ float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept {
   return expected;
 }
 
+size_t BestUbTreeBudget(std::span<const float> log_probs, std::span<const float> scores, float row_cost) {
+  if (log_probs.size() != scores.size()) {
+    throw std::logic_error("BestUbTreeBudget requires BuildUbTreeProposal's log-probability and score of every node.");
+  }
+  thread_local std::vector<size_t> rank;
+  rank.resize(scores.size());
+  std::iota(rank.begin(), rank.end(), size_t{0});
+  std::stable_sort(rank.begin(), rank.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+  size_t best = 0;
+  float expected = 1.0f;
+  float best_rate = 0.0f;
+  for (size_t n = 1; n <= rank.size(); ++n) {
+    expected += std::exp(log_probs[rank[n - 1]]);
+    const float rate = expected / (1.0f + row_cost * static_cast<float>(n));
+    if (rate > best_rate) {
+      best_rate = rate;
+      best = n;
+    }
+  }
+  return best;
+}
+
 void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
                         std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores) {
   const size_t count = tokens.size();

@@ -211,6 +211,12 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   model logging enabled, the log reports the rule, cost or scale, floor, margin and placement that a run uses, or why
   trimming is off.
 
+  `model.qwen4_graph.verify_row_cost` (0.001 to 4.095) replaces the default row cost of the placement, so a runtime profile
+  can set it for its device; `ORT_QWEN4_VERIFY_ROW_COST` overrides it. A UBTree package uses the same cost to size its
+  trees: the host keeps the n best nodes for which (1 + the sum of their path probabilities) / (1 + n * cost) is
+  largest, and the verify kernels skip the rows after them. A tree has no other rule, no margin and no curve scale;
+  `ORT_QWEN4_VERIFY_ACTIVE_ROWS=off` verifies all of its rows.
+
   `model.qwen4_graph.verify_active_rows_margin` (a non-negative integer, applied only under offload) adds an acceptance
   feedback: the next cycle computes at most the accepted length plus the margin, plus two when the cycle accepted every
   row it computed; 0 turns the feedback off. `ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN` (a non-negative integer) overrides it

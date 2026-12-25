@@ -554,8 +554,10 @@ struct Qwen4ActiveVerifyRowsInputs {
   bool supports_rule_mode{};       // QWEN4_PLANE_CAP_DFLASH_RULE_MODE
   bool selector_is_top16{};        // model.dflash2.selector_top_k == 16
   bool has_select_req{};           // the plane exports dflash_select_req
+  bool tree{};                     // tree verification: the host sizes the tree, so the chain rules do not apply
   int verify_rows{};
   std::optional<int> configured_margin;  // model.qwen4_graph.verify_active_rows_margin
+  std::optional<float> configured_cost;  // model.qwen4_graph.verify_row_cost
   std::string active_rows;
   std::string rule;
   std::string row_cost;
@@ -1227,7 +1229,12 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // Drafts the tree below the pending token from its committed features and verifies it.
   void EnqueueNextTreeStep(const uint8_t* features, size_t rows, size_t position);
   void EnqueueTreeStep();
+  // Prepares the rows and the control words of a tree step; active_rows is 0 when all of them count.
+  void PrepTreeRows(int active_rows);
   Qwen4CycleRecord WaitTreeStep();
+  // The next tree step brings the committed length, the pending token and the context to the device; after the last one
+  // of a turn, this does.
+  void WriteTreeState();
   // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
   int32_t HybridTreeNodeStep(std::span<const float> logits, std::span<const int> children, int& child);
   void CommitTreePath(int source_bank, size_t committed_length);
@@ -1241,25 +1248,31 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::vector<int32_t> tree_depths_;
   // Accepted rows of the step to commit, root first; empty when that step was linear (a guided turn).
   std::vector<int32_t> tree_path_;
+  std::array<int64_t, 2> tree_context_{};  // the two committed tokens before the next root, the older one first
+  int tree_pending_updates_{0};            // accepted transitions the next tree step applies first (deferred updates)
+  int64_t tree_sequence_{0};               // of the tree step in flight, see Qwen4PlanePublishTreeFn
   size_t tree_token_budget_{kMaxVerifyRows};  // SetTokenBudget: tokens the next walk may produce
   // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
   // the sampled one), indexed by row - 1; empty when the tree is deterministic.
   std::vector<TargetTokenSelection> tree_distributions_;
   PlaneBuffer tree_linear_parents_;
-  PlaneBuffer tree_tokens_dev_;
-  PlaneHostBuffer tree_host_;         // tokens (int64 rows) | parents (int32 rows) | next_tokens (int64 rows)
+  PlaneHostBuffer tree_host_;         // the result of publish_tree, then the uploads for a staged PLE table
   PlaneHostBuffer tree_logits_host_;  // logits rows of a sampled walk
-  PlaneHostBuffer tree_desc_host_;    // per-step gather descriptors
-  PlaneBuffer tree_rows_descs_dev_;
-  PlaneBuffer tree_pool_descs_dev_[2];  // per source bank
-  std::vector<Qwen4TreeRowsDesc> tree_capture_descs_;
+  PlaneHostBuffer tree_desc_host_;    // uploads of tree_rows_descs_
+  // Per source bank: the captures of the target, the row sets that move with an accepted path (the captures, the KV rows
+  // and the drafter features), as the device has them, and the QSA blocks to pool.
+  std::vector<Qwen4TreeRowsDesc> tree_capture_descs_[2];
+  std::vector<Qwen4TreeRowsDesc> tree_rows_descs_[2];
+  PlaneBuffer tree_rows_descs_dev_[2];
+  PlaneBuffer tree_pool_descs_dev_[2];
   int tree_pool_count_{0};
   PlaneBuffer tree_qsa_constants_;  // float32: QSA key norms, then the indexer cos / sin rows (tree_qsa_constants.txt)
-  uint64_t tree_steps_{0}, tree_accepted_{0};
+  uint64_t tree_steps_{0}, tree_accepted_{0}, tree_rows_{0};
+  bool tree_trims_rows_{false};  // drafts whose expected gain is below active_rows_cost_milli_ are not verified
   // ORT_QWEN4_TREE_PROFILE=1: host seconds of the tree phases (draft, enqueue, wait, commit), printed on Reset.
   bool tree_profile_{false};
   bool tree_profile_verbose_{false};
-  double tree_seconds_[7]{};  // draft, enqueue, wait, commit | draft split: sync, propose, build
+  double tree_seconds_[6]{};  // draft, enqueue, wait, commit | draft split: propose, build
   std::array<std::vector<float>, kMaxBatch> sampling_logits_;
   std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
   PlaneHostBuffer logits_host_;  // pinned: see CopyLogitsRowsToHost
@@ -1319,8 +1332,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void ClearHead();
   void ReplayStateUpdates(int src_bank, size_t kept_count);
   // Keeps the first kept_count rows of the verify step that read src_bank: replays them, or leaves the deferred ones to
-  // the next step.
-  void CommitStateUpdates(int src_bank, size_t kept_count);
+  // the next step. A tree step brings their count along itself (tree_step_follows).
+  void CommitStateUpdates(int src_bank, size_t kept_count, bool tree_step_follows = false);
   // count: the pending rows of the next target run; -1 turns deferral off for it.
   void SetPendingStateUpdates(int count);
   DevTensor& StateUpdateTensor(const std::string& name, int bank) const;
@@ -1330,6 +1343,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
                                    bool may_defer);
   void ReplayStateUpdatesSlot(int src_bank, int slot, size_t kept_count);
   Qwen4CycleRecord WaitCycleSlot(int slot);
+  // Spins until the device has stored `sequence`, the last word of a result, in host memory.
+  void WaitForSequence(volatile const int64_t* word, int64_t sequence, int slot);
   void CheckDeviceStatus(const char* where, const Direction* dir);
   int64_t ReadCtl(int index);
   void WriteCtl(int first, std::span<const int64_t> values);
@@ -1408,6 +1423,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   static constexpr int kBanks = Qwen4DecodeLedger::kBanks;
   static constexpr int kMaxBanks = 5;
   static constexpr int kMaxVerifyRows = 8;
+  static constexpr int kTreeResultWords = 2 + kMaxVerifyRows;  // of publish_tree
   static_assert(kMaxBanks <= kQwen4GraphIdMaxPhases && kMaxVerifyRows <= kQwen4GraphIdMaxRows &&
                     kMaxBatch <= kQwen4GraphIdMaxBatch,
                 "every (row count, ring phase, request slots) of the decode graphs needs a CUDA graph id");

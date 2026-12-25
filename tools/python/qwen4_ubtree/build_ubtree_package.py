@@ -28,9 +28,9 @@ the previous package as it was. It keeps the target weights byte for byte (hard 
   ``supertree_width``, the drafted block, ``selector_top_k`` = K); every runtime profile runs that drafter and serves one
   slot (``max_batch_size`` 1) with one slot's share of the KV blocks it had in the source.
 
-Run with the UBTree training environment (torch) and PYTHONPATH covering a checkout of
-https://github.com/tianleiwu/ubtree (branch ``qwen4-ubtree``), its ``training`` folder and this folder's parent (for
-qwen4/graph_builder.py); ``--keep-source-drafter`` needs only the last.
+A drafter that ships its factor tables (``ubtree_factor_tables.safetensors``) needs torch and safetensors only. For another
+one run with the UBTree training environment and PYTHONPATH covering a checkout of
+https://github.com/tianleiwu/ubtree (branch ``qwen4-ubtree``) and its ``training`` folder, which compute the tables.
 """
 
 from __future__ import annotations
@@ -71,6 +71,7 @@ from tree_package import (  # noqa: E402
 )
 
 RECIPE_SOURCES = ("build_ubtree_package.py", "make_tree_target.py")
+FACTOR_TABLES = "ubtree_factor_tables.safetensors"
 
 # Files the build writes. A source that is a tree package has all of them: writing through a hard link would change it.
 REPLACED = {
@@ -173,6 +174,44 @@ def check_drafter(drafter: Path, source: Path) -> None:
         raise SystemExit(f"--drafter {drafter} does not fit the target of {source}: {'; '.join(problems)}")
 
 
+def selector_tables(drafter: Path, target: Path, device: str) -> tuple[object, object, np.ndarray, np.ndarray]:
+    """The selector's predecessor and successor factors of every token (BF16) and its depth scales alpha and lambda."""
+    import torch  # noqa: PLC0415
+    from safetensors import safe_open  # noqa: PLC0415
+
+    if (drafter / FACTOR_TABLES).is_file():
+        config = json.loads((drafter / "config.json").read_text())
+        shape = (config["vocab_size"], config["dflash_config"]["bigram_selector"]["rank"])
+        with safe_open(drafter / FACTOR_TABLES, "pt") as handle:
+            tables = [handle.get_tensor(f"{role}_table").to(torch.bfloat16) for role in ("predecessor", "successor")]
+        if any(tuple(table.shape) != shape for table in tables):
+            raise ValueError(f"{drafter / FACTOR_TABLES}: expected two tables of shape {shape}")
+        prefix = "bigram_selector.depth_conditioner"
+        with safe_open(drafter / "model.safetensors", "pt") as handle:
+            scales = [
+                handle.get_tensor(f"{prefix}.{name}_log_scale").float().exp().numpy() for name in ("unary", "correction")
+            ]
+        return *tables, *scales
+
+    # From the UBTree training repository (see the module docstring).
+    from qwen4.eval.replay_eval import load_draft  # noqa: PLC0415
+
+    draft = load_draft(str(drafter), torch.device(device))
+    index = json.loads((target / "model.safetensors.index.json").read_text())
+    key = next(k for k in index["weight_map"] if k.endswith("language_model.embed_tokens.weight"))
+    with safe_open(target / index["weight_map"][key], "pt") as handle:
+        embedding = handle.get_tensor(key).to(device, torch.bfloat16)
+    with torch.no_grad():
+        draft.bigram_selector.materialize_factor_cache(embedding)
+        factorizer = draft.bigram_selector.tied_token_factorizer
+        tables = [
+            cache.to(torch.bfloat16).cpu().contiguous()
+            for cache in (factorizer._predecessor_cache, factorizer._successor_cache)
+        ]
+        scales = [t.float().cpu().numpy() for t in draft.bigram_selector.depth_scale_values()]
+    return *tables, *scales
+
+
 def converted_drafter(
     drafter: Path, target: Path, workdir: Path, device: str, block: int | None = None, top_k: int | None = None
 ) -> tuple[Path, np.ndarray, np.ndarray]:
@@ -182,29 +221,13 @@ def converted_drafter(
     of a longer block compute the same lattice, and a tree of ``block - 1`` nodes never needs a deeper depth.
     ``top_k`` overrides the candidates per depth (the trained ``candidate_k`` by default).
     """
-    import torch  # noqa: PLC0415
-
-    # From the UBTree training repository (see the module docstring).
-    from qwen4.eval.replay_eval import load_draft  # noqa: PLC0415
     from safetensors import safe_open  # noqa: PLC0415
     from safetensors.torch import save_file  # noqa: PLC0415
 
     config = json.loads((drafter / "config.json").read_text())
     dfl = config["dflash_config"]
     selector = dfl["bigram_selector"]
-    draft = load_draft(str(drafter), torch.device(device))
-    index = json.loads((target / "model.safetensors.index.json").read_text())
-    key = next(k for k in index["weight_map"] if k.endswith("language_model.embed_tokens.weight"))
-    with safe_open(target / index["weight_map"][key], "pt") as handle:
-        embedding = handle.get_tensor(key).to(device, torch.bfloat16)
-    with torch.no_grad():
-        draft.bigram_selector.materialize_factor_cache(embedding)
-        factorizer = draft.bigram_selector.tied_token_factorizer
-        predecessor, successor = (
-            cache.to(torch.bfloat16).cpu().contiguous()
-            for cache in (factorizer._predecessor_cache, factorizer._successor_cache)
-        )
-        alpha, lam = (t.float().cpu().numpy() for t in draft.bigram_selector.depth_scale_values())
+    predecessor, successor, alpha, lam = selector_tables(drafter, target, device)
     tables = {
         "candidate_selector.predecessor_codebook": predecessor,
         "candidate_selector.successor_codebook": successor,

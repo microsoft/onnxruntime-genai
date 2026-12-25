@@ -865,6 +865,11 @@ struct Config {
       // ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN, else off with the automatic row floor and 2 with a fixed one.
       std::optional<int> verify_active_rows_margin;
 
+      // The cost of each verify row past the first, as a fraction of a decode step that verifies one row. A step computes
+      // only the drafts whose expected gain is worth it: the device selector of a DFlash2 chain and the size of a UBTree
+      // tree. In [0.001, 4.095]; ORT_QWEN4_VERIFY_ROW_COST overrides it. Unset: a default for the expert placement.
+      std::optional<float> verify_row_cost;
+
       // Concurrent request slots of the Engine-hosted decode device, in [1, kMaxBatchSize]. Values above 1 need the fold
       // stack with unified fast prefill (see ValidateQwen4MultiSlotConfig).
       static constexpr int kMaxBatchSize{8};

@@ -17,6 +17,13 @@ import onnx
 import pytest
 from onnx import TensorProto, helper
 
+try:
+    import safetensors
+    import safetensors.torch
+    import torch
+except ImportError:
+    torch = None
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOOLS = [REPO_ROOT / "tools" / "python" / name for name in ("qwen4_ubtree", "qwen4")]
 MODULES = (
@@ -245,6 +252,47 @@ def test_drafter_must_fit_the_target(builder, tmp_path, checkpoint, taps, proble
     else:
         with pytest.raises(SystemExit, match=problem):
             builder.check_drafter(drafter, source)
+
+
+@pytest.mark.skipif(torch is None, reason="needs torch and safetensors")
+def test_shipped_factor_tables_replace_the_training_code(builder, tmp_path, monkeypatch):
+    for name, module in (("torch", torch), ("safetensors", safetensors), ("safetensors.torch", safetensors.torch)):
+        monkeypatch.setitem(sys.modules, name, module)
+    save_file = safetensors.torch.save_file
+    selector = {"rank": 2, "candidate_k": 8}
+    config = {"vocab_size": 6, "is_causal": True, "dflash_config": {"block_size": 16, "bigram_selector": selector}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tables = {
+        f"{role}_table": torch.arange(12, dtype=torch.bfloat16).reshape(6, 2) + i
+        for i, role in enumerate(("predecessor", "successor"))
+    }
+    save_file(tables, tmp_path / "ubtree_factor_tables.safetensors")
+    weights = {
+        "fc.weight": torch.ones(2, 2),
+        "bigram_selector.hidden_projection.weight": torch.ones(2, 3),
+        "bigram_selector.depth_conditioner.unary_log_scale": torch.zeros(15),
+        "bigram_selector.depth_conditioner.correction_log_scale": torch.full((15,), 0.5),
+    }
+    save_file(weights, tmp_path / "model.safetensors")
+
+    out, alpha, lam = builder.converted_drafter(tmp_path, tmp_path / "no target", tmp_path / "work", "cpu", 8, 4)
+    np.testing.assert_allclose([alpha[0], lam[0]], [1, np.exp(0.5)], rtol=1e-6)
+    with safetensors.safe_open(out / "model.safetensors", "pt") as handle:
+        assert set(handle.keys()) == {
+            "fc.weight",
+            "candidate_selector.hidden_projection.weight",
+            "candidate_selector.predecessor_codebook",
+            "candidate_selector.successor_codebook",
+        }
+        for role in ("predecessor", "successor"):
+            assert torch.equal(handle.get_tensor(f"candidate_selector.{role}_codebook"), tables[f"{role}_table"])
+    converted = json.loads((out / "config.json").read_text())["dflash_config"]
+    assert converted == {"block_size": 8, "selector_rank": 2, "selector_top_k": 4}
+
+    selector["rank"] = 3
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="two tables of shape"):
+        builder.selector_tables(tmp_path, tmp_path, "cpu")
 
 
 def _node(op_type, name, inputs, outputs, **attributes):

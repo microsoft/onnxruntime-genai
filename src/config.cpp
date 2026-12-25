@@ -3058,6 +3058,12 @@ struct Qwen4Graph_Element : JSON::Element {
         throw std::out_of_range("verify_active_rows_margin must be >= 0, got " + std::to_string(margin));
       }
       v_.verify_active_rows_margin = margin;
+    } else if (name == "verify_row_cost") {
+      const double cost = JSON::Get<double>(value);
+      if (!(cost >= 0.001 && cost <= 4.095)) {
+        throw std::out_of_range("verify_row_cost must be in [0.001, 4.095], got " + std::to_string(cost));
+      }
+      v_.verify_row_cost = static_cast<float>(cost);
     } else {
       throw JSON::unknown_value_error{};
     }

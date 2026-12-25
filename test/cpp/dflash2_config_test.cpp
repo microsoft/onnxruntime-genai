@@ -5070,6 +5070,18 @@ TEST(Dflash2ConfigTest, TrimmedUbTreeEqualsTheTreeBuiltForTheSmallerBudget) {
   EXPECT_NEAR(UbTreeExpectedTokens(std::vector<float>{0.0f, std::log(0.5f)}), 2.5f, 1e-6f);
 }
 
+TEST(Dflash2ConfigTest, UbTreeBudgetWeighsTheExpectedTokensAgainstTheRowCost) {
+  // In order of their score, the nodes add 0.8, 0.5, 0.2 and 0.05 tokens.
+  const std::vector<float> scores{std::log(0.5f), std::log(0.8f), std::log(0.05f), std::log(0.2f)};
+  const auto budget = [&](float row_cost) { return BestUbTreeBudget(scores, scores, row_cost); };
+  EXPECT_EQ(budget(0.001f), 4u);
+  EXPECT_EQ(budget(0.05f), 3u);  // 2.5 / 1.15 is more than 2.3 / 1.1 and 2.55 / 1.2
+  EXPECT_EQ(budget(0.12f), 2u);  // 2.3 / 1.24 is more than 1.8 / 1.12 and 2.5 / 1.36
+  EXPECT_EQ(budget(4.0f), 1u);
+  EXPECT_EQ(BestUbTreeBudget({}, {}, 0.03f), 0u);
+  EXPECT_THROW(BestUbTreeBudget(scores, {}, 0.03f), std::logic_error);
+}
+
 TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
   Config config;
   OverlayConfig(config, R"({"model": {"ubtree": {"tree_budget": 15, "adaptive_tree_budget": 7,
