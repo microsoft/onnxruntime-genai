@@ -382,6 +382,7 @@ void Qwen4GraphEngine::EnqueueTreeStep() {
   const int active_rows = tree_trims_rows_ ? std::min(std::max(tree_nodes_ + 1, 2), rows) : rows;
   PrepTreeRows(active_rows < rows ? active_rows : 0);
   tree_rows_ += static_cast<uint64_t>(active_rows);
+  SubmitQueuedWork();  // the GPU is idle
   const int bank = ledger_.Bank();
   RunTarget(rows, bank);
   Direction& d = dirs_[rows - 1][bank];

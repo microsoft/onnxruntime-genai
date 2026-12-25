@@ -45,6 +45,9 @@ qwen4_plane_unset_ple_host_params
 qwen4_plane_release_ple_workspace
 qwen4_plane_dflash_select
 qwen4_plane_dflash_select_req
+qwen4_plane_start_draft
+qwen4_plane_store_int32
+qwen4_plane_submit
 qwen4_plane_replay_state_updates
 qwen4_plane_get_device
 qwen4_plane_get_device_count

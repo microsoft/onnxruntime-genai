@@ -205,8 +205,10 @@ struct BlockDrafter {
     bool wants_lattice{};
     // Set for a step that is launched before the device has decided how many of the aux_row_count rows are committed
     // (at least one). It launches the copy of the packed inputs for that row count, templates[(rows - 1) * destination
-    // words ...], with the committed anchor token, to `destination`. See CanProposeAhead() and CommitAhead().
-    const std::function<void(int32_t* destination, std::span<const int32_t> templates)>* select_inputs{};
+    // words ...], with the committed anchor token, to `destination`, and the copy of the committed rows of
+    // aux_hidden_states to `features`. See CanProposeAhead() and CommitAhead().
+    using SelectInputs = std::function<void(int32_t* destination, std::span<const int32_t> templates, void* features)>;
+    const SelectInputs* select_inputs{};
     // Callers that verify adaptive-width proposals (AdaptiveDraftBuckets) opt in; others always receive the full
     // greedy path.
     bool adaptive_draft_width{};

@@ -1403,6 +1403,22 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // that the device does not wait for the host in between. Advance() adopts the drafts; a caller that stops leaves them
   // unused.
   void DraftAhead();
+  // Whether the next draft can be queued behind the step in flight: a greedy turn of one slot with captured graphs.
+  bool CanDraftAhead() const;
+  // Describes the start of a drafter step behind the step in flight, which has `rows` rows of features.
+  Qwen4DraftStart PrepareDraftStart(int32_t* destination, std::span<const int32_t> templates, void* draft_features,
+                                    const void* features, size_t rows);
+  // Hands the queued work to the GPU. The sessions leave that to the engine (ep.cuda.defer_graph_submission), because
+  // on Windows a step of several submissions waits for the scheduler at most of them: queue all of it, then submit
+  // once.
+  void SubmitQueuedWork() noexcept {
+    if (plane_.submit) static_cast<void>(plane_.submit(stream_));  // an error shows up at the next checked call
+  }
+  // Submits when the scope ends: what a step has queued must not wait until the caller asks for its result.
+  struct SubmitScope {
+    Qwen4GraphEngine& engine;
+    ~SubmitScope() { engine.SubmitQueuedWork(); }
+  };
   // Drafts, one slot after the other, the slots whose previous cycle left aux rows behind (EnqueueBatchDecode).
   void DraftDeferredSlots(std::span<const size_t> active_slots);
 

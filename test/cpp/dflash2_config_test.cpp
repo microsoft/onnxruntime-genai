@@ -1970,10 +1970,11 @@ TEST(Dflash2ConfigTest, StepsWithSelectedInputsMatchOrdinarySteps) {
   int request_id = 0;
   auto* request = reinterpret_cast<Request*>(&request_id);
 
-  using Select = std::function<void(int32_t*, std::span<const int32_t>)>;
+  using Select = Dflash2Drafter::Feed::SelectInputs;
+  std::vector<float> values;
   const auto propose = [&](Dflash2Drafter& drafter, size_t valid_rows, size_t rows, size_t position, int32_t anchor,
                            const Select* select) {
-    std::vector<float> values(rows, -1.0f);  // only the committed rows are valid
+    values.assign(rows, -1.0f);  // only the committed rows are valid
     for (size_t i = 0; i < valid_rows; ++i) values[i] = static_cast<float>(10 * position + i + 1);
     Tensor aux{device, Ort::TypeToTensorType<float>};
     aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(rows), 1});
@@ -1994,7 +1995,8 @@ TEST(Dflash2ConfigTest, StepsWithSelectedInputsMatchOrdinarySteps) {
     return proposal;
   };
   const auto propose_ahead = [&](size_t committed, size_t position, int32_t anchor) {
-    const Select select = [&](int32_t* destination, std::span<const int32_t> templates) {
+    const Select select = [&](int32_t* destination, std::span<const int32_t> templates, void* features) {
+      std::copy_n(values.begin(), committed, static_cast<float*>(features));
       ASSERT_EQ(templates.size() % kBlock, 0u);
       const size_t words = templates.size() / kBlock;
       std::copy_n(templates.begin() + (committed - 1) * words, words, destination);

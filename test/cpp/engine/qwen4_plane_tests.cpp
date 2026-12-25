@@ -9062,9 +9062,10 @@ TEST_F(Qwen4PlaneTreeCommitTest, PoolIndexKeysPoolsEveryBlockTheBufferedTokensAn
   EXPECT_EQ(plane_->tree_pool_index_keys(stream_->get(), d_descs.data(), 1, QWEN4_PLANE_MAX_TREE_ROWS + 1), 1);
 }
 
-// The host polls the result without another CUDA call, which would submit work that the driver holds back.
-TEST_F(Qwen4PlaneTreeCommitTest, PublishStoresTheResultInHostMemoryWithoutAnotherCall) {
-  ASSERT_TRUE(plane_->publish_tree != nullptr) << "the plane library has no qwen4_plane_publish_tree";
+// The host polls the result once it has submitted the work of the stream, which the driver may hold back otherwise.
+TEST_F(Qwen4PlaneTreeCommitTest, PublishStoresTheResultInHostMemory) {
+  ASSERT_TRUE(plane_->publish_tree != nullptr && plane_->submit != nullptr)
+      << "the plane library has no qwen4_plane_publish_tree or qwen4_plane_submit";
   PlaneHostBuffer host{*plane_, 8 * sizeof(int64_t)};
   volatile int64_t* result = host.data();
   std::vector<int64_t> control(16);
@@ -9079,6 +9080,7 @@ TEST_F(Qwen4PlaneTreeCommitTest, PublishStoresTheResultInHostMemoryWithoutAnothe
     ASSERT_EQ(plane_->publish_tree(stream_->get(), status->data(), 3, d_control.data(), d_tokens.data(), 4, host.data(),
                                    ++sequence),
               0);
+    ASSERT_EQ(plane_->submit(stream_->get()), 0);
     const auto start = std::chrono::steady_clock::now();
     while (result[0] != sequence && std::chrono::steady_clock::now() - start < std::chrono::seconds(20)) {
       std::this_thread::yield();
@@ -9090,6 +9092,45 @@ TEST_F(Qwen4PlaneTreeCommitTest, PublishStoresTheResultInHostMemoryWithoutAnothe
     control[3] = control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
     EXPECT_EQ(Read<int64_t>(d_control), control);
   }
+}
+
+// The features of the committed rows, and the templates for that number of rows with the pending token.
+TEST_F(Qwen4PlaneTreeCommitTest, ADraftStartsOnTheRowsThatTheTargetAccepted) {
+  ASSERT_TRUE(plane_->start_draft != nullptr) << "the plane library has no qwen4_plane_start_draft";
+  constexpr int kRows = 8;
+  constexpr int kWords = 53;
+  std::vector<int32_t> templates(kRows * kWords);
+  std::iota(templates.begin(), templates.end(), 1000);
+  const PlaneBuffer d_templates = Upload(templates);
+  for (const size_t feature_words : {size_t{4}, size_t{6148}}) {
+    std::vector<int32_t> features(kRows * feature_words);
+    std::iota(features.begin(), features.end(), 7);
+    const PlaneBuffer d_features = Upload(features);
+    for (int64_t accepted = -5; accepted < 12; ++accepted) {  // counts out of range are clamped
+      SCOPED_TRACE("features " + std::to_string(feature_words) + ", accepted " + std::to_string(accepted));
+      std::vector<int64_t> control(16, -1);
+      control[0] = (int64_t{3} << 32) + 50;
+      control[6] = accepted;
+      const PlaneBuffer d_control = Upload(control);
+      const PlaneBuffer d_inputs = Upload(std::vector<int32_t>(kWords + 1, -9));
+      const PlaneBuffer d_draft_features = Upload(std::vector<int32_t>(features.size(), -1));
+      const Qwen4DraftStart draft{d_features.data(), d_draft_features.data(), feature_words * sizeof(int32_t),
+                                  d_inputs.data(), d_templates.data(), kWords, kRows};
+      ASSERT_EQ(plane_->start_draft(stream_->get(), &draft, d_control.data()), 0);
+      const auto rows = static_cast<std::ptrdiff_t>(std::clamp<int64_t>(accepted + 1, 1, kRows));
+      std::vector<int32_t> inputs(templates.begin() + (rows - 1) * kWords, templates.begin() + rows * kWords);
+      inputs[0] = static_cast<int32_t>(control[0]);
+      inputs[1] = static_cast<int32_t>(control[0] >> 32);
+      inputs.push_back(-9);
+      EXPECT_EQ(Read<int32_t>(d_inputs), inputs);
+      const std::vector<int32_t> copied = Read<int32_t>(d_draft_features);
+      const std::ptrdiff_t words = rows * static_cast<std::ptrdiff_t>(feature_words);
+      EXPECT_TRUE(std::equal(copied.begin(), copied.begin() + words, features.begin()));
+    }
+  }
+  Qwen4DraftStart draft{d_templates.data(), d_templates.data(), 24 /* no multiple of 16 */, d_templates.data(),
+                        d_templates.data(), kWords, kRows};
+  EXPECT_NE(plane_->start_draft(stream_->get(), &draft, d_templates.data()), 0);
 }
 
 TEST_F(Qwen4PlaneTreeCommitTest, TopLogitsListsTheLargestValuesOfEveryRow) {
