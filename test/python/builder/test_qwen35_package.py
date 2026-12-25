@@ -15,7 +15,8 @@ from huggingface_hub import split_torch_state_dict_into_shards
 
 
 @pytest.mark.parametrize("chunk_bytes", [512, 1 << 20])
-def test_qwen35_streamed_mlx_weights_match_default_quantizer(tmp_path, monkeypatch, chunk_bytes):
+@pytest.mark.parametrize("is_symmetric", [True, False])
+def test_qwen35_streamed_mlx_weights_match_default_quantizer(tmp_path, monkeypatch, chunk_bytes, is_symmetric):
     module = load_builder_module("qwen3_5.text")
     quantize_streamed = module.quantize_streamed
     monkeypatch.setattr(
@@ -24,13 +25,13 @@ def test_qwen35_streamed_mlx_weights_match_default_quantizer(tmp_path, monkeypat
     builder_class = module.Qwen35TextModel
     builder = builder_class.__new__(builder_class)
     builder.ep = "mlx"
-    builder.onnx_dtype = ir.DataType.INT4
+    builder.onnx_dtype = ir.DataType.INT4 if is_symmetric else ir.DataType.UINT4
     builder.quantization_algo = "default"
     builder.quant_type = None
     builder.quant_attrs = {
         "bits": 4,
         "matmul_block_size": 32,
-        "is_symmetric": True,
+        "is_symmetric": is_symmetric,
         "accuracy_level": 4,
         "op_types_to_quantize": ("MatMul", "Gather"),
         "nodes_to_exclude": ["keep_dense"],
@@ -39,15 +40,15 @@ def test_qwen35_streamed_mlx_weights_match_default_quantizer(tmp_path, monkeypat
     builder.matmul_attrs = {"weights_prepacked": 0}
     builder.filename = "model.onnx"
     builder.cache_dir = tmp_path / "unused-cache"
-    x = ir.Value(name="x", shape=ir.Shape([1, 32]), type=ir.TensorType(ir.DataType.FLOAT16))
+    x = ir.Value(name="x", shape=ir.Shape([1, 96]), type=ir.TensorType(ir.DataType.FLOAT16))
     idx = ir.Value(name="idx", shape=ir.Shape([1]), type=ir.TensorType(ir.DataType.INT64))
     graph = ir.Graph([x, idx], [], nodes=[], opset_imports={"": 21}, name="fixture")
     builder.model = ir.Model(graph, ir_version=10)
     rng = np.random.default_rng(42)
     for name, op, shape in [
-        ("quantize", "MatMul", (32, 64)),
-        ("gather", "Gather", (16, 64)),
-        ("keep_dense", "MatMul", (32, 64)),
+        ("quantize", "MatMul", (96, 64)),
+        ("gather", "Gather", (16, 96)),
+        ("keep_dense", "MatMul", (96, 64)),
     ]:
         weight_name = f"{name}.weight"
         tensor = ir.tensor(rng.standard_normal(shape).astype(np.float16), name=weight_name)
@@ -80,6 +81,83 @@ def test_qwen35_streamed_mlx_weights_match_default_quantizer(tmp_path, monkeypat
             expected.shape,
             expected.tobytes(),
         )
+
+
+@pytest.mark.parametrize("gather_first", [True, False])
+def test_qwen35_streamed_mlx_shared_gather_matmul_and_edge_shapes(tmp_path, monkeypatch, gather_first):
+    module = load_builder_module("qwen3_5.text")
+    quantize_streamed = module.quantize_streamed
+    monkeypatch.setattr(module, "quantize_streamed", lambda *args: quantize_streamed(*args, chunk_bytes=256))
+    builder_class = module.Qwen35TextModel
+    builder = builder_class.__new__(builder_class)
+    builder.ep = "mlx"
+    builder.onnx_dtype = ir.DataType.INT4
+    builder.quantization_algo = "default"
+    builder.quant_type = None
+    builder.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul", "Gather"),
+        "nodes_to_exclude": [],
+        "use_qdq": False,
+    }
+    builder.matmul_attrs = {"weights_prepacked": 0}
+    builder.filename = "model.onnx"
+    builder.cache_dir = tmp_path / "unused-cache"
+
+    src_dir = tmp_path / "src_ext"
+    src_dir.mkdir()
+    rng = np.random.default_rng(7)
+    ext_arr = rng.standard_normal((32, 64)).astype(np.float16)
+    (src_dir / "ext.bin").write_bytes(ext_arr.tobytes())
+    ext_tensor = ir.ExternalTensor(
+        "ext.bin", 0, ext_arr.nbytes, ir.DataType.FLOAT16, shape=ir.Shape([32, 64]), name="shared.weight", base_dir=str(src_dir)
+    )
+    odd_gather_arr = rng.standard_normal((16, 33)).astype(np.float16)
+    unit_mm_arr = rng.standard_normal((1, 32, 64)).astype(np.float16)
+
+    x = ir.Value(name="x", shape=ir.Shape([1, 32]), type=ir.TensorType(ir.DataType.FLOAT16))
+    x3 = ir.Value(name="x3", shape=ir.Shape([1, 1, 32]), type=ir.TensorType(ir.DataType.FLOAT16))
+    idx = ir.Value(name="idx", shape=ir.Shape([1]), type=ir.TensorType(ir.DataType.INT64))
+    graph = ir.Graph([x, x3, idx], [], nodes=[], opset_imports={"": 21}, name="edge_fixture")
+    builder.model = ir.Model(graph, ir_version=10)
+
+    shared = ir.Value(name="shared.weight", shape=ext_tensor.shape, type=ir.TensorType(ir.DataType.FLOAT16), const_value=ext_tensor)
+    odd_gather_t = ir.tensor(odd_gather_arr, name="odd.weight")
+    odd_gather = ir.Value(name="odd.weight", shape=odd_gather_t.shape, type=ir.TensorType(ir.DataType.FLOAT16), const_value=odd_gather_t)
+    unit_mm_t = ir.tensor(unit_mm_arr, name="unit_mm.weight")
+    unit_mm = ir.Value(name="unit_mm.weight", shape=unit_mm_t.shape, type=ir.TensorType(ir.DataType.FLOAT16), const_value=unit_mm_t)
+    for init in (shared, odd_gather, unit_mm):
+        graph.register_initializer(init)
+
+    g_node = ir.Node("", "Gather", [shared, idx], name="shared_gather")
+    g_node.outputs[0].name = "shared_gather.out"
+    m_node = ir.Node("", "MatMul", [x, shared], name="shared_matmul")
+    m_node.outputs[0].name = "shared_matmul.out"
+    odd_node = ir.Node("", "Gather", [odd_gather, idx], name="odd_gather")
+    odd_node.outputs[0].name = "odd_gather.out"
+    unit_node = ir.Node("", "MatMul", [x3, unit_mm], name="unit_mm")
+    unit_node.outputs[0].name = "unit_mm.out"
+    for node in ([g_node, m_node] if gather_first else [m_node, g_node]) + [odd_node, unit_node]:
+        graph.append(node)
+        graph.outputs.append(node.outputs[0])
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    builder.save_model(out_dir)
+    saved = ir.load(out_dir / builder.filename)
+    by_out = {node.outputs[0].name: node for node in saved.graph}
+    assert by_out["shared_gather.out"].op_type == "GatherBlockQuantized"
+    assert by_out["shared_matmul.out"].op_type == "MatMulNBits"
+    g_w = saved.graph.initializers[by_out["shared_gather.out"].inputs[0].name].const_value
+    m_w = saved.graph.initializers[by_out["shared_matmul.out"].inputs[1].name].const_value
+    assert by_out["shared_gather.out"].inputs[0].name != by_out["shared_matmul.out"].inputs[1].name
+    assert tuple(g_w.shape) == (32, 32)
+    assert tuple(m_w.shape) == (64, 1, 16)
+    assert by_out["odd_gather.out"].op_type == "GatherBlockQuantized"
+    assert by_out["unit_mm.out"].op_type == "MatMulNBits"
 
 
 @pytest.mark.parametrize(

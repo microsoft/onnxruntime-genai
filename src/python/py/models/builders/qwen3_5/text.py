@@ -18,7 +18,7 @@ class Qwen35TextModel(Model):
     def save_model(self, out_dir):
         if (
             self.ep != "mlx"
-            or self.onnx_dtype != ir.DataType.INT4
+            or self.onnx_dtype not in {ir.DataType.INT4, ir.DataType.UINT4}
             or self.quantization_algo != "default"
             or self.quant_attrs["use_qdq"]
             or getattr(self, "int4_customized_weight_config", None)
