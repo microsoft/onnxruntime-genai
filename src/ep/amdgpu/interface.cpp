@@ -15,6 +15,7 @@
 #include "models/session_options.h"
 #include "models/io/kv_cache.h"
 #include "interface.h"
+#include "logit_reductions.h"
 #include "session_options.h"  // AMDGPUExecutionProvider::ReleaseOwnedUmbrellaEp (teardown ownership gate)
 #include "state_update_replay.h"
 
@@ -218,6 +219,7 @@ struct InterfaceImpl : DeviceInterface {
   // ort_allocator_ satisfies InitOrt's assert(!ort_allocator_), and clearing ort_pinned_allocator_
   // makes InitDeviceAllocators re-fetch the host-accessible allocator.
   void ResetOrt() {
+    reductions_.SetDevice(nullptr);
     ort_allocator_ = nullptr;
     ort_memory_info_ = nullptr;
     ort_pinned_allocator_ = nullptr;
@@ -265,7 +267,16 @@ struct InterfaceImpl : DeviceInterface {
   // Pick up the host-accessible allocator advertised on the same device as the compute allocator,
   // so the pinned decode inputs live on the device that runs the model. If the EP advertises none,
   // this leaves the allocator null and callers keep the default device-memory path.
-  void InitDeviceAllocators(const ProviderOptions* /*user_options*/, int device_id) override {
+  void InitDeviceAllocators(const ProviderOptions* user_options, int device_id) override {
+    if (user_options && std::any_of(user_options->options.begin(), user_options->options.end(),
+                                    [](const auto& option) { return option.first == "profile" && option.second == "hip"; })) {
+      const auto devices = ApplyDeviceFiltering(*user_options, FindRegisteredEpDevices(kAMDGPUExecutionProviderName));
+      if (devices.size() == 1) {
+        const auto* memory = devices.front()->GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+        if (memory && memory->GetDeviceId() == device_id)
+          reductions_.SetDevice(devices.front());
+      }
+    }
     if (ort_pinned_allocator_)
       return;
     try {
@@ -307,6 +318,19 @@ struct InterfaceImpl : DeviceInterface {
 
   std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override {
     return GetDeviceInterface(DeviceType::CPU)->CreateBeam(params);
+  }
+
+  bool PrepareReduction(ONNXTensorElementDataType type, int vocab_size, int k) {
+    return reductions_.Prepare(type, vocab_size, k);
+  }
+
+  bool ArgMax(const void* logits, ONNXTensorElementDataType type, int rows, int vocab_size, int32_t* tokens) override {
+    return ort_memory_info_ && reductions_.Run(*ort_memory_info_, logits, type, rows, vocab_size, 0, tokens, nullptr);
+  }
+
+  bool TopKScores(const void* logits, ONNXTensorElementDataType type, int rows, int vocab_size,
+                  int k, int32_t* tokens, float* scores) override {
+    return k > 0 && ort_memory_info_ && reductions_.Run(*ort_memory_info_, logits, type, rows, vocab_size, k, tokens, scores);
   }
 
   std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
@@ -352,6 +376,8 @@ struct InterfaceImpl : DeviceInterface {
   bool SupportsOffsetTensorViews() const override { return true; }
 
  private:
+  LogitReductions reductions_;
+
   void RunStateReplay(OrtSession& session, const StateUpdateReplayDesc& descriptor) {
     if (descriptor.element_size != sizeof(float) || descriptor.channel_count == 0 ||
         descriptor.channel_count > 65535 || descriptor.key_head_count == 0 ||
@@ -550,6 +576,10 @@ void ResetAMDGPUInterfaceAllocatorState() {
   // reset, so the next InitOrt (which asserts !ort_allocator_) and InitDeviceAllocators rebind cleanly.
   if (g_amdgpu_device)
     g_amdgpu_device->ResetOrt();
+}
+
+bool PrepareAMDGPUFullRowReduction(DeviceInterface& device, ONNXTensorElementDataType type, int vocab_size, int k) {
+  return g_amdgpu_device.get() == &device && g_amdgpu_device->PrepareReduction(type, vocab_size, k);
 }
 
 std::unique_ptr<OrtSession> CreateAMDGPUReplaySession(const OrtSessionOptions& model_options) {
