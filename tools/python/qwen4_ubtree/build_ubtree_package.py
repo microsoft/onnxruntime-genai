@@ -38,7 +38,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -54,10 +53,15 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "qwen4"))
 
 import make_tree_target  # noqa: E402
+from drafter_package import (  # noqa: E402
+    check_drafter,
+    default_lm_head_bits,
+    shared_locations,
+    source_int4_lm_head,
+    target_name,
+)
 from package_paths import make_staging_dir, publish_staged_dir, reject_output_overlap  # noqa: E402
 from tree_package import (  # noqa: E402
-    INT4_LM_HEAD,
-    INT8_LM_HEAD,
     MAX_TREE_BUDGET,
     MIN_TREE_BUDGET,
     QSA_CONSTANTS,
@@ -65,7 +69,6 @@ from tree_package import (  # noqa: E402
     check_index_caches,
     check_tree_package,
     configure_tree,
-    read_external,
     tree_rows,
     write_qsa_constants,
 )
@@ -86,11 +89,6 @@ REPLACED = {
     *(f"{name}.txt" for name in RECIPE_SOURCES),
     *(f"{QSA_CONSTANTS}.{suffix}" for suffix in ("txt", "bin")),
 }
-
-
-def target_name(package: Path) -> str:
-    """The target graph of the base config: the one the package verifies trees with."""
-    return json.loads((package / "genai_config.json").read_text())["model"]["decoder"]["filename"]
 
 
 def is_target_graph(relative: Path) -> bool:
@@ -139,41 +137,6 @@ def write_tree_target(source: Path, out: Path, tree_budget: int) -> onnx.ModelPr
     return target
 
 
-def target_feature_taps(target: onnx.ModelProto) -> tuple[list[int], bool]:
-    """The target layers behind ``aux_hidden_states``, in order, and whether their features are the mix that opens the
-    next layer (causal drafters) rather than the mean of the residual branches."""
-    node = next((n for n in target.graph.node if "aux_hidden_states" in n.output), None)
-    if node is None or node.op_type != "Concat":
-        raise ValueError("the target has no aux_hidden_states Concat to draft from")
-    opening_mix = r"v_model\.layers\.(\d+)\.attn_hyper_connection\.HyperConnectionPreMix_\d+"
-    mixes = [re.fullmatch(opening_mix, name) for name in node.input]
-    means = [re.fullmatch(r"dflash_aux_layer_(\d+)_mean", name) for name in node.input]
-    if all(mixes):
-        return [int(match[1]) - 1 for match in mixes], True
-    if all(means):
-        return [int(match[1]) for match in means], False
-    raise ValueError(f"cannot tell which target layers feed aux_hidden_states: {list(node.input)}")
-
-
-def check_drafter(drafter: Path, source: Path) -> None:
-    """Rejects a checkpoint that was not trained on the features and vocabulary of the source package's target."""
-    config = json.loads((drafter / "config.json").read_text())
-    dfl = config["dflash_config"]
-    model = json.loads((source / "genai_config.json").read_text())["model"]
-    taps, premix = target_feature_taps(onnx.load(source / target_name(source), load_external_data=False))
-    expected = {
-        "hidden_size": (config["hidden_size"], model["decoder"]["hidden_size"]),
-        "vocab_size": (config["vocab_size"], model["vocab_size"]),
-        "target_layer_ids": (list(dfl["target_layer_ids"]), taps),
-        "is_causal": (bool(dfl.get("is_causal", config.get("is_causal", False))), premix),
-    }
-    problems = [f"{key} {got} (the target needs {want})" for key, (got, want) in expected.items() if got != want]
-    if not config.get("sliding_window") or not config.get("use_sliding_window", True):
-        problems.append("no sliding attention window")
-    if problems:
-        raise SystemExit(f"--drafter {drafter} does not fit the target of {source}: {'; '.join(problems)}")
-
-
 def selector_tables(drafter: Path, target: Path, device: str) -> tuple[object, object, np.ndarray, np.ndarray]:
     """The selector's predecessor and successor factors of every token (BF16) and its depth scales alpha and lambda."""
     import torch  # noqa: PLC0415
@@ -189,7 +152,8 @@ def selector_tables(drafter: Path, target: Path, device: str) -> tuple[object, o
         prefix = "bigram_selector.depth_conditioner"
         with safe_open(drafter / "model.safetensors", "pt") as handle:
             scales = [
-                handle.get_tensor(f"{prefix}.{name}_log_scale").float().exp().numpy() for name in ("unary", "correction")
+                handle.get_tensor(f"{prefix}.{name}_log_scale").float().exp().numpy()
+                for name in ("unary", "correction")
             ]
         return *tables, *scales
 
@@ -264,47 +228,6 @@ def converted_drafter(
             converted["block_size"] = block
     (out / "config.json").write_text(json.dumps(converted, indent=1))
     return out, alpha, lam
-
-
-def shared_locations(source: Path, lm_head_bits: int) -> dict[str, dict]:
-    """Locations (in the target's data file) of the tensors the drafter shares with the target: the embedding, and the
-    INT8 LM head for a drafter without an INT4 one of its own."""
-    names = {"model.embed_tokens.weight", "model.embed_tokens.weight.row_scales"}
-    if lm_head_bits == 8:
-        names.update(INT8_LM_HEAD)
-    found = {}
-    for graph in (target_name(source), "dflash2.onnx"):
-        model = onnx.load(source / graph, load_external_data=False)
-        for tensor in model.graph.initializer:
-            if tensor.name in names and tensor.name not in found and tensor.external_data:
-                ext = {e.key: e.value for e in tensor.external_data}
-                found[tensor.name] = {
-                    "location": ext["location"],
-                    "offset": int(ext["offset"]),
-                    "length": int(ext["length"]),
-                    "dtype": tensor.data_type,
-                    "dims": list(tensor.dims),
-                }
-    missing = names - set(found)
-    if missing:
-        raise ValueError(f"shared tensors not found in {source}: {sorted(missing)}")
-    return found
-
-
-def source_int4_lm_head(source: Path) -> dict[str, tuple[bytes, int, list[int]]]:
-    """The source DFlash-2 drafter's INT4 copy of the target LM head: the UBTree drafter scores with the same frozen target
-    LM head, and the INT4 GEMV is cheaper per draft than the target's INT8 one."""
-    model = onnx.load(source / "dflash2.onnx", load_external_data=False)
-    found = {t.name: t for t in model.graph.initializer if t.name in INT4_LM_HEAD}
-    if set(found) != set(INT4_LM_HEAD):
-        raise ValueError(f"{source / 'dflash2.onnx'} has no INT4 LM head ({INT4_LM_HEAD})")
-    return {name: (read_external(t, source), t.data_type, list(t.dims)) for name, t in found.items()}
-
-
-def default_lm_head_bits(source: Path) -> int:
-    """4 when the source DFlash-2 drafter carries an INT4 copy of the LM head, otherwise 8 (share the target's)."""
-    model = onnx.load(source / "dflash2.onnx", load_external_data=False)
-    return 4 if set(INT4_LM_HEAD) <= {t.name for t in model.graph.initializer} else 8
 
 
 def write_drafter(
@@ -493,7 +416,10 @@ def main() -> None:
     if args.out.exists() and any(args.out.iterdir()) and not (args.out / "genai_config.json").is_file():
         parser.error(f"--out {args.out} is not a model package; it would be replaced as a whole")
     if not args.keep_source_drafter:
-        check_drafter(args.drafter, args.source)
+        try:
+            check_drafter(args.drafter, args.source)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
         if args.lm_head_bits is None:
             args.lm_head_bits = default_lm_head_bits(args.source)
     staging = make_staging_dir(args.out)

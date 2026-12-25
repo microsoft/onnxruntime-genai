@@ -51,6 +51,7 @@ import numpy as np
 import onnx
 import torch
 from dense_calibration import InputMoments, best_scales, feedback_factor, round_with_feedback
+from drafter_package import check_drafter, replace_drafter
 from fused_kernels import SINGLE_REQUEST_PROFILE, adapt_prompt_chunks, apply_fused_kernels
 from onnx import TensorProto, helper, numpy_helper
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section
@@ -4639,6 +4640,7 @@ def export_clean_package(
     fused_kernels: bool = False,
     int4_dense_hf_dir: Path | None = None,
     dense_calibration: Path | None = None,
+    dflash_dir: Path | None = None,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4652,6 +4654,7 @@ def export_clean_package(
     an export keeps the Engine section of the source package and, without `runtime_profiles_json`, its runtime profiles.
     `int4_dense_hf_dir` is the checkpoint the package was built from; with it, `fused_kernels` also converts dense projections
     to INT4. `dense_calibration` has the statistics of `calibrate_qwen4_dense.py` to compensate their rounding errors with.
+    `dflash_dir` is a DFlash2 checkpoint for the same target that replaces the drafter of the package.
     """
     t0 = time.time()
     src_root = Path(src_pkg).expanduser().resolve()
@@ -4670,6 +4673,7 @@ def export_clean_package(
             "--tactic-cache-dir": tactic_cache_dir,
             "--hf-dir": int4_dense_hf_dir,
             "--dense-calibration": dense_calibration,
+            "--dflash-dir": dflash_dir,
         },
     )
     moments = InputMoments(dense_calibration) if dense_calibration is not None else None
@@ -4678,6 +4682,8 @@ def export_clean_package(
     if not src_cfg_path.is_file():
         raise FileNotFoundError(f"Missing genai_config.json in {src_root}")
     src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+    if dflash_dir is not None:
+        check_drafter(dflash_dir, src_root)
     if fused_kernels and runtime_profiles_json is None and src_cfg.get("runtime_profiles"):
         runtime_profiles_json = src_cfg_path
     src_model_sec = src_cfg.get("model", {})
@@ -4901,6 +4907,8 @@ def export_clean_package(
         link_file(src_files[rel], out_resolved / rel, copy=copy)
 
     try:
+        if dflash_dir is not None:
+            replace_drafter(src_root, out_resolved, config, dflash_dir, fast_quant_prepack_batch)
         if fused_kernels:
             quantize = _checkpoint_quantizer(int4_dense_hf_dir) if int4_dense_hf_dir is not None else None
             fused = apply_fused_kernels(out_resolved, config, quantize, arch.full_attention_interval, moments)
@@ -4943,7 +4951,7 @@ def export_clean_package(
         if changed:
             raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
     except BaseException:
-        if fused_kernels:  # a failed rewrite leaves no package behind
+        if fused_kernels or dflash_dir is not None:  # a failed rewrite leaves no package behind
             shutil.rmtree(out_resolved)
         raise
 
@@ -5077,7 +5085,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--dflash-dir",
         type=Path,
         default=None,
-        help=f"DFlash2 Hugging Face checkpoint directory (default: {DEFAULT_DFLASH_DIR})",
+        help=f"DFlash2 Hugging Face checkpoint directory (default: {DEFAULT_DFLASH_DIR}). With --clean-from, the drafter that "
+        "replaces the one of the package",
     )
     ap.add_argument(
         "--reuse-banks-from",
@@ -5340,6 +5349,7 @@ def main(argv: list[str] | None = None) -> int:
                 fused_kernels=args.fused_kernels,
                 int4_dense_hf_dir=args.hf_dir if args.int4_dense else None,
                 dense_calibration=args.dense_calibration,
+                dflash_dir=args.dflash_dir,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))

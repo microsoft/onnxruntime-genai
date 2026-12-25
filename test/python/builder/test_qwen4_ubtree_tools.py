@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -28,6 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 TOOLS = [REPO_ROOT / "tools" / "python" / name for name in ("qwen4_ubtree", "qwen4")]
 MODULES = (
     "build_ubtree_package",
+    "drafter_package",
     "make_tree_target",
     "package_paths",
     "tree_package",
@@ -218,13 +221,14 @@ def _opening_mixes(taps):
     return [f"v_model.layers.{tap + 1}.attn_hyper_connection.HyperConnectionPreMix_{tap}" for tap in taps]
 
 
-def _checkpoint(**fields):
+def _checkpoint(feature_tap_mode=None, **fields):
+    mode = {} if feature_tap_mode is None else {"feature_tap_mode": feature_tap_mode}
     return {
         "hidden_size": 2048,
         "vocab_size": 248320,
         "sliding_window": 2048,
         "is_causal": True,
-        "dflash_config": {"target_layer_ids": TAPS},
+        "dflash_config": {"target_layer_ids": TAPS, **mode},
         **fields,
     }
 
@@ -238,6 +242,8 @@ def _checkpoint(**fields):
         (_checkpoint(), [f"dflash_aux_layer_{tap}_mean" for tap in TAPS], "is_causal"),
         (_checkpoint(hidden_size=2560), _opening_mixes(TAPS), "hidden_size"),
         (_checkpoint(use_sliding_window=False), _opening_mixes(TAPS), "sliding attention window"),
+        (_checkpoint(feature_tap_mode="attn_mix"), _opening_mixes(TAPS), None),
+        (_checkpoint(feature_tap_mode="hc_mean"), _opening_mixes(TAPS), "feature_tap_mode hc_mean"),
     ],
 )
 def test_drafter_must_fit_the_target(builder, tmp_path, checkpoint, taps, problem):
@@ -250,7 +256,7 @@ def test_drafter_must_fit_the_target(builder, tmp_path, checkpoint, taps, proble
     if problem is None:
         builder.check_drafter(drafter, source)
     else:
-        with pytest.raises(SystemExit, match=problem):
+        with pytest.raises(ValueError, match=problem):
             builder.check_drafter(drafter, source)
 
 
@@ -493,6 +499,80 @@ def test_an_int4_head_needs_no_int8_head_of_the_target(builder, tmp_path):
     assert set(builder.shared_locations(tmp_path, lm_head_bits=4)) == set(embedding)
     with pytest.raises(ValueError, match=r"lm_head\.weight_t\.qweight"):
         builder.shared_locations(tmp_path, lm_head_bits=8)
+
+
+@pytest.mark.parametrize(
+    ("trained", "embedding", "problem"),
+    [
+        ({"block_size": 16}, "model.onnx.data", None),
+        ({"block_size": 8}, "model.onnx.data", None),
+        ({"block_size": 16, "is_causal": False}, "model.onnx.data", "blocks of 16 rows cannot draft blocks of 8"),
+        ({"block_size": 4}, "model.onnx.data", "blocks of 4 rows cannot draft blocks of 8"),
+        ({"block_size": 16}, "dflash2.onnx.data", "before its kernels were fused"),
+    ],
+)
+def test_another_drafter_keeps_the_drafts_per_step_and_the_source(
+    builder, tmp_path, monkeypatch, trained, embedding, problem
+):
+    @dataclasses.dataclass
+    class Arch:
+        block_size: int
+        is_causal: bool = True
+        num_draft_tokens: int = 15
+        selector_top_k: int = 32
+        num_hidden_layers: int = 6
+        num_key_value_heads: int = 2
+        head_dim: int = 128
+        mask_token_id: int = 7
+        sliding_window: int = 1024
+
+        @classmethod
+        def from_hf_dir(cls, folder):
+            return cls(**trained)
+
+    def export(checkpoint, out, shared, quantize, **options):
+        for name in ("dflash2.onnx", "dflash2.onnx.data"):
+            (out / name).write_bytes(b"new")
+        exported.update(options, shared=sorted(shared))
+
+    package = sys.modules["drafter_package"]
+    monkeypatch.setitem(
+        sys.modules, "graph_builder", types.SimpleNamespace(DFlashArchSpec=Arch, build_dflash2_from_hf=export)
+    )
+    source, out, checkpoint, exported = tmp_path / "source", tmp_path / "out", tmp_path / "checkpoint", {}
+    for folder in (source, out, checkpoint):
+        folder.mkdir()
+    names = ["model.embed_tokens.weight", "model.embed_tokens.weight.row_scales"]
+    target, drafter = _target(_opening_mixes(TAPS)), _target(_opening_mixes(TAPS))
+    for name, location in [(n, embedding) for n in names] + [(n, "dflash2.onnx.data") for n in package.INT4_LM_HEAD]:
+        tensor = _external(location)
+        tensor.name = name
+        drafter.graph.initializer.append(tensor)
+    drafter.graph.initializer.append(TensorProto(name="dflash2.cos_cache", data_type=TensorProto.FLOAT, dims=[300, 64]))
+    onnx.save(target, source / "model_int8kv.onnx")
+    onnx.save(drafter, source / "dflash2.onnx")
+    (source / "dflash2.onnx.data").write_bytes(b"old" * 8)
+    (checkpoint / "config.json").write_text(json.dumps(_checkpoint()))
+    config = _config({})
+    (source / "genai_config.json").write_text(json.dumps(config))
+    before = _files(source)
+    for name in before:
+        os.link(source / name, out / name)
+
+    if problem is not None:
+        with pytest.raises(ValueError, match=problem):
+            package.replace_drafter(source, out, config, checkpoint, None)
+        assert _files(out) == before
+        return
+    package.replace_drafter(source, out, config, checkpoint, None)
+    assert _files(source) == before
+    assert (out / "dflash2.onnx").read_bytes() == (out / "dflash2.onnx.data").read_bytes() == b"new"
+    arch = exported["dflash_arch"]
+    assert (arch.block_size, arch.num_draft_tokens, arch.selector_top_k) == (8, 7, 32)
+    assert (exported["max_position"], exported["shared"]) == (300, names)
+    assert exported["int4_lm_head"] == {n: ((b"old" * 8)[:16], TensorProto.FLOAT, [4]) for n in package.INT4_LM_HEAD}
+    changed = {"num_hidden_layers": 6, "selector_top_k": 32, "mask_token_id": 7, "sliding_window": 1024}
+    assert config["model"]["dflash2"] == _dflash2(**changed)
 
 
 @pytest.fixture

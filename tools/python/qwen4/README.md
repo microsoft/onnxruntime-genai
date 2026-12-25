@@ -337,6 +337,7 @@ Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that gra
   - Pass `--clean-package` to `build_package.py` or `build_package_gguf.py` (or `--clean-from <existing_pkg> --out <clean_pkg>` to `build_package.py`) to emit a clean model-data package without bundled `provider/*` runtime binaries, `*.matmulnbits_fpa_intb.tsv` / `*.lock` sidecars, `bank_metadata.json`, `qmoe_bank_metadata.json`, `package_manifest.json`, or `generation_config.json`.
   - `--clean-from` recovers the source target/drafter architecture, refreshes standard hardware tiers, and preserves custom profile IDs and their referenced graphs/data. Exported profiles win over source profiles with the same ID; a source-only profile whose eligibility overlaps an exported profile (the runtime would reject the ambiguity) is omitted, and each omitted ID is printed with the exported profile IDs it conflicts with and returned in `omitted_source_profiles`. Expert popularity files are optional; an existing source filename is reused when present. Qwen4 batched tiers use architecture-specific drafter reservations, not the Qwen3.8-only `6B + 7` formula.
   - `genai_config.json` sets `model.qwen4_graph.plane_library = ""` (selecting the plane built into `onnxruntime-genai-cuda`), sets `ep.cuda.gemm_tactic_cache_to_model = "0"` across `decoder` and `dflash2` sessions so inference leaves no `.tsv` / `.tsv.lock` sidecars in the model directory, and emits production-only monotonic `runtime_profiles` (omitting `32k` / `64k` / `128k` full-VRAM profiles so full-VRAM GPUs always get `256k` context across `B = 1, 2, 4, 8`, while routing `consumer-gpu-*` offload profiles to `model_int8kv.onnx` + `expert-profile.bin`).
+  - `--dflash-dir <checkpoint>` replaces the DFlash2 drafter of a package that verifies chains by another checkpoint for the same target (`drafter_package.py`). The checkpoint must read the same target features: its `feature_tap_mode` is `attn_mix` for a target that exports the opening mix of the next layer. The package keeps its drafts per step, so a causal drafter that was trained with a longer block, such as 16 rows, uses the first 8 of them. Start from a package before `--fused-kernels`; both options can be given together.
 - **Fused CUDA kernels for Qwen4-35B-A3B (`--fused-kernels`)**: `--clean-from <package> --fused-kernels` also rewrites the exported graphs (`fused_kernels.py`). The weights of the target model stay the same:
   - The drafter's LM head keeps the first 98,304 and the last 320 tokens.
   - Verify steps compute only the rows of the drafted tokens. The engine decides on them for a target that verifies trees, so only the graph of a chain gets this change.
@@ -382,6 +383,14 @@ python tools/python/qwen4/calibrate_qwen4_dense.py \
 python tools/python/qwen4/build_package.py \
   --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
   --out /data/tlwu/qmoe_nvfp4_dflash2_fused_int4 \
+  --fused-kernels --int4-dense --dense-calibration dense_statistics.npz \
+  --hf-dir /data/tlwu/Qwen4-35B-A3B
+
+# The same with another DFlash2 drafter for the target:
+python tools/python/qwen4/build_package.py \
+  --clean-from /data/tlwu/qmoe_nvfp4_dflash2 \
+  --out /data/tlwu/qmoe_nvfp4_new_drafter_fused_int4 \
+  --dflash-dir /data/tlwu/Qwen4-35B-A3B-DFlash2-new \
   --fused-kernels --int4-dense --dense-calibration dense_statistics.npz \
   --hf-dir /data/tlwu/Qwen4-35B-A3B
 
