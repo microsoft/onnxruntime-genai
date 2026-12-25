@@ -157,8 +157,8 @@ def test_shared_expert_moves_into_qmoe(tool, tmp_path, bits, quant_type):
 def _quantizer(calls, wrong_checkpoint=False):
     """Stands in for the quantizer of build_package.py: every column of a weight has its own bytes."""
 
-    def quantize(names, bits, search_scales):
-        calls.append((tuple(names), bits, search_scales))
+    def quantize(names, bits, search_scales, moments=None):
+        calls.append((tuple(names), bits, search_scales, moments))
         columns = 16 if names == ["lm_head.weight"] else 40
         rng = np.random.default_rng(bits + 100 * wrong_checkpoint)
         blocks = rng.integers(0, 256, (columns, HIDDEN // 32, 4 * bits), dtype=np.uint8)
@@ -198,10 +198,10 @@ def test_dense_projections_become_int4_without_unused_columns(tool, tmp_path):
     )
     # INT8 first, to compare with the package.
     assert calls == [
-        (inputs, 8, False),
-        (inputs, 4, True),
-        (("lm_head.weight",), 8, False),
-        (("lm_head.weight",), 4, True),
+        (inputs, 8, False, None),
+        (inputs, 4, True, None),
+        (("lm_head.weight",), 8, False, None),
+        (("lm_head.weight",), 4, True, None),
     ]
     nodes = {n.output[0]: n for n in model.graph.node}
     split = nodes["qkv"]
@@ -217,6 +217,22 @@ def test_dense_projections_become_int4_without_unused_columns(tool, tmp_path):
     new = next(t for t in model.graph.initializer if t.name == "lm_head.weight_t.qweight")
     new = {e.key: e.value for e in new.external_data}
     assert pool.read_text().splitlines()[1] == f"pool 0 2 {new['offset']} {new['length']} 3 16 2 16 new.data"
+
+
+def test_int4_projections_are_quantized_with_the_statistics_of_their_int8_weight(tool, tmp_path):
+    class Moments:
+        def matrix(self, name, blocks, scales):
+            return name, blocks.tobytes(), scales.tobytes()
+
+    model, calls = _package_for_requantization(tmp_path), []
+    tool.requantize_dense_projections(model, tool._Weights(tmp_path), _quantizer(calls), 4, Moments())
+    merged, head = (_quantizer([])(names, 8, False) for names in (["in_proj"], ["lm_head.weight"]))
+    assert [moments for *_, moments in calls] == [
+        None,
+        ("merged_proj.0.weight_t", *(rows.tobytes() for rows in merged)),
+        None,
+        ("lm_head.weight_t", *(rows.tobytes() for rows in head)),
+    ]
 
 
 def test_weights_of_another_checkpoint_are_rejected(tool, tmp_path):

@@ -5578,6 +5578,10 @@ def test_fused_kernels_need_a_package_and_int4_its_checkpoint(builders, capsys):
         (["--out", "o", "--hf-dir", "h", "--fused-kernels"], "pass it with --clean-from"),
         (["--clean-from", "s", "--out", "o", "--int4-dense", "--hf-dir", "h"], "an addition to --fused-kernels"),
         (["--clean-from", "s", "--out", "o", "--fused-kernels", "--int4-dense"], "needs --hf-dir"),
+        (
+            ["--clean-from", "s", "--out", "o", "--fused-kernels", "--dense-calibration", "c"],
+            "an addition to --int4-dense",
+        ),
     ):
         with pytest.raises(SystemExit):
             builders.pkg.main(args)
@@ -5595,7 +5599,9 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
     cfg["engine"] = {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1}}
     calls = []
     monkeypatch.setattr(pkg, "_checkpoint_quantizer", lambda hf_dir: f"quantizer of {hf_dir}")
-    monkeypatch.setattr(pkg, "apply_fused_kernels", lambda *args: calls.append(args[2]) or {"steps": 1})
+    monkeypatch.setattr(
+        pkg, "apply_fused_kernels", lambda *args: calls.append((args[2], args[4] and args[4].path)) or {"steps": 1}
+    )
     args = ["--clean-from", str(src), "--out", str(out), "--fused-kernels", "--copy"]
     # The runtime rejects overlapping profiles, so the profile for one request is not added to one for every device.
     for minimum, profiles in ((1, ["custom"]), (1 << 30, ["custom", "gpu-single-request"])):
@@ -5608,8 +5614,22 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
         assert [p["id"] for p in exported["runtime_profiles"]] == profiles
         assert ("Not adding runtime profile 'gpu-single-request'" in capsys.readouterr().out) == (minimum == 1)
     int4 = ["--clean-from", str(src), "--out", str(tmp_path / "int4"), "--fused-kernels", "--copy"]
-    assert pkg.main([*int4, "--int4-dense", "--hf-dir", str(tmp_path / "hf")]) == 0
-    assert calls == [None, None, f"quantizer of {tmp_path / 'hf'}"]
+    int4 += ["--int4-dense", "--hf-dir", str(tmp_path / "hf")]
+    save_moments = sys.modules[pkg.InputMoments.__module__].save_moments
+    statistics, inside = tmp_path / "statistics.npz", tmp_path / "int4" / "statistics.npz"
+    save_moments(statistics, {}, {}, 0)
+    assert pkg.main(int4) == 0
+    assert pkg.main([*int4, "--dense-calibration", str(statistics)]) == 0
+    quantizer = f"quantizer of {tmp_path / 'hf'}"
+    assert calls == [(None, None), (None, None), (quantizer, None), (quantizer, statistics)]
+    # Statistics in the directory that the export replaces, or another file, leave that directory as it was.
+    save_moments(inside, {}, {}, 0)
+    before = snapshot(tmp_path / "int4")
+    for path, message in ((inside, "--dense-calibration"), (src / "genai_config.json", "not a statistics file")):
+        with pytest.raises(SystemExit) as error:
+            pkg.main([*int4, "--dense-calibration", str(path)])
+        assert message in f"{error.value} {capsys.readouterr().err}"
+        assert snapshot(tmp_path / "int4") == before
 
     def fail(*args, **kwargs):
         raise ValueError("another package")
@@ -5656,13 +5676,22 @@ def test_checkpoint_weights_are_quantized_in_row_batches(builders, tmp_path, mon
 
     monkeypatch.setattr(builders.pkg, "fast_quant_prepack_batch", record)
     quantize = builders.pkg._checkpoint_quantizer(tmp_path, batch_rows=32)
-    for bits in (8, 4):
+    x = torch.randn(200, 8, generator=torch.Generator().manual_seed(1)).repeat(1, 8)
+    moments, results = x.T @ x / len(x), []
+    for bits, statistics in ((8, None), (4, None), (4, moments)):
         batches.clear()
-        blocks, scales = quantize(list(parts), bits, True)
+        blocks, scales = quantize(list(parts), bits, True, None if statistics is None else statistics.numpy())
         assert batches == [32, 32, 16]
-        expected_blocks, expected_scales = quantize_batch(weight, bits=bits, device="cpu", search_scales=True)
+        feedback = None if statistics is None else builders.pkg.feedback_factor(statistics)
+        expected_blocks, expected_scales = quantize_batch(
+            weight, bits=bits, device="cpu", search_scales=True, feedback=feedback
+        )
         assert np.array_equal(blocks, expected_blocks.numpy())
         assert np.array_equal(scales, expected_scales.view(torch.uint16).numpy())
+        results.append(blocks)
+    assert not np.array_equal(results[1], results[2])
+    with pytest.raises(ValueError, match=r"statistics for a.weight have shape \(32, 32\)"):
+        quantize(list(parts), 4, True, moments[:32, :32].numpy())
 
 
 def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
