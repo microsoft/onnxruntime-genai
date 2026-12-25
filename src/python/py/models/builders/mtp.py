@@ -553,7 +553,7 @@ class BlockDrafterModel(MTPModel):
             embed_quant=self.block_drafter_embed_quant(),
             ep=self.decoder.ep,
             compute_dtype=self.dflash2_attrs["compute_dtype"],
-            target_model=(self.decoder.embedding_model if self.decoder.exclude_embeds else self.decoder).model,
+            target_model=self.decoder.model,
             exclude_embeds=self.decoder.exclude_embeds,
         )
         self.dflash2.make_model()

@@ -2601,3 +2601,213 @@ def test_standard_branchwise_rms_norm_fp16_emits_fusable_simplified_layernorm(tm
     expected = (normalized * (weight.numpy() + 1.0).astype(np.float16)).astype(np.float16)
     np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3)
 
+
+def test_qwen4_compact_fp8_large_finite_weight_quantizes_without_fp16_overflow():
+    model = object.__new__(Qwen4ExpTextModel)
+    model.ep = "webgpu"
+    model.io_dtype = ir.DataType.FLOAT16
+    model.onnx_dtype = ir.DataType.INT4
+    model.compact_fp8_export = True
+    model.use_paged_attention = False
+    model.values = {}
+    model.node_names = set()
+    model.quant_type = "fp8"
+    model.quantization_algo = "default"
+    model.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul",),
+        "nodes_to_exclude": [],
+        "use_qdq": False,
+    }
+    model.matmul_attrs = {"weights_prepacked": 0}
+    model.extra_options = {}
+    model.make_graph("large_fp8_linear")
+    model.graph.inputs.append(model.make_value("x", ir.DataType.FLOAT16, [1, 1, 32]))
+    # Finite FP8 weight 448 * 256 = 114688 overflows FP16 (max 65504) but INT4 scale (-14336) fits FP16.
+    w = torch.full((32, 32), 114688.0, dtype=torch.float32)
+    name = model.make_matmul_float(SimpleNamespace(weight=w), "/proj/MatMul", "x")
+    model.graph.outputs.append(model.values[f"{name}/output_0"])
+
+    quantized = model.to_nbits()
+    scales = quantized.graph.initializers["proj.MatMul.weight_scales"]
+    assert scales.dtype == ir.DataType.FLOAT16
+    scale_arr = scales.const_value.numpy()
+    assert np.isfinite(scale_arr).all()
+    np.testing.assert_allclose(scale_arr, -14336.0)
+
+    # Excluded from quantization -> unquantized FP32 overflow must raise clearly instead of casting to Inf.
+    model2 = object.__new__(Qwen4ExpTextModel)
+    model2.ep = "webgpu"
+    model2.io_dtype = ir.DataType.FLOAT16
+    model2.onnx_dtype = ir.DataType.INT4
+    model2.compact_fp8_export = True
+    model2.use_paged_attention = False
+    model2.values = {}
+    model2.node_names = set()
+    model2.quant_type = "fp8"
+    model2.quantization_algo = "default"
+    model2.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul",),
+        "nodes_to_exclude": ["/proj/MatMul"],
+        "use_qdq": False,
+    }
+    model2.matmul_attrs = {"weights_prepacked": 0}
+    model2.extra_options = {}
+    model2.make_graph("large_fp8_linear_excluded")
+    model2.graph.inputs.append(model2.make_value("x", ir.DataType.FLOAT16, [1, 1, 32]))
+    name2 = model2.make_matmul_float(SimpleNamespace(weight=w), "/proj/MatMul", "x")
+    model2.graph.outputs.append(model2.values[f"{name2}/output_0"])
+    with pytest.raises(ValueError, match="overflows FLOAT16"):
+        model2.to_nbits()
+
+
+def test_qwen4_pack_fp8_experts_rerounds_nibbles_after_fp16_scale_cast():
+    import models.loaders.qwen4 as qwen4_loader  # noqa: PLC0415
+
+    # Construct a block whose exact FP32 scale rounds noticeably when cast to FP16 so nibbles change.
+    block = torch.zeros((1, 32), dtype=torch.float32)
+    block[0, 0] = -8.0 * 1.00048828125  # scale = 1.00048828125 -> FP16 rounds to 1.0
+    block[0, 1] = 3.501  # 3.501 / 1.000488 = 3.499 -> rounds to 3; 3.501 / 1.0 = 3.501 -> rounds to 4
+    weight_fp8 = torch.zeros((1, 32), dtype=torch.float8_e4m3fn)
+    scale_inv = torch.ones((1, 1), dtype=torch.float32)
+    proj = SimpleNamespace(weight=weight_fp8, weight_scale_inv=scale_inv)
+    experts = SimpleNamespace(**{"0": SimpleNamespace(gate_proj=proj, up_proj=proj, down_proj=proj)})
+
+    orig_unpack = qwen4_loader.unpack_block_fp8
+    try:
+        qwen4_loader.unpack_block_fp8 = lambda _p: block.clone()
+        packed = qwen4_loader.pack_fp8_experts_int4(experts, 1, 32, scale_dtype=torch.float16)
+    finally:
+        qwen4_loader.unpack_block_fp8 = orig_unpack
+
+    assert float(packed.down_scales[0, 0, 0].item()) == 1.0
+    byte0 = int(packed.down_qweight[0, 0, 0].item())
+    nibble1 = ((byte0 >> 4) & 0xF) - 8
+    assert nibble1 == 4
+
+
+def test_standard_branchwise_rms_norm_bf16_weight_adds_one_in_fp32():
+    model = object.__new__(Qwen4ExpTextModel)
+    model.ep = "webgpu"
+    model.io_dtype = ir.DataType.FLOAT16
+    model.compact_fp8_export = True
+    model.use_paged_attention = False
+    model.hidden_size = 4
+    model.hyper_connection_attrs = {"num_branches": 2, "hidden_size": 8}
+    model.layernorm_attrs = {"epsilon": 1e-6}
+    model.values = {}
+    model.node_names = set()
+    model.quant_attrs = {"nodes_to_exclude": []}
+    model.extra_options = {}
+    model.make_graph("bf16_norm_plus_one")
+    model.make_ep_expansions_init()
+    model.graph.inputs.append(model.make_value("streams", ir.DataType.FLOAT16, [1, 1, 8]))
+    # 2^-8 = 0.00390625 is lost in BF16 (1.0 + 2^-8 == 1.0) but exact in FP16!
+    bf16_weight = torch.full((8,), 2.0**-8, dtype=torch.bfloat16)
+    model.make_branchwise_rms_norm("/norm", "streams", SimpleNamespace(weight=bf16_weight), 4)
+    stored = model.graph.initializers["norm.weight"].const_value.numpy()
+    np.testing.assert_allclose(stored, np.full((8,), 1.0 + 2.0**-8, dtype=np.float16))
+
+
+def test_make_dflash2_model_passes_decoder_graph_when_exclude_embeds_true(monkeypatch, tmp_path):
+    from models.builders.mtp import BlockDrafterModel  # noqa: PLC0415
+
+    captured = {}
+
+    class DummyDFlash2:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+        def make_model(self):
+            pass
+
+    import models.builders.dflash2 as dflash2_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(dflash2_mod, "DFlash2Builder", DummyDFlash2)
+    decoder_model = object()
+    embed_model = object()
+    host = object.__new__(BlockDrafterModel)
+    host.dflash2_path = str(tmp_path)
+    host.dflash2_attrs = {
+        "io_dtype": ir.DataType.FLOAT16,
+        "num_draft_tokens": 7,
+        "precision": "int4",
+        "quant_config": None,
+        "compute_dtype": ir.DataType.FLOAT16,
+    }
+    host.block_drafter_quant = lambda *a: None
+    host.block_drafter_lm_head_quant = lambda: None
+    host.block_drafter_embed_quant = lambda: None
+    host.decoder = SimpleNamespace(
+        model_name_or_path=str(tmp_path),
+        cache_dir=str(tmp_path),
+        hf_token=None,
+        attention_attrs={"paged_block_size": 256},
+        context_length=4096,
+        ep="cuda",
+        exclude_embeds=True,
+        model=decoder_model,
+        embedding_model=SimpleNamespace(model=embed_model),
+    )
+    host.make_dflash2_model(str(tmp_path))
+    assert captured["target_model"] is decoder_model
+    assert captured["exclude_embeds"] is True
+
+
+def test_qwen4_compact_package_save_model_is_repeatable(tmp_path):
+    embedding = SimpleNamespace(
+        layer_multipliers=torch.tensor([0, 1, 2], dtype=torch.int64),
+        ngram_heads_vocab_sizes=torch.tensor([7, 7, 7, 7], dtype=torch.int64),
+        ngram_heads_offsets=torch.tensor([0, 7, 14, 21], dtype=torch.int64),
+        eos_token_id=0,
+        ngram_embedding=torch.nn.Embedding(28, 8),
+    )
+    ple = SimpleNamespace(ple_embedding=embedding)
+    text_config = SimpleNamespace(ngram_size=3, heads_per_ngram=2, ple_embed_dim=8, ple_layer_ids=[2])
+
+    decoder = Model.__new__(Model)
+    decoder.make_graph("compact_decoder")
+    decoder.make_initializer(torch.ones(8), "decoder.weight")
+    decoder.filename = "model.onnx"
+    decoder.cache_dir = str(tmp_path / "cache")
+    decoder.quant_type = None
+    decoder.onnx_dtype = ir.DataType.FLOAT16
+    decoder.io_dtype = ir.DataType.FLOAT16
+    decoder.use_paged_attention = True
+    decoder.ple_attrs = {"layer_ids": {1}}
+    decoder.hidden_size = 8
+    decoder.compact_fp8_export = True
+    decoder.engram_weights = ple
+    reloads = []
+    decoder.load_weights = lambda _: reloads.append(1) or SimpleNamespace(
+        model=SimpleNamespace(language_model=SimpleNamespace(layers=[None, SimpleNamespace(ple=ple)]))
+    )
+
+    wrapper = object.__new__(Qwen4ExpModel)
+    wrapper.text_only = True
+    wrapper.input_path = "unused"
+    wrapper.extra_options = {}
+    wrapper.config = SimpleNamespace(text_config=text_config)
+    wrapper.decoder = decoder
+    wrapper.mtp = None
+    wrapper.dflash2 = None
+
+    out1 = tmp_path / "save1"
+    out2 = tmp_path / "save2"
+    out1.mkdir()
+    out2.mkdir()
+    wrapper.save_model(out1)
+    assert not hasattr(decoder, "engram_weights")
+    assert reloads == []
+    wrapper.save_model(out2)
+    assert reloads == [1]
+    assert (out2 / "engram.onnx").is_file()
+
+

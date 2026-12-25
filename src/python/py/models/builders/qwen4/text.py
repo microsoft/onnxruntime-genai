@@ -8,6 +8,7 @@ import tempfile
 import onnx_ir as ir
 import torch
 from loaders.engram import EngramWeights
+from onnx_ir.tensor_adapters import TorchTensor, to_torch_dtype
 
 from ..base import Model
 from ..expansions.standard import Standard
@@ -45,8 +46,95 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
                     base_dir=directory,
                 )
 
+    def make_matmul_float(self, matmul, name, root_input, **kwargs):
+        if (
+            getattr(self, "compact_fp8_export", False)
+            and matmul.weight.dtype == torch.float32
+            and self.io_dtype != ir.DataType.FLOAT
+            and not torch.isfinite(matmul.weight.to(to_torch_dtype(self.io_dtype))).all()
+        ):
+            # Keep finite FP32 weights that exceed FP16 range in FP32 until `to_nbits()` quantizes
+            # them so INT4 block scales (1/8 the weight magnitude) stay finite in `self.io_dtype`.
+            weight = name[1:].replace("/", ".") + ".weight"
+            self.make_initializer(matmul.weight.T, weight, to=ir.DataType.FLOAT)
+            if not hasattr(self, "compact_fp32_weights"):
+                self.compact_fp32_weights = set()
+            self.compact_fp32_weights.add(weight)
+
+            last_dim = matmul.weight.shape[0]
+            seq_dim = kwargs.get("seq_dim", "sequence_length")
+            output = "logits" if kwargs.get("logits", False) else f"{name}/output_0"
+            self.make_node("MatMul", inputs=[root_input, weight], outputs=[output], name=name)
+            output_shape = kwargs.get("output_shape", self.make_hidden_state_shape(seq_dim=seq_dim, last_dim=last_dim))
+            self.make_value(output, self.io_dtype, shape=output_shape)
+            return name
+        return super().make_matmul_float(matmul, name, root_input, **kwargs)
+
     def to_nbits(self):
         model = super().to_nbits()
+        fp32_weights = getattr(self, "compact_fp32_weights", None)
+        if fp32_weights:
+            scale_torch_dtype = to_torch_dtype(self.io_dtype)
+            inits = model.graph.initializers
+            bits = self.quant_attrs["bits"]
+            block_size = self.quant_attrs["matmul_block_size"]
+            for weight_name in sorted(fp32_weights):
+                if weight_name in inits:
+                    raise ValueError(
+                        f"Unquantized Qwen4 FP8 weight '{weight_name}' overflows {self.io_dtype}."
+                    )
+                scale_name = next(
+                    (candidate for candidate in (f"{weight_name}_scales", f"{weight_name}_scale") if candidate in inits),
+                    None,
+                )
+                if scale_name is None:
+                    continue
+                scale_value = inits[scale_name]
+                scale_f32 = torch.from_numpy(scale_value.const_value.numpy().copy()).float()
+                cast_scale = scale_f32.to(scale_torch_dtype)
+                if not torch.isfinite(cast_scale).all():
+                    max_scale = float(scale_f32.abs().max().item())
+                    raise ValueError(
+                        f"Qwen4 INT4 weight '{weight_name}' block scale overflows {self.io_dtype} "
+                        f"(max |scale|={max_scale:g})."
+                    )
+                scale_value.dtype = self.io_dtype
+                scale_value.const_value = TorchTensor(cast_scale.contiguous(), name=scale_name)
+                qweight_name = next(
+                    (
+                        candidate
+                        for candidate in (f"{weight_name}_Q{bits}", f"{weight_name}_Q{bits}G{block_size}")
+                        if candidate in inits
+                    ),
+                    None,
+                )
+                changed = cast_scale.float() != scale_f32
+                if (
+                    qweight_name is not None
+                    and bits == 4
+                    and self.quant_attrs.get("is_symmetric", True)
+                    and changed.any()
+                    and weight_name in self.model.graph.initializers
+                ):
+                    orig_t = torch.from_numpy(self.model.graph.initializers[weight_name].const_value.numpy().copy()).float()
+                    orig_nk = orig_t.T.contiguous()
+                    n, k = orig_nk.shape
+                    pad = (-k) % block_size
+                    if pad:
+                        orig_nk = torch.nn.functional.pad(orig_nk, (0, pad))
+                    num_blocks = orig_nk.shape[1] // block_size
+                    blocked = orig_nk.reshape(n, num_blocks, block_size)
+                    changed_2d = changed.reshape(n, num_blocks)
+                    eff_f32 = cast_scale.float().reshape(n, num_blocks)[changed_2d]
+                    quantized = (
+                        torch.round(blocked[changed_2d] / eff_f32.unsqueeze(1)).clamp(-8, 7).to(torch.int16) + 8
+                    ).to(torch.uint8)
+                    packed_changed = (quantized[:, 0::2] & 0xF) | ((quantized[:, 1::2] & 0xF) << 4)
+                    qw_val = inits[qweight_name]
+                    qw_arr = torch.from_numpy(qw_val.const_value.numpy().copy())
+                    qw_3d = qw_arr.reshape(n, num_blocks, block_size // 2)
+                    qw_3d[changed_2d] = packed_changed
+                    qw_val.const_value = TorchTensor(qw_3d.reshape(qw_arr.shape).contiguous(), name=qweight_name)
         expert_data_dir = getattr(self, "expert_data_dir", None)
         if expert_data_dir is not None:
             # The ModelProto round trip preserves external offsets, not their external-data directory.

@@ -53,22 +53,35 @@ def pack_fp8_experts_int4(experts, num_experts, block_size, scale_dtype=torch.fl
                 torch.copysign(torch.full_like(raw_scale, min_scale), raw_scale),
                 raw_scale,
             ).to(scale_dtype)
-            eff_f32 = eff_scale.float()
-            quantized = (
-                torch.round(small_blocks / eff_f32.unsqueeze(1)).clamp(-8, 7).to(torch.int16) + 8
-            ).to(torch.uint8)
-            packed_small = (quantized[:, 0::2] & 0xF) | ((quantized[:, 1::2] & 0xF) << 4)
-            qweight = qweight.reshape(n, num_blocks, block_size // 2)
-            qweight[small_mask] = packed_small
-            qweight = qweight.reshape(n, -1)
             scale = scale.clone()
-            scale[small_mask] = eff_f32
+            scale[small_mask] = eff_scale.float()
         cast_scale = scale.to(scale_dtype)
+        underflow_mask = (cast_scale == 0) & (blocked.abs().amax(dim=2) > 0)
+        if underflow_mask.any():
+            underflow_blocks = blocked[underflow_mask]
+            argmax = underflow_blocks.abs().argmax(dim=1, keepdim=True)
+            signed_max = underflow_blocks.gather(1, argmax).squeeze(1)
+            raw_scale = signed_max / -8.0
+            cast_scale = cast_scale.clone()
+            cast_scale[underflow_mask] = torch.copysign(
+                torch.full_like(raw_scale, min_scale), raw_scale
+            ).to(scale_dtype)
         if not torch.isfinite(cast_scale).all():
             max_scale = float(scale.abs().max().item())
             raise ValueError(
                 f"Qwen4 expert INT4 block scale overflows {scale_dtype} (max |scale|={max_scale:g})."
             )
+        # Re-round nibbles whenever clamping or casting to `scale_dtype` altered a block's scale.
+        changed_mask = small_mask | underflow_mask | (cast_scale.float() != scale)
+        if changed_mask.any():
+            eff_f32 = cast_scale[changed_mask].float()
+            quantized = (
+                torch.round(blocked[changed_mask] / eff_f32.unsqueeze(1)).clamp(-8, 7).to(torch.int16) + 8
+            ).to(torch.uint8)
+            packed_changed = (quantized[:, 0::2] & 0xF) | ((quantized[:, 1::2] & 0xF) << 4)
+            qweight = qweight.reshape(n, num_blocks, block_size // 2).clone()
+            qweight[changed_mask] = packed_changed
+            qweight = qweight.reshape(n, -1)
         return qweight, cast_scale
 
     gate_up_weights, gate_up_scales, down_weights, down_scales = [], [], [], []
@@ -128,7 +141,10 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
         self.validate_fp8_blocks(module)
         module.can_reuse_as_embedding = False
         if self.quant_attrs.get("compact_fp8_to_int4", False):
-            module.weight = unpack_block_fp8(module)
+            unpacked = unpack_block_fp8(module)
+            if not torch.isfinite(unpacked).all():
+                raise ValueError(f"Qwen4 FP8 linear weight '{base}' must be finite.")
+            module.weight = unpacked
             module.weight_scale_inv = None
             module.quant_type = "none"
         else:

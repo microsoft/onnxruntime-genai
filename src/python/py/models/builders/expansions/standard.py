@@ -431,7 +431,7 @@ class Standard:
             f"{name}/Flatten", [normalized, f"/model/constants/INT64/{flat_dims}"], self.io_dtype, flat_shape
         )
         scale_name = f"{name[1:].replace('/', '.')}.weight"
-        self.make_initializer(norm.weight + 1.0, scale_name, to=self.io_dtype)
+        self.make_initializer(norm.weight.float() + 1.0, scale_name, to=self.io_dtype)
         self.make_mul(name, [f"{name}/Flatten/output_0", scale_name], self.io_dtype, flat_shape)
         return f"{name}/output_0"
 

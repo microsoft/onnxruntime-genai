@@ -213,7 +213,7 @@ class Qwen4ExpModel(BlockDrafterModel):
                 f"Qwen4-Exp Engram export requires exactly one PLE layer, got {sorted(self.decoder.ple_attrs['layer_ids'])}."
             )
         ple_layer_id = next(iter(self.decoder.ple_attrs["layer_ids"]))
-        if getattr(self.decoder, "compact_fp8_export", False):
+        if getattr(self.decoder, "compact_fp8_export", False) and hasattr(self.decoder, "engram_weights"):
             ple = self.decoder.engram_weights
         else:
             weights = self.decoder.load_weights(self.input_path)

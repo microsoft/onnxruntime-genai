@@ -706,7 +706,9 @@ class BlockDrafterBuilder(Model):
         bits = self.lm_head_quant["bits"]
         block_size = self.lm_head_quant["block_size"]
         prepack = self.lm_head_quant["prepack"]
-        weight = weight.to(to_torch_dtype(self.external_dtype))
+        ext_torch_dtype = to_torch_dtype(self.external_dtype)
+        cast_weight = weight.to(ext_torch_dtype)
+        weight = cast_weight if torch.isfinite(cast_weight).all() else weight.float()
         use_ort_quantizer = block_size in (16, 32, 64, 128, 256)
         if prepack:
             qweight, scales = CudaQuantizer.matmulnbits_prepacked_blockwise_quantize(
@@ -724,10 +726,16 @@ class BlockDrafterBuilder(Model):
                 flatten_qweight=False,
                 use_ort_quantizer=use_ort_quantizer,
             )
+        cast_scales = scales.to(ext_torch_dtype)
+        if not torch.isfinite(cast_scales).all():
+            raise ValueError(
+                f"Block drafter LM head INT{bits} scale overflows {self.external_dtype} "
+                f"(max |scale|={float(scales.abs().max().item()):g})."
+            )
         qweight_name = f"lm_head.MatMul.weight_Q{bits}"
         scales_name = "lm_head.MatMul.weight_scales"
         self.make_initializer(qweight, qweight_name)
-        self.make_initializer(scales, scales_name, to=self.external_dtype)
+        self.make_initializer(cast_scales, scales_name)
         self.make_node(
             "MatMulNBits",
             [root, qweight_name, scales_name],
