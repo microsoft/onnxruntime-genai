@@ -266,6 +266,14 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
             layer.ple = self.make_ple(f"{prefix}.ple")
         return layer
 
+    def load_ple(self, layer_id):
+        if layer_id < len(self.layers):
+            return self.layers[layer_id].ple
+        try:
+            return self.make_ple(f"model.language_model.layers.{layer_id}.ple")
+        finally:
+            self.close()
+
     def make_mtp(self):
         return None
 

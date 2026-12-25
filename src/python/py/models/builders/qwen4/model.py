@@ -218,7 +218,11 @@ class Qwen4ExpModel(BlockDrafterModel):
         else:
             weights = self.decoder.load_weights(self.input_path)
             language_model = weights.model.language_model
-            ple = language_model.layers[ple_layer_id].ple
+            ple = (
+                weights.load_ple(ple_layer_id)
+                if hasattr(weights, "load_ple")
+                else language_model.layers[ple_layer_id].ple
+            )
         engram_model = Qwen4ExpEngramModel(
             ple,
             self.config.text_config,

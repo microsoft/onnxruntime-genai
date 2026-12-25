@@ -98,8 +98,6 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
                         f"Qwen4 INT4 weight '{weight_name}' block scale overflows {self.io_dtype} "
                         f"(max |scale|={max_scale:g})."
                     )
-                scale_value.dtype = self.io_dtype
-                scale_value.const_value = TorchTensor(cast_scale.contiguous(), name=scale_name)
                 qweight_name = next(
                     (
                         candidate
@@ -109,11 +107,12 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
                     None,
                 )
                 changed = cast_scale.float() != scale_f32
+                has_zero_scale = bool((cast_scale == 0).any().item())
                 if (
                     qweight_name is not None
                     and bits == 4
                     and self.quant_attrs.get("is_symmetric", True)
-                    and changed.any()
+                    and (changed.any() or has_zero_scale)
                     and weight_name in self.model.graph.initializers
                 ):
                     orig_t = torch.from_numpy(self.model.graph.initializers[weight_name].const_value.numpy().copy()).float()
@@ -124,17 +123,39 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
                         orig_nk = torch.nn.functional.pad(orig_nk, (0, pad))
                     num_blocks = orig_nk.shape[1] // block_size
                     blocked = orig_nk.reshape(n, num_blocks, block_size)
-                    changed_2d = changed.reshape(n, num_blocks)
-                    eff_f32 = cast_scale.float().reshape(n, num_blocks)[changed_2d]
-                    quantized = (
-                        torch.round(blocked[changed_2d] / eff_f32.unsqueeze(1)).clamp(-8, 7).to(torch.int16) + 8
-                    ).to(torch.uint8)
-                    packed_changed = (quantized[:, 0::2] & 0xF) | ((quantized[:, 1::2] & 0xF) << 4)
-                    qw_val = inits[qweight_name]
-                    qw_arr = torch.from_numpy(qw_val.const_value.numpy().copy())
-                    qw_3d = qw_arr.reshape(n, num_blocks, block_size // 2)
-                    qw_3d[changed_2d] = packed_changed
-                    qw_val.const_value = TorchTensor(qw_3d.reshape(qw_arr.shape).contiguous(), name=qweight_name)
+                    cast_2d = cast_scale.reshape(n, num_blocks)
+                    underflow_2d = (cast_2d == 0) & (blocked.abs().amax(dim=2) > 0)
+                    if underflow_2d.any():
+                        min_scale = float(
+                            torch.tensor(0.0, dtype=scale_torch_dtype)
+                            .nextafter(torch.tensor(1.0, dtype=scale_torch_dtype))
+                            .item()
+                        )
+                        uf_blocks = blocked[underflow_2d]
+                        argmax = uf_blocks.abs().argmax(dim=1, keepdim=True)
+                        signed_max = uf_blocks.gather(1, argmax).squeeze(1)
+                        raw_scale = scale_f32.reshape(n, num_blocks)[underflow_2d]
+                        sign_ref = torch.where(raw_scale != 0, raw_scale, signed_max / -8.0)
+                        cast_2d = cast_2d.clone()
+                        cast_2d[underflow_2d] = torch.copysign(
+                            torch.full_like(sign_ref, min_scale), sign_ref
+                        ).to(scale_torch_dtype)
+                        cast_scale = cast_2d.reshape(cast_scale.shape)
+                    changed_2d = (cast_scale.float() != scale_f32).reshape(n, num_blocks) | underflow_2d
+                    if changed_2d.any():
+                        eff_f32 = cast_scale.float().reshape(n, num_blocks)[changed_2d]
+                        safe_eff = torch.where(eff_f32 == 0, torch.ones_like(eff_f32), eff_f32)
+                        quantized = (
+                            torch.round(blocked[changed_2d] / safe_eff.unsqueeze(1)).clamp(-8, 7).to(torch.int16) + 8
+                        ).to(torch.uint8)
+                        packed_changed = (quantized[:, 0::2] & 0xF) | ((quantized[:, 1::2] & 0xF) << 4)
+                        qw_val = inits[qweight_name]
+                        qw_arr = torch.from_numpy(qw_val.const_value.numpy().copy())
+                        qw_3d = qw_arr.reshape(n, num_blocks, block_size // 2)
+                        qw_3d[changed_2d] = packed_changed
+                        qw_val.const_value = TorchTensor(qw_3d.reshape(qw_arr.shape).contiguous(), name=qweight_name)
+                scale_value.dtype = self.io_dtype
+                scale_value.const_value = TorchTensor(cast_scale.contiguous(), name=scale_name)
         expert_data_dir = getattr(self, "expert_data_dir", None)
         if expert_data_dir is not None:
             # The ModelProto round trip preserves external offsets, not their external-data directory.
@@ -369,9 +390,19 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             config.ple_layer_ids or "indexed_attention" in self.layer_types
         ):
             raise ValueError("deferred_state_update does not support Qwen4 PLE or indexer state")
-        self.compact_fp8_export = (
-            text_only and ep == "webgpu" and self.quant_type == "fp8" and self.onnx_dtype == ir.DataType.INT4
+        compact_fp8_candidate = (
+            text_only
+            and ep == "webgpu"
+            and self.quant_type == "fp8"
+            and self.onnx_dtype in (ir.DataType.INT4, ir.DataType.UINT4)
         )
+        if compact_fp8_candidate and (
+            self.onnx_dtype == ir.DataType.UINT4 or not self.quant_attrs.get("is_symmetric", True)
+        ):
+            raise ValueError(
+                "Portable Qwen4 FP8-to-INT4 export requires symmetric INT4 (UINT4/asymmetric is not supported)."
+            )
+        self.compact_fp8_export = compact_fp8_candidate
         if self.compact_fp8_export:
             if self.quant_config.moe.type != "int4" or self.quant_config.moe.block_size not in (32, 64, 128):
                 raise ValueError("Portable Qwen4 FP8-to-INT4 export requires INT4 MoE with block_size 32, 64, or 128.")

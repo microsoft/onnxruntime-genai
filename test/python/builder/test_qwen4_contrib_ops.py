@@ -2811,3 +2811,160 @@ def test_qwen4_compact_package_save_model_is_repeatable(tmp_path):
     assert (out2 / "engram.onnx").is_file()
 
 
+def test_qwen4_compact_package_save_model_reloads_ple_with_deferred_modelopt_loader(tmp_path):
+    from safetensors.torch import save_file  # noqa: PLC0415
+
+    import models.loaders.qwen4 as qwen4_loader  # noqa: PLC0415
+
+    model_dir = tmp_path / "fp8_ckpt"
+    model_dir.mkdir()
+    config = {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "quantization_config": {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+            "activation_scheme": "dynamic",
+        },
+        "text_config": {
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "eos_token_id": 0,
+            "num_experts": 1,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ple_embed_dim": 8,
+            "ple_layer_ids": [2],
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(config))
+    tensors = {
+        "model.language_model.embed_tokens.weight": torch.zeros((16, 8), dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros((16, 8), dtype=torch.bfloat16),
+        "model.language_model.norm.weight": torch.ones((8,), dtype=torch.bfloat16),
+        "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": torch.tensor([0, 1, 2], dtype=torch.int64),
+        "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": torch.tensor([7, 7, 7, 7], dtype=torch.int64),
+        "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": torch.tensor([0, 7, 14, 21], dtype=torch.int64),
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight": torch.randn((28, 8), dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(model_dir / "model.safetensors"))
+
+    quant_attrs = {"compact_fp8_to_int4": True, "stream_qwen4_engram": True}
+
+    def load_deferred(path):
+        loader = qwen4_loader.Qwen4ModeloptModel(
+            "fp8", str(path), q_size=8, kv_size=8, intermediate_size=16, num_layers=2, quant_attrs=quant_attrs
+        )
+        assert loader.layers == []
+        return loader
+
+    initial_loader = load_deferred(model_dir)
+    cached_ple = initial_loader.load_ple(1)
+
+    decoder = Model.__new__(Model)
+    decoder.make_graph("compact_deferred_decoder")
+    decoder.make_initializer(torch.ones(8), "decoder.weight")
+    decoder.filename = "model.onnx"
+    decoder.cache_dir = str(tmp_path / "cache")
+    decoder.quant_type = "fp8"
+    decoder.quant_attrs = {"use_qdq": False}
+    decoder.onnx_dtype = ir.DataType.FLOAT16
+    decoder.io_dtype = ir.DataType.FLOAT16
+    decoder.use_paged_attention = True
+    decoder.ple_attrs = {"layer_ids": {1}}
+    decoder.hidden_size = 8
+    decoder.compact_fp8_export = True
+    decoder.engram_weights = cached_ple
+    decoder.load_weights = load_deferred
+
+    wrapper = object.__new__(Qwen4ExpModel)
+    wrapper.text_only = True
+    wrapper.input_path = str(model_dir)
+    wrapper.extra_options = {}
+    wrapper.config = SimpleNamespace(
+        text_config=SimpleNamespace(ngram_size=3, heads_per_ngram=2, ple_embed_dim=8, ple_layer_ids=[2])
+    )
+    wrapper.decoder = decoder
+    wrapper.mtp = None
+    wrapper.dflash2 = None
+
+    out1 = tmp_path / "deferred_save1"
+    out2 = tmp_path / "deferred_save2"
+    out1.mkdir()
+    out2.mkdir()
+    wrapper.save_model(out1)
+    assert not hasattr(decoder, "engram_weights")
+    wrapper.save_model(out2)
+    assert (out2 / "engram.onnx").is_file()
+
+
+def test_qwen4_compact_fp8_rejects_uint4_and_asymmetric(tmp_path):
+    from quantization.quant_config import QuantConfig  # noqa: PLC0415
+
+    cfg = tiny_qwen4_config()
+    cfg.quantization_config = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    with pytest.raises(ValueError, match="requires symmetric INT4"):
+        Qwen4ExpTextModel(cfg, ir.DataType.FLOAT16, ir.DataType.UINT4, "webgpu", str(tmp_path), {"text_only": True})
+
+    asym_cfg = QuantConfig.from_dict({"io_dtype": "fp16", "weights": {"type": "int4", "symmetric": False}})
+    with pytest.raises(ValueError, match="requires symmetric INT4"):
+        Qwen4ExpTextModel(
+            cfg,
+            ir.DataType.FLOAT16,
+            ir.DataType.INT4,
+            "webgpu",
+            str(tmp_path),
+            {"text_only": True, "_quant_config": asym_cfg},
+        )
+
+
+def test_qwen4_compact_dense_int4_clamps_underflowing_scale():
+    model = object.__new__(Qwen4ExpTextModel)
+    model.ep = "webgpu"
+    model.io_dtype = ir.DataType.FLOAT16
+    model.onnx_dtype = ir.DataType.INT4
+    model.compact_fp8_export = True
+    model.use_paged_attention = False
+    model.values = {}
+    model.node_names = set()
+    model.quant_type = "fp8"
+    model.quantization_algo = "default"
+    model.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul",),
+        "nodes_to_exclude": [],
+        "use_qdq": False,
+    }
+    model.matmul_attrs = {"weights_prepacked": 0}
+    model.extra_options = {}
+    model.make_graph("underflow_dense_int4")
+    model.graph.inputs.append(model.make_value("x", ir.DataType.FLOAT16, [1, 1, 32]))
+    # Row 0 has a tiny nonzero value whose FP32 scale (~1e-8) underflows FP16 smallest subnormal (2^-24).
+    # Row 1 is all zero and must keep a zero scale without producing NaNs.
+    # Row 2 exceeds FP16 max (65504) so make_matmul_float routes this matrix through compact_fp32_weights.
+    w = torch.zeros((3, 32), dtype=torch.float32)
+    w[0, 0] = 8.0e-8
+    w[2, 0] = 70000.0
+    name = model.make_matmul_float(SimpleNamespace(weight=w), "/proj/MatMul", "x")
+    model.graph.outputs.append(model.values[f"{name}/output_0"])
+
+    nbits_model = model.to_nbits()
+    inits = nbits_model.graph.initializers
+    scale_key = next(k for k in inits if k.endswith("_scales") or k.endswith("_scale"))
+    qw_key = next(k for k in inits if "_Q4" in k)
+    scales = inits[scale_key].const_value.numpy()
+    assert scales.dtype == np.float16
+    assert np.isfinite(scales).all()
+    min_fp16 = float(np.nextafter(np.float16(0.0), np.float16(1.0)))
+    assert abs(float(scales.reshape(3, 1)[0, 0])) == pytest.approx(min_fp16)
+    assert float(scales.reshape(3, 1)[1, 0]) == 0.0
+    assert abs(float(scales.reshape(3, 1)[2, 0])) > 1000.0
+    qw = inits[qw_key].const_value.numpy().reshape(3, 1, 16)
+    nibble0 = int(qw[0, 0, 0] & 0xF) - 8
+    assert abs(nibble0) == 1
+
+
+
