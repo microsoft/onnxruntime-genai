@@ -170,6 +170,25 @@ typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates,
 // in [2, 512].
 typedef int (*Qwen4PlaneSelectDraftInputsFn)(void* stream, void* destination, const void* templates, int words,
                                              int count, const void* control);
+// start_draft (optional export) begins a drafter step behind a verify step whose number r of committed rows only the
+// device knows: r is control word 6 plus 1, clamped to [1, rows]. In one launch it does what select_draft_inputs does
+// and copies the features of the r rows to the drafter's input; the rows of the input after them are undefined.
+typedef struct Qwen4DraftStart {
+  const void* features;  // [rows, feature_bytes]: of the verified rows
+  void* draft_features;  // [rows, feature_bytes]
+  size_t feature_bytes;  // a multiple of 16
+  void* inputs;          // the destination, the templates (one per row count) and the words of select_draft_inputs
+  const void* templates;
+  int32_t words;
+  int32_t rows;  // 1 .. QWEN4_PLANE_MAX_PREP_ROWS
+} Qwen4DraftStart;
+typedef int (*Qwen4PlaneStartDraftFn)(void* stream, const Qwen4DraftStart* draft, const void* control);
+// store_int32 (optional export) writes one int32 from a kernel. A copy of that size would make the GPU switch to its
+// copy engine and back in the middle of a step.
+typedef int (*Qwen4PlaneStoreInt32Fn)(void* stream, void* destination, int32_t value);
+// submit (optional export) hands the work queued on `stream` to the GPU, which a Windows driver may hold back until the
+// next query or synchronization. Returns 0 or a cudaError_t; unfinished work is not an error.
+typedef int (*Qwen4PlaneSubmitFn)(void* stream);
 
 // replay_state_updates keeps the first kept_count (1 .. QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) transitions of the state updates
 // of a verify step. descs holds fast_count GatedDeltaNet descriptors (kind 2) followed by generic_count descriptors of the
@@ -266,8 +285,9 @@ typedef int (*Qwen4PlanePrepTreeFn)(void* stream, const void* P, const Qwen4Tree
                                     const Qwen4TreeStepBuffers* buffers);
 // Follows the target graph of a tree step: accumulates the status words like or_status, sets the control words 3 and
 // QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD back to 0, and writes the int64 words result[1] = control word 5, result[2 + r] =
-// next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write, and all work
-// on the stream is submitted, so the caller can poll result[0]. Returns 0 or a cudaError_t.
+// next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write: the
+// caller polls result[0] after it has submitted the work of the stream (see submit). A library without the export
+// submit does that itself. Returns 0 or a cudaError_t.
 typedef int (*Qwen4PlanePublishTreeFn)(void* stream, const void* status, int status_count, void* state,
                                        const void* next_tokens, int rows, void* result, int64_t sequence);
 
