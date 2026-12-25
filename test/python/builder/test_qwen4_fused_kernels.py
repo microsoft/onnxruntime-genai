@@ -434,7 +434,8 @@ def test_the_configured_graphs_are_rewritten(tool, package):
     assert config["model"]["decoder"]["session_options"] == tool.FUSED_SESSION_OPTIONS
 
 
-def test_prompt_chunks_adapt_only_where_everything_stays_on_the_gpu(tool):
+@pytest.mark.parametrize("drafter, cost", [({"selector_top_k": 16}, 0.045), ({"selector_top_k": 32}, 0.08)])
+def test_profiles_adapt_only_where_everything_stays_on_the_gpu(tool, drafter, cost):
     def profile(name, options, **batching):
         overlay = {"model": {"decoder": {"session_options": options}}}
         return {"id": name, "overlay": {**overlay, "engine": {"dynamic_batching": batching}} if batching else overlay}
@@ -450,15 +451,39 @@ def test_prompt_chunks_adapt_only_where_everything_stays_on_the_gpu(tool):
         profile("slots", resident, max_batch_size=4, max_scheduled_tokens=16384),
         *json.loads(json.dumps(unchanged)),
     ]
-    config = {"engine": {"dynamic_batching": {"max_batch_size": 1}}, "runtime_profiles": profiles}
-    assert tool.adapt_prompt_chunks(config) == ["one slot", "slots"]
+    config = {
+        "model": {"dflash2": drafter},
+        "engine": {"dynamic_batching": {"max_batch_size": 1}},
+        "runtime_profiles": profiles,
+    }
+    assert tool.adapt_resident_profiles(config) == ["one slot", "slots"]
     one, several = (p["overlay"] for p in profiles[:2])
-    assert one["model"]["qwen4_graph"]["prefill"] == {"chunk": 10240, "max_chunk": 10240, "min_chunk": 2048}
-    assert several["model"]["qwen4_graph"]["prefill"] == {"max_chunk": 8192, "min_chunk": 2048}
+    prefill = {"chunk": 10240, "max_chunk": 10240, "min_chunk": 2048}
+    assert one["model"]["qwen4_graph"] == {"prefill": prefill, "verify_row_cost": cost}
+    assert several["model"]["qwen4_graph"] == {"prefill": {"max_chunk": 8192, "min_chunk": 2048}}
     batching = {**tool.SNAPSHOT_MEMORY, "max_snapshots": 2, "max_scheduled_tokens": 10240}
     assert one["engine"]["dynamic_batching"] == batching
     assert several["engine"]["dynamic_batching"] == {"max_batch_size": 4, "max_scheduled_tokens": 16384}
     assert profiles[2:] == unchanged
+
+
+def test_attention_projections_move_behind_the_indexer(tool, tmp_path):
+    package = _Package(tmp_path)
+    package.node("HyperConnectionLowRankMix", ["streams"], ["x"])
+    package.dense("query", "x", 32, 4)
+    package.dense("gate", "x", 32, 4)
+    package.node("MatMul", ["x", "index_weight"], ["index_keys"])
+    package.dense("key", "x", 32, 4)
+    package.node("Cast", ["x"], ["x32"], to=TensorProto.FLOAT)
+    package.node("MatMul", ["x32", "value_weight"], ["value"])
+    package.node("PackedSparseAttentionIndexer", ["index_keys"], ["indices"])
+    inputs = ["query", "key", "value", "", "", "", "", "indices", *[""] * 12, "gate"]
+    package.node("DynamicSparseAttention", inputs, ["y"])
+    model = package.model(["streams"], ["y"])
+    assert tool.order_attention_projections(model) == 5
+    names = ["x", "index_keys", "indices", "query", "gate", "key", "x32", "value", "y"]
+    assert [node.name for node in model.graph.node] == names
+    assert tool.order_attention_projections(model) == 0
 
 
 def test_a_target_that_verifies_trees_decides_on_its_rows(tool, package):

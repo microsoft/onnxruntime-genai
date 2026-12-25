@@ -10,6 +10,8 @@ Target graph:
     the rows of every step itself.
   * The recurrence's gate projection runs before the large projection that shares its input, which then directly precedes
     the mixer: the mixer loads its states while that projection runs.
+  * The projections of a sparse-attention layer run before its indexer: they load their weights while the hyper connection
+    in front of them runs, and the attention starts its loads next to the indexer.
   * With --int4-dense, the dense projections that tolerate it become INT4, without the columns nothing reads. A
     sparse-attention projection that is split right after it becomes one MatMulNBits per part: the kernels cost the same and
     prompts save the copy.
@@ -62,6 +64,11 @@ SNAPSHOT_MEMORY = {
     "max_snapshots": 1,
     "snapshot_cache": {"vram_bytes": 4 << 30, "ram_bytes": 4 << 30},
 }
+# With one slot the engine verifies only the drafts that are worth their row. A row costs 0.042 of a step with one row on
+# an RTX 5090. The rule for the selectors of a chain that do not have 16 candidates takes their probabilities as they are,
+# which are too high; the higher cost makes up for it.
+VERIFY_ROW_COST = 0.045
+RAW_VERIFY_ROW_COST = 0.08
 # With one slot the engine defers the state updates and queues the next draft early; with more it does neither. The
 # eligibility matches no device, so the profile applies only when ORTGENAI_ENABLE_RUNTIME_PROFILE names it.
 SINGLE_REQUEST_PROFILE = {
@@ -77,11 +84,14 @@ SINGLE_REQUEST_PROFILE = {
 }
 
 
-def adapt_prompt_chunks(config):
-    """Sets the prompt chunks in the runtime profiles that keep every expert and the whole KV cache on the GPU, and the
-    memory settings of snapshots, unless they have their own, in those with one slot. Returns the IDs of the profiles."""
+def adapt_resident_profiles(config):
+    """Sets the prompt chunks in the runtime profiles that keep every expert and the whole KV cache on the GPU, and in those
+    with one slot also the cost of a verify row and the memory settings of snapshots, unless they have their own. Returns
+    the IDs of the profiles."""
     adapted = []
     base = config.get("engine", {}).get("dynamic_batching", {})
+    drafter = config["model"].get("dflash2", {})
+    calibrated = drafter.get("tree_budget", 0) > 0 or drafter.get("selector_top_k", 16) == 16
     for profile in config.get("runtime_profiles", []):
         overlay = profile.get("overlay", {})
         options = overlay.get("model", {}).get("decoder", {}).get("session_options", {})
@@ -93,6 +103,8 @@ def adapt_prompt_chunks(config):
         overlay["model"].setdefault("qwen4_graph", {}).setdefault("prefill", {}).update(chunks)
         batching["max_scheduled_tokens"] = max(batching.get("max_scheduled_tokens", 0), chunks["max_chunk"])
         if single_slot:
+            cost = VERIFY_ROW_COST if calibrated else RAW_VERIFY_ROW_COST
+            overlay["model"]["qwen4_graph"].setdefault("verify_row_cost", cost)
             for name, value in SNAPSHOT_MEMORY.items():
                 batching.setdefault(name, copy.deepcopy(value))
         adapted.append(profile["id"])
@@ -244,6 +256,36 @@ def order_gate_projections(model):
         if mixer is not None and mixer.op_type == "GatedDeltaNetMixer" and mixer.input[2] == gate.output[0]:
             nodes[i - 1], nodes[i] = gate, projection
             moved += 1
+    del graph.node[:]
+    graph.node.extend(nodes)
+    return moved
+
+
+def order_attention_projections(model):
+    """Moves the projections of a sparse-attention layer, and what follows them, behind the indexer that reads their input.
+
+    ONNX Runtime runs the producers of a node beginning with the last one of the graph, so the projections then run before
+    the indexer."""
+    graph = model.graph
+    index = _Index(graph)
+    position = {id(node): i for i, node in enumerate(graph.node)}
+    order = {i: (i, 0) for i in range(len(position))}
+    moved = 0
+    for attention in (n for n in graph.node if n.op_type == "DynamicSparseAttention"):
+        indexer = index.producer.get(attention.input[7])
+        if indexer is None or indexer.op_type != "PackedSparseAttentionIndexer":
+            continue
+        # The query, the output gate, the key and the value.
+        for name in (attention.input[i] for i in (0, 20, 1, 2) if i < len(attention.input)):
+            path, node = [], index.producer.get(name)
+            while node is not None and node.op_type != "HyperConnectionLowRankMix":
+                path.append(position[id(node)])
+                node = index.producer.get(node.input[0])
+            for i in reversed(path):
+                if i < position[id(indexer)] and order[i] == (i, 0):
+                    moved += 1
+                    order[i] = (position[id(indexer)], moved)
+    nodes = [graph.node[i] for i in sorted(order, key=order.get)]
     del graph.node[:]
     graph.node.extend(nodes)
     return moved
@@ -724,6 +766,7 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
         counts["active verify rows"] = use_active_verify_rows(model)
     counts["deferred mixers"] = defer_state_updates(model, rows)
     order_gate_projections(model)
+    order_attention_projections(model)
     if any(node.op_type == "QMoE" for node in model.graph.node):
         counts["shared experts"] = fuse_shared_experts(model)
     if quantize is not None:
