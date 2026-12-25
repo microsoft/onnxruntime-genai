@@ -1923,7 +1923,9 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
     BuildHead();
   if (q.prefill.enabled) BuildFastPrefill();
   bool dflash_pads_decode_steps = false;
-  if (!model_.config_->model.dflash2.filename.empty()) {
+  if (model_.config_->model.dflash2.is_dspine2) {
+    CreateDspine2Drafter(is_session_recreation);
+  } else if (!model_.config_->model.dflash2.filename.empty()) {
     if (model_.config_->model.dflash2.is_dspark)
       throw std::runtime_error("qwen4_graph does not support model.dspark");
     if (!fold_ || !fast_ || !fast_->unified)
@@ -1991,12 +1993,14 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
     }
   }
   Reset();
-  if (dflash_) {
+  if (DraftsFromAux()) {
     const auto start = Clock::now();
     run_hints_.RequireDeterministicMoe();
     const WarmupFlag warmup_flag{run_hints_};
     const Qwen4DflashWarmupPlan warmup = PlanQwen4DflashWarmup(q.warmup, verify_rows_, num_banks_);
-    if (warmup.drafter && fast_ && fast_->unified) {
+    if (warmup.drafter && fast_ && fast_->unified && dspine2_) {
+      WarmupDspine2();
+    } else if (warmup.drafter && fast_ && fast_->unified) {
       if (max_batch_ > 1) {
         // Pre-size DFlash2 StepTensors for max_batch_ and pre-capture padded multi-slot decode graphs (b = 1..max_batch_).
         const int dflash_warm_runs =
@@ -2112,7 +2116,7 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
     }
     warmup_seconds = SecondsSince(start);
   }
-  if (q.warmup && !dflash_) {
+  if (q.warmup && !DraftsFromAux()) {
     const auto start = Clock::now();
     Warmup();
     warmup_seconds = SecondsSince(start);
@@ -2139,6 +2143,84 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
                        << " s, mtp=" << mtp_enabled_ << " fold=" << fold_ << " fast_prefill=" << (fast_ != nullptr) << std::endl;
 }
 
+void Qwen4GraphEngine::CreateDspine2Drafter(bool is_session_recreation) {
+  const auto reject = [](const std::string& reason) {
+    throw std::runtime_error("qwen4_graph: model.dspine2 " + reason);
+  };
+  if (max_batch_ != 1) {
+    reject("supports engine.dynamic_batching.max_batch_size 1 only, got " + std::to_string(max_batch_));
+  }
+  if (!fold_ || !fast_ || !fast_->unified) reject("requires the folded stack with unified prefill");
+  if (model_.dual_gpu_ || kv_streaming_ || suffix_lookup_mode_ != 0) {
+    reject("does not support a split target, streamed KV or suffix lookup");
+  }
+  // Sampled tree turns draft from the features prefill saves only for an active sampled proposal.
+  if (tree_mode_ && model_.config_->model.dflash2.sampled_proposal == Config::Model::Dflash2::SampledProposal::None) {
+    reject("verifies trees with sampled_proposal greedy_path only");
+  }
+  if (!model_.session_info_.HasOutput("aux_hidden_states")) reject("requires the target graph to expose aux_hidden_states");
+  if (verify_rows_ != static_cast<int>(Dspine2Drafter::kBlockRows) ||
+      model_.config_->model.dflash2.num_draft_tokens != static_cast<int>(Dspine2Drafter::kDrafts)) {
+    reject("drafts " + std::to_string(Dspine2Drafter::kDrafts) + " tokens for a target that verifies " +
+           std::to_string(Dspine2Drafter::kBlockRows) + " rows, not " + std::to_string(verify_rows_));
+  }
+  if (dflash_width_ != Dspine2Drafter::AuxWidth()) {
+    reject("reads auxiliary rows of " + std::to_string(Dspine2Drafter::AuxWidth()) +
+           " bfloat16 values, but the target graph produces rows of " + std::to_string(dflash_width_));
+  }
+  if (!plane_.dflash_select) reject("needs the plane export qwen4_plane_dflash_select");
+
+  // The drafter reads the target's INT8 KV cache of its five QSA layers in place and keeps its own copy of the committed
+  // recurrent state of two GatedDeltaNet layers.
+  std::vector<OrtValue*> kv_cache;
+  for (const int layer : Dspine2Drafter::kQsaLayers) {
+    for (const char* tail : {"key", "value"}) {
+      const std::string name = "past_key_values." + std::to_string(layer) + "." + tail;
+      const auto found = store_.find(name);
+      if (found == store_.end() || !found->second->value) reject("needs the target KV cache input " + name);
+      kv_cache.push_back(found->second->value.get());
+    }
+  }
+  for (size_t tap = 0; tap < Dspine2Drafter::kGdnLayers.size(); ++tap) {
+    const std::string name = "past_key_values." + std::to_string(Dspine2Drafter::kGdnLayers[tap]) + ".recurrent_state";
+    for (size_t bank = 0; bank < dspine2_states_.size(); ++bank) {
+      const auto found = banks_[bank].tensors.find(name);
+      if (found == banks_[bank].tensors.end() || found->second->type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+          found->second->Bytes() != Dspine2Drafter::kStateBytes) {
+        reject("needs the float32 [1, 32, 128, 128] target state input " + name);
+      }
+      dspine2_states_[bank][tap] = found->second->ptr;
+    }
+  }
+
+  auto draft_model = std::make_shared<BlockDrafterModel>(CreateDspine2DrafterConfig(*model_.config_), GetOrtEnv(), nullptr,
+                                                         std::function<void(OrtSessionOptions&)>{}, is_session_recreation);
+  dspine2_ = std::make_unique<Dspine2Drafter>(std::move(draft_model), plane_, stream_, *memory_info_, kv_cache);
+  if (dspine2_->DraftsTrees() != tree_mode_) {
+    reject(tree_mode_ ? "has a drafter that proposes chains, but the target verifies trees (tree_parent_ids)"
+                      : "has a drafter that proposes trees, but the target graph lacks tree_parent_ids");
+  }
+  if (deferred_state_updates_) {
+    for (int bank = 0; bank < 2; ++bank) {
+      std::array<Qwen4StateReplayDesc, Dspine2Drafter::kGdnLayers.size()> descs;
+      for (size_t tap = 0; tap < descs.size(); ++tap) {
+        descs[tap] = recurrent_replay_descs_[bank].at(Dspine2Drafter::kGdnLayers[tap]);
+        // A step that defers its updates leaves the states before its tokens in the other bank.
+        descs[tap].source_state = dspine2_states_[bank ^ 1][tap];
+        descs[tap].destination_state = dspine2_->StateBuffer(tap);
+      }
+      dspine2_replay_descs_[bank] = PlaneBuffer(plane_, sizeof(descs), stream_);
+      plane_.Check(plane_.memcpy_h2d(dspine2_replay_descs_[bank].data(), descs.data(), sizeof(descs), stream_),
+                   "upload the DSpine2 state replay");
+      SyncStream();  // `descs` dies here
+    }
+  }
+  // The target emits only the aux rows of the last verify block of a run, and the drafter ingests every run.
+  dflash_prompt_slot_rows_ = static_cast<size_t>(verify_rows_);
+  d_dflash_prompt_ = PlaneBuffer(plane_, dflash_prompt_slot_rows_ * dflash_width_ * 2, stream_);
+  for (auto& features : slot_dflash_prompt_) features = Qwen4DflashPromptFeatures{0};
+}
+
 Qwen4GraphEngine::~Qwen4GraphEngine() {
   Drain();
   ReleaseBindings();
@@ -2146,6 +2228,7 @@ Qwen4GraphEngine::~Qwen4GraphEngine() {
   if (dflash_model_) dflash_model_->session_.reset();
   dflash_.reset();
   dflash_model_.reset();
+  dspine2_.reset();
   fast_.reset();
 }
 
@@ -2528,6 +2611,7 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   inputs.has_select_req = plane_.dflash_select_req != nullptr;
   inputs.verify_rows = verify_rows_;
   inputs.tree = tree_mode_;
+  inputs.dspine2 = model_.config_->model.dflash2.is_dspine2;
   inputs.configured_margin = model_.config_->model.qwen4_graph.verify_active_rows_margin;
   inputs.configured_cost = model_.config_->model.qwen4_graph.verify_row_cost;
   inputs.active_rows = GetQwen4Env("VERIFY_ACTIVE_ROWS");
@@ -2545,6 +2629,10 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   };
   if (!fold_ || model_.config_->model.dflash2.filename.empty()) {
     unavailable("it needs the folded stack with a DFlash2 drafter");
+    return;
+  }
+  if (model_.config_->model.dflash2.is_dspine2 && !tree_mode_) {
+    unavailable("a DSpine2 chain has no probabilities to select its rows by");
     return;
   }
   if (max_batch_ != 1 || verify_rows_ <= 3) {
@@ -3047,6 +3135,7 @@ void Qwen4GraphEngine::BuildTarget() {
             d.element_size = geometry.element_size;
             d.kind = 2;
             fast_descs.push_back(d);
+            if (s == 0) recurrent_replay_descs_[k][std::stoi(lid_str)] = d;
             replay_fast_blocks_ = std::max(replay_fast_blocks_, geometry.blocks);
           } else if (kind_str == "conv_value" || kind_str == "ple_conv_value") {
             const std::string state_tail = (kind_str == "ple_conv_value") ? "ple_conv_state" : "conv_state";
@@ -4205,7 +4294,9 @@ void Qwen4GraphEngine::DescribeState() {
 }
 
 bool Qwen4GraphEngine::PrefixCachingEnabled() const {
-  return !kv_streaming_ && !model_.cptc_kv_cache_ && max_batch_ == 1 && model_.prefix_snapshot_cache_ != nullptr;
+  // The tap history of a DSpine2 drafter is not part of a snapshot.
+  return !kv_streaming_ && !model_.cptc_kv_cache_ && max_batch_ == 1 && model_.prefix_snapshot_cache_ != nullptr &&
+         !dspine2_;
 }
 
 bool Qwen4GraphEngine::ShouldCapturePrefix(size_t remaining) const {
@@ -4317,6 +4408,7 @@ void Qwen4GraphEngine::Reset() {
   host_chain_inflight_ = false;
   tree_inflight_ = false;
   tree_path_.clear();
+  dspine2_deferred_updates_ = 0;
   tree_token_budget_ = kMaxVerifyRows;
   if (tree_profile_ && tree_steps_ > 0) {
     const double steps = static_cast<double>(tree_steps_);
@@ -4331,6 +4423,7 @@ void Qwen4GraphEngine::Reset() {
   }
   pending_prefill_ple_tokens_.clear();
   if (dflash_) dflash_->ReleaseAll();
+  if (dspine2_) dspine2_->Reset();
   for (auto& features : slot_dflash_prompt_) features.Reset();
   for (auto& bank : banks_)
     if (bank.arena.data()) plane_.Check(plane_.device_memset(bank.arena.data(), 0, bank.arena.size(), stream_), "clear bank");
@@ -4665,6 +4758,7 @@ void Qwen4GraphEngine::SetPendingStateUpdates(int count) {
 
 void Qwen4GraphEngine::CommitStateUpdates(int src_bank, size_t kept_count, bool host_rows_follow) {
   if (!compact_state_updates_) return;
+  dspine2_deferred_updates_ = deferral_active_ ? static_cast<int>(kept_count) : 0;
   if (deferral_active_) {
     const int generic_count = replay_generic_count_ - replay_deferred_generic_count_;
     if (kept_count < static_cast<size_t>(verify_rows_) && generic_count > 0) {
@@ -4879,7 +4973,7 @@ void Qwen4GraphEngine::ClearSampledDraftState(int slot) {
 }
 
 bool Qwen4GraphEngine::SampledDflashActive(int slot) const {
-  return dflash_ && fold_ && verify_rows_ > 1 && token_samplers_[slot] &&
+  return DraftsFromAux() && fold_ && verify_rows_ > 1 && token_samplers_[slot] &&
          sampled_draft_callbacks_[slot] && !force_reject_ &&
          model_.config_->model.dflash2.sampled_proposal != Config::Model::Dflash2::SampledProposal::None;
 }
@@ -5378,10 +5472,14 @@ void Qwen4GraphEngine::DraftSampledSlot(int slot, const uint8_t* features, size_
   std::vector<std::vector<int32_t>> drafts;
   std::vector<std::vector<TargetTokenSelection>> draft_distributions;
   std::vector<Dflash2Lattice> lattices;
-  if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts,
-                        feed.wants_independent_sampling ? &draft_distributions : nullptr,
-                        feed.wants_lattice ? &lattices : nullptr,
-                        /*device_selection=*/false)) {
+  if (dspine2_) {
+    DraftDspine2(features, rows, anchor, /*propose=*/true, /*sampled=*/true);
+    const auto drafted = dspine2_->ReadProposal().tokens;
+    drafts.emplace_back(drafted.begin(), drafted.end());
+  } else if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts,
+                               feed.wants_independent_sampling ? &draft_distributions : nullptr,
+                               feed.wants_lattice ? &lattices : nullptr,
+                               /*device_selection=*/false)) {
     throw std::runtime_error("DFlash sampled decode could not ingest the committed target features");
   }
 
@@ -5643,7 +5741,61 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
 
 void Qwen4GraphEngine::Draft(const uint8_t* features, size_t rows, size_t position,
                              int32_t anchor, bool propose) {
+  if (dspine2_) {
+    DraftDspine2(features, rows, anchor, propose, false);
+    return;
+  }
   DraftSlot(0, features, rows, position, anchor, propose);
+}
+
+void Qwen4GraphEngine::DraftDspine2(const uint8_t* features, size_t rows, int32_t anchor, bool propose, bool sampled) {
+  if (!features || rows == 0) throw std::runtime_error("qwen4_graph: the DSpine2 drafter requires committed feature rows");
+  if (!propose) {
+    dspine2_->IngestChunk(features, rows);
+    return;
+  }
+  // The proposal conditions on the recurrent states after the rows it is given. The bank the ledger points at holds them,
+  // unless the last step deferred its updates: then the two states are replayed for the drafter alone.
+  if (dspine2_deferred_updates_ > 0) {
+    plane_.Check(plane_.replay_state_updates(stream_, dspine2_replay_descs_[ledger_.Bank() ^ 1].data(),
+                                             static_cast<int>(Dspine2Drafter::kGdnLayers.size()), 0, replay_fast_blocks_,
+                                             dspine2_deferred_updates_),
+                 "replay the DSpine2 recurrent states");
+  } else {
+    for (size_t tap = 0; tap < Dspine2Drafter::kGdnLayers.size(); ++tap) {
+      plane_.Check(plane_.memcpy_d2d(dspine2_->StateBuffer(tap), dspine2_states_[ledger_.Bank()][tap],
+                                     Dspine2Drafter::kStateBytes, stream_),
+                   "stage the DSpine2 recurrent state");
+    }
+  }
+  dspine2_->Propose(features, rows, anchor, static_cast<int64_t>(ledger_.Length()));
+  slot_draft_shared_[0] = false;
+  if (sampled) return;
+  // A single candidate per step: the selection copies the draft ids to the control words of the next verify step.
+  const int drafts = static_cast<int>(Dspine2Drafter::kDrafts);
+  if (plane_.dflash_select_req) {
+    plane_.Check(plane_.dflash_select_req(stream_, dspine2_->CandidateIds(), dspine2_->Scores(), ctl_slot(0), drafts, 1, 0),
+                 "select DSpine2 drafts on device");
+  } else {
+    plane_.Check(plane_.dflash_select(stream_, dspine2_->CandidateIds(), dspine2_->Scores(), ctl_slot(0), drafts, 1),
+                 "select DSpine2 drafts on device");
+  }
+}
+
+void Qwen4GraphEngine::WarmupDspine2() {
+  const int warm_len = std::min<int>({fast_->chunk, 512, capacity_ - 3});
+  if (warm_len < 1) return;
+  FastAppend(std::vector<int32_t>(static_cast<size_t>(warm_len), 1000));
+  FastHandoff();
+  const auto saved = slot_dflash_prompt_[0].TakeSavedChunk();
+  if (!saved) return;
+  // ORT captures the graph of the drafter after a few eager runs of it, and every number of rows replays that one graph.
+  const int runs = Qwen4WarmupRuns(dspine2_->GraphCaptureEnabled()) + 2;
+  for (int run = 0; run < runs; ++run) {
+    DraftDspine2(d_dflash_prompt_.data(), saved->rows, 1000, /*propose=*/true, /*sampled=*/false);
+    SyncStream();
+  }
+  Reset();
 }
 
 void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position,
@@ -5759,6 +5911,7 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
   decode_started_ = true;
   run_hints_.ExpectPrefillTokens(0);
   SetPendingStateUpdates(0);
+  dspine2_deferred_updates_ = 0;
   if (tree_mode_) {
     if (fast_) FastHandoff();
     if (!run_cycle) return;
@@ -5781,7 +5934,7 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
     }
     return;
   }
-  if (dflash_) {
+  if (DraftsFromAux()) {
     if (!run_cycle) return;
     FastHandoff();
     const int64_t state[2] = {pending_, static_cast<int64_t>(ledger_.Length())};
@@ -5790,7 +5943,8 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
     if (!last_chunk) throw std::runtime_error("DFlash experiment lacks prompt features");
     Draft(d_dflash_prompt_.data(), last_chunk->rows, last_chunk->position, pending_, true);
     EnqueueFold();
-    DraftAhead();
+    // A DSpine2 draft needs the states this step commits, so it is never drafted ahead.
+    if (dflash_) DraftAhead();
     return;
   }
   if (fold_) {
@@ -5877,8 +6031,8 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
   result.accepted = acc_count > 0;
   result.accepted_count = static_cast<int>(acc_count);
   result.proposed_count = mtp_enabled_ ? (verify_rows_ - 1) : 1;
-  result.draft_forward_count = dflash_ ? 1 : result.proposed_count;
-  result.draft_forward_shared = dflash_ && slot_draft_shared_[slot_idx];
+  result.draft_forward_count = DraftsFromAux() ? 1 : result.proposed_count;
+  result.draft_forward_shared = DraftsFromAux() && slot_draft_shared_[slot_idx];
   result.target_forward_group = slot_target_group_[slot_idx];
   const int64_t status = record[4];
   result.new_pending = static_cast<int64_t>(static_cast<int32_t>(raw5 & 0xFFFFFFFFu));
@@ -6256,10 +6410,11 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
     EnqueueNextTreeStep(dirs_[verify_rows_ - 1][prev_bank].auxiliary, step, ledger_.Length() - step);
     return;
   }
-  // The drafter does not read the recurrent states, so a DFlash2 step launches it first: the device drafts while the
-  // host enqueues the state updates.
+  // The DFlash2 drafter does not read the recurrent states, so a DFlash2 step launches it first: the device drafts while
+  // the host enqueues the state updates. A DSpine2 drafter reads the committed states, so its step commits them first.
   const bool commit_after_draft = dflash_ && want_more && (!token_samplers_[0] || SampledDflashActive(0));
-  if (!commit_after_draft) CommitStateUpdates(prev_bank, step);
+  if (!commit_after_draft)
+    CommitStateUpdates(prev_bank, step, /*host_rows_follow=*/dspine2_ && want_more && SampledDflashActive(0));
   ledger_.Advance(step);
   ledger_.CheckDeviceLength(record.new_length);
   if (token_samplers_[0]) {
@@ -6267,7 +6422,9 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
     if (want_more) {
       if (SampledDflashActive(0)) {
         DraftSampledSlot(0, slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_);
-        CommitStateUpdates(prev_bank, step, /*host_rows_follow=*/!sampled_draft_tokens_[0].empty());
+        if (commit_after_draft) {
+          CommitStateUpdates(prev_bank, step, /*host_rows_follow=*/!sampled_draft_tokens_[0].empty());
+        }
       }
       EnqueueSampledStep(0);
     } else if (host_state_ahead_) {
@@ -6286,6 +6443,12 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
     pending_ = static_cast<int32_t>(record.new_pending);
   }
   if (!want_more) return;
+  if (dspine2_) {
+    pending_ = static_cast<int32_t>(record.new_pending);
+    Draft(slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_, true);
+    EnqueueFold();
+    return;
+  }
   if (dflash_) {
     pending_ = static_cast<int32_t>(record.new_pending);
     if (std::exchange(drafted_ahead_, false)) {
@@ -6995,6 +7158,8 @@ Qwen4ActiveVerifyRowsPolicy ResolveQwen4ActiveVerifyRowsPolicy(const Qwen4Active
       policy.param_milli = std::clamp(static_cast<int>(std::lround(*inputs.configured_cost * 1000.0f)), 1, 4095);
     } else if (offload) {
       policy.param_milli = kQwen4OffloadVerifyRowCostMilli;
+    } else if (inputs.tree && inputs.dspine2) {
+      policy.param_milli = kQwen4Dspine2TreeVerifyRowCostMilli;
     } else {
       policy.param_milli = policy.rule == Qwen4DflashRule::kCalRate ? kQwen4CalibratedFullGpuVerifyRowCostMilli
                                                                     : kQwen4FullGpuVerifyRowCostMilli;
@@ -7375,6 +7540,8 @@ std::unique_ptr<Config> PreflightQwen4GraphModelConfig(std::unique_ptr<Config> c
   ValidateQwen4PrefillChunk(q);
   if (!config->model.dflash2.filename.empty() && config->model.dflash2.is_dspark)
     throw std::runtime_error("qwen4_graph does not support model.dspark");
+  if (config->model.dflash2.is_dspine2 && ResolveQwen4MaxBatchSize(*config) != 1)
+    throw std::runtime_error("qwen4_graph: model.dspine2 supports engine.dynamic_batching.max_batch_size 1 only");
   if (q.kv_capacity <= Qwen4DecodeDevice::kReservedTail)
     throw std::runtime_error("model.qwen4_graph.kv_capacity must exceed " +
                              std::to_string(Qwen4DecodeDevice::kReservedTail));
@@ -7472,7 +7639,9 @@ size_t ResolveQwen4DflashReservedBlocks(const Config& config, size_t block_size,
   Config dflash_cfg = config;
   auto& dflash = dflash_cfg.model.dflash2;
   if (dflash.num_hidden_layers <= 0) dflash.num_hidden_layers = 5;
-  if (dflash.num_key_value_heads <= 0) dflash.num_key_value_heads = 8;
+  // A DSpine2 drafter has no cache pool, so its section does not state the geometry of one: assume the two KV heads of the
+  // DFlash 2 packages, so that the same num_blocks leaves the same target capacity.
+  if (dflash.num_key_value_heads <= 0) dflash.num_key_value_heads = dflash.is_dspine2 ? 2 : 8;
   if (dflash.head_size <= 0) dflash.head_size = 128;
   if (dflash.block_size <= 0) dflash.block_size = 8;
   if (dflash.sliding_window <= 0) dflash.sliding_window = 2048;

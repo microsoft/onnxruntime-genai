@@ -1919,6 +1919,25 @@ struct Dflash2_Element : JSON::Element {
       throw std::runtime_error(
           "adaptive_tree_budget must be smaller than tree_budget and needs adaptive_tree_cost_ratio > 0");
     }
+    if (v_.is_dspine2) {
+      // The drafter graph proposes one greedy chain or one best-first tree of seven tokens: its geometry is fixed by the
+      // package contract. A smaller tree_budget verifies only the best nodes of the tree.
+      if (v_.is_ubtree && (v_.tree_budget < 1 || v_.tree_budget > 7)) {
+        throw std::runtime_error("model.dspine2.tree_budget must be in [1, 7], or 0 for a chain");
+      }
+      if (v_.sampled_proposal == Proposal::Independent || v_.sampled_proposal == Proposal::Lattice) {
+        throw std::runtime_error("model.dspine2.sampled_proposal must be greedy_path or none");
+      }
+      const auto require = [](int& value, int required, const char* key) {
+        if (value != 0 && value != required) {
+          throw std::runtime_error(std::string{"model.dspine2."} + key + " must be " + std::to_string(required));
+        }
+        value = required;
+      };
+      require(v_.block_size, 8, "block_size");
+      require(v_.num_draft_tokens, 7, "num_draft_tokens");
+      require(v_.selector_top_k, 1, "selector_top_k");
+    }
   }
 
  private:
@@ -3266,16 +3285,23 @@ struct Model_Element : JSON::Element {
       CheckQwen4GraphSpelling(graph_spelling_, name, "model");
       return qwen4_graph_;
     }
-    if (name == "dflash2" || name == "dspark" || name == "ubtree") {
-      // DSpark and UBTree share the block-drafter runtime under model.dflash2.
+    if (name == "dflash2" || name == "dspark" || name == "ubtree" || name == "dspine2") {
+      // DSpark, UBTree and DSpine2 share the block-drafter section under model.dflash2.
       const bool is_dspark = name == "dspark";
+      const bool is_dspine2 = name == "dspine2";
       if ((local_block_drafter_alias_.has_value() && *local_block_drafter_alias_ != name) ||
-          (block_drafter_alias_.has_value() && *block_drafter_alias_ != is_dspark)) {
-        throw std::runtime_error("Only one block drafter (dflash2, dspark, or ubtree) may be configured");
+          (block_drafter_alias_.has_value() && *block_drafter_alias_ != is_dspark) ||
+          (block_drafter_alias_.has_value() && v_.dflash2.is_dspine2 != is_dspine2)) {
+        throw std::runtime_error("Only one block drafter (dflash2, dspark, ubtree, or dspine2) may be configured");
+      }
+      if (is_dspine2 && !block_drafter_alias_.has_value()) {
+        // The drafter proposes one greedy path; a package that leaves the policy out gets sampled turns with drafts.
+        v_.dflash2.sampled_proposal = Config::Model::Dflash2::SampledProposal::GreedyPath;
       }
       local_block_drafter_alias_ = std::string{name};
       block_drafter_alias_ = is_dspark;
       v_.dflash2.is_dspark = is_dspark;
+      v_.dflash2.is_dspine2 = is_dspine2;
       if (name == "ubtree") v_.dflash2.is_ubtree = true;
       v_.dflash2.configured_alias_is_dspark = is_dspark;
       return dflash2_;
@@ -5034,10 +5060,11 @@ void WarnOnClampedDraftWidth(const Config& config) {
   if (requested <= drafter_cap) {
     return;
   }
+  const char* alias = dflash2.is_dspark ? "dspark" : (dflash2.is_dspine2 ? "dspine2" : "dflash2");
   const std::string field =
       dflash2.tree_budget > 0
           ? "model.ubtree.tree_budget"
-          : (std::string{"model."} + (dflash2.is_dspark ? "dspark" : "dflash2") + ".num_draft_tokens");
+          : (std::string{"model."} + alias + ".num_draft_tokens");
   try {
     Log("warning", "speculative.max_draft_tokens is " + std::to_string(requested) + " but " +
                        field + " is " + std::to_string(drafter_cap) +

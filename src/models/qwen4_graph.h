@@ -37,6 +37,7 @@
 #include "../dflash2_drafter.h"
 #include "qwen4_decode_device.h"
 #include "qwen4_dflash_prompt.h"
+#include "qwen4_dspine2_drafter.h"
 #include "qwen4_graph_plane.h"
 #include "qwen4_graph_split.h"
 #include "qwen4_ort_env.h"
@@ -575,6 +576,8 @@ const char* Qwen4DflashRuleName(Qwen4DflashRule rule) noexcept;
 inline constexpr int kQwen4OffloadVerifyRowCostMilli = 120;
 inline constexpr int kQwen4FullGpuVerifyRowCostMilli = 50;
 inline constexpr int kQwen4CalibratedFullGpuVerifyRowCostMilli = 30;
+// Trees of DSpine2 on a full GPU: their paths carry calibrated probabilities, so the last nodes pay for a row's real cost.
+inline constexpr int kQwen4Dspine2TreeVerifyRowCostMilli = 10;
 inline constexpr int kQwen4DefaultCurveScaleMilli = 1000;
 
 // What ConfigureActiveVerifyRows reads. The strings are the raw environment values (empty when unset):
@@ -587,6 +590,7 @@ struct Qwen4ActiveVerifyRowsInputs {
   bool selector_is_top16{};        // model.dflash2.selector_top_k == 16
   bool has_select_req{};           // the plane exports dflash_select_req
   bool tree{};                     // tree verification: the host sizes the tree, so the chain rules do not apply
+  bool dspine2{};                  // the drafter is DSpine2
   int verify_rows{};
   std::optional<int> configured_margin;  // model.qwen4_graph.verify_active_rows_margin
   std::optional<float> configured_cost;  // model.qwen4_graph.verify_row_cost
@@ -1292,6 +1296,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   struct HostRows {
     std::span<const int32_t> tokens, parents, depths;  // verify_rows_ entries each
     int active_rows{};                                 // for the active-row control word; 0: all rows count
+    // A tree in device memory instead: tokens holds the root's token alone and the plane counts the active rows.
+    const Qwen4DraftedTree* drafted{};
   };
   // At the start of decoding: reads the context of the prompt.
   void ReadHostContext();
@@ -1326,6 +1332,13 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // blocks the path closed and replays the path's transitions from the pre-step bank.
   uint8_t* TreeLinearParents(int64_t rows);
   void DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor);
+  // Leaves the tree in device memory: EnqueueTreeStep has the plane prepare its rows there (PrepDraftedTree, false when the
+  // plane cannot) and WaitTreeStep takes it from host memory with the results (TakeDraftedTree). ReadDraftedTree reads it back
+  // before the step instead.
+  void DraftDspine2Tree(const uint8_t* features, size_t rows, int32_t anchor);
+  bool PrepDraftedTree();
+  void TakeDraftedTree();
+  void ReadDraftedTree();
   void SetTreeRows(int32_t anchor, std::span<const int32_t> tokens, std::span<const int32_t> parents,
                    std::span<const int32_t> depths);
   // Drafts the tree below the pending token from its committed features and verifies it.
@@ -1341,6 +1354,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
   bool tree_mode_{false};
   bool tree_inflight_{false};
+  bool tree_on_device_{false};   // the drafter's proposal is the tree of the step; tree_nodes_ is the most it can have
+  PlaneHostBuffer tree_result_;  // Qwen4DraftedTree::result of the step
   int tree_nodes_{0};
   std::vector<int32_t> tree_tokens_;   // rows: [0] root, then the nodes; padding rows repeat the root token
   std::vector<int32_t> tree_parents_;  // rows: -1 for the root, padding rows hang off the root
@@ -1396,6 +1411,14 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
                                   std::deque<PlaneBuffer>& fallback_owned);
   void Warmup();
   void Draft(const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
+  // True when the drafter reads the target's aux rows (DFlash2 or DSpine2).
+  bool DraftsFromAux() const noexcept { return dflash_ != nullptr || dspine2_ != nullptr; }
+  // DSpine2: ingests the committed aux rows of a chunk (propose == false) or drafts the next block from them. A
+  // proposal reads two committed recurrent states, so the state updates have to be committed or deferred first.
+  // `sampled`: the proposal goes to the host (the greedy path of a sampled step) rather than to the control words.
+  void DraftDspine2(const uint8_t* features, size_t rows, int32_t anchor, bool propose, bool sampled);
+  void CreateDspine2Drafter(bool is_session_recreation);
+  void WarmupDspine2();
   // `ahead`: the cycle in flight decides how many of the rows are committed and the anchor (see DraftAhead).
   void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose,
                  bool ahead = false);
@@ -1606,6 +1629,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int replay_fast_count_{0};
   int replay_generic_count_{0};
   int replay_fast_blocks_{0};
+  std::map<int, Qwen4StateReplayDesc> recurrent_replay_descs_[2];  // per source bank and layer, of slot 0
   Bank banks_[kMaxBanks + 1];  // last = scratch sink for S=1 present_mid
   RowInputs inputs_[kMaxVerifyRows];
   Direction dirs_[kMaxVerifyRows][kMaxBanks];  // [rows-1][phase]
@@ -1782,6 +1806,13 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int active_target_phase_{0};
   std::shared_ptr<Dflash2Model> dflash_model_;
   std::unique_ptr<Dflash2Drafter> dflash_;
+  std::unique_ptr<Dspine2Drafter> dspine2_;  // set instead of dflash_ by a model.dspine2 package
+  // [bank][GatedDeltaNet tap]: the recurrent state of Dspine2Drafter::kGdnLayers in the banks of the target
+  std::array<std::array<const uint8_t*, Dspine2Drafter::kGdnLayers.size()>, 2> dspine2_states_{};
+  // A step that defers its state updates commits these two states for the drafter alone: per source bank the replay into the
+  // drafter's buffers, and the accepted transitions of the last step (0: the bank holds the committed states).
+  PlaneBuffer dspine2_replay_descs_[2];
+  int dspine2_deferred_updates_{0};
   PlaneBuffer d_dflash_prompt_;
   size_t dflash_prompt_slot_rows_{};  // rows one slot's slice of d_dflash_prompt_ holds (Qwen4DflashPromptSlotRows)
   PlaneBuffer d_dflash_step_aux_;     // aux rows of the verify steps, verify_rows_ per slot

@@ -264,6 +264,24 @@ typedef struct Qwen4TreeStepBuffers {
 // table (see prep_tree_staged), cudaErrorInvalidValue for a malformed tree, otherwise 0 or a cudaError_t.
 typedef int (*Qwen4PlanePrepTreeFn)(void* stream, const void* P, const Qwen4TreeStep* step,
                                     const Qwen4TreeStepBuffers* buffers);
+// A tree that a drafter left in device memory: node i is row i + 1. The nodes come best first, each one behind its parent.
+typedef struct Qwen4DraftedTree {
+  const int32_t* tokens;   // [nodes]
+  const int32_t* parents;  // [nodes]: the row of the parent, 0 .. i
+  const float* log_probs;  // [nodes]: of the path to the node; read with a row_cost only
+  int32_t nodes;           // 1 .. rows - 1 of the step
+  int32_t min_nodes;       // kept whatever their probabilities
+  float row_cost;          // 0 keeps all nodes, else the n best with the largest (1 + sum of exp(log_probs)) / (1 + n * row_cost)
+  int32_t reserved;
+  int32_t* result;  // host memory that the device can write, [1 + 2 * rows]: the nodes kept (-1 for a parent that is not a
+                    // row before its node, which leaves the root alone), the tokens and the parents of the rows
+} Qwen4DraftedTree;
+// prep_tree for a drafted tree (optional export "qwen4_plane_prep_drafted_tree"), so the verify step can be enqueued behind the
+// drafter without a read back. `step` gives the length, the context, the rows, pending_updates and the token of row 0; the
+// rest comes from `tree`. The rows after the tree repeat row 0 below the root; with a row_cost they are not active rows. The
+// host may read tree->result once publish_tree has stored the sequence number of the step.
+typedef int (*Qwen4PlanePrepDraftedTreeFn)(void* stream, const void* P, const Qwen4TreeStep* step,
+                                           const Qwen4DraftedTree* tree, const Qwen4TreeStepBuffers* buffers);
 // Follows the target graph of a tree step: accumulates the status words like or_status, sets the control words 3 and
 // QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD back to 0, and writes the int64 words result[1] = control word 5, result[2 + r] =
 // next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write, and all work

@@ -101,6 +101,36 @@ drafter; a chain target of an older package is migrated to the same graph (`make
 - `ORT_QWEN4_TREE_PROFILE=1` prints the host time of the tree phases (draft, enqueue, wait, commit) at every reset;
   `2` also reports slow drafter runs.
 
+## DSpine2 drafter
+
+A `qwen4_graph` package with a `model.dspine2` section (an alias of the block-drafter section `model.dflash2`, built by
+`tools/python/qwen4/build_dspine2_package.py`) speculates with the DSpine2 drafter, which owns no draft cache. The target
+graph writes a 21,504-column `aux_hidden_states` row per verified token (the feature taps, the Gated DeltaNet taps of layers
+34 and 38, `h_prev` and the QSA block ids; see the builder README). After every verify step the engine commits the Gated
+DeltaNet state updates first, then runs the drafter session on its own stream with the last `min(rows, 8)` aux rows of the
+step, the pending token, the committed length, the committed recurrent states of layers 34 and 38 and the INT8 key and value
+buffers of the QSA layers 23, 27, 31, 35 and 39. The three-row history of the Gated DeltaNet taps that the drafter needs
+travels from step to step in a static buffer, so with `enable_cuda_graph` in the drafter's `session_options` the session is
+captured once and replayed. The drafter proposes either a greedy chain of seven tokens or, with `tree_budget` (1 to 7), a
+best-first tree of seven tokens. A chain goes through the same selection as a DFlash2 chain (`sampled_proposal`
+`greedy_path`, the default, or `none`). A tree is verified like a UBTree one: the target needs `tree_parent_ids`, the walk
+takes the target's own token at every node and follows the child that equals it, so sampling stays exact.
+
+- The geometry is fixed by the package contract: `block_size` 8, `num_draft_tokens` 7 and `selector_top_k` 1 (a key left out
+  takes this value, another value is an error), and the `lattice` and `independent` proposals are rejected. `tree_budget` has
+  to match the package: a drafter with the output `draft_parents` needs it and a target with `tree_parent_ids`, any other
+  drafter rejects it. A budget below 7 verifies the best nodes of the tree.
+- The tree stays in device memory: the plane prepares the verify rows from it (`prep_drafted_tree`), so the verify graph is
+  enqueued right behind the drafter, and the host reads the tree with the results of the step. A plane without that export,
+  or a staged PLE table, reads the tree back first.
+- Every run of the target graph returns only the last `min(S, 8)` aux rows of its `S` rows; the engine reads no other row.
+- The drafter serves one request slot: `engine.dynamic_batching.max_batch_size` must be 1. The folded unified fast path is
+  required. A second GPU, KV streaming and suffix lookup are not available, a chain has no active verify rows, and there is
+  no draft-ahead: the drafter needs the state the verify step has just committed, so every step runs the verify graph and
+  then the drafter graph. The Gated DeltaNet updates of a `pending_state_update.*` target are deferred to the next step as
+  for DFlash2; only those of layers 34 and 38 are also replayed at once, into the drafter's own state buffers.
+- Prefix caching is off: the history of the Gated DeltaNet taps is not part of a prefix snapshot.
+
 ## Static backend that selects its own tokens
 
 The `qwen4_graph` model type (Qwen3.8-Flash CUDA-graph decode with a built-in multi-token-prediction loop: an MTP head
@@ -236,7 +266,8 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   `model.qwen4_graph.verify_row_cost` (0.001 to 4.095) replaces the default row cost of the placement, so a runtime profile
   can set it for its device; `ORT_QWEN4_VERIFY_ROW_COST` overrides it. A UBTree package uses the same cost to size its
   trees: the host keeps the n best nodes for which (1 + the sum of their path probabilities) / (1 + n * cost) is
-  largest, and the verify kernels skip the rows after them. A tree has no other rule, no margin and no curve scale;
+  largest, and the verify kernels skip the rows after them (DSpine2 trees default to a cost of 0.01 when all experts are
+  on the GPU). A tree has no other rule, no margin and no curve scale;
   `ORT_QWEN4_VERIFY_ACTIVE_ROWS=off` verifies all of its rows. A chain of drafts that were sampled from their
   distributions (`sampled_proposal` `lattice` or `independent`) also uses the same cost, whatever the rule: it ends before
   the first draft whose chance of being accepted, estimated from its distribution, is not worth another row.

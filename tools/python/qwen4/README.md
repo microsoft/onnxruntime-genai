@@ -780,3 +780,146 @@ When MoE CPU/GPU offload is enabled on single-slot unified targets (`max_batch_s
 ### Prefix snapshots of long prompts
 
 The engine saves the state of a prompt for later requests with the same prefix: 2.9 GB for 255K tokens of Qwen4-35B. The Qwen4-35B profile `consumer-gpu-32gb` keeps 1 GiB of device memory free when it saves one and moves a snapshot that does not fit to host memory (up to 4 GiB). Beyond about 170K tokens, a snapshot in device memory would fill the card, and Windows would page device memory while decoding.
+
+## 9. DSpine2 Packages (`build_dspine2_package.py`)
+
+`build_dspine2_package.py` turns a Qwen4-35B-A3B DFlash2 package into one that speculates with the Tencent DSpine2 b8 drafter
+(`Qwen4-35B-A3B-DSpine2-b8`: 8-row blocks, 7 draft tokens). The recommended package drafts a **tree** and takes its target from a
+UBTree package, which has the same weights as the DFlash2 one plus the `tree_parent_ids` wiring:
+
+```bash
+python tools/python/qwen4/build_dspine2_package.py \
+  --source /data/models/Qwen4-35B-A3B-ONNX-v2/qmoe_int4_Q4_ubtree \
+  --out /data/models/Qwen4-35B-A3B-ONNX-v2/qmoe_int4_Q4_dspine2_tree \
+  --drafter /data/models/Qwen4-35B-A3B-DSpine2-b8 --target-hf /data/models/Qwen4-35B-A3B \
+  --quant int4 --fused all --tree-temperature 1.75 \
+  --notes-dir ~/git/dev/models/Qwen4-35B-A3B/qmoe_int4_Q4_dspine2_tree
+```
+
+Without `--tree-temperature` and with a DFlash2 source the drafter proposes its greedy chain:
+
+```bash
+python tools/python/qwen4/build_dspine2_package.py \
+  --source /data/models/Qwen4-35B-A3B-ONNX-v2/qmoe_int4_Q4_dflash2-dymoo \
+  --out /data/models/Qwen4-35B-A3B-ONNX-v2/qmoe_int4_Q4_dspine2 \
+  --drafter /data/models/Qwen4-35B-A3B-DSpine2-b8 --target-hf /data/models/Qwen4-35B-A3B \
+  --quant int4 --fused all \
+  --notes-dir ~/git/dev/models/Qwen4-35B-A3B/qmoe_int4_Q4_dspine2
+```
+
+Without `--quant` and `--fused` (the defaults are `none`) the drafter is the plain BF16 ONNX graph: it runs on every GPU the target
+runs on, and it is slow (a step of 9.2 ms against 4.5 ms for DFlash2 on an H200). `--quant int4 --fused all` is the recommended
+build; it needs an sm_90 GPU (H100, H200), and the INT4 tail op at least 128 SMs (H100 SXM and H200 have 132, H100 PCIe 114).
+
+DSpine2 is not a drop-in replacement of the DFlash2 drafter. It has no draft cache of its own: it reads the INT8 QSA KV cache of
+the target, the committed Gated DeltaNet states of layers 34 and 38, and, for the last verified row, the feature taps, the input of
+the LM head (`h_prev`) and the block selection of the five QSA indexers. The package therefore differs from its source in four ways:
+
+| Change | Detail |
+|---|---|
+| `model_int8kv.onnx` | the `aux_hidden_states` output is widened from 10,240 to 21,504 columns per row: `[0, 10240)` the feature taps of layers 20/24/28/32/36, `[10240, 14336)` the Gated DeltaNet taps of layers 34 and 38, `[14336, 16384)` `h_prev`, `[16384, 21504)` the first-token block ids of the indexers of layers 23/27/31/35/39 (`id = first_token / 4 + 1`, 0 is padding) as exact bf16 pairs `[hi, lo]` with `hi = id / 256`, `lo = id % 256`. A run keeps the last `min(S, 8)` rows of every part (`Slice` nodes, the rows `h_prev` already has), so a prefill chunk of more than 8 rows still concatenates. The new nodes only read tensors the graph already computes; with `--fused` one op, `Dspine2AuxRows`, builds the whole output in 3 µs, otherwise it is about 14 small kernels and 8 copies (40 µs per step); the builder finds the taps structurally and fails without output when the graph does not have the expected form |
+| `dspine2.onnx` + `dspine2.onnx.data` | the drafter, exported from the checkpoint with the embedding and the LM head of `--target-hf` and the INT8 KV scales of the target graph, so it must be re-exported for every source package (`--reuse-drafter` takes an earlier export of the same source). `--quant` and `--fused` (below) change its weights and nodes |
+| `genai_config.json` | `model.dflash2` becomes `model.dspine2` (same session options, CUDA graph included); `max_batch_size` and `num_blocks` leave every runtime profile because the DSpine2 verify and drafter run with one request slot |
+| `weights_pool.txt` | the `session dflash2` lines are dropped; the drafter owns its weights |
+| `libdspine2_ops.so` | only with `--fused`: the fused drafter ops and `Dspine2AuxRows`, registered by `custom_ops_library` in the `session_options` of `model.dspine2` and `model.decoder` |
+
+### Drafter weights: `--quant`
+
+The drafter streams 3.2 GB of BF16 weights per step. `--quant int4` (also `p1`, `int8`, `none` or rules such as
+`'lm_head_w=4,*=8'`) rewrites its GEMMs to prepacked SM80 `MatMulNBits` (block 32, `weight_prepacked=1`, BF16 scales; unfused: all
+98 weights, 2.3 GB become 0.65 GB; with `--fused all` the ONNX GEMMs that remain are 40 weights, 2.16 GB become 0.61 GB). The
+embedding table and the weights multiplied in FP32 stay as they are
+(`dspine2_quantize.NEVER`). INT4 of every weight does not change the teacher-forced acceptance length measured by
+`dspine2_tf_eal.py --quant` (INT8: the same). The builder packs on the GPU: give it a CUDA device (`CUDA_VISIBLE_DEVICES`),
+packing on the CPU takes minutes.
+
+### Fused drafter ops: `--fused`
+
+The unfused drafter is about 2,100 ONNX nodes and 1,550 CUDA kernels per step. `--fused all` (or a list of the regions of
+`dspine2_onnx.FUSED_REGIONS`) replaces regions by the custom ops of [`dspine2_ops/`](dspine2_ops/README.md) (sm_90 only:
+`--custom-ops-lib` takes a prebuilt `libdspine2_ops.so`, otherwise the builder compiles one with `nvcc`). The drafter becomes 128
+nodes; its CUDA graph takes 0.92 ms on an H200 (unfused about 5 ms, DFlash2: 0.43 ms). The GEMMs of the fused
+regions stay ONNX nodes so that `--quant` still rewrites them, with two exceptions: the GEMMs of the tail (`tail` region: the seven
+sequential steps after the shortlist) run inside the op, which streams them as packed 4-bit weights when `--quant` gives all six
+of them 4 bits (the op `Dspine2TailStepsQ4`, needs at least 128 SMs; any other policy keeps BF16 weights and the op
+`Dspine2TailSteps`), and the fused Gated DeltaNet projection `gdn_w_all_*` has 17 rows: `--quant int4` relies on the tensor-core
+GEMV of ONNX Runtime for 17 to 24 rows of that shape. With an ONNX Runtime that lacks it, keep those weights in BF16
+(`--quant "gdn_w_all_*=16,*=4"`), which is faster there.
+
+### Tree drafts: `--tree-temperature`
+
+The tail of the drafter is a sequential model: each draft depends on the tokens before it, so it gives real conditional
+probabilities. `Dspine2TailStepsQ4` uses them for a best-first search: from the pending token it repeatedly adds the most probable
+continuation of any path, until the tree has seven tokens, which is the same eight verify rows as the chain. The temperature only
+softens the probabilities that rank the nodes; 1.75 accepted most in teacher-forced replays, sampled and greedy
+(`dspine2_tf_eal.py --tail chain tree:7:1.75`: T=1 3.07 to 3.64, greedy 3.32 to 4.03 tokens per step). The kernel evaluates four
+nodes per round, the known ones and guesses from the first pass, so a tree takes about three rounds instead of seven; the guesses
+change the time and never the tree.
+
+`tree_budget` is 7 in the config. The runtime drops the last nodes of a tree when they are not worth a verify row; with all
+experts on the GPU DSpine2 trees use a row cost of 0.01, so that is rare.
+
+### Performance (H200, one request, SPEED-Bench harness)
+
+Against the DFlash2 package `qmoe_int4_Q4_dflash2-dymoo`: 6 suites, 139 requests, 1,024 new tokens per request, CUDA graphs, base
+config (`ORTGENAI_ENABLE_RUNTIME_PROFILE=none`), sampling at T=1, top-k 20, top-p 0.95. AL = tokens per verify step, speed in
+decode tokens per second. The tree package, both packages on the same ONNX Runtime and GenAI build (T=1: mean of three paired
+runs, x1.081, x1.081 and x1.062; the others: one pair):
+
+| Sampling | DFlash2 AL / tok/s / ms per step | DSpine2 tree AL / tok/s / ms per step | AL | tok/s |
+|---|---:|---:|---:|---:|
+| T=1 | 2.909 / 643.0 / 4.524 | 3.590 / 691.3 / 5.194 | x1.234 | **x1.075** |
+| greedy | 3.164 / 691.8 / 4.573 | 3.995 / 769.9 / 5.189 | x1.263 | **x1.113** |
+| T=1, 100K context | 2.751 / 544.7 / 5.051 | 3.555 / 609.3 / 5.834 | x1.292 | **x1.119** |
+| greedy, 100K context | 3.002 / 587.3 / 5.112 | 4.066 / 697.9 / 5.827 | x1.354 | **x1.188** |
+
+The gain grows with the context, because the acceptance does and the step does not. At T=1 the short qualitative prompts (about 100
+tokens) are 4% slower than with DFlash2 (x0.961), 1K prompts x1.027, 2K x1.062, 8K x1.086, 16K x1.102 and 32K x1.141.
+
+These numbers need an ONNX Runtime whose `PackedSparseAttentionIndexer` merges the path blocks of a tree when it emits the
+selection and whose `MatMulNBits` has the 17 to 24 row tensor-core GEMV; without them a step takes 0.12 ms longer (x1.053 at T=1).
+
+The chain package (`--source` a DFlash2 package, no `--tree-temperature`):
+
+| Sampling | DFlash2 AL / tok/s / ms per step | DSpine2 chain AL / tok/s / ms per step | AL | tok/s |
+|---|---:|---:|---:|---:|
+| T=1 | 2.885 / 642.1 / 4.493 | 3.202 / 603.8 / 5.304 | x1.110 | **x0.940** |
+| greedy | 3.155 / 692.3 / 4.557 | 3.717 / 705.0 / 5.273 | x1.178 | **x1.018** |
+
+A chain accepts 11% (T=1) to 18% (greedy) more tokens per step, and the gain grows with the context (greedy: x1.095 at the
+qualitative prompts, x1.265 at 32K), but its step is about 0.7 ms longer: the drafter takes 0.92 ms against 0.43 ms, the verify
+with the widened `aux_hidden_states` 0.22 ms longer (4.23 ms against 4.01), and the commit, the fold and the gaps between the two
+graphs 0.06 ms longer (CUDA-graph trace of the 2K suite, greedy; the GPU is busy for 98% of the step). Net, greedy decoding is
+1.8% faster (x1.090 at 32K, x1.062 at 16K, x0.947 at the short qualitative prompts)
+and T=1 decoding is 6% slower (only the 32K suite wins, x1.038). The same package without `--quant` and `--fused` runs at x0.54
+(T=1), with `--quant int4` only at x0.59.
+
+The output of a greedy run of the chain package is token identical to the one of the DFlash2 package for 133 of 139 requests (the
+others diverge at numerical near ties). A tree package, a UBTree one as well, is not comparable token by token: its target computes
+the Gated DeltaNet recurrence with another, equivalent formula, so the tokens depend at rounding level on how they were grouped into
+steps. The tokens a step accepts do not depend on the other branches of its tree. The INT4 drafter picks its CUTLASS GEMM tactics by timing at the first run of a
+session, so its proposals, and with them the tokens at near ties and AL (T=1: +-3% between sessions), vary at rounding level.
+`ep.cuda.gemm_tactic_cache_prefix` with `ep.cuda.gemm_tactic_cache_mode` `save` (once) and `load` pins them for A/B comparisons.
+
+### Running a DSpine2 package
+
+* The path serves one request at a time: the load rejects `max_batch_size` other than 1, a split (dual-GPU)
+  target, streamed KV and suffix lookup, and `sampled_proposal` other than `greedy_path` / `none`. Prefix snapshots of prompts are
+  off (the tap history of the drafter is not part of a snapshot).
+* The package accepts sessions of up to `kv_capacity - 4` tokens (`model.qwen4_graph.kv_capacity` is 33,032). A 256K session needs
+  a config overlay `{"model": {"qwen4_graph": {"kv_capacity": 262152}}}` (`og.Config.overlay`); the `num_blocks` of the package
+  cover it.
+* On a device with more than 30 GB the runtime selects one of the profiles `consumer-gpu-32gb` / `-48gb` / `-64gb`, which set
+  `prefill.min_chunk` to 2048 (the base config has none). With it decoding fails with an illegal memory access; the DFlash2 v2
+  package fails the same way, and the cause is not known. Run these packages with `ORTGENAI_ENABLE_RUNTIME_PROFILE=none`, which
+  selects the base config.
+
+The target weights, PLE data and tokenizer files are hard linked from the source package. The exporter needs torch with CUDA, `onnx`,
+`onnx_ir`, `onnxscript` and `safetensors`; the tests of the graph surgery and the package transform need only `onnx`:
+
+```bash
+cd test/python/builder && python -m pytest test_qwen4_dspine2_package.py -q
+```
+
+The drafter graph (`dspine2_onnx.py`) is checked against the PyTorch reference of the checkpoint (`dspine2_reference.py`), and
+`dspine2_tf_eal.py` measures its acceptance length with teacher-forced replays of recorded rollouts.
