@@ -168,6 +168,7 @@ struct Qwen4Plane {
   Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};
   Qwen4PlanePrepTreeStagedFn prep_tree_staged{};
   Qwen4PlanePrepTreeFn prep_tree{};
+  Qwen4PlanePrepDraftedTreeFn prep_drafted_tree{};
   Qwen4PlanePublishTreeFn publish_tree{};
   Qwen4PlaneTopLogitsFn top_logits{};
   Qwen4PlaneWalkTreeFn walk_tree{};

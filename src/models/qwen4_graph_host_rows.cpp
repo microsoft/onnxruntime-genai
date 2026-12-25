@@ -58,6 +58,7 @@ void Qwen4GraphEngine::ReadHostContext() {
 bool Qwen4GraphEngine::PrepHostRows(const HostRows& rows) {
   if (max_batch_ != 1 || !plane_.prep_tree || !plane_.publish_tree) return false;
   if (rows.device && !plane_.prep_tree_rows) return false;
+  if (rows.drafted && !plane_.prep_drafted_tree) return false;
   if (!host_result_.data())
     host_result_ = PlaneHostBuffer(plane_, (2 + static_cast<size_t>(verify_rows_)) * sizeof(int64_t));
   const RowInputs& in = inputs_[verify_rows_ - 1];
@@ -67,7 +68,9 @@ bool Qwen4GraphEngine::PrepHostRows(const HostRows& rows) {
   step.rows = verify_rows_;
   step.active_rows = rows.active_rows;
   step.pending_updates = host_pending_updates_;
-  if (!rows.device) {
+  if (rows.drafted) {
+    step.tokens[0] = rows.tokens.front();
+  } else if (!rows.device) {
     std::copy_n(rows.tokens.begin(), verify_rows_, step.tokens);
     std::copy_n(rows.parents.begin(), verify_rows_, step.parents);
     std::copy_n(rows.depths.begin(), verify_rows_, step.depths);
@@ -85,8 +88,10 @@ bool Qwen4GraphEngine::PrepHostRows(const HostRows& rows) {
   buffers.past_pos = static_cast<int64_t*>(static_cast<void*>(past_pos_));
   buffers.ple_out = in.ple;
   buffers.pending_updates = deferral_active_ ? ints(pending_counts_.data()) : nullptr;
-  const int status = rows.device ? plane_.prep_tree_rows(stream_, params_dev_.data(), &step, rows.device, &buffers)
-                                 : plane_.prep_tree(stream_, params_dev_.data(), &step, &buffers);
+  const int status =
+      rows.device    ? plane_.prep_tree_rows(stream_, params_dev_.data(), &step, rows.device, &buffers)
+      : rows.drafted ? plane_.prep_drafted_tree(stream_, params_dev_.data(), &step, rows.drafted, &buffers)
+                     : plane_.prep_tree(stream_, params_dev_.data(), &step, &buffers);
   constexpr int kCudaErrorNotSupported = 801;
   if (status == kCudaErrorNotSupported) return false;
   plane_.Check(status, "prepare the rows of a verify step");

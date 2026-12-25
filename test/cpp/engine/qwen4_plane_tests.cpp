@@ -6101,6 +6101,29 @@ class HashedPleTable {
   FoldPrepOutputs PrepTreeByValue(const FoldState& state, const FoldContext& context, const std::vector<int32_t>& parents,
                                   const std::vector<int32_t>& depths, bool chain, std::vector<int64_t>& step_outputs,
                                   int expected_error = 0, bool from_device = false) {
+    return PrepTreeStep(state, context, parents, depths, chain, step_outputs, expected_error, nullptr, from_device);
+  }
+
+  // A tree that a drafter left in device memory (nodes = tokens of rows 1 ..), prepared by prep_drafted_tree with at most
+  // `verify_rows` rows. `result` receives Qwen4DraftedTree::result.
+  struct DraftedTree {
+    std::vector<int32_t> tokens, parents;
+    std::vector<float> log_probs;
+    int min_nodes{0};
+    float row_cost{0.0f};
+    int verify_rows{0};
+    std::vector<int32_t> result;
+  };
+  FoldPrepOutputs PrepDraftedTree(const FoldState& state, const FoldContext& context, DraftedTree& tree,
+                                  std::vector<int64_t>& step_outputs, int expected_error = 0) {
+    const std::vector<int32_t> none(static_cast<size_t>(tree.verify_rows), 0);
+    return PrepTreeStep(state, context, none, none, false, step_outputs, expected_error, &tree);
+  }
+
+ private:
+  FoldPrepOutputs PrepTreeStep(const FoldState& state, const FoldContext& context, const std::vector<int32_t>& parents,
+                               const std::vector<int32_t>& depths, bool chain, std::vector<int64_t>& step_outputs,
+                               int expected_error, DraftedTree* drafted, bool from_device = false) {
     Reset(state, context);
     std::vector<int64_t> control(state.begin(), state.end());
     control.resize(16, -15);
@@ -6124,7 +6147,7 @@ class HashedPleTable {
         words(control_dev), words(context_dev), words(contexts_), words(input_ids_), words(position_ids_),
         chain ? nullptr : counts + 1, reinterpret_cast<int32_t*>(committed_.data()), words(past_pos_), ple_.data(),
         chain ? nullptr : counts};
-    if (from_device) {
+    if (drafted == nullptr && from_device) {
       Qwen4TreeRows rows{};
       rows.active_rows = std::exchange(step.active_rows, -1);
       std::copy(std::begin(step.tokens), std::end(step.tokens), rows.tokens);
@@ -6135,8 +6158,24 @@ class HashedPleTable {
       EXPECT_EQ(plane_.prep_tree_rows(device_.stream(), device_params_.data(), &step,
                                       reinterpret_cast<const Qwen4TreeRows*>(rows_dev.data()), &buffers),
                 expected_error);
-    } else {
+    } else if (drafted == nullptr) {
       EXPECT_EQ(plane_.prep_tree(device_.stream(), device_params_.data(), &step, &buffers), expected_error);
+    } else {
+      const PlaneBuffer tokens_dev = device_.Upload(drafted->tokens);
+      const PlaneBuffer parents_dev = device_.Upload(drafted->parents);
+      const PlaneBuffer log_probs_dev = device_.Upload(drafted->log_probs);
+      const PlaneHostBuffer result{plane_, (1 + 2 * parents.size()) * sizeof(int32_t)};
+      Qwen4DraftedTree tree{};
+      tree.tokens = reinterpret_cast<const int32_t*>(tokens_dev.data());
+      tree.parents = reinterpret_cast<const int32_t*>(parents_dev.data());
+      tree.log_probs = reinterpret_cast<const float*>(log_probs_dev.data());
+      tree.nodes = static_cast<int32_t>(drafted->tokens.size());
+      tree.min_nodes = drafted->min_nodes;
+      tree.row_cost = drafted->row_cost;
+      tree.result = reinterpret_cast<int32_t*>(result.data());
+      EXPECT_EQ(plane_.prep_drafted_tree(device_.stream(), device_params_.data(), &step, &tree, &buffers), expected_error);
+      plane_.Check(plane_.stream_sync(device_.stream()), "stream_sync");
+      drafted->result.assign(tree.result, tree.result + 1 + 2 * parents.size());
     }
     step_outputs = device_.template Download<int64_t>(control_dev, 16);
     for (const int64_t token : device_.template Download<int64_t>(context_dev, 2)) step_outputs.push_back(token);
@@ -6144,6 +6183,7 @@ class HashedPleTable {
     return Read();
   }
 
+ public:
   // Starts qwen4_plane_prep_fold_async on the same device buffers used by PrepInOneCall, writing BF16 PLE rows into
   // `mapped_ple` and releasing `*ready` to 1. Returns the submission status and populates `*job`.
   int StartFoldAsync(const FoldState& state, const FoldContext& context, int rows, std::vector<uint16_t>& mapped_ple,
@@ -6606,6 +6646,67 @@ TEST_F(Qwen4PlaneFoldPrepTest, ATreeStepOfArgumentsRefusesMalformedTreesAndStage
       table.PrepTreeByValue(scenario.state, scenario.context, {-1, 0}, {0, 1}, false, stored,
                             /*expected_error=*/801 /*cudaErrorNotSupported*/);
   }
+}
+
+// A tree that the drafter left in device memory has to be prepared like the same rows passed as arguments: whole, cut to its
+// best nodes by a row cost (the rows after it are padding outside of the active rows), and with a parent behind its node,
+// which leaves the root alone.
+TEST_F(Qwen4PlaneFoldPrepTest, ADraftedTreeIsPreparedLikeTheSameRowsOfArguments) {
+  ASSERT_TRUE(plane_->prep_drafted_tree != nullptr) << "the plane library has no qwen4_plane_prep_drafted_tree";
+  KernelTestDevice device{*plane_};
+  HashedPleTable table{*plane_, device, 0.3f, /*staged=*/false};
+  constexpr int kRows = 8;
+  struct Case {
+    const char* name;
+    float row_cost;
+    int min_nodes, kept;
+    bool malformed;
+  };
+  // Path probabilities .8 .6 .3 .2 .1 .02 .01: with a cost of 0.2 per row the best rate (1 + sum) / (1 + 0.2 n) has 2 nodes.
+  const std::vector<float> log_probs = {-0.2231f, -0.5108f, -1.204f, -1.609f, -2.303f, -3.912f, -4.605f};
+  for (const FoldScenario& scenario : FoldScenarios()) {
+    for (const Case& c : {Case{"whole", 0.0f, 0, 7, false}, Case{"trimmed", 0.2f, 0, 2, false}, Case{"floor", 0.2f, 4, 4, false},
+                          Case{"malformed", 0.0f, 0, 0, true}}) {
+      SCOPED_TRACE(std::string{scenario.name} + ", " + c.name);
+      HashedPleTable::DraftedTree tree;
+      tree.parents = {0, 0, 1, 2, 0, 5, 3};
+      if (c.malformed) tree.parents[4] = 6;
+      for (size_t r = 1; r < kRows; ++r)
+        tree.tokens.push_back(static_cast<int32_t>(scenario.state[StagedPleRig::kFoldTokenWords[r]]));
+      tree.log_probs = log_probs;
+      tree.min_nodes = c.min_nodes;
+      tree.row_cost = c.row_cost;
+      tree.verify_rows = kRows;
+
+      FoldState rows = scenario.state;
+      std::vector<int32_t> parents{-1}, depths{0};
+      for (int r = 1; r < kRows; ++r) {
+        const bool kept = r <= c.kept;
+        parents.push_back(kept ? tree.parents[static_cast<size_t>(r) - 1] : 0);
+        depths.push_back(kept ? depths[static_cast<size_t>(parents.back())] + 1 : 1);
+        if (!kept) rows[StagedPleRig::kFoldTokenWords[r]] = scenario.state[StagedPleRig::kFoldTokenWords[0]];
+      }
+      std::vector<int64_t> stored, expected;
+      const FoldPrepOutputs by_value = table.PrepTreeByValue(rows, scenario.context, parents, depths, false, expected);
+      FoldPrepOutputs drafted = table.PrepDraftedTree(scenario.state, scenario.context, tree, stored);
+      expected[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = c.row_cost > 0.0f ? c.kept + 1 : 0;
+      for (size_t r = 1; r < kRows; ++r)  // the token words of the scenario, which no call writes
+        expected[StagedPleRig::kFoldTokenWords[r]] = scenario.state[StagedPleRig::kFoldTokenWords[r]];
+      EXPECT_EQ(stored, expected);
+      drafted.state = by_value.state;
+      ExpectSameFoldPrepOutputs(by_value, drafted, c.name);
+
+      std::vector<int32_t> result{c.malformed ? -1 : c.kept};
+      for (size_t r = 0; r < kRows; ++r) result.push_back(static_cast<int32_t>(rows[StagedPleRig::kFoldTokenWords[r]]));
+      result.insert(result.end(), parents.begin(), parents.end());
+      EXPECT_EQ(tree.result, result);
+    }
+  }
+  HashedPleTable staged{*plane_, device, 0.3f, /*staged=*/true};
+  HashedPleTable::DraftedTree tree{{1}, {0}, {0.0f}, 0, 0.0f, 2, {}};
+  std::vector<int64_t> stored;
+  staged.PrepDraftedTree(FoldScenarios().front().state, FoldScenarios().front().context, tree, stored,
+                         /*expected_error=*/801 /*cudaErrorNotSupported*/);
 }
 
 TEST_F(Qwen4PlaneFoldPrepTest, FusedPrepMatchesEveryRowSeparatelyForAnFp8StagedTable) {

@@ -256,6 +256,10 @@ int Qwen4GraphEngine::TreeDraftBudget() const {
 void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor) {
   const TreePhaseTimer timer{tree_profile_, tree_seconds_[0]};
   if (!features || rows == 0) throw std::runtime_error("UBTree decode requires committed feature rows");
+  if (dspine2_) {
+    DraftDspine2Tree(features, rows, anchor);
+    return;
+  }
   std::optional<TreePhaseTimer> sub_timer;
   sub_timer.emplace(tree_profile_, tree_seconds_[4]);
   const int64_t shape[2] = {int64_t(rows), int64_t(dflash_width_)};
@@ -326,9 +330,64 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
   SetTreeRows(anchor, tokens, parents, depths);
 }
 
+void Qwen4GraphEngine::DraftDspine2Tree(const uint8_t* features, size_t rows, int32_t anchor) {
+  DraftDspine2(features, rows, anchor, /*propose=*/true, /*sampled=*/true);
+  tree_distributions_.clear();  // a deterministic tree
+  tree_nodes_ = std::min({model_.config_->model.dflash2.tree_budget, verify_rows_ - 1,
+                          std::max(1, model_.config_->speculative.max_draft_tokens)});
+  tree_tokens_.assign(static_cast<size_t>(verify_rows_), anchor);
+  tree_on_device_ = true;
+}
+
+bool Qwen4GraphEngine::PrepDraftedTree() {
+  if (!tree_result_.data())
+    tree_result_ = PlaneHostBuffer(plane_, (1 + 2 * static_cast<size_t>(verify_rows_)) * sizeof(int32_t));
+  Qwen4DraftedTree tree{};
+  tree.tokens = reinterpret_cast<const int32_t*>(dspine2_->CandidateIds());
+  tree.parents = reinterpret_cast<const int32_t*>(dspine2_->Parents());
+  tree.log_probs = reinterpret_cast<const float*>(dspine2_->Scores());
+  tree.nodes = tree_nodes_;
+  tree.min_nodes = std::max(active_rows_floor_ - 1, 0);
+  tree.row_cost = tree_trims_rows_ ? static_cast<float>(active_rows_cost_milli_) / 1000.0f : 0.0f;
+  tree.result = reinterpret_cast<int32_t*>(tree_result_.data());
+  return PrepHostRows({.tokens = std::span<const int32_t>{tree_tokens_}.first(1), .drafted = &tree});
+}
+
+void Qwen4GraphEngine::TakeDraftedTree() {
+  const auto* result = reinterpret_cast<const int32_t*>(tree_result_.data());
+  if (result[0] < 0) throw std::runtime_error("qwen4_graph: the DSpine2 drafter proposed a node before its parent");
+  tree_nodes_ = result[0];
+  tree_tokens_.assign(result + 1, result + 1 + verify_rows_);
+  tree_parents_.assign(result + 1 + verify_rows_, result + 1 + 2 * verify_rows_);
+  tree_on_device_ = false;
+}
+
+void Qwen4GraphEngine::ReadDraftedTree() {
+  const Dspine2Drafter::Proposal proposal = dspine2_->ReadProposal();
+  size_t nodes = static_cast<size_t>(tree_nodes_);
+  if (tree_trims_rows_) {
+    const auto log_probs = std::span<const float>{proposal.log_probs}.first(nodes);
+    const size_t worthwhile =
+        BestUbTreeBudget(log_probs, log_probs, static_cast<float>(active_rows_cost_milli_) / 1000.0f);
+    nodes = std::min(nodes, std::max(worthwhile, static_cast<size_t>(active_rows_floor_ - 1)));
+  }
+  // The nodes come best first, so any number of them from the front is the best tree of that size.
+  std::array<int32_t, kMaxVerifyRows> parents{-1}, depths{0};
+  for (size_t i = 0; i < nodes; ++i) {
+    const int32_t parent = proposal.parents[i];
+    if (parent < 0 || static_cast<size_t>(parent) > i)
+      throw std::runtime_error("qwen4_graph: the DSpine2 drafter proposed a node before its parent");
+    parents[i + 1] = parent;
+    depths[i + 1] = depths[static_cast<size_t>(parent)] + 1;
+  }
+  SetTreeRows(tree_tokens_.front(), std::span<const int32_t>{proposal.tokens}.first(nodes),
+              std::span<const int32_t>{parents}.first(nodes + 1), std::span<const int32_t>{depths}.first(nodes + 1));
+}
+
 void Qwen4GraphEngine::SetTreeRows(int32_t anchor, std::span<const int32_t> tokens, std::span<const int32_t> parents,
                                    std::span<const int32_t> depths) {
   // Rows beyond the tree hang off the root with the anchor token; the walk never visits them.
+  tree_on_device_ = false;
   tree_nodes_ = static_cast<int>(tokens.size());
   tree_tokens_.assign(static_cast<size_t>(verify_rows_), anchor);
   tree_parents_.assign(static_cast<size_t>(verify_rows_), 0);
@@ -385,18 +444,19 @@ void Qwen4GraphEngine::EnqueueTreeStep(bool device_rows) {
   EnsureStoreKvCapacity(ledger_.Length() + static_cast<size_t>(rows) + 16);
   EnsureKvPhysicalCapacity(ledger_.Length() + static_cast<size_t>(rows) + 8);
   bool host_helped = false;
+  device_tree_inflight_ = device_rows ? device_tree_sequence_ : 0;
   if (device_rows) {
-    device_tree_inflight_ = device_tree_sequence_;
     const HostRows prepared{.device = reinterpret_cast<const Qwen4TreeRows*>(device_tree_rows_.data())};
     if (!PrepHostRows(prepared))
       throw std::logic_error("qwen4_graph: the plane library cannot prepare the tree it built");
   } else {
-    device_tree_inflight_ = 0;
-    // The rows after the tree are padding, which the kernels that read the active-row word skip.
-    const int active_rows = tree_trims_rows_ ? std::min(std::max(tree_nodes_ + 1, 2), rows) : rows;
-    host_helped = !PrepTreeRows(active_rows < rows ? active_rows : 0);
-    tree_rows_ += static_cast<uint64_t>(active_rows);
-    SubmitQueuedWork();  // the GPU is idle
+    if (tree_on_device_ && !PrepDraftedTree()) ReadDraftedTree();
+    if (!tree_on_device_) {
+      // The rows after the tree are padding, which the kernels that read the active-row word skip.
+      const int active_rows = tree_trims_rows_ ? std::min(std::max(tree_nodes_ + 1, 2), rows) : rows;
+      host_helped = !PrepTreeRows(active_rows < rows ? active_rows : 0);
+    }
+    SubmitQueuedWork();  // the GPU is idle, or drafts
   }
   const int bank = ledger_.Bank();
   RunTarget(rows, bank);
@@ -489,13 +549,14 @@ void Qwen4GraphEngine::ReadDeviceTreeRows() {
                tree_parents_[0] == -1;
   for (int row = 1; valid && row < verify_rows_; ++row) valid = tree_parents_[row] >= 0 && tree_parents_[row] < row;
   if (!valid) throw std::runtime_error("qwen4_graph: the device returned a malformed draft tree");
-  tree_rows_ += static_cast<uint64_t>(tree.active_rows > 0 ? tree.active_rows : verify_rows_);
 }
 
 Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   const TreePhaseTimer timer{tree_profile_, tree_seconds_[2]};
   const int64_t* argmax_rows = WaitHostRows();
   if (device_tree_inflight_ != 0) ReadDeviceTreeRows();
+  if (tree_on_device_) TakeDraftedTree();
+  tree_rows_ += static_cast<uint64_t>(tree_trims_rows_ ? std::min(std::max(tree_nodes_ + 1, 2), verify_rows_) : verify_rows_);
   const bool sampled = static_cast<bool>(token_samplers_[0]);
   const bool hybrid = sampled && !tree_distributions_.empty();
   const auto verify_node = [&](int row, std::span<const int> children, int& child) {

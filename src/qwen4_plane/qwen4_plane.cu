@@ -18,6 +18,7 @@
  *  k_head_prep/post: MTP head launch preparation and draft publication.
  *  k_or_status    : accumulate validation status words (deferred check during prefill).
  *  k_prep_tree    : k_prep for all rows of a speculative tree, whose tokens are kernel arguments.
+ *  k_prep_drafted_tree : k_prep_tree for a tree that the drafter left in device memory.
  *  k_publish_tree : k_or_status after the target graph of a tree, and the rows' next tokens for the host.
  *  k_start_draft, k_walk_tree : the inputs of the drafter for the rows that the verify step before it accepts.
  *  k_build_tree   : the speculative tree of a greedy step from the scores of the drafter.
@@ -1674,28 +1675,19 @@ __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* params, con
   }
 }
 
-constexpr int kTreeRowsWords = sizeof(Qwen4TreeRows) / sizeof(int32_t);
-
-// One block per row of a tree. A row follows the context its parent produced: the last token before the parent and the
-// parent's token. The tree is that of `step` or, when it is not null, of `device_rows`.
-__global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* params, Qwen4TreeStep step,
-                                                    const Qwen4TreeRows* device_rows, Qwen4TreeStepBuffers out) {
-  __shared__ Qwen4TreeRows s_rows;
-  const PleParams* P = stage_ple_params(params);
-  if (device_rows != nullptr && threadIdx.x < kTreeRowsWords)
-    reinterpret_cast<int32_t*>(&s_rows)[threadIdx.x] = reinterpret_cast<const int32_t*>(device_rows)[threadIdx.x];
-  __syncthreads();
-  const auto token_of = [&](int r) { return device_rows != nullptr ? s_rows.tokens[r] : step.tokens[r]; };
-  const auto parent_of = [&](int r) { return device_rows != nullptr ? s_rows.parents[r] : step.parents[r]; };
-  const int row = blockIdx.x;
-  const int parent = parent_of(row);
-  const i64 tok = token_of(row);
-  const i64 pos = step.length + (device_rows != nullptr ? s_rows.depths[row] : step.depths[row]);
+// A row of a tree follows the context its parent produced: the last token before the parent and the parent's token. All
+// threads of a block of 1024 call it. `rows` has the tokens, the parents, the depths and the active rows of the tree.
+template <typename Rows>
+__device__ __forceinline__ void prep_tree_row(const PleParams* P, const Qwen4TreeStep& step, const Rows& rows, int row,
+                                              const Qwen4TreeStepBuffers& out) {
+  const int parent = rows.parents[row];
+  const i64 tok = rows.tokens[row];
+  const i64 pos = step.length + rows.depths[row];
   i64 c0 = step.context[0], c1 = step.context[1];
   if (parent >= 0) {
-    const int grandparent = parent_of(parent);
-    c0 = grandparent >= 0 ? token_of(grandparent) : c1;
-    c1 = token_of(parent);
+    const int grandparent = rows.parents[parent];
+    c0 = grandparent >= 0 ? rows.tokens[grandparent] : c1;
+    c1 = rows.tokens[parent];
   }
   if (threadIdx.x == 0) {
     out.input_ids[row] = tok;
@@ -1714,11 +1706,89 @@ __global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* params, Qwe
       out.state[0] = tok;
       out.state[1] = pos;
       out.state[3] = 1;
-      out.state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = device_rows != nullptr ? s_rows.active_rows : step.active_rows;
+      out.state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = rows.active_rows;
       if (out.pending_updates != nullptr) out.pending_updates[0] = step.pending_updates;
     }
   }
   write_ple_row(P, tok, c0, c1, (__nv_bfloat16*)out.ple_out + (size_t)row * P->n_heads * P->head_dim);
+}
+
+constexpr int kTreeRowsWords = sizeof(Qwen4TreeRows) / sizeof(int32_t);
+
+// One block per row of a tree. The tree is that of `step` or, when it is not null, of `device_rows`.
+__global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* params, Qwen4TreeStep step,
+                                                    const Qwen4TreeRows* device_rows, Qwen4TreeStepBuffers out) {
+  __shared__ Qwen4TreeRows s_rows;
+  const PleParams* P = stage_ple_params(params);
+  if (device_rows != nullptr && threadIdx.x < kTreeRowsWords)
+    reinterpret_cast<int32_t*>(&s_rows)[threadIdx.x] = reinterpret_cast<const int32_t*>(device_rows)[threadIdx.x];
+  __syncthreads();
+  if (device_rows != nullptr) {
+    prep_tree_row(P, step, s_rows, blockIdx.x, out);
+  } else {
+    prep_tree_row(P, step, step, blockIdx.x, out);
+  }
+}
+
+// k_prep_tree for a tree in device memory (Qwen4DraftedTree). Every block builds the whole step.
+__global__ void __launch_bounds__(1024)
+    k_prep_drafted_tree(const PleParams* params, Qwen4TreeStep step, Qwen4DraftedTree tree, Qwen4TreeStepBuffers out) {
+  __shared__ Qwen4TreeStep s_step;
+  __shared__ float s_log_probs[QWEN4_PLANE_MAX_TREE_ROWS];
+  const PleParams* P = stage_ple_params(params);
+  const int tid = threadIdx.x;
+  if (tid < tree.nodes) {
+    s_step.tokens[tid + 1] = tree.tokens[tid];
+    s_step.parents[tid + 1] = tree.parents[tid];
+    s_log_probs[tid] = tree.row_cost > 0.0f ? tree.log_probs[tid] : 0.0f;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const int rows = step.rows;
+    int kept = tree.nodes;
+    if (tree.row_cost > 0.0f) {
+      float expected = 1.0f, best_rate = 0.0f;
+      for (int n = 1; n <= tree.nodes; ++n) {
+        expected += expf(s_log_probs[n - 1]);
+        const float rate = expected / (1.0f + tree.row_cost * (float)n);
+        if (rate > best_rate) {
+          best_rate = rate;
+          kept = n;
+        }
+      }
+      kept = min(max(kept, tree.min_nodes), tree.nodes);
+    }
+    s_step.tokens[0] = step.tokens[0];
+    s_step.parents[0] = -1;
+    s_step.depths[0] = 0;
+    bool valid = true;
+    for (int r = 1; r <= kept; ++r) {
+      const int parent = s_step.parents[r];
+      valid = valid && parent >= 0 && parent < r;
+      s_step.depths[r] = valid ? s_step.depths[parent] + 1 : 1;
+    }
+    if (!valid) kept = 0;
+    for (int r = kept + 1; r < rows; ++r) {
+      s_step.tokens[r] = step.tokens[0];
+      s_step.parents[r] = 0;
+      s_step.depths[r] = 1;
+    }
+    s_step.length = step.length;
+    s_step.context[0] = step.context[0];
+    s_step.context[1] = step.context[1];
+    s_step.rows = rows;
+    s_step.active_rows = tree.row_cost > 0.0f && kept + 1 < rows ? max(kept + 1, 2) : 0;
+    s_step.pending_updates = step.pending_updates;
+    if (blockIdx.x == 0) {
+      tree.result[0] = valid ? kept : -1;
+      for (int r = 0; r < rows; ++r) {
+        tree.result[1 + r] = s_step.tokens[r];
+        tree.result[1 + rows + r] = s_step.parents[r];
+      }
+    }
+  }
+  __syncthreads();
+  prep_tree_row(P, s_step, s_step, blockIdx.x, out);
 }
 
 __global__ void k_argmax_part(const __nv_bfloat16* logits, int n, float* outv, int* outi) {
@@ -3090,6 +3160,28 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_rows(void* s, const void
 }
 static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_rows), Qwen4PlanePrepTreeRowsFn>::value,
               "qwen4_plane_prep_tree_rows must match Qwen4PlanePrepTreeRowsFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_drafted_tree(void* s, const void* P, const Qwen4TreeStep* step,
+                                                                const Qwen4DraftedTree* tree,
+                                                                const Qwen4TreeStepBuffers* buffers) {
+  if (step == nullptr || tree == nullptr || buffers == nullptr || step->rows <= 1 ||
+      step->rows > QWEN4_PLANE_MAX_TREE_ROWS || tree->nodes <= 0 || tree->nodes >= step->rows ||
+      tree->tokens == nullptr || tree->parents == nullptr || tree->result == nullptr || !(tree->row_cost >= 0.0f) ||
+      (tree->row_cost > 0.0f && tree->log_probs == nullptr)) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  cudaStream_t stream = (cudaStream_t)s;
+  size_t staged_ple_total = 0;
+  size_t staged_capacity = 0;
+  const cudaError_t resolved = resolve_staged_ple_geometry(P, stream, &staged_ple_total, &staged_capacity);
+  if (resolved != cudaSuccess) return (int)resolved;
+  if (staged_ple_total != 0) return (int)cudaErrorNotSupported;
+  BeginLaunch();
+  k_prep_drafted_tree<<<step->rows, 1024, 0, stream>>>((const PleParams*)P, *step, *tree, *buffers);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_prep_drafted_tree), Qwen4PlanePrepDraftedTreeFn>::value,
+              "qwen4_plane_prep_drafted_tree must match Qwen4PlanePrepDraftedTreeFn");
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_publish_tree(void* s, const void* status, int status_count, void* state,
                                                            const void* next_tokens, int rows, void* result,

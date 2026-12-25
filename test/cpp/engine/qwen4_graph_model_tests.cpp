@@ -4622,6 +4622,8 @@ TEST(Qwen4ActiveVerifyRowsPolicyTest, ATreeTakesTheRowCostButNoChainRule) {
   inputs.active_rows = "off";
   EXPECT_FALSE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
   inputs.active_rows.clear();
+  inputs.dspine2 = true;
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, kQwen4Dspine2TreeVerifyRowCostMilli);
   inputs.placement = Qwen4ExpertPlacement::kOffload;
   EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, kQwen4OffloadVerifyRowCostMilli);
   inputs.rule = "cal_rate";

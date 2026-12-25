@@ -1467,7 +1467,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
   const std::string ple_name = "ple_embeddings." + std::to_string(ple_layer_);
 
   if (f.unified) {
-    if (dflash_) {
+    if (DraftsFromAux()) {
       // The chunk the previous call saved is still in the buffer: ingest it now unless it ends before the context window of
       // the drafter, measured in absolute positions from the end of the prompt announced for the turn.
       if (const auto saved = slot_dflash_prompt_[0].BeginCall(total_expected)) {
@@ -2102,11 +2102,13 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       const size_t tok_rows = std::min<size_t>(m, static_cast<size_t>(verify_rows_));
       for (const auto& name : f.dense_outputs) {
         if (name == "hidden_states" || name == "hidden_states_out")
-          binding->BindOutput(name.c_str(), view(d_prompt_hidden_.data() + (dflash_ ? 0 : pos * row_bytes), {1, int64_t(m), hidden_width_}, bf16));
+          binding->BindOutput(name.c_str(), view(d_prompt_hidden_.data() + (DraftsFromAux() ? 0 : pos * row_bytes), {1, int64_t(m), hidden_width_}, bf16));
         else if (name == "aux_hidden_states") {
-          if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
-          binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data() + feature_rows * dflash_width_ * 2,
-                                                 {1, int64_t(m), int64_t(dflash_width_)}, bf16));
+          if (!DraftsFromAux()) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
+          // A DSpine2 target emits the aux rows of the last verify block of a run only.
+          const size_t aux_rows = dspine2_ ? tok_rows : m;
+          binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data() + (dspine2_ ? 0 : feature_rows) * dflash_width_ * 2,
+                                                 {1, int64_t(aux_rows), int64_t(dflash_width_)}, bf16));
         } else if (name == "next_tokens")
           binding->BindOutput(name.c_str(), view(f.scratch.data(), {1, int64_t(tok_rows)}, i64));
         else if (const char* state_in = Qwen4FoldStateInput(name))
@@ -2167,9 +2169,11 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
       lo += m;
       feature_rows += m;
-      if (lo < n && feature_rows < static_cast<size_t>(f.chunk)) continue;
-      if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {
-        const Qwen4DflashPromptFeatures::Chunk produced{base + lo - feature_rows, feature_rows};
+      if (!dspine2_ && lo < n && feature_rows < static_cast<size_t>(f.chunk)) continue;
+      if (DraftsFromAux() && (!token_samplers_[0] || SampledDflashActive(0))) {
+        // Every run of a DSpine2 target is a chunk of its own: the aux rows of its last verify block.
+        const size_t produced_rows = dspine2_ ? tok_rows : feature_rows;
+        const Qwen4DflashPromptFeatures::Chunk produced{base + lo - produced_rows, produced_rows};
         if (const auto ingest = slot_dflash_prompt_[0].ChunkDone(produced, lo == n, total_expected)) {
           Draft(d_dflash_prompt_.data(), ingest->rows, ingest->position, 0, false);
         }
@@ -2178,7 +2182,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     }
     ledger_.AdvancePrompt(n);
     const size_t last_tok_idx = std::min<size_t>(last_m, static_cast<size_t>(verify_rows_)) - 1;
-    const size_t last_hidden_row = dflash_ ? (last_m - 1) : (ledger_.Length() - 1);
+    const size_t last_hidden_row = DraftsFromAux() ? (last_m - 1) : (ledger_.Length() - 1);
     plane_.Check(plane_.memcpy_d2d(d_last_hidden_.data(), d_prompt_hidden_.data() + last_hidden_row * row_bytes, row_bytes, stream_),
                  "last hidden");
     plane_.Check(plane_.memcpy_d2h(stage_host_ + 4, f.scratch.data() + 8 * last_tok_idx, 8, stream_), "read prediction");

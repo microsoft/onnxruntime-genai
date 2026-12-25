@@ -374,6 +374,19 @@ fs_std::path WriteDsparkConfig(std::string_view section_name) {
   return root;
 }
 
+fs_std::path WriteDspine2Config(std::string_view name, std::string_view extra_options) {
+  const auto root = fs_std::temp_directory_path() / ("ortgenai_dspine2_config_" + std::string{name});
+  std::error_code error;
+  fs_std::remove_all(root, error);
+  fs_std::create_directories(root);
+
+  std::ofstream out(root / "genai_config.json", std::ios::binary);
+  out << R"({"model":{"type":"tiny-test-model","vocab_size":16,"context_length":32,)"
+         R"("decoder":{"filename":"model.onnx"},"dspine2":{"filename":"dspine2.onnx")"
+      << extra_options << R"(}},"search":{}})";
+  return root;
+}
+
 fs_std::path WriteDuplicateBlockDrafterConfig() {
   const auto root = fs_std::temp_directory_path() / "ortgenai_duplicate_block_drafter_config";
   std::error_code error;
@@ -1220,6 +1233,54 @@ TEST(Dflash2ConfigTest, AllowsCanonicalDflash2OverlayForUbTree) {
   const Config config(fs::path{root.string()}, R"({"model":{"dflash2":{"selector_top_k":3}}})");
   EXPECT_TRUE(config.model.dflash2.is_ubtree);
   EXPECT_EQ(config.model.dflash2.selector_top_k, 3);
+}
+
+TEST(Dflash2ConfigTest, Dspine2FillsItsFixedGeometryAndGreedyPathProposal) {
+  using Proposal = Config::Model::Dflash2::SampledProposal;
+  const Config config(fs::path{WriteDspine2Config("defaults", "").string()}, "");
+  const auto& drafter = config.model.dflash2;
+  EXPECT_TRUE(drafter.is_dspine2);
+  EXPECT_FALSE(drafter.is_dspark);
+  EXPECT_FALSE(drafter.is_ubtree);
+  EXPECT_EQ(drafter.block_size, 8);
+  EXPECT_EQ(drafter.num_draft_tokens, 7);
+  EXPECT_EQ(drafter.selector_top_k, 1);
+  EXPECT_EQ(drafter.sampled_proposal, Proposal::GreedyPath);
+
+  const Config explicit_config(
+      fs::path{WriteDspine2Config("explicit", R"(,"block_size":8,"num_draft_tokens":7,"selector_top_k":1,)"
+                                              R"("sampled_proposal":"none")")
+                   .string()},
+      "");
+  EXPECT_EQ(explicit_config.model.dflash2.sampled_proposal, Proposal::None);
+}
+
+TEST(Dflash2ConfigTest, RejectsDspine2SettingsOutsideThePackageContract) {
+  for (const char* options :
+       {R"(,"block_size":4)", R"(,"num_draft_tokens":3)", R"(,"selector_top_k":2)",
+        R"(,"sampled_proposal":"independent")", R"(,"sampled_proposal":"lattice")", R"(,"tree_budget":8)"}) {
+    EXPECT_THROW(Config(fs::path{WriteDspine2Config("rejected", options).string()}, ""), std::exception)
+        << options;
+  }
+}
+
+TEST(Dflash2ConfigTest, ADspine2TreeBudgetVerifiesTheDraftsAsATree) {
+  for (const int budget : {1, 7}) {
+    const std::string options = R"(,"tree_budget":)" + std::to_string(budget);
+    const Config config(fs::path{WriteDspine2Config("tree", options).string()}, "");
+    EXPECT_TRUE(config.model.dflash2.is_dspine2);
+    EXPECT_EQ(config.model.dflash2.tree_budget, budget);
+    EXPECT_EQ(config.model.dflash2.num_draft_tokens, 7);
+  }
+}
+
+TEST(Dflash2ConfigTest, RejectsDspine2NextToAnotherBlockDrafter) {
+  const auto root = WriteDspine2Config("overlay", "");
+  EXPECT_THROW(Config(fs::path{root.string()}, R"({"model":{"dflash2":{"selector_top_k":3}}})"),
+               std::runtime_error);
+  EXPECT_THROW(Config(fs::path{WriteDsparkConfig("dspark").string()},
+                      R"({"model":{"dspine2":{"filename":"dspine2.onnx"}}})"),
+               std::runtime_error);
 }
 
 TEST(Dflash2ConfigTest, ProjectsDrafterWithoutTargetState) {

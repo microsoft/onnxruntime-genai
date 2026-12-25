@@ -936,6 +936,9 @@ struct Config {
       std::string filename;  // e.g. "dflash2.onnx"
       bool is_dspark{};      // True when parsed from the model.dspark alias.
       bool is_ubtree{};      // True when parsed from the model.ubtree alias or tree_budget > 0.
+      // True when parsed from the model.dspine2 alias: a drafter that reads the target's INT8 KV cache and committed
+      // GDN states through its own graph inputs instead of owning a cache.
+      bool is_dspine2{};
       std::optional<bool> configured_alias_is_dspark;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
