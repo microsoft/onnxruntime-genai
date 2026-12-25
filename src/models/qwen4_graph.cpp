@@ -2482,9 +2482,12 @@ bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_overri
   return cuda_graph && warmup && provider_override == "1";
 }
 
-void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options) {
-  for (const char* key : {"ep.cuda.matmul_nbits_w8a8_prefill", "ep.cuda.hyper_connection_hc8_fused_up",
+void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options, int compute_major) {
+  constexpr std::string_view kHc8FusedUp = "ep.cuda.hyper_connection_hc8_fused_up";
+  for (const char* key : {"ep.cuda.matmul_nbits_w8a8_prefill", kHc8FusedUp.data(),
                           "ep.cuda.hyper_connection_hc8_w8a8_down_prefill", "ep.cuda.router_gate_up_w8a8_prefill"}) {
+    // SM 9.x has no W8A8 down kernel, and there the fused INT8 up kernel alone is slower than the EP's cuBLAS path.
+    if (compute_major == 9 && key == kHc8FusedUp) continue;
     if (!options.HasConfigEntry(key)) options.AddConfigEntry(key, "1");
   }
 }
@@ -7213,6 +7216,16 @@ std::vector<Qwen4GpuDeviceSpec> EnumerateQwen4Gpus(const Qwen4Plane& plane) {
   return gpus;
 }
 
+// The CUDA compute capability major version of `device_id`, or 0 when the plane library cannot report it.
+int QueryQwen4ComputeMajor(const Qwen4Plane& plane, int device_id) {
+  int major = 0;
+  if (!plane.get_device_info ||
+      plane.get_device_info(device_id, nullptr, nullptr, nullptr, nullptr, &major, nullptr, nullptr, 0) != 0) {
+    return 0;
+  }
+  return major;
+}
+
 // Fills in the free VRAM of a selected GPU (this initializes its CUDA context).
 void QueryQwen4GpuFreeVram(const Qwen4Plane& plane, Qwen4GpuDeviceSpec& spec) {
   size_t fb = 0, tb = 0;
@@ -7952,7 +7965,8 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
            kv_hot_cache_tokens_, streamed_qsa_layers_, kv_elem_bytes, total_qsa_layers)) {
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
-  ApplyQwen4CudaPrefillDefaults(*session_options_);
+  ApplyQwen4CudaPrefillDefaults(*session_options_,
+                                QueryQwen4ComputeMajor(*plane_, p_device_->GetDeviceId(nullptr)));
   if (elastic_offload_coord) {
     constexpr uint64_t kMinVmmElasticReclaimBytes = 512ULL << 20;
     uint64_t reclaim_budget = kMinVmmElasticReclaimBytes;
@@ -8213,7 +8227,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", "0");
       stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_stream_layers", "0");
     }
-    ApplyQwen4CudaPrefillDefaults(*stage0_session_options_);
+    ApplyQwen4CudaPrefillDefaults(*stage0_session_options_, QueryQwen4ComputeMajor(*plane_, stage0_device_id_));
     {
       std::ostringstream sv;
       sv << reinterpret_cast<uintptr_t>(stage0_stream_.get());
