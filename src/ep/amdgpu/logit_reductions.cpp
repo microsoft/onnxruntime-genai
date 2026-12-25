@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 
 #include "ep/amdgpu/logit_reductions.h"
 #include "generator/generators.h"
@@ -105,6 +106,133 @@ bool SupportsReduction(ONNXTensorElementDataType type, int vocab_size, int k) {
 }
 
 }  // namespace
+
+std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T* path,
+                                                    const OrtSessionOptions& options, const char* logits_name,
+                                                    int vocab_size, std::span<const int32_t> eos_ids) {
+  const auto& editor = Ort::GetModelEditorApi();
+  auto gpu_options = options.Clone();
+  gpu_options->AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+  const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
+  const bool report = diagnostics && std::string_view(diagnostics) == "1";
+  if (report)
+    gpu_options->AddConfigEntry("session.record_ep_graph_assignment_info", "1");
+  OrtSession* raw = nullptr;
+  Ort::ThrowOnError(editor.CreateModelEditorSession(&env, path, gpu_options.get(), &raw));
+  std::unique_ptr<OrtSession> session(raw);
+  int opset = 0;
+  Ort::ThrowOnError(editor.SessionGetOpsetForDomain(session.get(), "", &opset));
+  if (opset < 13 || vocab_size <= 0)
+    throw std::runtime_error("in-graph ArgMax requires opset 13 and a nonempty vocabulary");
+
+  const auto input_names = session->GetInputNames();
+  const auto output_names = session->GetOutputNames();
+  const auto logits = std::find(output_names.begin(), output_names.end(), logits_name);
+  if (logits == output_names.end())
+    throw std::runtime_error("decoder logits output was not found");
+  const auto index = static_cast<size_t>(logits - output_names.begin());
+  const auto logits_info = session->GetOutputTypeInfo(index);
+  const auto& logits_tensor = logits_info->GetTensorTypeAndShapeInfo();
+  const auto shape = logits_tensor.GetShape();
+  const auto type = logits_tensor.GetElementType();
+  if (shape.size() != 3 || shape[1] != 1 || shape[2] != vocab_size || !SupportsReduction(type, vocab_size, 0))
+    throw std::runtime_error("in-graph ArgMax requires FP16 or FP32 logits with an exported last-token row");
+
+  auto graph = OrtGraph::Create();
+  std::vector<std::unique_ptr<OrtValueInfo>> inputs, outputs;
+  auto append = [&](auto& list, const char* name, const OrtTypeInfo& info) {
+    OrtValueInfo* value = nullptr;
+    Ort::ThrowOnError(editor.CreateValueInfo(name, &info, &value));
+    list.emplace_back(value);
+  };
+  auto append_tensor = [](auto& list, const char* name, auto element_type, std::span<const int64_t> dims) {
+    auto info = OrtTensorTypeAndShapeInfo::Create();
+    info->SetElementType(element_type);
+    info->SetDimensions(dims.data(), dims.size());
+    list.push_back(OrtValueInfo::Create(name, info.get()));
+  };
+  for (size_t i = 0; i < input_names.size(); ++i)
+    append(inputs, input_names[i].c_str(), *session->GetInputTypeInfo(i));
+  for (size_t i = 0; i < output_names.size(); ++i)
+    append(outputs, output_names[i].c_str(), *session->GetOutputTypeInfo(i));
+  const std::array<int64_t, 1> flag_shape{1};
+  const std::array<int64_t, 3> result_shape{shape[0], 1, 1};
+  append_tensor(inputs, kArgMaxMaskInput, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, flag_shape);
+  append_tensor(outputs, kArgMaxTokenOutput, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, result_shape);
+  append_tensor(outputs, kArgMaxScoreOutput, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, result_shape);
+  auto set_values = [&](auto setter, auto& owned_values) {
+    std::vector<OrtValueInfo*> values;
+    for (auto& value : owned_values)
+      values.push_back(value.get());
+    (graph.get()->*setter)(values.data(), values.size());
+    for (auto& value : owned_values)
+      value.release();
+  };
+  set_values(&OrtGraph::SetInputs, inputs);
+  set_values(&OrtGraph::SetOutputs, outputs);
+
+  auto& allocator = Ort::Allocator::GetWithDefaultOptions();
+  auto eos = OrtValue::CreateTensor<bool>(allocator, std::array<int64_t, 1>{vocab_size});
+  auto* eos_vec = eos->GetTensorMutableData<bool>();
+  std::fill_n(eos_vec, vocab_size, false);
+  for (int32_t id : eos_ids) {
+    if (id >= 0 && id < vocab_size)
+      eos_vec[id] = true;
+  }
+  auto lowest = OrtValue::CreateTensor<float>(allocator, flag_shape);
+  *lowest->GetTensorMutableData<float>() = std::numeric_limits<float>::lowest();
+  Ort::ThrowOnError(editor.AddInitializerToGraph(graph.get(), "__oga_argmax_eos", eos.get(), false));
+  eos.release();
+  Ort::ThrowOnError(editor.AddInitializerToGraph(graph.get(), "__oga_argmax_lowest", lowest.get(), false));
+  lowest.release();
+
+  // Match CPU search: FP32 scores, lowest float for masked EOS and first index on ties.
+  const char* scores = logits_name;
+  if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+    scores = "__oga_argmax_logits_fp32";
+    AddNode(*graph, "Cast", "__oga_argmax_promote", {logits_name}, {scores}, {{"to", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT}});
+  }
+  AddNode(*graph, "And", "__oga_argmax_check_eos", {kArgMaxMaskInput, "__oga_argmax_eos"}, {"__oga_argmax_mask"});
+  AddNode(*graph, "Where", "__oga_argmax_apply_mask", {"__oga_argmax_mask", "__oga_argmax_lowest", scores}, {"__oga_argmax_scores"});
+  AddNode(*graph, "ArgMax", "__oga_argmax_reduce", {"__oga_argmax_scores"}, {kArgMaxTokenOutput},
+          {{"axis", 2}, {"keepdims", 1}, {"select_last_index", 0}});
+  // HIP ArgMax's NaN ordering differs from CPU search. Read the winning score
+  // so GenAI can fall back on non-finite rows without another full scan.
+  AddNode(*graph, "GatherElements", "__oga_argmax_winner", {"__oga_argmax_scores", kArgMaxTokenOutput}, {kArgMaxScoreOutput}, {{"axis", 2}});
+  const char* domain = "";
+  auto model = OrtModel::Create(&domain, &opset, 1);
+  model->AddGraph(graph.get());
+  graph.release();
+  Ort::ThrowOnError(editor.ApplyModelToModelEditorSession(session.get(), model.get()));
+  Ort::ThrowOnError(editor.FinalizeModelEditorSession(session.get(), gpu_options.get(), nullptr));
+
+  const auto names = session->GetOutputNames();
+  if (std::find(names.begin(), names.end(), kArgMaxTokenOutput) == names.end() ||
+      std::find(names.begin(), names.end(), kArgMaxScoreOutput) == names.end())
+    throw std::runtime_error("the model editor did not expose the in-graph ArgMax outputs");
+  if (report) {
+    // Inspect the operators themselves. The output-device API can describe a
+    // host-visible decoder output independently of the operator's placement.
+    const OrtEpAssignedSubgraph* const* groups = nullptr;
+    size_t group_count = 0;
+    Ort::ThrowOnError(Ort::api->Session_GetEpGraphAssignmentInfo(session.get(), &groups, &group_count));
+    for (size_t i = 0; i < group_count; ++i) {
+      const OrtEpAssignedNode* const* nodes = nullptr;
+      size_t node_count = 0;
+      Ort::ThrowOnError(Ort::api->EpAssignedSubgraph_GetNodes(groups[i], &nodes, &node_count));
+      for (size_t j = 0; j < node_count; ++j) {
+        const char* name = nullptr;
+        Ort::ThrowOnError(Ort::api->EpAssignedNode_GetName(nodes[j], &name));
+        if (std::string_view(name).starts_with("__oga_argmax_")) {
+          const char* ep = nullptr;
+          Ort::ThrowOnError(Ort::api->EpAssignedSubgraph_GetEpName(groups[i], &ep));
+          std::fprintf(stderr, "AMDGPU decoder ArgMax operator %s assigned to %s\n", name, ep);
+        }
+      }
+    }
+  }
+  return session;
+}
 
 void LogitReductions::SetDevice(const OrtEpDevice* device) {
   std::lock_guard lock(mutex_);

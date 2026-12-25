@@ -15,6 +15,8 @@ struct Logits {
   DeviceSpan<float> Get(bool all_tokens_valid = false);
 
   bool BeginDeviceSelection(int candidate_count);
+  bool BeginInGraphArgMax(bool mask_eos);
+  std::optional<int32_t> InGraphArgMaxToken() const;
   void EndDeviceSelection();
   const OrtValue& DeviceSelectionRow() const { return *device_selection_row_->GetOrtTensor(); }
   DeviceSpan<float> CopyDeviceSelectionRowToCpu();
@@ -25,6 +27,7 @@ struct Logits {
               std::span<const size_t> row_valid_lengths = {});
 
  private:
+  void BindDeviceSelectionRow();
   State& state_;
   const Model& model_{state_.model_};
   size_t output_index_{~0U};
@@ -42,6 +45,12 @@ struct Logits {
   std::unique_ptr<Tensor> device_selection_row_;  // Stable single-row binding for decode.
   DeviceSpan<uint8_t> device_selection_bytes_;   // Keeps the CPU staging buffer alive across fallbacks.
   DeviceSpan<float> device_selection_cpu_fallback_;
+  bool mask_eos_{};
+  int64_t argmax_token_{};
+  float argmax_score_{};
+  std::unique_ptr<OrtValue> argmax_mask_input_;
+  std::unique_ptr<OrtValue> argmax_token_output_;
+  std::unique_ptr<OrtValue> argmax_score_output_;
 
   std::vector<int> input_sequence_lengths;
   // OrtValue wrapped in a DeviceMemory object to make it universal

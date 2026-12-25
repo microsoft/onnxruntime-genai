@@ -5,11 +5,21 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <tuple>
 
 #include "models/onnxruntime_api.h"
 
 namespace Generators::AMDGPU {
+
+inline constexpr char kArgMaxMaskInput[] = "__oga_argmax_mask_eos";
+inline constexpr char kArgMaxTokenOutput[] = "__oga_argmax_token";
+inline constexpr char kArgMaxScoreOutput[] = "__oga_argmax_score";
+
+// Adds a greedy selection tail to a decoder that already returns its last logits row.
+std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T* path,
+                                                    const OrtSessionOptions& options, const char* logits_name,
+                                                    int vocab_size, std::span<const int32_t> eos_ids);
 
 // Tiny ORT graphs on the selected HIP EP. Only the reduction outputs cross to
 // CPU memory. k == 0 identifies ArgMax, and positive k identifies TopK.

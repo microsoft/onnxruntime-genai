@@ -501,7 +501,7 @@ DeviceSpan<float> DecoderState::Run(int current_length, DeviceSpan<int32_t>& nex
   const int seq_len = static_cast<int>(inputs_embeds_.GetShape()[1]);
   if (hidden_states_output_)
     hidden_states_output_->Update(seq_len);
-  const bool graph_capture_this_run = params_->use_graph_capture && seq_len == 1 &&
+  const bool graph_capture_this_run = params_->use_graph_capture && !model_.HasInGraphArgMax() && seq_len == 1 &&
                                       (!indexer_cache_ || !indexer_cache_->UsesHostSequenceLength());
   int graph_capture_variant = recurrent_state_ ? recurrent_state_->GraphCaptureVariant() : 0;
   if (ple_state_) {

@@ -233,6 +233,10 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // tensor bytes as the same data type hold the same allocation, as do shared initializer descriptors of those bytes.
   std::vector<DeviceSpan<uint8_t>> gguf_shared_device_data_;
   std::optional<size_t> device_memory_budget_initial_free_bytes_;
+  bool has_in_graph_argmax_{};
+  bool HasInGraphArgMax() const { return has_in_graph_argmax_; }
+  std::unique_ptr<OrtSession> TryCreateDecoderWithArgMax(OrtEnv& ort_env, const std::string& model_filename,
+                                                         const OrtSessionOptions& options);
 
   DeviceInterface* p_device_{};          // The device we're running on (matches device_type_) used for things that work the same on all devices
   DeviceInterface* p_device_inputs_{};   // For some model inputs, the device might be the CPU device (all but KV cache currently for WebGPU and DML)

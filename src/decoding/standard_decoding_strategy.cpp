@@ -55,9 +55,9 @@ std::optional<int32_t> SelectTokenFromDevice(DeviceInterface& device, const OrtV
 StandardDecodingStrategy::~StandardDecodingStrategy() {
   const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
   if (diagnostics && std::string_view(diagnostics) == "1" && amdgpu_selection_attempts_ > 0)
-    std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu\n",
+    std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu in_graph=%zu\n",
                  amdgpu_selection_attempts_, amdgpu_selection_commits_,
-                 amdgpu_selection_attempts_ - amdgpu_selection_commits_);
+                 amdgpu_selection_attempts_ - amdgpu_selection_commits_, amdgpu_in_graph_commits_);
 }
 
 void RunStandardDecodingStep(Generator& g) {
@@ -151,8 +151,10 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
     logits = multimodal_state->GetTokenSelectionLogits();
   if (!logits)
     return false;
+  const bool in_graph = greedy && g.model_->HasInGraphArgMax();
+  const bool mask_eos = length < search.min_length;
   ++amdgpu_selection_attempts_;
-  if (!logits->BeginDeviceSelection(candidate_count))
+  if (!(in_graph ? logits->BeginInGraphArgMax(mask_eos) : logits->BeginDeviceSelection(candidate_count)))
     return false;
   struct Reset {
     Logits& logits;
@@ -164,13 +166,16 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
     g.SetLogits(cpu_logits);
     return false;
   }
-  const auto masked_eos = length < search.min_length ? std::span<const int32_t>(eos) : std::span<const int32_t>{};
+  const auto masked_eos = mask_eos ? std::span<const int32_t>(eos) : std::span<const int32_t>{};
   const float top_p = g.sampling_method_ == Generator::SamplingMethod::kTopK ? 0.0f : search.top_p;
-  if (auto token = SelectTokenFromDevice(*g.model_->p_device_, logits->DeviceSelectionRow(), vocab_size,
-                                         k, candidate_count, top_p, search.temperature, masked_eos, g.rng_)) {
+  const auto token = in_graph ? logits->InGraphArgMaxToken()
+                              : SelectTokenFromDevice(*g.model_->p_device_, logits->DeviceSelectionRow(), vocab_size,
+                                                      k, candidate_count, top_p, search.temperature, masked_eos, g.rng_);
+  if (token) {
     g.last_action_ = Generator::Action::generated;
     g.search_->CommitToken(*token);
     ++amdgpu_selection_commits_;
+    amdgpu_in_graph_commits_ += in_graph;
     return true;
   }
   g.SetLogits(logits->CopyDeviceSelectionRowToCpu());

@@ -8,8 +8,10 @@
 #include "models/model.h"
 #include "models/io/logits.h"
 #include "ep/openvino/interface.h"
+#include <cmath>
 #include <cstring>
 #include "ep/amdgpu/interface.h"
+#include "ep/amdgpu/logit_reductions.h"
 
 namespace Generators {
 
@@ -47,6 +49,25 @@ bool Logits::BeginDeviceSelection(int candidate_count) {
   if (shape_[0] != 1 || !state_.IsRunSynchronous() ||
       !PrepareAMDGPUFullRowReduction(*model_.p_device_, type_, static_cast<int>(shape_[2]), candidate_count))
     return false;
+  BindDeviceSelectionRow();
+  return true;
+}
+
+bool Logits::BeginInGraphArgMax(bool mask_eos) {
+  if (!argmax_mask_input_ || shape_[0] != 1 || !state_.IsRunSynchronous())
+    return false;
+  mask_eos_ = mask_eos;
+  BindDeviceSelectionRow();
+  return true;
+}
+
+std::optional<int32_t> Logits::InGraphArgMaxToken() const {
+  if (std::isfinite(argmax_score_) && argmax_token_ >= 0 && argmax_token_ < shape_[2])
+    return static_cast<int32_t>(argmax_token_);
+  return std::nullopt;
+}
+
+void Logits::BindDeviceSelectionRow() {
   if (!device_selection_row_) {
     auto row = std::make_unique<Tensor>(model_.p_device_, type_);
     row->CreateTensor(std::array<int64_t, 3>{1, 1, shape_[2]});
@@ -54,11 +75,11 @@ bool Logits::BeginDeviceSelection(int candidate_count) {
     device_selection_row_ = std::move(row);
   }
   state_.device_logits_selection_ = true;
-  return true;
 }
 
 void Logits::EndDeviceSelection() {
   state_.device_logits_selection_ = false;
+  mask_eos_ = false;
 }
 
 DeviceSpan<float> Logits::CopyDeviceSelectionRowToCpu() {
@@ -221,6 +242,23 @@ void Logits::Add() {
 
   state_.output_names_.push_back(model_.config_->model.decoder.outputs.logits.c_str());
   state_.outputs_.push_back(output_raw_->GetOrtTensor());
+  if (model_.HasInGraphArgMax()) {
+    const auto cpu = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+    const auto batch = shape_[0];
+    const std::array<int64_t, 3> result_shape{batch, 1, 1};
+    argmax_mask_input_ = OrtValue::CreateTensor<bool>(*cpu, {&mask_eos_, 1}, std::array<int64_t, 1>{1});
+    state_.input_names_.push_back(AMDGPU::kArgMaxMaskInput);
+    state_.inputs_.push_back(argmax_mask_input_.get());
+    // Other batch sizes keep CPU search and let ORT allocate the unused outputs.
+    if (batch == 1) {
+      argmax_token_output_ = OrtValue::CreateTensor<int64_t>(*cpu, {&argmax_token_, 1}, result_shape);
+      argmax_score_output_ = OrtValue::CreateTensor<float>(*cpu, {&argmax_score_, 1}, result_shape);
+      state_.output_names_.push_back(AMDGPU::kArgMaxTokenOutput);
+      state_.outputs_.push_back(argmax_token_output_.get());
+      state_.output_names_.push_back(AMDGPU::kArgMaxScoreOutput);
+      state_.outputs_.push_back(argmax_score_output_.get());
+    }
+  }
 }
 
 }  // namespace Generators

@@ -22,6 +22,7 @@ struct StandardDecodingStrategy final : DecodingStrategy {
   bool TryAMDGPUTokenSelection(Generator& g);
   size_t amdgpu_selection_attempts_{};
   size_t amdgpu_selection_commits_{};
+  size_t amdgpu_in_graph_commits_{};
 };
 
 }  // namespace Generators
