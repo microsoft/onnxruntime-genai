@@ -967,6 +967,18 @@ struct Config {
       float sampling_temperature{0.1f};
       float sampling_top_p{0.95f};
       float sampling_min_p{0.3f};
+      // Multi-request speculation (0: no limit). Above max_drafting_requests decoding requests a step drafts nothing:
+      // every request verifies one row, and no request's query block runs through the drafter (with
+      // context_only_steps; otherwise one borrowed block does). max_verify_rows caps the rows a step verifies over all
+      // of its requests: each request drafts at most max_verify_rows / requests - 1 tokens, so a step's projections
+      // stay in the short GEMV range instead of a full GEMM.
+      int max_drafting_requests{};
+      int max_verify_rows{};
+      // A step in which no request drafts runs the drafter on the context rows alone, without a query block: the
+      // drafter cache still ingests every accepted token, but the block rows' attention output, MLP, head and selector
+      // run on zero rows. Needs a drafter graph whose ops accept zero block rows (ONNX Runtime's
+      // VarlenCausalConvWithState with an empty batch); otherwise such a step borrows one request's query block.
+      bool context_only_steps{};
       std::vector<int> aux_hidden_state_layers;
 
       // Name of the main decoder's auxiliary hidden-states output that feeds the drafter.

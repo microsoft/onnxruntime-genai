@@ -135,6 +135,12 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
                           float tree_temperature = 1.0f,
                           float tail_temperature = 1.0f);
 
+// Each step's top-candidate probability (raw scores, temperature 1) along the lattice's greedy walk: the adaptive
+// verify width's confidence signal for a sampled turn. It depends on the lattice alone, so a width chosen from it
+// keeps speculative sampling exact; a width chosen from the sampled path would select drafts by their own values.
+void BlockDrafterLatticeGreedyConfidence(const BlockDrafterLattice& lattice, size_t steps,
+                                         std::vector<float>& confidence);
+
 /**
  * @brief Hosts a DFlash 2 or DSpark block-drafter ONNX session.
  */
@@ -196,7 +202,8 @@ struct BlockDrafter {
     // (at least one). It launches the copy of the packed inputs for that row count, templates[(rows - 1) * destination
     // words ...], with the committed anchor token, to `destination`. See CanProposeAhead() and CommitAhead().
     const std::function<void(int32_t* destination, std::span<const int32_t> templates)>* select_inputs{};
-    // Callers that verify 2/4/7-token proposals opt in; others always receive the full greedy path.
+    // Callers that verify adaptive-width proposals (AdaptiveDraftBuckets) opt in; others always receive the full
+    // greedy path.
     bool adaptive_draft_width{};
   };
 
@@ -285,6 +292,11 @@ struct BlockDrafter {
   void RecordDsparkVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
   void RecordDflash2VerifyStepLatency(size_t verify_tokens, float step_ms, size_t verify_context_length,
                                       size_t next_context_length, bool graph_warmup) noexcept;
+  // Draft widths an adaptive proposal is cut to, so the target's CUDA graphs stay bounded to three verify widths:
+  // {2, 4, 7} for 7-draft blocks and {3, 7, 15} for 15-draft blocks (verify rows 4 / 8 / 16: rows up to 8 run the
+  // projections' cheaper single-n8-tile path). Empty for other block geometries.
+  static std::span<const size_t> AdaptiveDraftBuckets(size_t num_draft_tokens) noexcept;
+  // Greedy turns adapt 7- and 15-draft blocks; sampled turns of a lattice proposal adapt 15-draft blocks.
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
   // Proposals run inside the Engine's catch-all step handlers, so they only record that the
@@ -295,7 +307,12 @@ struct BlockDrafter {
   static void LogUnreadableGammaWarning();
   static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
                                          const std::array<float, 3>& cost_ratio,
-                                         size_t context_length, float dflash2_gamma_override = 0.0f) noexcept;
+                                         size_t context_length, float dflash2_gamma_override = 0.0f,
+                                         std::span<const size_t> buckets = {}) noexcept;
+  // The bucket width with the best expected tokens per unit of measured (or prior) step cost for these per-step
+  // confidences of the request's proposal, recorded for LastAdaptiveProposal. `sampled` selects the sampled-turn
+  // calibration.
+  size_t SelectAdaptiveDraftWidth(const Request* request, std::span<const float> step_conf, bool sampled);
 
   void Release(const Request* request);
   // Forgets every request and resets the cache. Throws if the cache could not be returned to a known
@@ -307,6 +324,8 @@ struct BlockDrafter {
   friend struct test::BlockDrafterTestAccess;
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
+  // Steps without drafts skip the query block (Config::Model::Dflash2::context_only_steps).
+  bool context_only_steps_{};
   bool cache_usable_{true};
   bool gamma_unreadable_observed_{};
   bool pad_decode_steps_{};
@@ -392,6 +411,8 @@ struct BlockDrafter {
   // DFlash2 separates contexts; DSpark keeps its original shared costs and per-width warmup.
   std::array<std::array<float, 3>, 2> adaptive_verify_ema_ms_{};
   std::array<uint8_t, 3> dspark_verify_warmup_{};
+  // Relative step cost of each AdaptiveDraftBuckets width, used until the width is measured.
+  std::array<float, 3> AdaptiveCostPriors() const noexcept;
   std::array<float, 3> AdaptiveVerifyCosts(size_t context_length) const noexcept;
 };
 

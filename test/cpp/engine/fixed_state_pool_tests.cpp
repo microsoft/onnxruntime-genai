@@ -4507,6 +4507,62 @@ TEST(CudaFixedStatePoolTest, TreeIndexedReplayAndTableCompactionMatchHostReferen
     }
   }
 }
+
+// The tables of a tree step share a few row lists, which CUDA packs into one kernel argument. Checks several tables of
+// different row sizes and lists in one call, more pairs than one load round holds, and the two inputs that take the
+// descriptor-array kernel instead: more distinct lists than fit, and a pair whose source an earlier pair overwrites.
+TEST(CudaFixedStatePoolTest, TableCompactionOfSeveralTablesMatchesSequentialPairs) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& device = *model->p_device_kvcache_;
+
+  using Pairs = std::vector<std::pair<uint32_t, uint32_t>>;  // {destination, source}
+  struct Table {
+    size_t row_bytes;
+    Pairs pairs;
+  };
+  constexpr size_t kRows = 40;
+  Pairs eleven;
+  for (uint32_t i = 0; i < 11; ++i) eleven.push_back({i + 1, 2 * i + 4});
+  const Pairs three{{1, 3}, {2, 7}, {3, 11}};
+  const std::vector<std::vector<Table>> cases{
+      {{256, three}, {2048, eleven}, {16, three}, {4112, eleven}, {512, {{5, 39}}}},
+      {{256, {{1, 2}}}, {256, {{1, 3}}}, {256, {{1, 4}}}, {256, {{1, 5}}}, {256, {{1, 6}}}},
+      {{256, {{2, 1}, {3, 2}, {4, 3}}}, {256, three}},
+  };
+  for (size_t c = 0; c < cases.size(); ++c) {
+    SCOPED_TRACE(testing::Message() << "case " << c);
+    std::vector<DeviceSpan<uint8_t>> tables;
+    std::vector<std::vector<uint8_t>> expected;
+    std::vector<TableRowCompactionDesc> descs;
+    for (const auto& table : cases[c]) {
+      std::vector<uint8_t> bytes(kRows * table.row_bytes);
+      for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13);
+      }
+      tables.push_back(device.Allocate<uint8_t>(bytes.size()));
+      tables.back().CopyFromCpu(bytes);
+      TableRowCompactionDesc desc{};
+      desc.base = tables.back().Span().data();
+      desc.row_bytes = table.row_bytes;
+      for (const auto& [dst, src] : table.pairs) {
+        desc.dst_rows[desc.pair_count] = dst;
+        desc.src_rows[desc.pair_count++] = src;
+        std::copy_n(bytes.begin() + src * table.row_bytes, table.row_bytes, bytes.begin() + dst * table.row_bytes);
+      }
+      descs.push_back(desc);
+      expected.push_back(std::move(bytes));
+    }
+    device.CompactTableRows(descs.data(), descs.size());
+    device.Synchronize();
+    for (size_t t = 0; t < tables.size(); ++t) {
+      const auto actual = tables[t].CopyDeviceToCpu();
+      EXPECT_TRUE(std::equal(actual.begin(), actual.end(), expected[t].begin(), expected[t].end())) << "table " << t;
+    }
+  }
+}
 #endif
 
 bool HasWebGpuProvider() {

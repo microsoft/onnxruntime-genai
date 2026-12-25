@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -32,16 +34,46 @@ struct StepCapacityDeferredError : std::runtime_error {
 
 // Upper bound on the speculative drafts a single request may attach to one decode step. Tree
 // verification (UBTree) may verify up to 31 drafts because the tree-aware recurrent operators
-// capture up to 32 tokens; linear speculative paths keep the historical ceiling of 7.
+// capture up to 32 tokens; linear speculative paths verify at most a 16-token block (a DFlash 2
+// drafter's anchor and 15 drafts).
 inline constexpr size_t kMaxDraftTokensPerStep = 31;
-inline constexpr size_t kMaxLinearDraftTokensPerStep = 7;
+inline constexpr size_t kMaxLinearDraftTokensPerStep = 15;
 inline constexpr size_t kMaxGeneratedTokensPerStep = kMaxDraftTokensPerStep + 1;
-inline constexpr size_t kMaxGrammarCommitTokensPerStep = kMaxLinearDraftTokensPerStep + 1;
+// Grammar-forced tokens a step publishes at most (guidance fast-forward): the historical 8-token step.
+inline constexpr size_t kMaxGrammarCommitTokensPerStep = 8;
 
 // Model-specific verification ceiling used to size persistent per-step buffers and reservations,
 // so models without tree verification do not pay for the 32-token tree ceiling.
 inline constexpr size_t MaxDraftTokensPerStepCeiling(bool tree_verification) {
   return tree_verification ? kMaxDraftTokensPerStep : kMaxLinearDraftTokensPerStep;
+}
+
+// The most drafts a request may verify in a step that `decoding_requests` requests decode: none above
+// `max_drafting_requests` (when positive), else max_verify_rows / decoding_requests - 1 (when max_verify_rows is
+// positive), so the step's rows over all requests stay within max_verify_rows; otherwise unlimited.
+inline size_t Dflash2ConcurrencyDraftCap(size_t decoding_requests, int max_drafting_requests, int max_verify_rows) {
+  if (decoding_requests == 0) return std::numeric_limits<size_t>::max();
+  if (max_drafting_requests > 0 && decoding_requests > static_cast<size_t>(max_drafting_requests)) return 0;
+  if (max_verify_rows > 0) {
+    const size_t rows = static_cast<size_t>(max_verify_rows) / decoding_requests;
+    return rows > 0 ? rows - 1 : 0;
+  }
+  return std::numeric_limits<size_t>::max();
+}
+
+// A non-negative integer from the environment variable `name`, else `fallback`.
+inline int EnvLimitOr(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  if (v == nullptr || *v == '\0') return fallback;
+  const int parsed = std::atoi(v);
+  return parsed >= 0 ? parsed : fallback;
+}
+
+// The configured multi-request draft limits {max_drafting_requests, max_verify_rows} (Config::Model::Dflash2), each
+// overridable by ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS / ORTGENAI_DFLASH2_MAX_VERIFY_ROWS.
+inline std::pair<int, int> Dflash2ConcurrencyLimits(int max_drafting_requests, int max_verify_rows) {
+  return {EnvLimitOr("ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS", max_drafting_requests),
+          EnvLimitOr("ORTGENAI_DFLASH2_MAX_VERIFY_ROWS", max_verify_rows)};
 }
 
 enum class StepOutcomeKind {

@@ -1745,6 +1745,14 @@ struct Dflash2_Element : JSON::Element {
     } else if (name == "selector_top_k") {
       v_.selector_top_k = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.selector_top_k <= 0) throw std::out_of_range("selector_top_k must be > 0");
+    } else if (name == "max_drafting_requests") {
+      v_.max_drafting_requests = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.max_drafting_requests < 0) throw std::out_of_range("max_drafting_requests must be >= 0");
+    } else if (name == "max_verify_rows") {
+      v_.max_verify_rows = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.max_verify_rows < 0) throw std::out_of_range("max_verify_rows must be >= 0");
+    } else if (name == "context_only_steps") {
+      v_.context_only_steps = JSON::Get<bool>(value);
     } else if (name == "mask_token_id") {
       v_.mask_token_id = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "sliding_window") {

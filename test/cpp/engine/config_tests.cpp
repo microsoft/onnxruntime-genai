@@ -1494,6 +1494,25 @@ TEST(ConfigTest, ForcedRuntimeProfileDoesNotNeedTheIntegratedCapabilityQuery) {
   EXPECT_TRUE(config.runtime_profiles.empty());
 }
 
+TEST(ConfigTest, DisabledRuntimeProfilesLiftTheDeviceRestrictions) {
+  Config config;
+  OverlayConfig(config, kIntegratedRuntimeProfileConfig);
+  OverlayConfig(config, R"({"model":{"decoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"1"}}]}}}})");
+  CountingCudaDevice device;
+  device.state->total_memory_bytes = 100;
+
+  {
+    auto candidate = config;
+    EXPECT_THROW(ApplyRuntimeProfileForSelectedDevice(candidate, device), std::runtime_error);
+  }
+
+  ScopedEnvironmentVariable forced{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  ApplyRuntimeProfileForSelectedDevice(config, device);
+  EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 32u);
+  EXPECT_TRUE(config.runtime_profiles.empty());
+  EXPECT_EQ(device.state->memory_queries, 0u);
+}
+
 TEST(ConfigTest, UnknownForcedRuntimeProfileIdFailsWhenTheIntegratedCapabilityQueryFails) {
   Config config;
   OverlayConfig(config, kIntegratedRuntimeProfileConfig);

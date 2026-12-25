@@ -41,8 +41,10 @@ struct SpeculativeStats {
   size_t dflash2_disables{};
   size_t dflash2_admission_misses{};
   size_t dflash2_adaptive_width_2{};
+  size_t dflash2_adaptive_width_3{};
   size_t dflash2_adaptive_width_4{};
   size_t dflash2_adaptive_width_7{};
+  size_t dflash2_adaptive_width_15{};
   size_t full_accept_rounds{};
   size_t partial_accept_rounds{};
   size_t zero_accept_rounds{};

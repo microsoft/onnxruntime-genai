@@ -311,7 +311,8 @@ struct TableRowCompactionDesc {
 //             ShapeInitSessionProviderOptions.
 // Version 37: Config::Model::Decoder::StateUpdate gained transitions_per_token and the runtime profile model overlay
 //             gained mtp_enabled, changing Config's layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 37;
+// Version 38: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
+inline constexpr uint32_t kDeviceInterfaceVersion = 38;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
