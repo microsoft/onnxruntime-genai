@@ -16,6 +16,7 @@ namespace Generators {
 struct Audios;
 struct Config;
 struct Images;
+struct Model;
 struct Processor;
 struct SessionInfo;
 struct Tokenizer;
@@ -24,7 +25,7 @@ class ThreadPool;
 size_t GetPreprocessingWorkerCount(size_t hardware_threads);
 
 struct MultiModalProcessor : std::enable_shared_from_this<MultiModalProcessor>, ExternalRefCounted<MultiModalProcessor> {
-  MultiModalProcessor(Config& config, const SessionInfo& session_info,
+  MultiModalProcessor(const Model& model, const SessionInfo& session_info,
                       std::shared_ptr<ThreadPool> thread_pool, OrtSession* vision_session);
 
   std::unique_ptr<NamedTensors> Process(const std::string& prompt, const Images* images, const Audios* audios) const;
@@ -36,7 +37,7 @@ struct MultiModalProcessor : std::enable_shared_from_this<MultiModalProcessor>, 
  private:
   std::shared_ptr<ThreadPool> thread_pool_;
   std::unordered_map<std::string, std::function<std::shared_ptr<Processor>(
-                                      Config&, const SessionInfo&, ThreadPool*)>>
+                                      const Model&, const SessionInfo&, ThreadPool*)>>
       processor_factory_;
 };
 

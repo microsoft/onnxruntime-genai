@@ -41,6 +41,7 @@ std::vector<int32_t> PadInputs(std::span<std::span<const int32_t>> sequences, in
 
 struct Tokenizer : std::enable_shared_from_this<Tokenizer>, LeakChecked<Tokenizer>, ExternalRefCounted<Tokenizer> {
   Tokenizer(const Config& config);
+  static std::shared_ptr<Tokenizer> Create(const Config& config);
 
   std::unique_ptr<TokenizerStream> CreateStream() const;
 

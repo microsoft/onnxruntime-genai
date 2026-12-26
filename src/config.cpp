@@ -2342,6 +2342,79 @@ struct VAD_Element : JSON::Element {
   std::unique_ptr<RunOptions_Element> run_options_;
 };
 
+struct PosTagger_Element : JSON::Element {
+  explicit PosTagger_Element(Config::Model::PosTagger& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "filename") {
+      v_.filename = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "session_options") {
+      v_.session_options = Config::SessionOptions{};
+      session_options_ = std::make_unique<SessionOptions_Element>(*v_.session_options);
+      return *session_options_;
+    }
+    if (name == "run_options") {
+      v_.run_options = Config::RunOptions{};
+      run_options_ = std::make_unique<RunOptions_Element>(*v_.run_options);
+      return *run_options_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::PosTagger& v_;
+  std::unique_ptr<SessionOptions_Element> session_options_;
+  std::unique_ptr<RunOptions_Element> run_options_;
+};
+
+struct KokoroInputs_Element : JSON::Element {
+  explicit KokoroInputs_Element(Config::Model::Kokoro::Inputs& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "tokens") {
+      v_.tokens = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Kokoro::Inputs& v_;
+};
+
+struct Kokoro_Element : JSON::Element {
+  explicit Kokoro_Element(Config::Model::Kokoro& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "g2p_resources") {
+      v_.g2p_resources = JSON::Get<std::string_view>(value);
+    } else if (name == "vocab_config") {
+      v_.vocab_config = JSON::Get<std::string_view>(value);
+    } else if (name == "lang_code") {
+      v_.lang_code = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "inputs") {
+      return inputs_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Kokoro& v_;
+  KokoroInputs_Element inputs_{v_.inputs};
+};
+
 struct MoonshineFrontendInputs_Element : JSON::Element {
   explicit MoonshineFrontendInputs_Element(Config::Model::Moonshine::Frontend::Inputs& v) : v_{v} {}
 
@@ -3222,6 +3295,12 @@ struct Model_Element : JSON::Element {
     if (name == "vad") {
       return vad_;
     }
+    if (name == "pos_tagger") {
+      return pos_tagger_;
+    }
+    if (name == "kokoro") {
+      return kokoro_;
+    }
     if (name == "moonshine") {
       return moonshine_;
     }
@@ -3264,6 +3343,8 @@ struct Model_Element : JSON::Element {
   AudioOutput_Element audio_output_{v_.audio_output};
   Joiner_Element joiner_{v_.joiner};
   VAD_Element vad_{v_.vad};
+  PosTagger_Element pos_tagger_{v_.pos_tagger};
+  Kokoro_Element kokoro_{v_.kokoro};
   Moonshine_Element moonshine_{v_.moonshine};
   Mtp_Element mtp_{v_.mtp};
   Qwen4Graph_Element qwen4_graph_{v_.qwen4_graph};
@@ -4901,6 +4982,9 @@ void ValidateModelPaths(const Config& config) {
 
   ValidateConfigPath(m.joiner.filename, "model.joiner.filename");
   ValidateConfigPath(m.vad.filename, "model.vad.filename");
+  ValidateConfigPath(m.pos_tagger.filename, "model.pos_tagger.filename");
+  ValidateConfigPath(m.kokoro.g2p_resources, "model.kokoro.g2p_resources");
+  ValidateConfigPath(m.kokoro.vocab_config, "model.kokoro.vocab_config");
 
   ValidateConfigPath(m.moonshine.frontend_filename, "model.moonshine.frontend_filename");
   ValidateConfigPath(m.moonshine.encoder_filename, "model.moonshine.encoder_filename");

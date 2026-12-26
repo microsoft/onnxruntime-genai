@@ -203,7 +203,7 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // Recreated legacy sessions use files: graph-only buffer registrations need
   // not outlive model construction.
   std::unique_ptr<OrtSession> CreateSession(OrtEnv& ort_env, const std::string& model_filename,
-                                            OrtSessionOptions* session_options, bool is_session_recreation = false);
+                                            OrtSessionOptions* session_options, bool is_session_recreation = false) const;
 
   bool IsPruned() const;
   bool RequestedPagedHostViews() const { return paged_host_view_config_.enabled; }
