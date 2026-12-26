@@ -15,6 +15,7 @@ Run with:
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -426,8 +427,8 @@ def test_lfm3_vl_decoder_on_another_provider_matches_cpu(test_data_path, tmp_pat
     np.testing.assert_allclose(features, expected_features, rtol=0, atol=1e-4)
 
 
-def _builder_tests():
-    """The LFM3-VL builder tests' module, or a skip when the builder cannot run here."""
+def _builder_tests(module="test_lfm3_vl"):
+    """A builder tests' module, LFM3-VL's by default, or a skip when the builder cannot run here."""
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
     pytest.importorskip("onnx_ir")
@@ -438,9 +439,7 @@ def _builder_tests():
 
     if not ort_runs_causal_conv_with_state():
         pytest.skip("this onnxruntime cannot run com.microsoft:CausalConvWithState")
-    import test_lfm3_vl as builder_tests  # noqa: PLC0415
-
-    return builder_tests
+    return importlib.import_module(module)
 
 
 def _build_stand_in_pipeline(test_data_path, tmp_path, ep="cpu", io_dtype=None, extra_options=None):
