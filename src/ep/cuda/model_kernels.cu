@@ -799,6 +799,46 @@ void LaunchCompactTableRows(const TableRowCompactionDescGpu* descs, int count, i
   CUDA_CHECK_LAUNCH();
 }
 
+// One thread per 16-byte vector of a row of any table. A pair's destination row is never a later pair's source row, so
+// the loads of several pairs are issued before their stores.
+__global__ void CompactTableRowsBatchKernel(const TableRowCompactionBatchGpu batch) {
+  const uint32_t vector = blockIdx.x * blockDim.x + threadIdx.x;
+  if (vector >= batch.total_vectors) return;
+  int table = 0;
+  for (int high = batch.table_count - 1; table < high;) {
+    const int middle = (table + high + 1) / 2;
+    if (batch.tables[middle].first_vector <= vector) {
+      table = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  const uint32_t first = batch.tables[table].first_vector;
+  const uint32_t end = table + 1 < batch.table_count ? batch.tables[table + 1].first_vector : batch.total_vectors;
+  const uint64_t row_vectors = end - first;
+  auto* const column = reinterpret_cast<uint4*>(batch.tables[table].base) + (vector - first);
+  const auto& list = batch.lists[batch.tables[table].list];
+  constexpr uint32_t kRound = 8;
+  for (uint32_t begin = 0; begin < list.pair_count; begin += kRound) {
+    uint4 rows[kRound];
+#pragma unroll
+    for (uint32_t i = 0; i < kRound; ++i) {
+      if (begin + i < list.pair_count) rows[i] = column[list.src_rows[begin + i] * row_vectors];
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < kRound; ++i) {
+      if (begin + i < list.pair_count) column[list.dst_rows[begin + i] * row_vectors] = rows[i];
+    }
+  }
+}
+
+void LaunchCompactTableRowsBatch(const TableRowCompactionBatchGpu& batch, cudaStream_t stream) {
+  static_assert(sizeof(TableRowCompactionBatchGpu) <= 4096);
+  if (batch.total_vectors == 0) return;
+  CompactTableRowsBatchKernel<<<(batch.total_vectors + 255) / 256, 256, 0, stream>>>(batch);
+  CUDA_CHECK_LAUNCH();
+}
+
 int ReplayGatedDeltaNetBlocks(int heads, int value_width) {
   return heads * ((value_width + kReplayRows - 1) / kReplayRows);
 }

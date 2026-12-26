@@ -4,13 +4,15 @@
 
 Draft-tree verification (the GenAI UBTree runtime; Recipe.tree in build_package.py) changes only:
   - `model.onnx`: the int32 [num_tokens] `tree_parent_ids` input wired to every PagedAttention (input 23), so the
-    Engine verifies a draft tree in one target pass. The weights (`model.onnx.data`) are unchanged.
+    Engine verifies a draft tree in one target pass.
   - `genai_config.json`: the tree settings of `model.dflash2` and the decoder's `tree_parent_ids` input.
 
 The source package's DFlash 2 drafter (`dflash2.onnx`) then drafts trees from its candidate lattice. With --drafter, a
 UBTree drafter with the DFlash 2 backbone (e.g. /data/models/Muse-Glimmer-1.5-30B-UBTree) reads the same target
 features instead: it is exported as `ubtree.onnx` (build_dflash2.py), shares the target's LM head and brings its trained
-tree settings. Every other file is hard-linked from the source package (copied across file systems).
+tree settings. Every other file is hard-linked from the source package (copied across file systems), except that the
+INT4 scales of a source built before quant_utils.short_scales are rounded in a copy of `model.onnx.data`. On the 1.5 30B
+target that leaves the KLD unchanged and lets the tensor-core GEMV dequantize with one FMA.
 
 H200, SPEED-Bench c1 (greedy), geomean output tok/s: chain 303, DFlash 2 tree 317, UBTree drafter 318 (304 when it
 verifies the full 15-node tree every step). The tree keeps the chain's 16 verify rows, so the target's projections stay
@@ -32,9 +34,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import onnx
+import torch
 from build_dflash2 import ADAPTIVE_TREE_BUDGET, UBTREE_CANDIDATE_K, build_dflash2
 from build_package import LAYERS, Recipe, write_genai_config
-from onnx_graph import HERE, MODEL, copy_new, resolve_block_size, write_new_text
+from onnx_graph import HERE, MODEL, copy_new, int4_scale_tensors, resolve_block_size, write_new_text
+from quant_utils import short_scales
 
 UBTREE = Path("/data/models/Muse-Glimmer-1.5-30B-UBTree")
 LINKED = (
@@ -57,6 +61,28 @@ def link_or_copy(src: Path, dst: Path) -> None:
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
+
+
+def shorten_scales(model_path: Path, src: Path, dst: Path) -> int:
+    """Copies the external data `src` of `model_path` to `dst` with the INT4 MatMulNBits scales rounded by short_scales.
+
+    Returns the number of scale tensors that changed; when none does, `dst` is a link to `src` instead of a copy."""
+    updates = {}
+    for name, data, offset, scales in int4_scale_tensors(model_path):
+        short = short_scales(scales).view(torch.int16)
+        if data.name == src.name and not torch.equal(scales.view(torch.int16), short):
+            updates[name] = (offset, short.numpy().tobytes())
+    if not updates:
+        link_or_copy(src, dst)
+        return 0
+    if dst.exists():
+        raise FileExistsError(dst)
+    shutil.copyfile(src, dst)
+    with dst.open("r+b") as f:
+        for offset, data in updates.values():
+            f.seek(offset)
+            f.write(data)
+    return len(updates)
 
 
 def add_tree_parent_ids(src: Path, dst: Path) -> int:
@@ -112,7 +138,9 @@ def main():
         default=ADAPTIVE_TREE_BUDGET,
         help="nodes a single request verifies when the full tree is not expected to earn its cost; 0: the full tree",
     )
-    ap.add_argument("--fp8-prefill", action="store_true", help="Recipe.fp8_prefill (build_package.py)")
+    ap.add_argument(
+        "--fp8-prefill", action="store_true", help="Recipe.fp8_prefill: FP8 prompts in the large-GPU profile"
+    )
     ap.add_argument("--max-batch-size", type=int, default=8, help="as build_package.py")
     ap.add_argument("--kv-requests", type=int, default=None, help="as build_package.py")
     ap.add_argument("--max-scheduled-tokens", type=int, default=8192, help="as build_package.py")
@@ -137,7 +165,12 @@ def main():
 
     args.out.mkdir(parents=True, exist_ok=False)
     for name in LINKED + (() if args.drafter else DFLASH2_FILES):
-        link_or_copy(args.source / name, args.out / name)
+        if name == "model.onnx.data":
+            changed = shorten_scales(args.source / "model.onnx", args.source / name, args.out / name)
+            if changed:
+                print(f"{name}: copied with {changed} INT4 scale tensors rounded to short scales")
+        else:
+            link_or_copy(args.source / name, args.out / name)
     if saved["recipe"].get("tree"):
         link_or_copy(args.source / "model.onnx", args.out / "model.onnx")
     else:
@@ -169,7 +202,7 @@ def main():
     )
     num_layers = saved.get("max_layers") or LAYERS
     write_genai_config(args.out, Recipe(**saved["recipe"]), config_args, num_layers, saved["dflash2"])
-    for name in ("build_package.py", "build_dflash2.py", "onnx_graph.py", "build_ubtree_package.py"):
+    for name in ("build_package.py", "build_dflash2.py", "onnx_graph.py", "build_ubtree_package.py", "quant_utils.py"):
         copy_new(HERE / name, args.out / f"{name}.txt")
     print(f"wrote {args.out}")
 

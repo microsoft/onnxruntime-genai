@@ -24,15 +24,17 @@ import torch
 from dflash2_ref import CORPUS, QUANTIZED, GlimmerDFlash2, accepted, lattice_walk
 from genai_tools import plugin_library
 from onnx import TensorProto
+from onnx_graph import has_short_scales
 from ort_runner import _ONNX_FROM_TORCH, register_cuda_plugin
 from pytorch_ref import GlimmerRef
-from quant_utils import dequantize_blockwise, quantize_blockwise, quantize_int4_mse
+from quant_utils import dequantize_blockwise, quantize_blockwise, quantize_int4_mse, short_scales
 from safetensors.torch import load_file
 
 
 def package_lm_head(package: Path, head: torch.Tensor) -> tuple[torch.Tensor, torch.dtype]:
     """The package's LM head as the drafter's MatMulNBits applies it: the build recipe's dequantized INT4 / INT8 codes
-    (GPTQ codes or RTN of `head` with the recipe's scale type) in the head's activation type, and that type."""
+    (GPTQ codes with the scales as the package has them, or RTN of `head` with the recipe's scale type) in the head's
+    activation type, and that type."""
     recipe = json.loads((package / "build_recipe.json").read_text())["recipe"]
     dtype = torch.float16 if recipe.get("lm_head_dtype", "fp16") == "fp16" else torch.bfloat16
     bits = int(recipe.get("lm_head", 8))
@@ -41,6 +43,8 @@ def package_lm_head(package: Path, head: torch.Tensor) -> tuple[torch.Tensor, to
     if bits == 4 and recipe.get("lm_head_codes"):
         codes = load_file(recipe["lm_head_codes"])
         packed, scales = codes["qweight"].reshape(codes["qweight"].shape[0], -1, 16), codes["scales"]
+        if has_short_scales(package / "model.onnx"):
+            scales = short_scales(scales)
     else:
         packed, scales = quantize_blockwise(head, bits, int(recipe.get("block_size", 32)), dtype)
     return dequantize_blockwise(packed, scales, bits).to(dtype), dtype
@@ -67,10 +71,11 @@ def main():
     head, head_dtype = package_lm_head(args.package, ref.lm_head.detach())
     drafter = GlimmerDFlash2(raw, head, device="cuda:0", head_dtype=head_dtype)
     del head
+    short = has_short_scales(args.package / "dflash2.onnx")
     for name in list(drafter.w):
         if name in QUANTIZED or name.split(".", 2)[-1] in QUANTIZED:
             w = drafter.w[name]
-            packed, scales = quantize_int4_mse(w)
+            packed, scales = quantize_int4_mse(w, short=short)
             drafter.w[name] = dequantize_blockwise(packed, scales, 4).reshape(w.shape).to(w.device, w.dtype)
 
     ids = json.loads((CORPUS / "corpus.json").read_text())[args.trace]
