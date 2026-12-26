@@ -70,6 +70,8 @@ BLOCK_ID_COL = H_PREV_COL + HIDDEN
 BLOCK_ID_COLS = len(QSA_LAYERS) * 2 * GROUPS
 AUX_WIDTH = BLOCK_ID_COL + BLOCK_ID_COLS
 TREE_BUDGET = 7
+# of an RTX 5090 with all experts on the GPU: a step costs more than with DFlash2, so a row is a smaller part of it
+VERIFY_ROW_COST = 0.02
 VERIFY_ROWS = 8  # rows of a verify block: the aux output of a run keeps the last ones (the graph slices h_prev alike)
 
 AUX_OUTPUT = "aux_hidden_states"
@@ -474,6 +476,9 @@ def dspine2_config(config: dict, custom_ops_library: str | None = None, drafts_t
     if drafts_trees:
         model["dspine2"].update(tree_budget=TREE_BUDGET, tree_noise_weight=0.7, tree_noise_temperature=1.4)
     for profile in out.get("runtime_profiles", []):
+        graph = profile.get("overlay", {}).get("model", {}).get("qwen4_graph", {})
+        if "verify_row_cost" in graph:
+            graph["verify_row_cost"] = VERIFY_ROW_COST
         batching = profile.get("overlay", {}).get("engine", {}).get("dynamic_batching")
         if batching is not None:
             batching.pop("max_batch_size", None)
