@@ -504,6 +504,10 @@ inline constexpr int kQwen4IndexKeyRatio = 4;
 bool ShouldUseQwen4ElasticKv(bool moe_offload_enabled, bool separate_prefill_sessions, int kv_capacity,
                              bool supports_elastic_kv) noexcept;
 
+// Adds the noise of qwen4_sample_noise.h to the scores of a lattice whose predecessor has the position `root_position`, as
+// build_tree does with a noise_scale: score * edge_scale + noise_scale * noise.
+void ApplyQwen4SharedNoise(BlockDrafterLattice& lattice, uint64_t key, int64_t root_position, float edge_scale, float noise_scale);
+
 // Turns the sampled DFlash2 proposal of one slot (the drafter output that `proposal` selects: `drafts` for the greedy path,
 // `distributions` for independent sampling, `lattices` for the lattice walk) into `num_spec` drafts through the slot's
 // Request `callbacks`, writing the draft tokens and, for the lattice and independent proposals, their draft distributions.
@@ -1307,6 +1311,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   bool PrepHostRows(const HostRows& rows);
   // After the target run: requests its status, the argmax tokens and, for a sampler, the logits of the first rows.
   void PublishHostRows(const Direction& direction, int sampled_rows);
+  void SampleRowsOnDevice(const Direction& direction);
   // Waits for them and returns the argmax token of every row.
   const int64_t* WaitHostRows();
   // The logits of a row for the turn's sampler; they stay valid until the next call.
@@ -1358,14 +1363,26 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void ReadDeviceTreeRows();
   // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
   int32_t HybridTreeNodeStep(const LogitsRow& logits, std::span<const int> children, int& child);
+  // The sample of a row of the tree with the noise of its position.
+  int32_t SampleWithSharedNoise(int row);
   // with_features: the drafter still needs the features of the path.
   void CommitTreePath(int source_bank, size_t committed_length, bool with_features);
   void BuildTreeCommitDescs();
   Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
   bool tree_mode_{false};
   bool tree_inflight_{false};
-  bool tree_on_device_{false};   // the drafter's proposal is the tree of the step; tree_nodes_ is the most it can have
-  PlaneHostBuffer tree_result_;  // Qwen4DraftedTree::result of the step
+  // sampled_proposal shared_noise: the noise of the running turn, drawn from its sampling generator.
+  bool SharedNoiseActive() const;
+  // Whether the device samples the rows, so that the next tree can follow without the host.
+  bool SharedNoiseOnDevice() const;
+  uint64_t sample_noise_key_{0};
+  // The next tokens of the rows of the step in flight, on the device: argmax or sampled tokens.
+  const void* step_tokens_{};
+  bool sampled_on_device_{false};
+  PlaneBuffer sampled_rows_;        // int64 [verify_rows_]
+  PlaneBuffer sampled_row_logits_;  // Qwen4TopLogits [verify_rows_]
+  bool tree_on_device_{false};      // the drafter's proposal is the tree of the step; tree_nodes_ is the most it can have
+  PlaneHostBuffer tree_result_;     // Qwen4DraftedTree::result of the step
   int tree_nodes_{0};
   std::vector<int32_t> tree_tokens_;   // rows: [0] root, then the nodes; padding rows repeat the root token
   std::vector<int32_t> tree_parents_;  // rows: -1 for the root, padding rows hang off the root
@@ -1663,7 +1680,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int replay_generic_count_{0};
   int replay_fast_blocks_{0};
   std::map<int, Qwen4StateReplayDesc> recurrent_replay_descs_[2];  // per source bank and layer, of slot 0
-  Bank banks_[kMaxBanks + 1];  // last = scratch sink for S=1 present_mid
+  Bank banks_[kMaxBanks + 1];                                      // last = scratch sink for S=1 present_mid
   RowInputs inputs_[kMaxVerifyRows];
   Direction dirs_[kMaxVerifyRows][kMaxBanks];  // [rows-1][phase]
   RowInputs batch_inputs_[kMaxBatch];

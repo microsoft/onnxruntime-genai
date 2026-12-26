@@ -36,6 +36,7 @@
 #include "models/qwen4_replay_geometry.h"
 #include "process_thread_count.h"
 #include "qwen4_plane/qwen4_parallel_pool.h"
+#include "qwen4_plane/qwen4_sample_noise.h"
 #include "scoped-environment-variable.h"
 
 #if !defined(QWEN4_GRAPH_NO_POSIX)
@@ -6113,6 +6114,7 @@ class HashedPleTable {
     float row_cost{0.0f};
     int verify_rows{0};
     std::vector<int32_t> result;
+    Qwen4TreeRows rows{};
   };
   FoldPrepOutputs PrepDraftedTree(const FoldState& state, const FoldContext& context, DraftedTree& tree,
                                   std::vector<int64_t>& step_outputs, int expected_error = 0) {
@@ -6173,9 +6175,12 @@ class HashedPleTable {
       tree.min_nodes = drafted->min_nodes;
       tree.row_cost = drafted->row_cost;
       tree.result = reinterpret_cast<int32_t*>(result.data());
+      const PlaneBuffer rows_dev = device_.Upload(std::vector<Qwen4TreeRows>(1));
+      tree.device_rows = reinterpret_cast<Qwen4TreeRows*>(rows_dev.data());
       EXPECT_EQ(plane_.prep_drafted_tree(device_.stream(), device_params_.data(), &step, &tree, &buffers), expected_error);
       plane_.Check(plane_.stream_sync(device_.stream()), "stream_sync");
       drafted->result.assign(tree.result, tree.result + 1 + 2 * parents.size());
+      drafted->rows = device_.template Download<Qwen4TreeRows>(rows_dev, 1)[0];
     }
     step_outputs = device_.template Download<int64_t>(control_dev, 16);
     for (const int64_t token : device_.template Download<int64_t>(context_dev, 2)) step_outputs.push_back(token);
@@ -6700,6 +6705,10 @@ TEST_F(Qwen4PlaneFoldPrepTest, ADraftedTreeIsPreparedLikeTheSameRowsOfArguments)
       for (size_t r = 0; r < kRows; ++r) result.push_back(static_cast<int32_t>(rows[StagedPleRig::kFoldTokenWords[r]]));
       result.insert(result.end(), parents.begin(), parents.end());
       EXPECT_EQ(tree.result, result);
+      EXPECT_EQ(tree.rows.nodes, c.malformed ? 0 : c.kept);
+      EXPECT_EQ(tree.rows.active_rows, expected[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD]);
+      EXPECT_EQ(std::vector<int32_t>(tree.rows.parents, tree.rows.parents + kRows), parents);
+      EXPECT_EQ(std::vector<int32_t>(tree.rows.depths, tree.rows.depths + kRows), depths);
     }
   }
   HashedPleTable staged{*plane_, device, 0.3f, /*staged=*/true};
@@ -9279,7 +9288,7 @@ TEST_F(Qwen4PlaneTreeCommitTest, ADraftStartsOnTheRowsThatTheTargetAccepted) {
                                    from_device ? reinterpret_cast<const Qwen4TreeRows*>(d_tree.data()) : nullptr,
                                    d_next.data(), &draft, reinterpret_cast<int64_t*>(d_pending.data()));
         });
-        EXPECT_EQ(Read<int64_t>(d_pending), (std::vector<int64_t>{token, -2}));
+        EXPECT_EQ(Read<int64_t>(d_pending), (std::vector<int64_t>{token, static_cast<int64_t>(path.size())}));
       }
       // A chain: the count of accepted drafts, which can be out of range, is a control word.
       const int64_t accepted = static_cast<int64_t>(round) - 5;
@@ -9321,6 +9330,13 @@ TEST_F(Qwen4PlaneTreeCommitTest, BuildTreeMatchesTheHostBuilder) {
     build.depth_bonus = pick({0.0f, -0.2f});
     build.temperature = pick({1.0f, 0.7f, 0.0f});
     build.row_cost = pick({-1.0f, 0.045f, 0.3f});
+    const int64_t accepted = 1 + static_cast<int64_t>(rng() % 8);
+    if (round % 3 == 2) {
+      build.noise_scale = pick({0.45f, 1.0f});
+      build.edge_scale = pick({0.9f, 0.6f});
+      build.noise_key = (static_cast<uint64_t>(rng()) << 32) | rng();
+      build.root_position = (int64_t{1} << 33) + round;
+    }
     BlockDrafterLattice lattice;
     lattice.top_k = static_cast<size_t>(build.top_k);
     lattice.candidate_ids.resize(static_cast<size_t>(build.depth * build.top_k));
@@ -9333,6 +9349,10 @@ TEST_F(Qwen4PlaneTreeCommitTest, BuildTreeMatchesTheHostBuilder) {
         if (rng() % 8 == 0) s = pick({std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
                                       -std::numeric_limits<float>::infinity()});
       }
+    }
+    const PlaneBuffer d_scores = Upload(lattice.scores);
+    if (build.noise_scale != 0.0f) {
+      ApplyQwen4SharedNoise(lattice, build.noise_key, build.root_position + accepted, build.edge_scale, build.noise_scale);
     }
     constexpr int32_t kAnchor = 77;
     std::vector<int32_t> tokens, parents, depths;
@@ -9358,8 +9378,7 @@ TEST_F(Qwen4PlaneTreeCommitTest, BuildTreeMatchesTheHostBuilder) {
     ++sizes[static_cast<size_t>(expected.nodes)];
 
     const PlaneBuffer d_candidates = Upload(lattice.candidate_ids);
-    const PlaneBuffer d_scores = Upload(lattice.scores);
-    const PlaneBuffer d_pending = Upload(std::vector<int64_t>{kAnchor});
+    const PlaneBuffer d_pending = Upload(std::vector<int64_t>{kAnchor, accepted});
     ASSERT_EQ(plane_->build_tree(stream_->get(), &build, d_candidates.data(), d_scores.data(),
                                  reinterpret_cast<const int64_t*>(d_pending.data()), round + 1,
                                  reinterpret_cast<Qwen4TreeRows*>(d_rows.data()),
@@ -9374,6 +9393,106 @@ TEST_F(Qwen4PlaneTreeCommitTest, BuildTreeMatchesTheHostBuilder) {
     ASSERT_EQ(words(*reinterpret_cast<const Qwen4TreeRows*>(copy.data())), words(expected));
   }
   EXPECT_GT(*std::min_element(sizes.begin() + 1, sizes.end()), 0) << "no tree of one of the sizes";
+}
+
+// The largest log p + noise under top_k, temperature and top_p, and so a sample of that distribution.
+TEST_F(Qwen4PlaneTreeCommitTest, SampleRowsDrawsFromThePolicyOfTheTurn) {
+  ASSERT_TRUE(plane_->sample_rows != nullptr) << "the plane library has no qwen4_plane_sample_rows";
+  constexpr int kRows = 8;
+  constexpr int kVocab = 5000;
+  std::mt19937 rng{31};
+  std::normal_distribution<float> value{0.0f, 2.0f};
+  const auto as_bfloat16 = [](float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return static_cast<uint16_t>(bits >> 16);
+  };
+  const auto as_float = [](uint16_t bits) {
+    const uint32_t expanded = static_cast<uint32_t>(bits) << 16;
+    float result;
+    std::memcpy(&result, &expanded, sizeof(result));
+    return result;
+  };
+  // Every row has the same logits. The last places of the top 20 tie.
+  std::vector<uint16_t> row(kVocab);
+  for (uint16_t& bits : row) bits = as_bfloat16(value(rng));
+  for (int i = 0; i < 12; ++i) row[static_cast<size_t>(17 + 300 * i)] = as_bfloat16(8.0f - 0.25f * static_cast<float>(i));
+  std::vector<uint16_t> logits;
+  for (int r = 0; r < kRows; ++r) logits.insert(logits.end(), row.begin(), row.end());
+  std::vector<int32_t> order(kVocab);
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(),
+                   [&](int32_t a, int32_t b) { return as_float(row[static_cast<size_t>(a)]) > as_float(row[static_cast<size_t>(b)]); });
+
+  const PlaneBuffer d_logits = Upload(logits);
+  const PlaneBuffer workspace{*plane_, QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(kRows), stream_->get()};
+  const PlaneBuffer d_top{*plane_, kRows * sizeof(Qwen4TopLogits), stream_->get()};
+  const PlaneBuffer d_tokens{*plane_, kRows * sizeof(int64_t), stream_->get()};
+  auto* const top = reinterpret_cast<Qwen4TopLogits*>(d_top.data());
+  struct Policy {
+    int top_k;
+    float temperature, top_p;
+  };
+  for (const Policy& policy : {Policy{20, 1.0f, 0.95f}, Policy{128, 1.7f, 1.0f}, Policy{1, 1.0f, 0.5f}, Policy{20, 0.6f, 0.4f}}) {
+    SCOPED_TRACE("top_k " + std::to_string(policy.top_k) + ", temperature " + std::to_string(policy.temperature));
+    std::map<int32_t, double> expected;
+    double sum = 0;
+    const auto weight = [&](int i) {
+      return std::exp((as_float(row[static_cast<size_t>(order[static_cast<size_t>(i)])]) - as_float(row[static_cast<size_t>(order[0])])) / policy.temperature);
+    };
+    for (int i = 0; i < policy.top_k; ++i) sum += weight(i);
+    double before = 0;
+    for (int i = 0; i < policy.top_k && before < policy.top_p; ++i) {
+      expected[order[static_cast<size_t>(i)]] = weight(i) / sum;
+      before += weight(i) / sum;
+    }
+    ASSERT_EQ(plane_->top_logits(stream_->get(), d_logits.data(), kRows, kVocab, policy.top_k, workspace.data(), top), 0);
+    Qwen4RowSampler sampler{};
+    sampler.temperature = policy.temperature;
+    sampler.top_p = policy.top_p;
+    sampler.top_k = policy.top_k;
+    sampler.rows = kRows;
+    Qwen4TreeRows tree{};
+    for (int r = 0; r < kRows; ++r) sampler.depths[r] = tree.depths[r] = r;
+    const PlaneBuffer d_tree = Upload(std::vector<Qwen4TreeRows>{tree});
+    std::map<int32_t, int> counts;
+    constexpr int kSteps = 600;
+    for (int step = 0; step < kSteps; ++step) {
+      sampler.noise_key = 0x123456789abcdefull + static_cast<uint64_t>(step % 7);
+      sampler.root_position = step * kRows;
+      const auto* device_rows = step % 2 ? reinterpret_cast<const Qwen4TreeRows*>(d_tree.data()) : nullptr;
+      ASSERT_EQ(plane_->sample_rows(stream_->get(), &sampler, device_rows, top, reinterpret_cast<int64_t*>(d_tokens.data())), 0);
+      const std::vector<int64_t> tokens = Read<int64_t>(d_tokens);
+      for (int r = 0; r < kRows; ++r) {
+        const uint64_t key = Qwen4PositionNoiseKey(sampler.noise_key, sampler.root_position + r + 1);
+        int32_t best = -1;
+        double best_score = -std::numeric_limits<double>::infinity(), second = best_score;
+        for (const auto& [token, p] : expected) {
+          const double score = std::log(p) + Qwen4GumbelNoise(key, token);
+          if (score > best_score) {
+            second = std::exchange(best_score, score);
+            best = token;
+          } else {
+            second = std::max(second, score);
+          }
+        }
+        if (best_score - second > 1e-4) ASSERT_EQ(tokens[static_cast<size_t>(r)], best) << "step " << step << ", row " << r;
+        ++counts[static_cast<int32_t>(tokens[static_cast<size_t>(r)])];
+      }
+    }
+    double chi_square = 0;
+    double mass = 0;
+    for (const auto& [token, p] : expected) mass += p;
+    for (const auto& [token, p] : expected) {
+      const double want = p / mass * kSteps * kRows;
+      chi_square += (counts[token] - want) * (counts[token] - want) / want;
+    }
+    const double freedom = static_cast<double>(expected.size()) - 1;
+    EXPECT_LE(chi_square, freedom + 5 * std::sqrt(2 * freedom)) << expected.size() << " tokens";
+  }
+  Qwen4RowSampler sampler{};  // no temperature, no rows
+  EXPECT_EQ(plane_->sample_rows(stream_->get(), &sampler, nullptr, top, reinterpret_cast<int64_t*>(d_tokens.data())),
+            1 /*cudaErrorInvalidValue*/);
 }
 
 TEST_F(Qwen4PlaneTreeCommitTest, TopLogitsListsTheLargestValuesOfEveryRow) {
@@ -9399,9 +9518,9 @@ TEST_F(Qwen4PlaneTreeCommitTest, TopLogitsListsTheLargestValuesOfEveryRow) {
       std::memcpy(&bits, &v, sizeof(bits));
       logits[i] = static_cast<uint16_t>(bits >> 16);
     }
-    logits[3] = 0x7fc0;                                    // NaN
-    logits[static_cast<size_t>(vocab) + 5] = 0x7f80;       // infinity
-    logits[2 * static_cast<size_t>(vocab) + 7] = 0xff80;   // -infinity
+    logits[3] = 0x7fc0;                                   // NaN
+    logits[static_cast<size_t>(vocab) + 5] = 0x7f80;      // infinity
+    logits[2 * static_cast<size_t>(vocab) + 7] = 0xff80;  // -infinity
     const PlaneBuffer d_logits = Upload(logits);
     for (const int count : {1, 20, QWEN4_PLANE_MAX_TOP_LOGITS}) {
       SCOPED_TRACE("vocab " + std::to_string(vocab) + ", count " + std::to_string(count));

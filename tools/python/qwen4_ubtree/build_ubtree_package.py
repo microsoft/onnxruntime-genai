@@ -369,9 +369,10 @@ def main() -> None:
     parser.add_argument("--supertree-width", type=int, default=12)
     parser.add_argument(
         "--sampled-proposal",
-        choices=("greedy_path", "lattice"),
-        default="greedy_path",
-        help="sampled turns: deterministic tree (greedy_path) or hybrid sampled-tail tree (lattice)",
+        choices=("shared_noise", "greedy_path", "lattice"),
+        default="shared_noise",
+        help="sampled turns: tree ranked with the noise that the target samples with (shared_noise), deterministic tree "
+        "(greedy_path) or hybrid sampled-tail tree (lattice)",
     )
     parser.add_argument("--tail-temperature", type=float, default=None, help="hybrid tree tail temperature factor")
     parser.add_argument(

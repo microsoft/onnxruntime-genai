@@ -18,13 +18,14 @@ namespace Generators {
 namespace {
 
 // The scalar inputs share one device block that a single upload fills: num_rows, anchor_token and committed_length
-// (int64) and gdn_hist_valid (int32[3]), each at its own offset.
+// (int64), gdn_hist_valid (int32[3]) and draft_noise (int64[4]), each at its own offset.
 constexpr size_t kScalarStride = 32;
 constexpr size_t kNumRowsOffset = 0;
 constexpr size_t kAnchorOffset = kScalarStride;
 constexpr size_t kLengthOffset = 2 * kScalarStride;
 constexpr size_t kValidOffset = 3 * kScalarStride;
-constexpr size_t kScalarBytes = 4 * kScalarStride;
+constexpr size_t kNoiseOffset = 4 * kScalarStride;
+constexpr size_t kScalarBytes = 5 * kScalarStride;
 // Pinned staging slots of the scalar block. A slot is rewritten only after kStagingSlots - 1 later calls, by which time the
 // upload that read it has long finished: every draft of a request is followed by a verify step the host waits for.
 constexpr size_t kStagingSlots = 16;
@@ -39,6 +40,7 @@ const std::vector<int64_t> kHistoryShape{static_cast<int64_t>(kTaps), static_cas
 const std::vector<int64_t> kStateShape{1, 32, 128, 128};
 const std::vector<int64_t> kDraftShape{1, static_cast<int64_t>(Dspine2Drafter::kDrafts), 1};
 const std::vector<int64_t> kScoreShape{1, static_cast<int64_t>(Dspine2Drafter::kDrafts), 1, 1};
+constexpr const char* kNoiseInput = "draft_noise";       // optional
 constexpr const char* kParentsOutput = "draft_parents";  // of a drafter that proposes trees, shaped as the candidate ids
 
 struct TensorSpec {
@@ -177,6 +179,8 @@ Dspine2Drafter::Dspine2Drafter(std::shared_ptr<BlockDrafterModel> model, Qwen4Pl
   for (const int layer : kGdnLayers) {
     inputs.push_back({"gdn_state_" + std::to_string(layer), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, kStateShape});
   }
+  accepts_noise_ = info.HasInput(kNoiseInput);
+  if (accepts_noise_) inputs.push_back({kNoiseInput, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {4}});
   std::set<std::string> known;
   for (const TensorSpec& spec : inputs) {
     known.insert(spec.name);
@@ -258,6 +262,7 @@ Dspine2Drafter::Dspine2Drafter(std::shared_ptr<BlockDrafterModel> model, Qwen4Pl
   bind("committed_length", true, scalars_, kLengthOffset, {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
   bind("gdn_hist_valid", true, scalars_, kValidOffset, {static_cast<int64_t>(kHistoryRows)},
        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+  if (accepts_noise_) bind(kNoiseInput, true, scalars_, kNoiseOffset, {4}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
   bind("gdn_hist", true, history_, 0, kHistoryShape, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   for (size_t i = 0; i < kv_cache.size(); ++i) {
     const std::string name = std::string{i % 2 == 0 ? "key_" : "value_"} + std::to_string(kQsaLayers[i / 2]);
@@ -356,7 +361,8 @@ void Dspine2Drafter::IngestChunk(const uint8_t* aux_rows, size_t rows) {
   history_count_ = std::min(kHistoryRows, history_count_ + kept);
 }
 
-void Dspine2Drafter::Propose(const uint8_t* aux_rows, size_t rows, int32_t anchor_token, int64_t committed_length) {
+void Dspine2Drafter::Propose(const uint8_t* aux_rows, size_t rows, int32_t anchor_token, int64_t committed_length,
+                             const Noise& noise) {
   if (aux_rows == nullptr || rows == 0) {
     throw std::invalid_argument("The DSpine2 drafter needs the auxiliary rows of at least one committed token.");
   }
@@ -379,6 +385,13 @@ void Dspine2Drafter::Propose(const uint8_t* aux_rows, size_t rows, int32_t ancho
   int32_t valid[kHistoryRows] = {};
   for (size_t i = kHistoryRows - history_count_; i < kHistoryRows; ++i) valid[i] = 1;
   std::memcpy(staging + kValidOffset, valid, sizeof(valid));
+  if (noise.noise_scale != 0.0f) {
+    if (!accepts_noise_) throw std::logic_error("The DSpine2 drafter graph has no input for the sampling noise.");
+    std::memcpy(staging + kNoiseOffset, &noise.key, sizeof(noise.key));
+    std::memcpy(staging + kNoiseOffset + 8, &committed_length, sizeof(committed_length));
+    std::memcpy(staging + kNoiseOffset + 16, &noise.edge_scale, sizeof(float));
+    std::memcpy(staging + kNoiseOffset + 20, &noise.noise_scale, sizeof(float));
+  }
   plane_.Check(plane_.memcpy_h2d(scalars_.data(), staging, kScalarBytes, stream_), "upload the DSpine2 scalars");
 
   model_->session_->Run(run_options_.get(), *binding_);

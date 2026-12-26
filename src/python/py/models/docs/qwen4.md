@@ -61,6 +61,14 @@ emits the tree inputs and one capture row per verify row, and the package drafts
 drafter; a chain target of an older package is migrated to the same graph (`make_tree_target.py`). The tree operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
 ([microsoft/onnxruntime#34735](https://github.com/microsoft/onnxruntime/pull/34735)).
 
+- `sampled_proposal` `shared_noise` is the fastest way to sample with a tree. The target picks the token with the largest
+  log p + noise, where p is its distribution after temperature, top-k and top-p, and the noise is a standard Gumbel value that
+  is a function of the turn, the position and the token (`src/qwen4_plane/qwen4_sample_noise.h`). That is an exact sample of
+  p. The drafter ranks its candidates by (log q + `tree_noise_weight` * noise) / `tree_noise_temperature` with the same
+  noise, so it foresees part of the draw: UBTree accepts about 4% more tokens per step than with `greedy_path`. With `top_k` from 2
+  to 128 and bfloat16 logits the device samples the rows, and the next tree is drafted without the host, as for a greedy turn;
+  otherwise the host samples with the same noise. Together that is 7% to 9% more tokens per second on an RTX 5090. The defaults
+  (0.5 and 1.1) fit UBTree; a DSpine2 drafter accepts most at 0.7 and 1.4.
 - Tree verification serves one request slot (every `max_batch_size` is 1), needs a `sampled_proposal` other than
   `none` (sampled turns draft their tree from the features prefill saves for the proposal), and does not support KV
   hot-cache streaming: the builders set `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. `build_ubtree_package.py` also leaves
@@ -124,7 +132,8 @@ travels from step to step in a static buffer, so with `enable_cuda_graph` in the
 captured once and replayed. The drafter proposes either a greedy chain of seven tokens or, with `tree_budget` (1 to 7), a
 best-first tree of seven tokens. A chain goes through the same selection as a DFlash2 chain (`sampled_proposal`
 `greedy_path`, the default, or `none`). A tree is verified like a UBTree one: the target needs `tree_parent_ids`, the walk
-takes the target's own token at every node and follows the child that equals it, so sampling stays exact.
+takes the target's own token at every node and follows the child that equals it, so sampling stays exact. `shared_noise` needs
+the drafter input `draft_noise` (int64 [4]), which the builder adds to a drafter that proposes trees.
 
 - The geometry is fixed by the package contract: `block_size` 8, `num_draft_tokens` 7 and `selector_top_k` 1 (a key left out
   takes this value, another value is an error), and the `lattice` and `independent` proposals are rejected. `tree_budget` has

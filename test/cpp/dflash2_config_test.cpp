@@ -691,6 +691,11 @@ TEST(Dflash2ConfigTest, ParsesSampledProposal) {
   EXPECT_EQ(parse("ortgenai_dflash_proposal_alias", R"(,"independent_sampling":true)")
                 .model.dflash2.sampled_proposal,
             Proposal::Independent);
+  const auto shared = parse("ortgenai_dflash_proposal_shared",
+                            R"(,"tree_budget":7,"sampled_proposal":"shared_noise","tree_noise_weight":0.7)");
+  EXPECT_EQ(shared.model.dflash2.sampled_proposal, Proposal::SharedNoise);
+  EXPECT_EQ(shared.model.dflash2.tree_noise_weight, 0.7f);
+  EXPECT_THROW(parse("ortgenai_dflash_proposal_shared_chain", R"(,"sampled_proposal":"shared_noise")"), std::runtime_error);
   EXPECT_THROW(parse("ortgenai_dflash_proposal_bad", R"(,"sampled_proposal":"beam")"),
                std::runtime_error);
 

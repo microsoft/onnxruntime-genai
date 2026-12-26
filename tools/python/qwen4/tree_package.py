@@ -239,7 +239,7 @@ def configure_tree(
     *,
     tree_budget: int,
     supertree_width: int,
-    sampled_proposal: str = "greedy_path",
+    sampled_proposal: str = "shared_noise",
     tail_temperature: float | None = None,
     drafter: dict | None = None,
 ) -> None:

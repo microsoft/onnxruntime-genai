@@ -70,8 +70,15 @@ class Dspine2Drafter {
   // Enqueues one draft on the stream: `aux_rows` (device memory) holds the auxiliary rows of the tokens the step committed,
   // `anchor_token` is the token after them and `committed_length` the number of positions the target's KV cache and states
   // hold, which is the position of the anchor token. The graph takes the last kBlockRows rows; of the ones before them, the
-  // last kHistoryRows join the tap history.
-  void Propose(const uint8_t* aux_rows, size_t rows, int32_t anchor_token, int64_t committed_length);
+  // last kHistoryRows join the tap history. With a noise_scale, the drafts are ranked for a target that samples with the noise
+  // of qwen4_sample_noise.h: a candidate's score is logit * edge_scale + noise_scale * noise(key, position, token).
+  struct Noise {
+    uint64_t key{};
+    float edge_scale{1.0f};
+    float noise_scale{};
+  };
+  void Propose(const uint8_t* aux_rows, size_t rows, int32_t anchor_token, int64_t committed_length, const Noise& noise);
+  bool AcceptsNoise() const noexcept { return accepts_noise_; }
 
   // Device pointers to the kDrafts candidate ids and parents (int32, a tree's only) and their scores (fp32) the last Propose()
   // enqueued.
@@ -106,6 +113,7 @@ class Dspine2Drafter {
   const OrtMemoryInfo& memory_info_;
   int annotation_id_{-1};
   bool drafts_trees_{false};
+  bool accepts_noise_{false};
   size_t history_count_{};  // history rows holding data: the oldest 3 - history_count_ are masked by the valid flags
 
   PlaneBuffer aux_;

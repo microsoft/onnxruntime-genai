@@ -2203,6 +2203,10 @@ void Qwen4GraphEngine::CreateDspine2Drafter(bool is_session_recreation) {
     reject(tree_mode_ ? "has a drafter that proposes chains, but the target verifies trees (tree_parent_ids)"
                       : "has a drafter that proposes trees, but the target graph lacks tree_parent_ids");
   }
+  if (model_.config_->model.dflash2.sampled_proposal == Config::Model::Dflash2::SampledProposal::SharedNoise &&
+      !dspine2_->AcceptsNoise()) {
+    reject("sets sampled_proposal shared_noise, but the drafter graph has no input draft_noise");
+  }
   if (deferred_state_updates_) {
     for (int bank = 0; bank < 2; ++bank) {
       std::array<Qwen4StateReplayDesc, Dspine2Drafter::kGdnLayers.size()> descs;
@@ -5777,7 +5781,14 @@ void Qwen4GraphEngine::DraftDspine2(const uint8_t* features, size_t rows, int32_
                    "stage the DSpine2 recurrent state");
     }
   }
-  dspine2_->Propose(features, rows, anchor, static_cast<int64_t>(ledger_.Length()));
+  Dspine2Drafter::Noise noise;
+  if (SharedNoiseActive()) {
+    const auto& cfg = model_.config_->model.dflash2;
+    noise.key = sample_noise_key_;
+    noise.edge_scale = 1.0f / (sampled_draft_callbacks_[0].temperature * cfg.tree_noise_temperature);
+    noise.noise_scale = cfg.tree_noise_weight / cfg.tree_noise_temperature;
+  }
+  dspine2_->Propose(features, rows, anchor, static_cast<int64_t>(ledger_.Length()), noise);
   slot_draft_shared_[0] = false;
   if (sampled) return;
   // A single candidate per step: the selection copies the draft ids to the control words of the next verify step.
@@ -5922,7 +5933,7 @@ bool Qwen4GraphEngine::CanDraftAhead() const {
     return value && (trace.empty() || trace.front() != '1');
   }();
   return enabled && dflash_ && plane_.select_draft_inputs && dflash_->CanProposeAhead() && max_batch_ == 1 &&
-         !token_samplers_[0] && !force_reject_ && !run_hints_.InWarmup() &&
+         (!token_samplers_[0] || SharedNoiseOnDevice()) && !force_reject_ && !run_hints_.InWarmup() &&
          ledger_.Length() + 4 * static_cast<size_t>(verify_rows_) + Qwen4DecodeDevice::kReservedTail <=
              static_cast<size_t>(capacity_);
 }
@@ -5944,6 +5955,11 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
   run_hints_.ExpectPrefillTokens(0);
   SetPendingStateUpdates(0);
   dspine2_deferred_updates_ = 0;
+  if (SharedNoiseActive()) {
+    const auto& uniform = sampled_draft_callbacks_[0].uniform;
+    sample_noise_key_ = 0;
+    for (int i = 0; i < 4; ++i) sample_noise_key_ = (sample_noise_key_ << 16) | static_cast<uint64_t>(uniform() * 65536.0f);
+  }
   if (tree_mode_) {
     if (fast_) FastHandoff();
     if (!run_cycle) return;

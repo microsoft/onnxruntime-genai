@@ -17,15 +17,19 @@
 #include "generator/generators.h"
 #include "logging.h"
 #include "qwen4_graph.h"
+#include "../qwen4_plane/qwen4_sample_noise.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -247,6 +251,26 @@ struct TreePhaseTimer {
 };
 }  // namespace
 
+bool Qwen4GraphEngine::SharedNoiseActive() const {
+  const auto& sampling = sampled_draft_callbacks_[0];
+  return tree_mode_ && token_samplers_[0] && sampling.target_distribution && sampling.uniform && sampling.temperature > 0.0f &&
+         model_.config_->model.dflash2.sampled_proposal == Config::Model::Dflash2::SampledProposal::SharedNoise;
+}
+
+void ApplyQwen4SharedNoise(BlockDrafterLattice& lattice, uint64_t key, int64_t root_position, float edge_scale, float noise_scale) {
+  const size_t k = lattice.top_k;
+  for (size_t step = 0; step < lattice.Steps(); ++step) {
+    const uint64_t position_key = Qwen4PositionNoiseKey(key, root_position + static_cast<int64_t>(step) + 1);
+    for (size_t j = 0; j < k; ++j) {
+      const float noise = noise_scale * Qwen4GumbelNoise(position_key, lattice.candidate_ids[step * k + j]);
+      for (size_t i = 0; i < k; ++i) {
+        float& score = lattice.scores[(step * k + i) * k + j];
+        if (score > -0.5f * std::numeric_limits<float>::max()) score = score * edge_scale + noise;
+      }
+    }
+  }
+}
+
 int Qwen4GraphEngine::TreeDraftBudget() const {
   // speculative.max_draft_tokens limits the drafts of a step here as for every drafter; the unused rows are padding.
   return std::min({model_.config_->model.dflash2.tree_budget, verify_rows_ - 1,
@@ -314,9 +338,15 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
                            cfg.tree_temperature, cfg.tree_tail_temperature);
     } else {
       tree_distributions_.clear();
+      const bool shared_noise = SharedNoiseActive();
+      if (shared_noise) {
+        ApplyQwen4SharedNoise(lattice, sample_noise_key_, static_cast<int64_t>(ledger_.Length()),
+                              1.0f / (sampling.temperature * cfg.tree_noise_temperature),
+                              cfg.tree_noise_weight / cfg.tree_noise_temperature);
+      }
       std::vector<float> log_probs, scores;
       BuildUbTreeProposal(lattice, anchor, budget, width, cfg.tree_depth_bonus, tokens, parents, depths,
-                          cfg.tree_temperature, &log_probs, &scores);
+                          shared_noise ? 1.0f : cfg.tree_temperature, &log_probs, &scores);
       if (tree_trims_rows_) {
         const size_t worthwhile =
             BestUbTreeBudget(log_probs, scores, static_cast<float>(active_rows_cost_milli_) / 1000.0f);
@@ -350,6 +380,10 @@ bool Qwen4GraphEngine::PrepDraftedTree() {
   tree.min_nodes = std::max(active_rows_floor_ - 1, 0);
   tree.row_cost = tree_trims_rows_ ? static_cast<float>(active_rows_cost_milli_) / 1000.0f : 0.0f;
   tree.result = reinterpret_cast<int32_t*>(tree_result_.data());
+  if (SharedNoiseOnDevice()) {  // the kernel that samples needs the depths
+    if (!device_tree_rows_.data()) device_tree_rows_ = PlaneBuffer(plane_, sizeof(Qwen4TreeRows), stream_);
+    tree.device_rows = reinterpret_cast<Qwen4TreeRows*>(device_tree_rows_.data());
+  }
   return PrepHostRows({.tokens = std::span<const int32_t>{tree_tokens_}.first(1), .drafted = &tree});
 }
 
@@ -359,6 +393,8 @@ void Qwen4GraphEngine::TakeDraftedTree() {
   tree_nodes_ = result[0];
   tree_tokens_.assign(result + 1, result + 1 + verify_rows_);
   tree_parents_.assign(result + 1 + verify_rows_, result + 1 + 2 * verify_rows_);
+  tree_depths_.assign(static_cast<size_t>(verify_rows_), 0);
+  for (size_t r = 1; r < tree_depths_.size(); ++r) tree_depths_[r] = tree_depths_[static_cast<size_t>(tree_parents_[r])] + 1;
   tree_on_device_ = false;
 }
 
@@ -478,9 +514,9 @@ void Qwen4GraphEngine::DraftTreeAhead() {
     return;
   }
   const Direction& step = *slot_inflight_dirs_[0];
-  if (!device_tree_rows_.data()) {
+  if (!device_tree_pending_.data()) {
     device_tree_rows_ = PlaneBuffer(plane_, sizeof(Qwen4TreeRows), stream_);
-    device_tree_pending_ = PlaneBuffer(plane_, sizeof(int64_t), stream_);
+    device_tree_pending_ = PlaneBuffer(plane_, 2 * sizeof(int64_t), stream_);
     device_tree_copies_ = PlaneHostBuffer(plane_, 2 * sizeof(Qwen4TreeRows));
   }
   auto* const next_rows = reinterpret_cast<Qwen4TreeRows*>(device_tree_rows_.data());
@@ -504,7 +540,7 @@ void Qwen4GraphEngine::DraftTreeAhead() {
     const Qwen4DraftStart draft = PrepareDraftStart(destination, templates, draft_features, step.auxiliary, rows);
     const bool from_host = device_tree_inflight_ == 0;
     plane_.Check(plane_.walk_tree(stream_, from_host ? &host_rows : nullptr, from_host ? nullptr : next_rows,
-                                  step.tokens, &draft, pending),
+                                  step_tokens_, &draft, pending),
                  "follow the accepted path of a tree");
   };
   Dflash2Drafter::Feed feed{};
@@ -528,6 +564,13 @@ void Qwen4GraphEngine::DraftTreeAhead() {
   build.floor_rows = active_rows_floor_;
   build.depth_bonus = cfg.tree_depth_bonus;
   build.temperature = cfg.tree_temperature;
+  if (token_samplers_[0]) {
+    build.temperature = 1.0f;
+    build.noise_key = sample_noise_key_;
+    build.root_position = static_cast<int64_t>(ledger_.Length());
+    build.edge_scale = 1.0f / (sampled_draft_callbacks_[0].temperature * cfg.tree_noise_temperature);
+    build.noise_scale = cfg.tree_noise_weight / cfg.tree_noise_temperature;
+  }
   build.row_cost = tree_trims_rows_ ? static_cast<float>(active_rows_cost_milli_) / 1000.0f : -1.0f;
   auto* const copies = reinterpret_cast<Qwen4TreeRows*>(device_tree_copies_.data());
   ++device_tree_sequence_;
@@ -559,9 +602,14 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   tree_rows_ += static_cast<uint64_t>(tree_trims_rows_ ? std::min(std::max(tree_nodes_ + 1, 2), verify_rows_) : verify_rows_);
   const bool sampled = static_cast<bool>(token_samplers_[0]);
   const bool hybrid = sampled && !tree_distributions_.empty();
+  const bool on_device = !sampled || sampled_on_device_;
+  const bool shared_noise = SharedNoiseActive();
   const auto verify_node = [&](int row, std::span<const int> children, int& child) {
     if (hybrid) return HybridTreeNodeStep(HostRowLogits(row), children, child);
-    const int32_t token = sampled ? token_samplers_[0](HostRowLogits(row)) : static_cast<int32_t>(argmax_rows[row]);
+    const int32_t token = on_device      ? static_cast<int32_t>(argmax_rows[row])
+                          : shared_noise ? SampleWithSharedNoise(row)
+                                         : token_samplers_[0](HostRowLogits(row));
+    if (token < 0) throw std::runtime_error("qwen4_graph: a row of a verify step has no next token");
     const auto found = std::find_if(children.begin(), children.end(),
                                     [&](int c) { return tree_tokens_[static_cast<size_t>(c)] == token; });
     child = found == children.end() ? -1 : static_cast<int>(found - children.begin());
@@ -634,6 +682,25 @@ Qwen4TreeWalk WalkQwen4Tree(std::span<const int32_t> parents, size_t max_tokens,
     }
     row = children[static_cast<size_t>(accepted)];
   }
+}
+
+int32_t Qwen4GraphEngine::SampleWithSharedNoise(int row) {
+  std::vector<int32_t> ids;
+  std::vector<float> probs;
+  sampled_draft_callbacks_[0].target_distribution(HostRowLogits(row), ids, probs);
+  const int64_t position = static_cast<int64_t>(ledger_.Length()) + tree_depths_[static_cast<size_t>(row)] + 1;
+  const uint64_t position_key = Qwen4PositionNoiseKey(sample_noise_key_, position);
+  int32_t token = -1;
+  float best = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (!(probs[i] > 0.0f)) continue;
+    const float score = std::log(probs[i]) + Qwen4GumbelNoise(position_key, ids[i]);
+    if (score > best || (score == best && ids[i] < token)) {
+      best = score;
+      token = ids[i];
+    }
+  }
+  return token;
 }
 
 int32_t Qwen4GraphEngine::HybridTreeNodeStep(const LogitsRow& logits, std::span<const int> children, int& child) {

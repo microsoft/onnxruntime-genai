@@ -961,6 +961,10 @@ struct Config {
       float tree_temperature{1.0f};     // Divides the edge scores that rank UBTree paths (> 1 widens the tree).
       // A sampled UBTree node's last child is drawn from the tail of its row at the turn's temperature times this.
       float tree_tail_temperature{1.0f};
+      // With sampled_proposal shared_noise, the scores (log q + tree_noise_weight * noise) / tree_noise_temperature rank the
+      // drafts. A weight below 1 allows for the differences between the drafter's probabilities q and the target's.
+      float tree_noise_weight{0.5f};
+      float tree_noise_temperature{1.1f};
       // Adaptive UBTree size (0 = off): a single request verifies its tree_budget-node tree only when the drafter
       // expects it to yield more tokens per round than its best adaptive_tree_budget nodes by more than
       // adaptive_tree_cost_ratio (> 0), the round cost of the full tree relative to the smaller one, times a margin;
@@ -973,6 +977,9 @@ struct Config {
         GreedyPath,   // Greedy lattice path, verified by sampling the target and matching.
         Independent,  // Each slot sampled from its own proposal; ratio-verified.
         Lattice,      // Path sampled through the lattice at the turn's policy; ratio-verified.
+        // Trees of the qwen4_graph: the target samples with noise that is a function of the position and the token, and the
+        // drafter ranks its candidates with the same noise. The Engine's own trees draft as with GreedyPath.
+        SharedNoise,
       };
       SampledProposal sampled_proposal{SampledProposal::Lattice};
       bool independent_sampling{};

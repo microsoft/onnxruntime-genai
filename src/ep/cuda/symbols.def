@@ -51,6 +51,7 @@ EXPORTS
    qwen4_plane_store_int32
    qwen4_plane_walk_tree
    qwen4_plane_build_tree
+   qwen4_plane_sample_rows
    qwen4_plane_prep_tree_rows
    qwen4_plane_prep_drafted_tree
    qwen4_plane_submit

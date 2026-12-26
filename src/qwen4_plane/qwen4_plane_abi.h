@@ -292,8 +292,9 @@ typedef struct Qwen4DraftedTree {
   int32_t min_nodes;       // kept whatever their probabilities
   float row_cost;          // 0 keeps all nodes, else the n best with the largest (1 + sum of exp(log_probs)) / (1 + n * row_cost)
   int32_t reserved;
-  int32_t* result;  // host memory that the device can write, [1 + 2 * rows]: the nodes kept (-1 for a parent that is not a
-                    // row before its node, which leaves the root alone), the tokens and the parents of the rows
+  struct Qwen4TreeRows* device_rows;  // if not null, device memory that receives the rows as build_tree writes them
+  int32_t* result;                    // host memory that the device can write, [1 + 2 * rows]: the nodes kept (-1 for a parent that is not a
+                                      // row before its node, which leaves the root alone), the tokens and the parents of the rows
 } Qwen4DraftedTree;
 // prep_tree for a drafted tree (optional export "qwen4_plane_prep_drafted_tree"), so the verify step can be enqueued behind the
 // drafter without a read back. `step` gives the length, the context, the rows, pending_updates and the token of row 0; the
@@ -324,7 +325,7 @@ typedef struct Qwen4TreeRows {
 // Follows the target's next tokens (int64 per row) from row 0 to a child with the token of its parent, the first in row
 // order, until there is none. Then begins a drafter step like start_draft, for the r rows of that path: row i of the
 // drafter's features is that of row i of the path, and the pending token is the next token of its last row, which
-// pending[0] receives as well. The rows of the tree are `device_rows` or, when that is null, `rows`. Returns 0 or a
+// pending[0] receives as well; pending[1] receives r. The rows of the tree are `device_rows` or, when that is null, `rows`. Returns 0 or a
 // cudaError_t.
 typedef int (*Qwen4PlaneWalkTreeFn)(void* stream, const Qwen4TreeRows* rows, const Qwen4TreeRows* device_rows,
                                     const void* next_tokens, const Qwen4DraftStart* draft, int64_t* pending);
@@ -340,7 +341,13 @@ typedef struct Qwen4TreeBuild {
   float depth_bonus;   // added to the score of a draft per depth, <= 0
   float temperature;   // of the scores; 1 when it is not positive
   float row_cost;      // of a row, as a fraction of a step with one row; negative: verify every draft
-  int32_t reserved;
+  // With a noise_scale, the score of the edge to a token is score * edge_scale + noise_scale * noise(noise_key, position, token)
+  // (qwen4_sample_noise.h). The drafts of depth d have the position root_position + pending[1] + d, where pending[1] is the
+  // number of tokens that walk_tree accepted in the step before, whose root has root_position.
+  float noise_scale;  // 0: none
+  float edge_scale;
+  uint64_t noise_key;
+  int64_t root_position;
 } Qwen4TreeBuild;
 // Builds the tree of BuildUbTreeProposal, cut to the drafts that are worth `row_cost`, below the token pending[0]. The
 // candidates are [depth, top_k] int32 and the scores [depth, top_k, top_k] float. Writes the rows to `device_rows` and
@@ -358,6 +365,7 @@ typedef int (*Qwen4PlanePrepTreeRowsFn)(void* stream, const void* P, const Qwen4
 // device can write, results[r].count entries in any order: the `count` (1 .. QWEN4_PLANE_MAX_TOP_LOGITS) largest values of the
 // row, all values that tie with the last of them, and possibly a few more. A results[r].count above
 // QWEN4_PLANE_TOP_LOGITS_CAPACITY means that not all of them fit: the entries are then of no use. A NaN is never an entry.
+// Device memory works for the results as well (see sample_rows).
 // `workspace` is device memory of QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(rows) bytes, 16-byte aligned. The host may read the
 // results after publish_tree has stored the sequence number of the step. Returns 0 or a cudaError_t.
 #define QWEN4_PLANE_MAX_TOP_LOGITS 128
@@ -374,6 +382,22 @@ typedef struct Qwen4TopLogits {
 #define QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(rows) ((size_t)(rows) * (QWEN4_PLANE_TOP_LOGITS_GROUPS * 2 + 16))
 typedef int (*Qwen4PlaneTopLogitsFn)(void* stream, const void* logits, int rows, int vocab, int count, void* workspace,
                                      Qwen4TopLogits* results);
+
+// Samples the next token of every row with noise that is a function of the position and the token
+// (qwen4_sample_noise.h): the largest log p + noise of the distribution p that top_k, temperature and top_p leave of the
+// row. `logits` is device memory that top_logits filled for `count` >= top_k. Row r has the depth depths[r] or, when
+// `device_rows` is not null, device_rows->depths[r], and its next token the position root_position + depth + 1.
+typedef struct Qwen4RowSampler {
+  uint64_t noise_key;
+  int64_t root_position;
+  float temperature;  // > 0
+  float top_p;        // outside (0, 1): no limit
+  int32_t top_k;      // 1 .. QWEN4_PLANE_MAX_TOP_LOGITS
+  int32_t rows;
+  int32_t depths[QWEN4_PLANE_MAX_TREE_ROWS];
+} Qwen4RowSampler;
+typedef int (*Qwen4PlaneSampleRowsFn)(void* stream, const Qwen4RowSampler* sampler, const Qwen4TreeRows* device_rows,
+                                      const Qwen4TopLogits* logits, int64_t* tokens);
 
 // Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN4_PLANE_ABI_VERSION).
 typedef int (*Qwen4PlaneGetDeviceFn)(int* device);

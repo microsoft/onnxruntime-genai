@@ -21,7 +21,8 @@
  *  k_prep_drafted_tree : k_prep_tree for a tree that the drafter left in device memory.
  *  k_publish_tree : k_or_status after the target graph of a tree, and the rows' next tokens for the host.
  *  k_start_draft, k_walk_tree : the inputs of the drafter for the rows that the verify step before it accepts.
- *  k_build_tree   : the speculative tree of a greedy step from the scores of the drafter.
+ *  k_build_tree   : the speculative tree of a step from the scores of the drafter.
+ *  k_sample_rows  : the sampled next tokens of the rows of a tree.
  */
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -76,6 +77,7 @@
 
 #include "qwen4_parallel_pool.h"
 #include "qwen4_plane_abi.h"
+#include "qwen4_sample_noise.h"
 
 typedef long long i64;
 typedef Qwen4PleParams PleParams;
@@ -1785,6 +1787,16 @@ __global__ void __launch_bounds__(1024)
         tree.result[1 + r] = s_step.tokens[r];
         tree.result[1 + rows + r] = s_step.parents[r];
       }
+      if (tree.device_rows != nullptr) {
+        tree.device_rows->sequence = 0;
+        tree.device_rows->nodes = kept;
+        tree.device_rows->active_rows = s_step.active_rows;
+        for (int r = 0; r < rows; ++r) {
+          tree.device_rows->tokens[r] = s_step.tokens[r];
+          tree.device_rows->parents[r] = s_step.parents[r];
+          tree.device_rows->depths[r] = s_step.depths[r];
+        }
+      }
     }
   }
   __syncthreads();
@@ -2031,6 +2043,82 @@ __global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_collect(const 
   __syncthreads();
   // The slice that finishes last knows the final count.
   if (threadIdx.x == 0 && atomicAdd(&w.finished_slices, 1) == (int)gridDim.x - 1) results[blockIdx.y].count = w.count;
+}
+
+// One block per row. A thread holds an entry of the row, then the entry of its rank.
+__global__ void __launch_bounds__(kTopLogitsThreads) k_sample_rows(Qwen4RowSampler sampler, const Qwen4TreeRows* device_rows,
+                                                                   const Qwen4TopLogits* logits, i64* tokens) {
+  __shared__ float s_logit[kTopLogitsThreads];
+  __shared__ int s_token[kTopLogitsThreads];
+  __shared__ float s_sorted[QWEN4_PLANE_MAX_TOP_LOGITS];
+  __shared__ int s_sorted_token[QWEN4_PLANE_MAX_TOP_LOGITS];
+  __shared__ int s_kept;
+  __shared__ float s_best[kTopLogitsThreads / 32];
+  __shared__ int s_best_token[kTopLogitsThreads / 32];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const Qwen4TopLogits& row = logits[blockIdx.x];
+  // More values than the capacity tie with the smallest one: any of them may take the last places.
+  const int count = min(row.count, QWEN4_PLANE_TOP_LOGITS_CAPACITY);
+  const int depth = device_rows != nullptr ? device_rows->depths[blockIdx.x] : sampler.depths[blockIdx.x];
+  const float logit = tid < count ? row.entries[tid].logit : -INFINITY;
+  const int token = tid < count ? row.entries[tid].token : -1;
+  s_logit[tid] = logit;
+  s_token[tid] = token;
+  __syncthreads();
+  if (tid < count) {
+    int rank = 0;
+    for (int other = 0; other < count; ++other) rank += s_logit[other] > logit || (s_logit[other] == logit && s_token[other] < token);
+    if (rank < sampler.top_k) {
+      s_sorted[rank] = logit;
+      s_sorted_token[rank] = token;
+    }
+  }
+  __syncthreads();
+  const int candidates = min(count, sampler.top_k);
+  const float scale = 1.0f / sampler.temperature;
+  if (tid < candidates) s_logit[tid] = expf((s_sorted[tid] - s_sorted[0]) * scale);
+  __syncthreads();
+  if (tid == 0) {
+    int kept = candidates;
+    if (sampler.top_p > 0.0f && sampler.top_p < 1.0f) {
+      float sum = 0.0f, before = 0.0f;
+      for (int i = 0; i < candidates; ++i) sum += s_logit[i];
+      for (kept = 0; kept < candidates && before < sampler.top_p; ++kept) before += s_logit[kept] / sum;
+    }
+    s_kept = kept;
+  }
+  __syncthreads();
+  // The noise of equal scores differs, so the order of the candidates does not matter from here on.
+  float best = -INFINITY;
+  int choice = -1;
+  if (tid < s_kept) {
+    const unsigned long long key = Qwen4PositionNoiseKey(sampler.noise_key, sampler.root_position + depth + 1);
+    choice = s_sorted_token[tid];
+    best = s_sorted[tid] * scale + Qwen4GumbelNoise(key, choice);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffu, best, offset);
+    const int other_choice = __shfl_xor_sync(0xffffffffu, choice, offset);
+    if (other > best || (other == best && other_choice > choice)) {
+      best = other;
+      choice = other_choice;
+    }
+  }
+  if (lane == 0) {
+    s_best[warp] = best;
+    s_best_token[warp] = choice;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    for (int w = 1; w < kTopLogitsThreads / 32; ++w) {
+      if (s_best[w] > best) {
+        best = s_best[w];
+        choice = s_best_token[w];
+      }
+    }
+    tokens[blockIdx.x] = choice;  // -1 when the row has no number
+  }
 }
 
 /* ---- fast prefill support (v12): batched PLE rows for the dense prompt chunks, dense -> packed state hand-off ---- */
@@ -3218,6 +3306,21 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_top_logits(void* s, const void* lo
 }
 static_assert(std::is_same<decltype(&qwen4_plane_top_logits), Qwen4PlaneTopLogitsFn>::value,
               "qwen4_plane_top_logits must match Qwen4PlaneTopLogitsFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_sample_rows(void* s, const Qwen4RowSampler* sampler,
+                                                          const Qwen4TreeRows* device_rows, const Qwen4TopLogits* logits,
+                                                          int64_t* tokens) {
+  if (sampler == nullptr || logits == nullptr || tokens == nullptr || sampler->rows <= 0 ||
+      sampler->rows > QWEN4_PLANE_MAX_TREE_ROWS || sampler->top_k < 1 || sampler->top_k > QWEN4_PLANE_MAX_TOP_LOGITS ||
+      !(sampler->temperature > 0.0f)) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BeginLaunch();
+  k_sample_rows<<<sampler->rows, kTopLogitsThreads, 0, (cudaStream_t)s>>>(*sampler, device_rows, logits, (i64*)tokens);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_sample_rows), Qwen4PlaneSampleRowsFn>::value,
+              "qwen4_plane_sample_rows must match Qwen4PlaneSampleRowsFn");
 
 QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int n, void* outv, void* outi, int nblocks) {
   BeginLaunch();
@@ -5030,7 +5133,7 @@ __global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoo
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Greedy tree drafts without the host
+// Tree drafts without the host
 // ---------------------------------------------------------------------------------------------------------------------
 namespace {
 
@@ -5063,7 +5166,10 @@ __global__ void __launch_bounds__(1024) k_walk_tree(Qwen4TreeRows rows, const Qw
     }
     s_committed = committed;
     s_token = s_next[row];
-    if (blockIdx.x == 0) pending[0] = s_token;
+    if (blockIdx.x == 0) {
+      pending[0] = s_token;
+      pending[1] = committed;
+    }
   }
   __syncthreads();
   const int committed = s_committed;
@@ -5081,6 +5187,7 @@ struct TreeBuildState {
   float edges[kTreeMaxDepth * kTreeMaxTopK * kTreeMaxTopK];
   int32_t candidates[kTreeMaxDepth * kTreeMaxTopK];
   uint32_t twins[kTreeMaxDepth * kTreeMaxTopK];  // the other candidates of the depth with the same token
+  float noise[kTreeMaxDepth * kTreeMaxTopK];
   // The nodes by depth and then by score; 0 is the root.
   int32_t token[1 + kTreeMaxNodes], parent[1 + kTreeMaxNodes], depth[1 + kTreeMaxNodes], candidate[1 + kTreeMaxNodes];
   float path_score[1 + kTreeMaxNodes];  // of the path at the temperature of the build
@@ -5146,6 +5253,10 @@ __global__ void __launch_bounds__(kBuildTreeThreads) k_build_tree(Qwen4TreeBuild
     if (lane < top_k) {
       s.candidates[slot * top_k + lane] = token;
       s.twins[slot * top_k + lane] = twins;
+      s.noise[slot * top_k + lane] =
+          build.noise_scale != 0.0f
+              ? build.noise_scale * Qwen4GumbelNoise(Qwen4PositionNoiseKey(build.noise_key, build.root_position + pending[1] + slot + 1), token)
+              : 0.0f;
     }
   }
   if (tid == 0) {
@@ -5171,6 +5282,7 @@ __global__ void __launch_bounds__(kBuildTreeThreads) k_build_tree(Qwen4TreeBuild
     if (slot < frontier && s.path_score[node] + previous_bonus >= threshold) {
       float edge = lane < top_k ? s.edges[(offset + s.candidate[node]) * top_k + lane] : -INFINITY;
       if (!(edge > -0.5f * FLT_MAX && edge <= FLT_MAX)) edge = -INFINITY;
+      if (build.noise_scale != 0.0f && lane < top_k) edge = edge * build.edge_scale + s.noise[offset + lane];
       const float top = WarpMax(edge);
       if (top > -INFINITY) {
         const float relative = edge - top;
