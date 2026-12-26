@@ -544,6 +544,48 @@ operators and packed state layout. Export does not validate those runtime capabi
 Use the Engine, not the legacy Generator API, for paged models.
 See the [Qwen AMDGPU benchmark reproduction steps](../../../../QWEN3.8-27B-AMD-REPRO.md) for the DFlash2 setup.
 
+#### MLX paged export
+
+The source builder accepts `-e mlx` for the Apple Silicon MLX plugin execution provider (`MLXExecutionProvider`).
+Paged exports support FP16 or BF16 I/O (including INT4/INT8 weights), explicit positive `num_blocks`,
+static integer quantized KV caches (`int8_per_tensor`, `int8_per_channel`, `int4_per_tensor`, `int4_per_channel`),
+FP32 Qwen recurrent states, compact recurrent-state capture (`state_update_capacity=1` through `8`),
+and `prune_lm_head=true` (emitting `allow_zero_selected_logits=true` so intermediate prefill chunks can skip the LM head).
+4-bit `GatherBlockQuantized` embeddings (`op_types_to_quantize=MatMul/Gather`) are automatically repacked to packed `UINT8`
+so `MLXExecutionProvider` executes the embedding lookup natively and shares the initializer with DFlash2.
+DFlash2 defaults to FP16 body activations and KV caches with FP32 residual paths on MLX.
+
+For a text-only Qwen3.8-27B INT4 paged export with static INT8 KV cache and DFlash2 K=7, first export an FP16-KV baseline,
+calibrate per-layer KV scales using `MLXExecutionProvider` (set `ORT_MLX_PLUGIN_PATH` or install `onnxruntime-ep-mlx`),
+and then export the final INT8-KV + DFlash2 package:
+
+```bash
+# 1. Export FP16-KV baseline for calibration
+python src/python/py/models/builder.py -i path_to_qwen38_27b -o models/qwen38-mlx-fp16-kv -p int4 -e mlx \
+  --extra_options use_paged_attention=true text_only=true exclude_mtp=true prune_lm_head=true \
+  op_types_to_quantize=MatMul/Gather num_blocks=1040 paged_block_size=256 paged_chunk_size=1024 \
+  max_batch_size=1 max_scheduled_tokens=1024
+
+# 2. Calibrate per-layer KV cache scales on MLX
+ORT_MLX_PLUGIN_PATH=path_to_libonnxruntime_mlx_ep.dylib \
+python src/python/py/models/quantization/kv_cache_calibration.py \
+  --model models/qwen38-mlx-fp16-kv --tokenizer path_to_qwen38_27b \
+  --out models/qwen38-mlx-kv-scales.json
+
+# 3. Export final INT4 + static INT8 KV + DFlash2 K=7 package
+python src/python/py/models/builder.py -i path_to_qwen38_27b -o models/qwen38-mlx-int8-kv-dflash2 -p int4 -e mlx \
+  --extra_options use_paged_attention=true text_only=true exclude_mtp=true prune_lm_head=true \
+  op_types_to_quantize=MatMul/Gather kv_cache_quant_scheme=int8_per_channel \
+  kv_cache_scale_file=models/qwen38-mlx-kv-scales.json \
+  num_blocks=1040 paged_block_size=256 paged_chunk_size=1024 \
+  max_batch_size=1 max_scheduled_tokens=1024 state_update_capacity=7 \
+  aux_hidden_state_layers=6,20,34,48,62 dflash2_path=path_to_dflash2_checkpoint \
+  dflash2_precision=int4 max_draft_tokens=7
+```
+
+Use the Engine, not the legacy Generator API, for paged models, and register `libonnxruntime_mlx_ep.dylib`
+before creating the model.
+
 #### Flash-Next packed vision setup
 
 For native NVFP4 Flash-Next checkpoints, use FP16 I/O and floating KV while preserving native expert and Engram storage. The following bounded A100 80 GiB example uses `nvidia/Qwen3.8-Flash-Next-NVFP4` revision `fc694b54fb0174e0913e6adf86691ef85a4ead47` with two request slots, six scheduled rows, and eager target-only execution. Its 64-block pool holds at most 16384 resident rows shared across requests; this is separate from the model's 262144-row architecture context and the example's 4096-row request limit.

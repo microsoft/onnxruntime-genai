@@ -907,7 +907,7 @@ def test_unsupported_version_is_rejected():
 
 @pytest.mark.parametrize(
     "provider,accuracy_level,moe_block_size",
-    [("cpu", 4, 32), ("webgpu", 4, 32), ("cuda", 0, 32), ("NvTensorRtRtx", 0, 128)],
+    [("cpu", 4, 32), ("webgpu", 4, 32), ("mlx", 4, 32), ("cuda", 0, 32), ("NvTensorRtRtx", 0, 128)],
 )
 def test_provider_defaults_are_recorded(provider, accuracy_level, moe_block_size):
     effective = normalize_builder_config(
@@ -1111,6 +1111,29 @@ def test_webgpu_dflash2_defaults_to_fp16_body(tmp_path):
     )
 
     assert effective.drafter_options["quant_config"]["io_dtype"] == "fp16"
+
+
+def test_mlx_dflash2_defaults_to_fp16_body_and_allows_bf16_override(tmp_path):
+    drafter_path = make_drafter_checkpoint(tmp_path)
+    default_effective = normalize_builder_config(
+        "int4",
+        "mlx",
+        target_options={"attention": {"implementation": "paged"}},
+        drafter_options={"drafter_type": "dflash2", "path": drafter_path},
+    )
+    assert default_effective.drafter_options["quant_config"]["io_dtype"] == "fp16"
+
+    bf16_effective = normalize_builder_config(
+        "int4",
+        "mlx",
+        target_options={"attention": {"implementation": "paged"}},
+        drafter_options={
+            "drafter_type": "dflash2",
+            "path": drafter_path,
+            "quant_config": {"io_dtype": "bf16"},
+        },
+    )
+    assert bf16_effective.drafter_options["quant_config"]["io_dtype"] == "bf16"
 
 
 def test_webgpu_dflash2_rejects_bf16_body(tmp_path):

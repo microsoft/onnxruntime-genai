@@ -933,3 +933,175 @@ def test_torch_cache_backend_requires_a_working_device_and_selection_is_scoped(t
     with kvc._windows_cuda_dll_directories():
         assert len(handles) == 1 and not handles[0].closed
     assert handles[0].closed
+
+
+def test_calibrate_kv_scales_registers_mlx_plugin_when_cuda_unavailable(tmp_path, monkeypatch):
+    plugin = tmp_path / "libonnxruntime_ep_mlx.dylib"
+    plugin.write_bytes(b"mlx")
+    monkeypatch.setenv("ORT_MLX_PLUGIN_PATH", str(plugin))
+    monkeypatch.delenv("ORT_CUDA_PLUGIN_PATH", raising=False)
+
+    inputs = [
+        _FakeInput("input_ids", ["batch", "sequence"], "tensor(int64)"),
+        _FakeInput("attention_mask", ["batch", "total_sequence"], "tensor(int64)"),
+        _FakeInput("position_ids", ["batch", "sequence"], "tensor(int64)"),
+        _FakeInput("past_key_values.0.key", ["batch", 1, "past_sequence", 4], "tensor(float)"),
+        _FakeInput("past_key_values.0.value", ["batch", 1, "past_sequence", 4], "tensor(float)"),
+    ]
+    outputs = [types.SimpleNamespace(name="present.0.key"), types.SimpleNamespace(name="present.0.value")]
+
+    def run(output_names, feeds):
+        shape = (1, 1, 3, 4)
+        return [np.full(shape, 2.0, dtype=np.float32), np.full(shape, 4.0, dtype=np.float32)]
+
+    session = _FakeSession(inputs, outputs, run)
+    registered = []
+    added_devices = []
+    config_entries = []
+    mlx_device = types.SimpleNamespace(ep_name="MLXExecutionProvider")
+
+    class _SessionOptions:
+        def add_session_config_entry(self, key, value):
+            config_entries.append((key, value))
+
+        def add_provider_for_devices(self, devices, options):
+            added_devices.append((list(devices), dict(options)))
+
+    def get_available_providers():
+        return ["CPUExecutionProvider"]
+
+    get_available_providers.__module__ = "onnxruntime.capi"
+
+    def make_session(model_path, sess_options=None, providers=None):
+        assert providers is None
+        return session
+
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime",
+        types.SimpleNamespace(
+            SessionOptions=_SessionOptions,
+            InferenceSession=make_session,
+            get_available_providers=get_available_providers,
+            register_execution_provider_library=lambda name, path: registered.append((name, path)),
+            get_ep_devices=lambda: [mlx_device] if registered else [],
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda path: _FakeTokenizer())),
+    )
+    monkeypatch.setattr(kvc, "run_calibration_batch", lambda sess, names, feeds: sess.run(names, feeds))
+
+    output_path = tmp_path / "mlx_scales.json"
+    kvc.calibrate_kv_scales(
+        "model.onnx",
+        "tokenizer",
+        str(output_path),
+        method="minmax",
+        target_seq=3,
+        num_seqs=1,
+        k_rotary_envelope=False,
+    )
+
+    assert registered == [("MLXExecutionProvider", str(plugin))]
+    assert added_devices == [([mlx_device], {})]
+    assert config_entries == []
+    assert json.loads(output_path.read_text())["layer_ids"] == [0]
+
+
+@pytest.mark.parametrize("target_mlx", [False, True])
+def test_calibrate_kv_scales_gates_mlx_auto_discovery_on_target_config(tmp_path, monkeypatch, target_mlx):
+    plugin = tmp_path / "libonnxruntime_ep_mlx.dylib"
+    plugin.write_bytes(b"mlx")
+    monkeypatch.delenv("ORT_MLX_PLUGIN_PATH", raising=False)
+    monkeypatch.delenv("ONNXRUNTIME_MLX_EP_LIB", raising=False)
+    monkeypatch.delenv("ORT_CUDA_PLUGIN_PATH", raising=False)
+
+    model_dir = tmp_path / "pkg"
+    model_dir.mkdir()
+    model_path = model_dir / "model.onnx"
+    model_path.write_bytes(b"onnx")
+    if target_mlx:
+        (model_dir / "genai_config.json").write_text(
+            json.dumps({"model": {"decoder": {"session_options": {"provider_options": [{"mlx": {}}]}}}})
+        )
+    else:
+        (model_dir / "genai_config.json").write_text(
+            json.dumps({"model": {"decoder": {"session_options": {"provider_options": []}}}})
+        )
+
+    inputs = [
+        _FakeInput("input_ids", ["batch", "sequence"], "tensor(int64)"),
+        _FakeInput("attention_mask", ["batch", "total_sequence"], "tensor(int64)"),
+        _FakeInput("position_ids", ["batch", "sequence"], "tensor(int64)"),
+        _FakeInput("past_key_values.0.key", ["batch", 1, "past_sequence", 4], "tensor(float)"),
+        _FakeInput("past_key_values.0.value", ["batch", 1, "past_sequence", 4], "tensor(float)"),
+    ]
+    outputs = [types.SimpleNamespace(name="present.0.key"), types.SimpleNamespace(name="present.0.value")]
+    session = _FakeSession(
+        inputs,
+        outputs,
+        lambda output_names, feeds: [np.full((1, 1, 3, 4), 2.0, dtype=np.float32)] * 2,
+    )
+    registered = []
+    added_devices = []
+    used_providers = []
+    mlx_device = types.SimpleNamespace(ep_name="MLXExecutionProvider")
+
+    class _SessionOptions:
+        def add_provider_for_devices(self, devices, options):
+            added_devices.append((list(devices), dict(options)))
+
+    def get_available_providers():
+        return ["CPUExecutionProvider"]
+
+    get_available_providers.__module__ = "onnxruntime.capi"
+
+    def make_session(path, sess_options=None, providers=None):
+        used_providers.append(providers)
+        return session
+
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime_ep_mlx",
+        types.SimpleNamespace(library_path=lambda: str(plugin)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime",
+        types.SimpleNamespace(
+            SessionOptions=_SessionOptions,
+            InferenceSession=make_session,
+            get_available_providers=get_available_providers,
+            register_execution_provider_library=lambda name, path: registered.append((name, path)),
+            get_ep_devices=lambda: [mlx_device] if registered else [],
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda path: _FakeTokenizer())),
+    )
+    monkeypatch.setattr(kvc, "run_calibration_batch", lambda sess, names, feeds: sess.run(names, feeds))
+
+    output_path = tmp_path / "scales.json"
+    kvc.calibrate_kv_scales(
+        str(model_path),
+        "tokenizer",
+        str(output_path),
+        method="minmax",
+        target_seq=3,
+        num_seqs=1,
+        k_rotary_envelope=False,
+    )
+
+    if target_mlx:
+        assert registered == [("MLXExecutionProvider", str(plugin))]
+        assert added_devices == [([mlx_device], {})]
+        assert used_providers == [None]
+    else:
+        assert registered == []
+        assert added_devices == []
+        assert used_providers == [["CPUExecutionProvider"]]

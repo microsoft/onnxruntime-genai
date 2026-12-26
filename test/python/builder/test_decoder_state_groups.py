@@ -893,9 +893,10 @@ def test_dense_gated_delta_net_supports_bfloat16_io():
 @pytest.mark.parametrize(
     ("state_window", "ep", "message"),
     [
-        (0, "cpu", "CUDA, WebGPU or AMDGPU execution provider"),
+        (0, "cpu", "CUDA, WebGPU, AMDGPU or MLX execution provider"),
         (1, "cuda", "state_window must be 0 or at least 2"),
         (9, "amdgpu", "must not exceed 7"),
+        (10, "mlx", "must not exceed 9"),
     ],
 )
 def test_qwen35_gated_delta_net_validation(state_window, ep, message):
@@ -907,11 +908,33 @@ def test_qwen35_gated_delta_net_validation(state_window, ep, message):
         model.validate_gated_delta_net_options(state_window, ep)
 
 
-@pytest.mark.parametrize("ep", ["cuda", "webgpu", "amdgpu"])
+@pytest.mark.parametrize("ep", ["cuda", "webgpu", "amdgpu", "mlx"])
 def test_qwen35_gated_delta_net_supported_providers(ep):
     model = _amdgpu_gated_delta_net_model(capacity=0)
     model.ep = ep
     model.validate_gated_delta_net_options(0, ep)
+
+
+def test_qwen35_gated_delta_net_mlx_paged_io_and_validation():
+    model = _packed_gated_delta_net_model(capacity=8, io_dtype=base_module.ir.DataType.FLOAT16)
+    model.ep = "mlx"
+    model.validate_gated_delta_net_options(9, "mlx")
+    model.configure_gated_delta_net_io()
+    assert model.input_types["past.recurrent"] == base_module.ir.DataType.FLOAT
+    assert model.output_types["present.recurrent"] == base_module.ir.DataType.FLOAT
+    assert model.context_length_attrs["state_update_capacity"] == 8
+
+    non_paged = Qwen35TextModel.__new__(Qwen35TextModel)
+    non_paged.use_paged_attention = False
+    non_paged.io_dtype = base_module.ir.DataType.FLOAT16
+    non_paged.context_length_attrs = {"state_update_capacity": 3}
+    with pytest.raises(ValueError, match="MLX compact recurrent state capture requires paged attention"):
+        non_paged.validate_gated_delta_net_options(0, "mlx")
+
+    over_limit = _packed_gated_delta_net_model(capacity=9, io_dtype=base_module.ir.DataType.FLOAT16)
+    over_limit.ep = "mlx"
+    with pytest.raises(ValueError, match="MLX compact state_update_capacity must not exceed 8"):
+        over_limit.validate_gated_delta_net_options(0, "mlx")
 
 
 @pytest.mark.parametrize("use_paged_attention", [False, True])

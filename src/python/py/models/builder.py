@@ -182,10 +182,11 @@ def validate_paged_cache_config(dynamic_batching, execution_provider):
     # An explicit capacity and a utilization factor select incompatible cache-sizing policies.
     if "num_blocks" in dynamic_batching and "gpu_utilization_factor" in dynamic_batching:
         raise ValueError("num_blocks and gpu_utilization_factor are mutually exclusive.")
-    if execution_provider == "webgpu":
+    if execution_provider in {"webgpu", "mlx"}:
         num_blocks = dynamic_batching.get("num_blocks")
         if isinstance(num_blocks, bool) or not isinstance(num_blocks, int) or num_blocks <= 0:
-            raise ValueError("WebGPU paged attention requires num_blocks to be a positive integer.")
+            label = "WebGPU" if execution_provider == "webgpu" else "MLX"
+            raise ValueError(f"{label} paged attention requires num_blocks to be a positive integer.")
 
 
 def check_extra_options(
@@ -249,7 +250,7 @@ def check_extra_options(
         # The kernel packs every captured transition into one fixed-width capsule per layer, so the
         # number of tokens a single forward can record is bounded by that capsule. Keep this limit
         # synchronized with kMaxStateUpdateCapacity in src/config.cpp and the model-builder README.
-        max_state_update_capacity = 8 if execution_provider == "webgpu" else 32
+        max_state_update_capacity = 8 if execution_provider in {"webgpu", "mlx"} else 32
         message = f"state_update_capacity must be an integer from 0 through {max_state_update_capacity}."
         try:
             state_update_capacity = int(extra_options["state_update_capacity"])
@@ -422,10 +423,22 @@ def check_extra_options(
                 f"kv_cache_quant_scheme must be one of {sorted(KV_CACHE_QUANT_SCHEMES)}, "
                 f"got '{extra_options['kv_cache_quant_scheme']}'"
             )
-        if quant_scheme != "none" and execution_provider not in {"cpu", "cuda"}:
+        if quant_scheme != "none" and execution_provider not in {"cpu", "cuda", "mlx"}:
             raise ValueError(
-                "Quantized KV cache is only supported for the CPU and CUDA execution providers. "
+                "Quantized KV cache is only supported for the CPU, CUDA, and MLX execution providers. "
                 f"Got execution_provider='{execution_provider}'."
+            )
+        if execution_provider == "mlx" and quant_scheme not in {
+            "none",
+            "int8_per_tensor",
+            "int8_per_channel",
+            "int4_per_tensor",
+            "int4_per_channel",
+        }:
+            raise ValueError(
+                "MLX quantized KV cache supports static integer schemes only "
+                "(int8_per_tensor, int8_per_channel, int4_per_tensor, int4_per_channel). "
+                f"Got '{quant_scheme}'."
             )
         extra_options["kv_cache_quant_scheme"] = quant_scheme
 
@@ -1021,8 +1034,8 @@ def get_args():
         "-e",
         "--execution_provider",
         required=True,
-        choices=["cpu", "cuda", "dml", "webgpu", "amdgpu", "NvTensorRtRtx"],
-        help="Execution provider to target with precision of model (e.g. FP16 CUDA, INT4 CPU, INT4 WebGPU, INT8 WebGPU)",
+        choices=["cpu", "cuda", "dml", "webgpu", "amdgpu", "mlx", "NvTensorRtRtx"],
+        help="Execution provider to target with precision of model (e.g. FP16 CUDA, INT4 CPU, INT4 WebGPU, INT4 MLX, INT8 WebGPU)",
     )
 
     parser.add_argument(
@@ -1048,7 +1061,7 @@ def get_args():
                     3 is bf16.
                     2 is fp16.
                     1 is fp32.
-                    Default is 4 for the CPU EP and 0 for non-CPU EPs.
+                    Default is 4 for the CPU, WebGPU, and MLX EPs and 0 for other EPs.
                 block_size = 16/32/64/128/256: Specify the block size for int4/int8 weight-only (MatMulNBits) quantization.
                     Default value is 32.
                 qmoe_block_size = <=0/16/32/64/128/256: Specify the block size for QMoE expert weights quantization.
@@ -1174,7 +1187,7 @@ def get_args():
                     the corresponding fpA-intB layout for
                     projections the kernel supports (N %% 64 for int4, N %% 32 for int8); other
                     projections stay raw, and the drafter session disables fpA-intB selection for them.
-                    CUDA body activations and KV caches default to bf16. WebGPU uses FP16,
+                    CUDA body activations and KV caches default to bf16. WebGPU and MLX default to FP16,
                     with FP32 residual/skip normalization and convolution-finish accumulation for FP16
                     models. Finish outputs stay FP32 until after normalization; normalized outputs
                     return to FP16. This option does not quantize the drafter's KV cache.
@@ -1197,8 +1210,8 @@ def get_args():
                 mtp_quant_config = JSON object/file: Configure MTP I/O, dense weights, MoE, and runtime using the
                     structured QuantConfig schema independently from the main model.
                 state_update_capacity = Number of compact Qwen3.5/3.8 state updates to capture. Default is 0 (disabled).
-                    Must be an integer from 0 through 32 (0 through 8 on WebGPU) and requires use_paged_attention=true. Engine compact
-                    replay supports CPU, CUDA, and WebGPU; WebGPU stages partial-acceptance replay through CPU.
+                    Must be an integer from 0 through 32 (0 through 8 on WebGPU and MLX) and requires use_paged_attention=true. Engine compact
+                    replay supports CPU, CUDA, WebGPU, AMDGPU, and MLX; WebGPU and MLX stage partial-acceptance replay through CPU.
                 deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
                     compact state updates (pending_state_update / pending_count inputs) instead of a separate
                     replay pass. Default is false. Requires a nonzero state_update_capacity and the CUDA EP.
@@ -1226,8 +1239,9 @@ def get_args():
                     prune_lm_head=true, adds a logits_indices input that selects the packed hidden states consumed
                     by generation or draft verification, so the model outputs [num_logits, vocab_size] logits.
                     By default, the model outputs [num_tokens, vocab_size] logits.
-                    Supports CUDA with fp16 or bf16 precision and AMDGPU HIP with fp16 I/O (including INT4 weights).
-                    AMDGPU exports require compatible PagedAttention and hybrid-state kernels in the EP/runtime.
+                    Supports CUDA with fp16 or bf16 precision, MLX with fp16 or bf16 I/O (including INT4/INT8 weights
+                    and explicit num_blocks), and AMDGPU HIP with fp16 I/O (including INT4 weights).
+                    AMDGPU and MLX exports require compatible PagedAttention and hybrid-state kernels in the EP/runtime.
                     WebGPU supports fp16 only for causal, full-context
                     attention with zero softcap, FP16 KV caches, and no Q/K normalization inputs; for example,
                     Gemma2's non-zero attention softcap is unsupported. Cannot be combined with exclude_lm_head.
@@ -1314,7 +1328,8 @@ def get_args():
                 kv_cache_quant_scheme = Quantization scheme for the KV cache. Default is 'none' (no quantization).
                     Supported values: none, int8_per_tensor, int8_per_channel, int8_per_token, int4_per_tensor, int4_per_channel, int4_per_token, fp8_per_tensor, fp8_per_channel.
                     The `int8`/`int4`/`fp8` prefix selects the KV cache bit width and the `per_tensor`/`per_channel` suffix selects the scale granularity.
-                    Quantized KV cache is only supported for the CPU and CUDA execution providers.
+                    Quantized KV cache is only supported for the CPU, CUDA, and MLX execution providers.
+                    MLX supports static integer schemes only (int8_per_tensor, int8_per_channel, int4_per_tensor, int4_per_channel).
                     Per-token schemes require CUDA PagedAttention and use dynamic FP16 scale caches, without calibration.
                     Paged INT4 requires an ORT build with onnxruntime_USE_INT4_KV_CACHE=ON.
                 kv_cache_rotation = none (default) or hadamard. CUDA PagedAttention only, with head size 16, 32, 64, 128, or 256.
@@ -1379,8 +1394,8 @@ def get_args():
     args = parser.parse_args()
     print(
         "Valid precision + execution provider combinations are: FP32 CPU, FP32 CUDA, FP32/FP16 WebGPU (Florence-2), "
-        "FP16 CUDA, FP16 DML, FP16 TRT-RTX, BF16 CUDA, BF16 TRT-RTX, INT8 CPU, INT8 CUDA, INT8 WebGPU, "
-        "INT4 CPU, INT4 CUDA, INT4 DML, INT4 WebGPU"
+        "FP16 CUDA, FP16 DML, FP16 MLX, FP16 TRT-RTX, BF16 CUDA, BF16 MLX, BF16 TRT-RTX, INT8 CPU, INT8 CUDA, "
+        "INT8 WebGPU, INT8 MLX, INT4 CPU, INT4 CUDA, INT4 DML, INT4 WebGPU, INT4 MLX"
     )
     return args
 

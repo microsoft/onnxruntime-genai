@@ -826,10 +826,10 @@ def _calibrate_kv_scales(
     so.intra_op_num_threads = 4
     so.inter_op_num_threads = 1
     available_providers = getattr(ort, "get_available_providers", lambda: [])()
+    is_real_ort = getattr(ort.get_available_providers, "__module__", "").startswith("onnxruntime")
     plugin_dll = os.environ.get("ORT_CUDA_PLUGIN_PATH", "")
     allow_cuda_plugin = bool(plugin_dll and os.path.isfile(plugin_dll)) and (
-        "CUDAExecutionProvider" in available_providers or not available_providers
-        or getattr(ort.get_available_providers, "__module__", "").startswith("onnxruntime")
+        "CUDAExecutionProvider" in available_providers or not available_providers or is_real_ort
     )
     if allow_cuda_plugin:
         try:
@@ -843,6 +843,49 @@ def _calibrate_kv_scales(
         else []
     )
     use_cuda = bool(ep_devices) or ("CUDAExecutionProvider" in available_providers)
+    if not use_cuda:
+        def _model_targets_mlx(path: str) -> bool:
+            config_path = os.path.join(os.path.dirname(os.path.abspath(path)), "genai_config.json")
+            if not os.path.isfile(config_path):
+                return False
+            try:
+                with open(config_path, encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+            except Exception:
+                return False
+            model_cfg = cfg.get("model", {})
+            provider_lists = (
+                model_cfg.get("decoder", {}).get("session_options", {}).get("provider_options", []),
+                model_cfg.get("session_options", {}).get("provider_options", []),
+            )
+            return any(
+                isinstance(entry, dict) and any(k.lower() in {"mlx", "mlxexecutionprovider"} for k in entry)
+                for providers in provider_lists
+                for entry in providers
+            )
+
+        mlx_plugin = os.environ.get("ORT_MLX_PLUGIN_PATH", "") or os.environ.get("ONNXRUNTIME_MLX_EP_LIB", "")
+        if not mlx_plugin and is_real_ort and (
+            "MLXExecutionProvider" in available_providers or _model_targets_mlx(model_path)
+        ):
+            try:
+                mlx_plugin = importlib.import_module("onnxruntime_ep_mlx").library_path()
+            except Exception:
+                mlx_plugin = ""
+        allow_mlx_plugin = bool(mlx_plugin and os.path.isfile(mlx_plugin)) and (
+            "MLXExecutionProvider" in available_providers or not available_providers or is_real_ort
+        )
+        if allow_mlx_plugin:
+            try:
+                ort.register_execution_provider_library("MLXExecutionProvider", mlx_plugin)
+            except Exception as exc:
+                if "already registered" not in str(exc):
+                    raise
+        ep_devices = (
+            [d for d in getattr(ort, "get_ep_devices", list)() if d.ep_name == "MLXExecutionProvider"]
+            if (allow_mlx_plugin or "MLXExecutionProvider" in available_providers)
+            else []
+        )
     if use_cuda and hasattr(so, "add_session_config_entry"):
         so.add_session_config_entry("session.use_device_allocator_for_initializers", "1")
         so.add_session_config_entry("session.use_external_initializer_file_buffers_directly", "1")
@@ -854,12 +897,12 @@ def _calibrate_kv_scales(
     else:
         providers = [
             provider
-            for provider in ("CUDAExecutionProvider", "CPUExecutionProvider")
+            for provider in ("CUDAExecutionProvider", "MLXExecutionProvider", "CPUExecutionProvider")
             if provider in available_providers
         ]
         if not providers:
             raise RuntimeError(
-                "Neither CUDAExecutionProvider nor CPUExecutionProvider is available in this "
+                "Neither CUDAExecutionProvider, MLXExecutionProvider, nor CPUExecutionProvider is available in this "
                 f"onnxruntime install (available: {available_providers})."
             )
         sess = ort.InferenceSession(model_path, sess_options=so, providers=providers)
