@@ -1030,6 +1030,8 @@ A calibrated scale is `threshold / qmax`, so it depends on the bit width it was 
 
 The scale file is produced by the `kv_cache_calibration` module, which runs a floating-KV baseline of the same model over a calibration corpus. FP16 and BF16 caches are supported. Dense graphs expose `present.*.key`/`present.*.value`; paged graphs can also expose `present_keys_*`/`present_values_*`. Paged calibration uses one contiguous block table for each sample, preserves required input/output GPU-buffer aliases, and excludes unused slots from scale estimation. Symbolic cache block sizes are resolved from `engine.dynamic_batching.block_size` in the adjacent `genai_config.json`. Hybrid convolution and recurrent states are initialized separately with batch size one, and packed multi-plane position inputs receive the text positions on each plane. A local `tokenizer.json` is loaded directly without executing a model's custom configuration code.
 
+For per-tensor schemes, percentile and MSE calibration estimate one threshold over all sampled channels in each layer. Per-channel schemes estimate each channel independently. Recalibrate existing per-tensor percentile/MSE scale files to use this tensor-wide objective; minmax and per-channel calibration are unchanged. Evaluate held-out model quality before deploying recalibrated scales.
+
 ```bash
 # 1. Build the baseline (no kv_cache_quant_scheme) used for calibration:
 python -m onnxruntime_genai.models.builder -i path_to_local_folder_on_disk -o path_to_baseline_folder -p precision -e cuda -c cache_dir_to_store_temp_files

@@ -108,6 +108,78 @@ def test_calibrate_bf16_values_beyond_fp16_range(tmp_path, monkeypatch, method):
     np.testing.assert_array_equal(result["scales"]["v_scales"], [[1024.0] * 4])
 
 
+@pytest.mark.parametrize("method", ["minmax", "percentile", "mse"])
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_calibrate_thresholds_match_scale_granularity(tmp_path, monkeypatch, method, per_channel):
+    ir = pytest.importorskip("onnx_ir")
+    ort = pytest.importorskip("onnxruntime")
+    samples = np.random.default_rng(42).normal(size=(256, 32)).astype(np.float32)
+    samples[:, 0] *= 10
+    shape = [1, 1, *samples.shape]
+
+    def value(name, dtype, dims):
+        return ir.Value(name=name, type=ir.TensorType(dtype), shape=ir.Shape(dims))
+
+    keys = value("present.0.key", ir.DataType.FLOAT, shape)
+    values = value("present.0.value", ir.DataType.FLOAT, shape)
+    graph = ir.Graph(
+        inputs=[
+            value("input_ids", ir.DataType.INT64, [1, "tokens"]),
+            value("attention_mask", ir.DataType.INT64, [1, "tokens"]),
+            value("past_key_values.0.key", ir.DataType.FLOAT, [1, 1, "past", 32]),
+            value("past_key_values.0.value", ir.DataType.FLOAT, [1, 1, "past", 32]),
+        ],
+        outputs=[keys, values],
+        nodes=[
+            ir.node("Constant", inputs=[], outputs=[keys], attributes={"value": ir.tensor(samples.reshape(shape))}),
+            ir.node(
+                "Constant", inputs=[], outputs=[values], attributes={"value": ir.tensor((samples * 0.5).reshape(shape))}
+            ),
+        ],
+        name="scale_granularity_calibration",
+        opset_imports={"": 20},
+    )
+    model_path = tmp_path / "cache.onnx"
+    ir.save(ir.Model(graph, ir_version=10), model_path)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(
+            AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda path: _FakeTokenizer(tokens_per_call=256)),
+        ),
+    )
+    output_path = tmp_path / "scales.json"
+    kvc.calibrate_kv_scales(
+        str(model_path),
+        str(tmp_path / "tokenizer"),
+        str(output_path),
+        quant_type=f"int4_per_{'channel' if per_channel else 'tensor'}",
+        method=method,
+        percentile=95,
+        target_seq=256,
+        num_seqs=1,
+        sample_budget=256,
+        k_rotary_envelope=False,
+    )
+    calibrated = json.loads(output_path.read_text())["scales"]
+    objective_samples = samples if per_channel else samples.reshape(-1, 1)
+    amax = np.abs(objective_samples).max(axis=0)
+    if method == "minmax":
+        expected = amax
+    elif method == "percentile":
+        expected = np.percentile(np.abs(objective_samples), 95, axis=0)
+    else:
+        candidates = np.linspace(0.2, 1.0, 24, dtype=np.float32)[:, None] * amax
+        scales = candidates[:, None, :] / 8
+        reconstructed = np.clip(np.rint(objective_samples[None, :, :] / scales), -8, 7) * scales
+        errors = np.mean(np.square(reconstructed - objective_samples), axis=1, dtype=np.float64)
+        expected = candidates[np.argmin(errors, axis=0), np.arange(len(amax))]
+    assert np.asarray(calibrated["k_scales"]).shape == (1, len(expected))
+    np.testing.assert_allclose(calibrated["k_scales"], [expected / 8], rtol=1e-6)
+    np.testing.assert_allclose(calibrated["v_scales"], [expected / 16], rtol=1e-6)
+
+
 @pytest.mark.parametrize("cache_dtype", ["FLOAT16", "BFLOAT16"])
 def test_run_calibration_batch_aliases_paged_caches(tmp_path, cache_dtype):
     ir = pytest.importorskip("onnx_ir")
