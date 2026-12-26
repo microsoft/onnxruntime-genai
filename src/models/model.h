@@ -22,6 +22,10 @@ namespace Generators {
 
 struct Tokenizer;
 struct MultiModalProcessor;
+struct Logits;
+enum class TokenConsumer { Decoder,
+                           Embedding,
+                           Engram };
 class ThreadPool;
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
@@ -51,6 +55,7 @@ struct State {
   virtual ~State();
 
   virtual DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices = {}) = 0;
+  bool IsRunSynchronous() const;
   virtual void Finalize(int current_length) {}
 
   virtual bool SupportsRewind() const { return true; }
@@ -160,6 +165,8 @@ struct State {
   OrtSession* graph_capture_session_{nullptr};
   std::shared_ptr<Adapters> adapters_;
   ExtraOutputs extra_outputs_;
+  bool device_logits_selection_{};
+  friend struct Logits;
 };
 
 struct SessionInfo : ModelStateMetadata {
@@ -229,6 +236,10 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // tensor bytes as the same data type hold the same allocation, as do shared initializer descriptors of those bytes.
   std::vector<DeviceSpan<uint8_t>> gguf_shared_device_data_;
   std::optional<size_t> device_memory_budget_initial_free_bytes_;
+  bool has_in_graph_argmax_{};
+  bool HasInGraphArgMax() const { return has_in_graph_argmax_; }
+  std::unique_ptr<OrtSession> TryCreateDecoderWithArgMax(OrtEnv& ort_env, const std::string& model_filename,
+                                                         const OrtSessionOptions& options);
 
   DeviceInterface* p_device_{};          // The device we're running on (matches device_type_) used for things that work the same on all devices
   DeviceInterface* p_device_inputs_{};   // For some model inputs, the device might be the CPU device (all but KV cache currently for WebGPU and DML)

@@ -232,6 +232,10 @@ struct MultiModalPipelineState : State {
   MultiModalPipelineState(const MultiModalPipelineState&) = delete;
   MultiModalPipelineState& operator=(const MultiModalPipelineState&) = delete;
 
+  Logits* GetTokenSelectionLogits() {
+    return audio_output_ || is_prompt_ ? nullptr : &decoder_state_->logits_;
+  }
+
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
   void DiscardNextLogits() override { discard_next_logits_ = true; }
   void StartTurn() override { new_turn_ = true; }

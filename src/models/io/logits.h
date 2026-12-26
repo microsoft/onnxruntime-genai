@@ -14,12 +14,26 @@ struct Logits {
   // For first iteration, find last token of each beam and store it in output_last_tokens_.
   DeviceSpan<float> Get(bool all_tokens_valid = false);
 
+  bool BeginDeviceSelection(int candidate_count);
+  bool BeginInGraphArgMax(bool mask_eos, int length, DeviceSpan<int32_t> next_tokens);
+  std::optional<int32_t> InGraphArgMaxToken() const;
+  void RetainInGraphToken(int length, int32_t token);
+  OrtValue* DeviceInputToken() const { return device_input_token_; }
+  void RecordTokenHandoff(TokenConsumer consumer, bool used) {
+    token_handoffs_[static_cast<size_t>(consumer)] += used;
+  }
+  const std::array<size_t, 3>& TokenHandoffs() const { return token_handoffs_; }
+  void EndDeviceSelection();
+  const OrtValue& DeviceSelectionRow() const { return *device_selection_row_->GetOrtTensor(); }
+  DeviceSpan<float> CopyDeviceSelectionRowToCpu();
+
   // Resize logits to [bz, token_count, vocab_size] if necessary.
   void Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length,
               std::optional<ValidTokenRange> valid_token_range = std::nullopt,
               std::span<const size_t> row_valid_lengths = {});
 
  private:
+  void BindDeviceSelectionRow();
   State& state_;
   const Model& model_{state_.model_};
   size_t output_index_{~0U};
@@ -34,6 +48,22 @@ struct Logits {
   std::unique_ptr<OrtValue> logits_of_last_token_fp32_;
 
   std::unique_ptr<Tensor> output_raw_;  // Raw logits output from model
+  std::unique_ptr<Tensor> device_selection_row_;  // Stable single-row binding for decode.
+  DeviceSpan<uint8_t> device_selection_bytes_;   // Keeps the CPU staging buffer alive across fallbacks.
+  DeviceSpan<float> device_selection_cpu_fallback_;
+  bool mask_eos_{};
+  int64_t argmax_token_{};
+  float argmax_score_{};
+  std::unique_ptr<OrtValue> argmax_mask_input_;
+  std::unique_ptr<OrtValue> argmax_token_output_;
+  std::unique_ptr<OrtValue> argmax_score_output_;
+  std::array<std::unique_ptr<OrtValue>, 2> device_token_slots_;
+  size_t device_token_output_index_{};
+  size_t device_token_slot_{};
+  OrtValue* device_input_token_{};
+  int retained_length_{-1};
+  int32_t retained_token_{};
+  std::array<size_t, 3> token_handoffs_{};
 
   std::vector<int> input_sequence_lengths;
   // OrtValue wrapped in a DeviceMemory object to make it universal

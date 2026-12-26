@@ -8,6 +8,10 @@
 #include "models/model.h"
 #include "models/io/logits.h"
 #include "ep/openvino/interface.h"
+#include <cmath>
+#include <cstring>
+#include "ep/amdgpu/interface.h"
+#include "ep/amdgpu/logit_reductions.h"
 
 namespace Generators {
 
@@ -41,7 +45,75 @@ Logits::Logits(State& state)
   }
 }
 
+bool Logits::BeginDeviceSelection(int candidate_count) {
+  retained_length_ = -1;
+  if (shape_[0] != 1 || !state_.IsRunSynchronous() ||
+      !PrepareAMDGPUFullRowReduction(*model_.p_device_, type_, static_cast<int>(shape_[2]), candidate_count))
+    return false;
+  BindDeviceSelectionRow();
+  return true;
+}
+
+bool Logits::BeginInGraphArgMax(bool mask_eos, int length, DeviceSpan<int32_t> next_tokens) {
+  if (!argmax_mask_input_ || shape_[0] != 1 || !state_.IsRunSynchronous())
+    return false;
+  mask_eos_ = mask_eos;
+  device_input_token_ = nullptr;
+  if (device_token_slots_[0]) {
+    if (retained_length_ == length && next_tokens.size() == 1 && next_tokens.CpuSpan()[0] == retained_token_)
+      device_input_token_ = device_token_slots_[device_token_slot_].get();
+    // Never bind the same allocation as both this step's input and output.
+    device_token_slot_ ^= 1;
+    state_.outputs_[device_token_output_index_] = device_token_slots_[device_token_slot_].get();
+  }
+  retained_length_ = -1;
+  BindDeviceSelectionRow();
+  return true;
+}
+
+void Logits::RetainInGraphToken(int length, int32_t token) {
+  retained_length_ = length;
+  retained_token_ = token;
+}
+
+std::optional<int32_t> Logits::InGraphArgMaxToken() const {
+  if (std::isfinite(argmax_score_) && argmax_token_ >= 0 && argmax_token_ < shape_[2])
+    return static_cast<int32_t>(argmax_token_);
+  return std::nullopt;
+}
+
+void Logits::BindDeviceSelectionRow() {
+  if (!device_selection_row_) {
+    auto row = std::make_unique<Tensor>(model_.p_device_, type_);
+    row->CreateTensor(std::array<int64_t, 3>{1, 1, shape_[2]});
+    device_selection_bytes_ = row->GetByteSpan();
+    device_selection_row_ = std::move(row);
+  }
+  state_.device_logits_selection_ = true;
+}
+
+void Logits::EndDeviceSelection() {
+  state_.device_logits_selection_ = false;
+  mask_eos_ = false;
+  device_input_token_ = nullptr;
+}
+
+DeviceSpan<float> Logits::CopyDeviceSelectionRowToCpu() {
+  const size_t vocab_size = static_cast<size_t>(shape_[2]);
+  if (device_selection_cpu_fallback_.empty())
+    device_selection_cpu_fallback_ = GetDeviceInterface(DeviceType::CPU)->Allocate<float>(vocab_size);
+  const auto raw = device_selection_bytes_.CopyDeviceToCpu();
+  if (type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+    ConvertFloat16ToFloat32(reinterpret_cast<const uint16_t*>(raw.data()), device_selection_cpu_fallback_.Span().data(), vocab_size);
+  } else {
+    std::memcpy(device_selection_cpu_fallback_.Span().data(), raw.data(), raw.size_bytes());
+  }
+  return device_selection_cpu_fallback_;
+}
+
 DeviceSpan<float> Logits::Get(bool all_tokens_valid) {
+  if (state_.device_logits_selection_ && state_.outputs_[output_index_] == device_selection_row_->GetOrtTensor())
+    return {};  // The Generator reduces this device row or materializes it for fallback.
   size_t element_count = shape_[0] * shape_[1] * shape_[2];
 
   // The model's output logits are {batch_size*num_beams, input_seq_len, vocab_size}
@@ -104,6 +176,15 @@ void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length
   if (trimmed_prefill_logits_) {
     new_kv_length = 1;
   }
+
+  if (!state_.device_logits_selection_)
+    retained_length_ = -1;
+  if (state_.device_logits_selection_ && new_kv_length == 1) {
+    state_.outputs_[output_index_] = device_selection_row_->GetOrtTensor();
+    return;
+  }
+  if (device_selection_row_)
+    state_.outputs_[output_index_] = output_raw_->GetOrtTensor();
 
   if (output_raw_->ort_tensor_ && static_cast<size_t>(output_raw_->GetShape()[1]) == new_kv_length && new_kv_length == 1) {
     return;
@@ -179,6 +260,30 @@ void Logits::Add() {
 
   state_.output_names_.push_back(model_.config_->model.decoder.outputs.logits.c_str());
   state_.outputs_.push_back(output_raw_->GetOrtTensor());
+  if (model_.HasInGraphArgMax()) {
+    const auto cpu = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+    const auto batch = shape_[0];
+    const std::array<int64_t, 3> result_shape{batch, 1, 1};
+    argmax_mask_input_ = OrtValue::CreateTensor<bool>(*cpu, {&mask_eos_, 1}, std::array<int64_t, 1>{1});
+    state_.input_names_.push_back(AMDGPU::kArgMaxMaskInput);
+    state_.inputs_.push_back(argmax_mask_input_.get());
+    // Other batch sizes keep CPU search and let ORT allocate the unused outputs.
+    if (batch == 1) {
+      argmax_token_output_ = OrtValue::CreateTensor<int64_t>(*cpu, {&argmax_token_, 1}, result_shape);
+      argmax_score_output_ = OrtValue::CreateTensor<float>(*cpu, {&argmax_score_, 1}, result_shape);
+      state_.output_names_.push_back(AMDGPU::kArgMaxTokenOutput);
+      state_.outputs_.push_back(argmax_token_output_.get());
+      state_.output_names_.push_back(AMDGPU::kArgMaxScoreOutput);
+      state_.outputs_.push_back(argmax_score_output_.get());
+      if (model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
+        for (auto& slot : device_token_slots_)
+          slot = OrtValue::CreateTensor<int64_t>(model_.p_device_->GetAllocator(), std::array<int64_t, 2>{1, 1});
+        device_token_output_index_ = state_.outputs_.size();
+        state_.output_names_.push_back(AMDGPU::kArgMaxDeviceTokenOutput);
+        state_.outputs_.push_back(device_token_slots_[0].get());
+      }
+    }
+  }
 }
 
 }  // namespace Generators

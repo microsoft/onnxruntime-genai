@@ -473,6 +473,7 @@ DecoderState::DecoderState(const MultiModalLanguageModel& model, DeviceSpan<int3
     decoder_only_info.Add(*model_.decoder_session_);
     if (decoder_only_info.HasInput(model_.config_->model.decoder.inputs.input_ids)) {
       decoder_input_ids_ = std::make_unique<DefaultInputIDs>(*this);
+      decoder_input_ids_->ConfigureDeviceTokenInput(*model_.decoder_session_, logits_, TokenConsumer::Decoder);
       decoder_input_ids_->Add();
     }
   }
@@ -501,7 +502,7 @@ DeviceSpan<float> DecoderState::Run(int current_length, DeviceSpan<int32_t>& nex
   const int seq_len = static_cast<int>(inputs_embeds_.GetShape()[1]);
   if (hidden_states_output_)
     hidden_states_output_->Update(seq_len);
-  const bool graph_capture_this_run = params_->use_graph_capture && seq_len == 1 &&
+  const bool graph_capture_this_run = params_->use_graph_capture && !model_.HasInGraphArgMax() && seq_len == 1 &&
                                       (!indexer_cache_ || !indexer_cache_->UsesHostSequenceLength());
   int graph_capture_variant = recurrent_state_ ? recurrent_state_->GraphCaptureVariant() : 0;
   if (ple_state_) {
@@ -820,6 +821,11 @@ DeviceSpan<float> MultiModalPipelineState::Run(int current_length, DeviceSpan<in
   const bool is_prefill = std::exchange(prefill_pending_, false) || is_prompt_ || new_turn;
   if (audio_output_) {
     audio_output_->BeginStep(next_tokens, is_prompt_ || new_turn);
+  }
+  if (is_prompt_ && model_.config_->model.type == "qwen3_5") {
+    embedding_state_->input_ids_.ConfigureDeviceTokenInput(*model_.embedding_session_, decoder_state_->logits_, TokenConsumer::Embedding);
+    if (engram_state_)
+      engram_state_->ConfigureDeviceTokenInput(decoder_state_->logits_);
   }
   embedding_state_->UpdateInputsOutputs(next_tokens, is_prompt_);
 

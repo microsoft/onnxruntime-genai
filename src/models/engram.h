@@ -5,10 +5,13 @@
 
 namespace Generators {
 
+struct Logits;
+
 struct EngramState : State {
   EngramState(const Model& model, OrtSession& session, const GeneratorParams& params);
 
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens);
+  void ConfigureDeviceTokenInput(Logits& logits);
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices = {}) override;
   void CopyEmbeddingsTo(Embeddings& destination);
@@ -42,6 +45,9 @@ struct EngramState : State {
   const Model& model_;
   OrtSession& session_;
   std::unique_ptr<OrtValue> input_ids_;
+  const OrtMemoryInfo* device_token_memory_{};
+  Logits* token_logits_{};
+  bool device_token_input_configured_{};
   std::unique_ptr<OrtValue> embeddings_output_;
   std::unique_ptr<OrtValue> past_tokens_;
   std::unique_ptr<OrtValue> present_tokens_;

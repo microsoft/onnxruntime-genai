@@ -1,0 +1,41 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+#pragma once
+
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <tuple>
+
+#include "models/onnxruntime_api.h"
+
+namespace Generators::AMDGPU {
+
+inline constexpr char kArgMaxMaskInput[] = "__oga_argmax_mask_eos";
+inline constexpr char kArgMaxTokenOutput[] = "__oga_argmax_token";
+inline constexpr char kArgMaxScoreOutput[] = "__oga_argmax_score";
+inline constexpr char kArgMaxDeviceTokenOutput[] = "__oga_argmax_device_token";
+
+// Adds a greedy selection tail to a decoder that already returns its last logits row.
+std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T* path,
+                                                    const OrtSessionOptions& options, const char* logits_name,
+                                                    int vocab_size, std::span<const int32_t> eos_ids);
+
+// Tiny ORT graphs on the selected HIP EP. Only the reduction outputs cross to
+// CPU memory. k == 0 identifies ArgMax, and positive k identifies TopK.
+class LogitReductions {
+ public:
+  void SetDevice(const OrtEpDevice* device);
+  bool Prepare(ONNXTensorElementDataType type, int vocab_size, int k);
+  bool Run(const OrtMemoryInfo& logits_memory, const void* logits, ONNXTensorElementDataType type,
+           int num_rows, int vocab_size, int k, int32_t* ids, float* scores);
+
+ private:
+  using Key = std::tuple<ONNXTensorElementDataType, int, int>;
+  const OrtEpDevice* device_{};
+  std::mutex mutex_;
+  std::map<Key, std::unique_ptr<OrtSession>> sessions_;
+};
+
+}  // namespace Generators::AMDGPU
