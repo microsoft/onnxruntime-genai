@@ -7119,8 +7119,12 @@ size_t ResolveQwen4DflashReservedBlocks(const Config& config, size_t block_size,
 bool ApplyQwen4DynamicBatchingConfig(Config& config) {
   bool has_dynamic_batching_kv = false;
   if (config.engine.dynamic_batching) {
-    const size_t max_batch = ResolveQwen4MaxBatchSize(config);
     const auto& db = *config.engine.dynamic_batching;
+    if (db.enable_recompute_preemption) {
+      throw std::runtime_error(
+          "qwen4_graph does not support engine.dynamic_batching.enable_recompute_preemption.");
+    }
+    const size_t max_batch = ResolveQwen4MaxBatchSize(config);
     if (db.block_size == 0) {
       throw std::runtime_error("engine.dynamic_batching.block_size must be positive.");
     }
