@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include "models/io/adapters.h"
 #include "models/io/extra_outputs.h"
+#include "models/device_budget.h"
 
 namespace Generators {
 
@@ -217,6 +218,8 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::vector<std::shared_ptr<void>> provider_lifetimes_;
 
   std::unique_ptr<Config> config_;
+  // Keep the provider account alive until all sessions and tensors are released.
+  std::unique_ptr<DeviceMemoryBudget> device_budget_;
   std::unique_ptr<OrtSessionOptions> session_options_;
   // The shared allocations this model holds: one per shared initializer descriptor, in the order the sessions add
   // them (the decoder's first), each shared with every model naming the same file range; and GGUF files and tensors.

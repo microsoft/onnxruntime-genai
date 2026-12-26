@@ -80,6 +80,10 @@ std::shared_ptr<Model> MultiModalLanguageModel::Create(std::unique_ptr<Config> c
 
 MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config, OrtEnv& ort_env, bool vision, bool speech)
     : Model(std::move(config)) {
+  if (device_budget_) {
+    decoder_session_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
+    device_budget_->Bind(decoder_session_);
+  }
   // The non-decoder models don't support graph capture because of control flow nodes, so disable graph capture for them
   if (vision) {
     vision_session_options_ = OrtSessionOptions::Create();
@@ -110,7 +114,8 @@ MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config,
     engram_session_ = CreateSession(
         ort_env, config_->model.engram.filename, engram_session_options_.get());
   }
-  decoder_session_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
+  if (!decoder_session_)
+    decoder_session_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
 
   const auto& audio_output = config_->model.audio_output;
   if (!audio_output.depthformer.filename.empty() || !audio_output.embedding.filename.empty()) {
@@ -386,7 +391,10 @@ void EmbeddingState::SetExtraInputs(const int64_t num_images, const int64_t num_
   num_image_tokens_ = num_image_tokens;
   num_audio_tokens_ = num_audio_tokens;
 
-  if (model_.vision_session_) {
+  // The text-only Generator still has to bind the embedding graph's
+  // zero-row image input when it does not load a vision encoder.
+  if (model_.vision_session_ ||
+      (model_.device_budget_ && model_.session_info_.HasInput(model_.config_->model.embedding.inputs.image_features))) {
     image_features_ = std::make_unique<MultiModalFeatures>(*this, MultiModalFeatures::Mode::Input,  // Optional model input
                                                            model_.config_->model.embedding.inputs.image_features,
                                                            num_images, num_image_tokens_);
@@ -410,7 +418,7 @@ void EmbeddingState::SetExtraInputs(const int64_t num_images, const int64_t num_
 
 void EmbeddingState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, bool is_prompt) {
   input_ids_.Update(next_tokens);
-  if (model_.vision_session_) image_features_->Update(is_prompt);
+  if (image_features_) image_features_->Update(is_prompt);
   if (audio_features_) audio_features_->Update(is_prompt);
 }
 
@@ -828,8 +836,9 @@ DeviceSpan<float> MultiModalPipelineState::Run(int current_length, DeviceSpan<in
   const size_t num_tokens = next_tokens.size();
   auto chunk_size = params_->search.chunk_size.value_or(0);
   const bool has_multimodal_content = num_image_tokens_ != 0 || num_audio_tokens_ != 0;
+  // Budgeted text is chunked before embedding in Generator::AppendTokensImpl.
   const bool chunk_prefill =
-      is_prompt_ && chunk_size > 0 && num_tokens > chunk_size &&
+      !model_.device_budget_ && is_prompt_ && chunk_size > 0 && num_tokens > chunk_size &&
       decoder_state_->SupportsPrefillChunking(has_multimodal_content);
 
   if (chunk_prefill) {

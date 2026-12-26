@@ -271,15 +271,21 @@ session and log the fallback reason when GenAI warning logging is enabled.
 
 ### Device-memory budget and conservative headroom
 
-Set `engine.dynamic_batching.device_memory_budget_bytes` before loading a model
-to size its CUDA paged cache against a per-model allowance. The package also supplies
-`device_memory_headroom_bytes`, a conservative allowance for additional GPU memory:
+Set `model.device_memory_budget_bytes` before loading the model. The existing
+`engine.dynamic_batching.device_memory_budget_bytes` setting remains an alias.
+If both occur, the final values must match. The budget by itself does not
+enable an Engine or choose a scheduler.
+
+The CUDA paged Engine sizes its cache against the model allowance. The package
+also supplies `device_memory_headroom_bytes` for additional GPU memory.
 
 ```json
 {
+  "model": {
+    "device_memory_budget_bytes": 25769803776
+  },
   "engine": {
     "dynamic_batching": {
-      "device_memory_budget_bytes": 25769803776,
       "device_memory_headroom_bytes": 3221225472
     }
   }
@@ -366,6 +372,23 @@ measurement. Later logits, sampling workspace, and provider allocations are
 covered only to the extent allowed for by the packaged headroom; it is not an
 allocation-enforced peak limit. Reload-aware accounting and physical
 reclamation are outside this initial scope.
+
+### Qwen text generation on AMDGPU
+
+For a supported `qwen3_5` text package, set `model.device_memory_budget_bytes`
+before loading the model. Select the AMDGPU HIP profile for each graph on
+one device. Use one active Generator with batch size one, one beam, and
+shared past and present buffers. The budget uses the model's cache capacity
+and configured prefill chunk to size workspace before placing experts.
+
+Large appends chunk embedding, engram, and decoding together. A Generator
+can use a shorter length or smaller chunk within the package limits. If an
+allocation fails, HIP returns an allocation error at the configured shape.
+Use a fresh Generator after an inference failure that advanced state.
+
+Use session allocators and omit manual workspace or expert budget
+overrides when setting a model budget. Driver overhead and other processes
+also consume physical memory.
 
 ### Prefix caching
 
@@ -2858,7 +2881,7 @@ is unsupported because the exported target has fixed cache shapes. Fixed-R8 targ
 eight-token blocks. Dynamic-prefill packages use `search.chunk_size` (4,096 by default) for
 large eager target passes and captured R8 for short tails and speculative verification;
 one Engine prefill step still processes the complete prompt synchronously.
-Both native Bolt and Qwen accept `device_memory_budget_bytes`, configured before model loading,
+Both native Bolt and Qwen accept `model.device_memory_budget_bytes`, configured before model loading,
 with an explicit `device_memory_headroom_bytes` allowance (zero is allowed). Fixed model weights,
 native state, and warmed graph allocations are charged first; remaining bytes cap retained VRAM
 snapshots, including the default device-resident policy. A fixed layout that cannot fit fails rather
@@ -2876,7 +2899,7 @@ allocations while measuring the budget.
 The effective VRAM snapshot limit is the smaller of this allowance and an explicit
 `snapshot_cache.vram_bytes`. RAM/disk limits remain independent. A reduced allowance demotes or
 evicts unleased snapshots; protected checkpoints cannot be invalidated to satisfy a budget.
-For example, add `"device_memory_budget_bytes": 68719476736` and
+For example, add `"device_memory_budget_bytes": 68719476736` inside `model` and
 `"device_memory_headroom_bytes": 2147483648` inside `dynamic_batching` for a 64-GiB total allowance
 with 2 GiB reserved headroom; choose values that fit the actual model and native state.
 Snapshot storage uses the existing `snapshot_cache` VRAM/RAM/disk byte budgets and count limit.

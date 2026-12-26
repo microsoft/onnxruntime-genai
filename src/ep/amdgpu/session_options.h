@@ -8,6 +8,9 @@
 
 namespace Generators::AMDGPUExecutionProvider {
 
+void EnsureUmbrellaEpRegistered();
+BudgetProvider OpenBudgetProvider();
+
 DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
                                          const Config::ProviderOptions& provider_options,
                                          const Config& config,

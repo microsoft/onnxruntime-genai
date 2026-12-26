@@ -101,18 +101,23 @@ IndexerCache::IndexerCache(State& state) : state_{state} {
       throw std::runtime_error("IndexerCache: fixed input and output cache shapes must match");
   }
 
-  shape_[1] = share_buffer_
-                  ? (fixed_sequence_length > 0 ? fixed_sequence_length : state_.params_->search.max_length)
-                  : 0;
+  const auto& budget = model_.config_->generator_budget;
+  const int capacity = budget ? static_cast<int>(budget->context_limit) : state_.params_->search.max_length;
+  shape_[1] = share_buffer_ ? (fixed_sequence_length > 0 ? fixed_sequence_length : capacity) : 0;
   if (share_buffer_ && shape_[1] <= 0)
     throw std::runtime_error("IndexerCache: shared caches require search.max_length > 0");
 
-  auto& allocator = model_.p_device_kvcache_->GetAllocator();
+  auto& device = *model_.p_device_kvcache_;
+  auto& allocator = device.GetAllocator();
   pasts_.resize(layer_indices_.size());
   presents_.resize(layer_indices_.size());
   empty_pasts_.reserve(layer_indices_.size());
-  for (size_t index = 0; index < layer_indices_.size(); ++index)
-    empty_pasts_.push_back(OrtValue::CreateTensor(allocator, shape_, type_));
+  for (size_t index = 0; index < layer_indices_.size(); ++index) {
+    auto cache = OrtValue::CreateTensor(allocator, shape_, type_);
+    if (share_buffer_)
+      ByteWrapTensor(device, *cache).Zero();
+    empty_pasts_.push_back(std::move(cache));
+  }
 
   const auto& length_name = inputs.past_sequence_length;
   if (!length_name.empty() && model_.session_info_.HasInput(length_name)) {
