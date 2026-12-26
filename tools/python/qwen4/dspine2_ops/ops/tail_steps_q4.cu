@@ -13,6 +13,11 @@
 // falls along a path, these are the seven nodes with the largest expected number of accepted tokens under the tail's own
 // distribution. With tree_temperature 0 every proposal extends the last one with its best candidate: the greedy chain.
 //
+// Noise. A target that samples with noise which is a function of the position and the token (qwen4_sample_noise.h) picks the
+// token with the largest log p + noise. The optional input `noise`, int64 [4], holds its key, the position of the anchor, and
+// two floats in the third word: edge_scale (low half) and noise_scale (high half). With a noise_scale, the scores of the
+// candidates are logit * edge_scale + noise_scale * noise, at temperature 1.
+//
 // Rounds. One node at a time takes seven rounds over the weights. But the cost of a round is the weights, not the vectors (a
 // tensor core operand has eight columns), and everything before the attention depends on the token and the row of a node
 // alone. A round therefore evaluates up to kBatch nodes, chosen by the same best-first search with the logits of the first
@@ -28,8 +33,10 @@
 // weight of the fake-quantised reference. The accumulation is FP32; the partial sums of the 16 warps are added in a fixed
 // order. The exact logits of the candidates read BF16 rows of lm_head_w (the shortlist is dynamic).
 #include "common.h"
+#include "qwen4_sample_noise.h"
 
 #include <cstdlib>
+#include <optional>
 
 namespace dspine2 {
 namespace {
@@ -155,6 +162,7 @@ struct Params {
   float eps;
   float inv_temperature;  // of the softmax that scores the children
   bool tree;              // best-first tree, else the greedy chain
+  const unsigned long long* noise;  // null: none
   int* tokens;            // per proposal: its token, its parent node (0 = the anchor) and the log probability of its path
   int* parents;
   float* log_probs;
@@ -666,10 +674,69 @@ __device__ __forceinline__ void Attention(const Params& p, int step, const int* 
   StoreX4(out, threadIdx.x, make_uint2(PackBf2(o[0], o[1]), PackBf2(o[2], o[3])));  // elements h * 128 + lane * 4 ..
 }
 
+struct Noise {
+  unsigned long long key;
+  long long anchor;
+  float edge_scale, noise_scale;
+
+  __device__ __forceinline__ explicit Noise(const unsigned long long* words) : key(0), anchor(0), edge_scale(1.f), noise_scale(0.f) {
+    if (words == nullptr) return;
+    key = __ldg(words);
+    anchor = static_cast<long long>(__ldg(words + 1));
+    const unsigned long long scales = __ldg(words + 2);
+    edge_scale = __uint_as_float(static_cast<uint32_t>(scales));
+    noise_scale = __uint_as_float(static_cast<uint32_t>(scales >> 32));
+  }
+  __device__ __forceinline__ bool Active() const { return noise_scale != 0.f; }
+  // of the candidates of a block row, the successors of the token at anchor + row
+  __device__ __forceinline__ unsigned long long RowKey(int row) const { return Qwen4PositionNoiseKey(key, anchor + row + 1); }
+  __device__ __forceinline__ float Score(float logit, unsigned long long row_key, int token) const {
+    return logit * edge_scale + noise_scale * Qwen4GumbelNoise(row_key, token);
+  }
+};
+
 // ---- the search ----------------------------------------------------------------------------------------------------
 // The first pass's best tokens of every block row with their log probabilities among each other (all threads).
-__device__ __forceinline__ void LoadGuesses(const Params& p, Search* search) {
+__device__ __forceinline__ void LoadGuesses(const Params& p, const Noise& noise, Search* search) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (noise.Active()) {  // the best ones are anywhere in the shortlist
+    if (warp >= kSteps) return;
+    constexpr int kHeld = kCandidates / 32;
+    const unsigned long long row_key = noise.RowKey(warp);
+    int token[kHeld];
+    float score[kHeld];
+#pragma unroll
+    for (int i = 0; i < kHeld; ++i) token[i] = __ldg(p.candidates + warp * kCandidates + 32 * i + lane);
+#pragma unroll
+    for (int i = 0; i < kHeld; ++i) score[i] = __bfloat162float(__ldg(p.p1_logits + warp * p.vocab + token[i]));
+#pragma unroll
+    for (int i = 0; i < kHeld; ++i) score[i] = noise.Score(score[i], row_key, token[i]);
+    float mine = -INFINITY;
+#pragma unroll
+    for (int r = 0; r < kGuesses; ++r) {
+      float best = -INFINITY;
+      int held = 0;
+#pragma unroll
+      for (int i = 0; i < kHeld; ++i) {
+        if (score[i] > best) {
+          best = score[i];
+          held = i;
+        }
+      }
+      const float top = WarpMax(best);
+      const int winner = __ffs(__ballot_sync(0xffffffffu, best == top)) - 1;
+      const int top_token = __shfl_sync(0xffffffffu, token[held], winner);
+      if (lane == winner) score[held] = -INFINITY;
+      if (lane == r) {
+        search->guess_token[warp][r] = top_token;
+        mine = top;
+      }
+    }
+    const float mx = WarpMax(mine);
+    const float sum = WarpSum(expf(mine - mx));
+    if (lane < kGuesses) search->guess_logp[warp][lane] = mine - mx - logf(sum);
+    return;
+  }
   if (warp < kSteps) {
     float logit = -INFINITY;
     if (lane < kGuesses) {
@@ -685,7 +752,7 @@ __device__ __forceinline__ void LoadGuesses(const Params& p, Search* search) {
 
 // Ranks the candidates of the nodes [first, first + count) the round evaluated (their logits are complete in global memory).
 // Four warps serve a node, a thread holds 8 of its candidates.
-__device__ __forceinline__ void RankChildren(const Params& p, int first, int count, const float* logits, Nodes* nodes,
+__device__ __forceinline__ void RankChildren(const Params& p, const Noise& noise, int first, int count, const float* logits, Nodes* nodes,
                                              unsigned long long* keys, float* red) {
   constexpr int kNodeWarps = kWarps / kBatch;
   constexpr int kNodeThreads = kNodeWarps * 32;
@@ -701,7 +768,16 @@ __device__ __forceinline__ void RankChildren(const Params& p, int first, int cou
 #pragma unroll
   for (int i = 0; i < kHeld; ++i) {
     v[i] = LdCgFloat(logits + b * kCandidates + i * kNodeThreads + offset);
-    mx = fmaxf(mx, v[i]);
+    if (!noise.Active()) mx = fmaxf(mx, v[i]);
+  }
+  const float inv_temperature = noise.Active() ? 1.f : p.inv_temperature;
+  if (noise.Active()) {
+    const unsigned long long row_key = noise.RowKey(row);
+#pragma unroll
+    for (int i = 0; i < kHeld; ++i) {
+      v[i] = noise.Score(v[i], row_key, __ldg(p.candidates + row * kCandidates + i * kNodeThreads + offset));
+      mx = fmaxf(mx, v[i]);
+    }
   }
   mx = WarpMax(mx);
   if (lane == 0) red[warp] = mx;
@@ -710,7 +786,7 @@ __device__ __forceinline__ void RankChildren(const Params& p, int first, int cou
   for (int w = 0; w < kNodeWarps; ++w) mx = fmaxf(mx, red[w0 + w]);
   float sum = 0.f;
 #pragma unroll
-  for (int i = 0; i < kHeld; ++i) sum += expf((v[i] - mx) * p.inv_temperature);
+  for (int i = 0; i < kHeld; ++i) sum += expf((v[i] - mx) * inv_temperature);
   sum = WarpSum(sum);
   if (lane == 0) red[kWarps + warp] = sum;
   __syncthreads();
@@ -754,7 +830,7 @@ __device__ __forceinline__ void RankChildren(const Params& p, int first, int cou
     if (unit % kNodeThreads == offset) bits[unit / kNodeThreads] = 0;
     if (lane == r) {
       unit_of_rank = unit;
-      logp_of_rank = (FromOrderedBits(static_cast<uint32_t>(k >> 32)) - mx) * p.inv_temperature - log_sum;
+      logp_of_rank = (FromOrderedBits(static_cast<uint32_t>(k >> 32)) - mx) * inv_temperature - log_sum;
     }
   }
   if (active && warp == w0 && lane < ranks && row < kSteps) {
@@ -895,7 +971,8 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
 
   // candidate ids of the units this CTA handles
   if (tid < kSteps * kUnits) cand[tid] = __ldg(p.candidates + (tid / kUnits) * kCandidates + (tid % kUnits) * kCtas + cta);
-  LoadGuesses(p, search);
+  const Noise noise(p.noise);
+  LoadGuesses(p, noise, search);
   Ring<kCompact> ring;
   ring.chunks = reinterpret_cast<Chunk*>(smem + Layout::kChunks) + warp * kMaxChunks;
   ring.ring_addr = SmemAddr(smem) + warp * kSlots * Layout::kSlotBytes;
@@ -1085,7 +1162,7 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
       if (lane == 0) logits[b * kCandidates + (unit % kUnits) * kCtas + cta] = logit;
     }
     GridSync(p.sync, epoch);
-    RankChildren(p, known, count, logits, nodes, keys, red);
+    RankChildren(p, noise, known, count, logits, nodes, keys, red);
     __syncthreads();
     known += count;
   }
@@ -1147,7 +1224,7 @@ struct TailStepsQ4 {
                const Ort::Custom::Tensor<uint8_t>& w_gu, const Ort::Custom::Tensor<uint8_t>& w_down,
                const Ort::Custom::Tensor<BF16>& pfx_norm_w, const Ort::Custom::Tensor<uint8_t>& w_qkv,
                const Ort::Custom::Tensor<uint8_t>& w_o, const Ort::Custom::Tensor<float>& alibi,
-               Ort::Custom::Tensor<int32_t>& tokens, Ort::Custom::Tensor<int32_t>& parents, Ort::Custom::Tensor<float>& log_probs,
+               std::optional<const Ort::Custom::Tensor<int64_t>*> noise, Ort::Custom::Tensor<int32_t>& tokens, Ort::Custom::Tensor<int32_t>& parents, Ort::Custom::Tensor<float>& log_probs,
                Ort::Custom::Tensor<BF16>& scratch, Ort::Custom::Tensor<int32_t>& sync) {
     if (h_raw.Shape() != std::vector<int64_t>{kSteps, kHidden}) throw std::invalid_argument("Dspine2TailStepsQ4: h_raw must be [7, 2048]");
     if (candidates.Shape() != std::vector<int64_t>{kSteps, kCandidates})
@@ -1184,6 +1261,11 @@ struct TailStepsQ4 {
     p.w_o = w_o.Data();
     p.alibi = alibi.Data();
     p.eps = epsilon_;
+    p.noise = nullptr;
+    if (noise.has_value() && *noise != nullptr) {
+      if ((*noise)->Shape() != std::vector<int64_t>{4}) throw std::invalid_argument("Dspine2TailStepsQ4: noise must be int64 [4]");
+      p.noise = reinterpret_cast<const unsigned long long*>((*noise)->Data());
+    }
     p.tree = tree_temperature_ > 0.f;
     p.inv_temperature = p.tree ? 1.f / tree_temperature_ : 1.f;
     p.tokens = tokens.Allocate({kSteps});

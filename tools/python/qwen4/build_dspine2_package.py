@@ -468,11 +468,11 @@ def dspine2_config(config: dict, custom_ops_library: str | None = None, drafts_t
         "block_size": 8,
         "num_draft_tokens": 7,
         "selector_top_k": 1,
-        "sampled_proposal": "greedy_path",
+        "sampled_proposal": "shared_noise" if drafts_trees else "greedy_path",
         "main_aux_hidden_states": AUX_OUTPUT,
     }
     if drafts_trees:
-        model["dspine2"]["tree_budget"] = TREE_BUDGET
+        model["dspine2"].update(tree_budget=TREE_BUDGET, tree_noise_weight=0.7, tree_noise_temperature=1.4)
     for profile in out.get("runtime_profiles", []):
         batching = profile.get("overlay", {}).get("engine", {}).get("dynamic_batching")
         if batching is not None:
@@ -638,6 +638,8 @@ def build(args: argparse.Namespace) -> None:
         expected |= {f"gdn_state_{layer}" for layer in GDN_LAYERS}
         if input_names != expected:
             raise ValueError(f"unexpected drafter inputs: {sorted(input_names ^ expected)}")
+        if drafts_trees and add_noise_input(drafter):
+            save_model_replacing(drafter, staging / DRAFTER_FILE)
         recipe = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
         recipe.update(
             genai_commit=git_commit(),
@@ -657,6 +659,18 @@ def build(args: argparse.Namespace) -> None:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     print(f"wrote {out}")
+
+
+def add_noise_input(drafter: onnx.ModelProto) -> bool:
+    """Adds the input ``draft_noise`` (int64 [4], see ops/tail_steps_q4.cu), which ``sampled_proposal`` ``shared_noise`` needs, to
+    a drafter that proposes trees. False when it has the input already."""
+
+    if any(value.name == "draft_noise" for value in drafter.graph.input):
+        return False
+    (tail,) = [node for node in drafter.graph.node if node.op_type == "Dspine2TailStepsQ4"]
+    tail.input.append("draft_noise")
+    drafter.graph.input.append(onnx.helper.make_tensor_value_info("draft_noise", onnx.TensorProto.INT64, [4]))
+    return True
 
 
 def main() -> None:

@@ -97,12 +97,14 @@ def reference_steps(
 def reference_tree(
     h_raw, candidates, e_in_last, u_spine, anchor_token, embed_w, lm_head_w, innov_norm_w, spine_norm_w, innov_down_w,
     innov_up_w, hn_w, en_w, ln_w, w_gu, w_down, pfx_norm_w, w_qkv, w_o, alibi, eps, temperature, forced=None, trace=None,
+    noise=None,
 ):  # fmt: skip
     """The best-first tree of ``Dspine2TailStepsQ4`` (see ``DSpine2Draft.tail_tree``): ``(tokens, parents, log_probs)`` [7]
     of the seven proposals, node 0 being the anchor. ``temperature`` 0 is the greedy chain of :func:`reference_steps`.
     ``forced`` (tokens [7], parents [7]) builds that tree instead, and ``trace`` (a list) receives per step the node's
     ``{"path", "qkv", "x", "logits", "log_probs" [1024], "frontier"}``: the frontier is the best log probability of a node
-    that could have been picked."""
+    that could have been picked. ``noise(row, ids, logits)`` replaces the logits of a block row's candidates, see the input
+    ``noise`` of the op."""
 
     weights = (embed_w, lm_head_w, innov_norm_w, innov_down_w, innov_up_w, hn_w, en_w, ln_w, w_gu, w_down, pfx_norm_w,
                w_qkv, w_o, alibi, eps)  # fmt: skip
@@ -113,6 +115,8 @@ def reference_tree(
     for node in range(ROWS):
         s = len(paths[node])
         x, logits = reference_step(s, tokens[node], paths[node], qkv_nodes, h_raw, candidates, e_in_last, spine, *weights)
+        if noise is not None:
+            logits = noise(s, candidates[s], logits)
         logq = (logits / (temperature or 1.0)).log_softmax(-1)
         children.append(logq.clone())
         best = [path_logp[n] + float(children[n].max()) for n in range(node + 1)]

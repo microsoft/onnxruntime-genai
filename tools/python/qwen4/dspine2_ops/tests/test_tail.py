@@ -14,6 +14,7 @@ import os
 
 import dspine2_quantize as dq
 import dspine2_reference as ref
+import numpy as np
 import pytest
 import torch
 from dspine2_ops.regions import tail
@@ -299,13 +300,13 @@ def make_q4_runner(inputs, eps=EPS, cuda_graph=False, repeat=1, tree_temperature
     return OpRunner("Dspine2TailStepsQ4", inputs, Q4_OUTPUTS, attrs=attrs, cuda_graph=cuda_graph, repeat=repeat)
 
 
-def assert_tree_matches_reference(inputs, got, temperature, eps=EPS):
+def assert_tree_matches_reference(inputs, got, temperature, eps=EPS, noise=None):
     """``got``: tokens, parents and log_probs of the kernel. The reference rebuilds the kernel's own tree: each node must be
     one the best-first search could pick there (or a near tie of it), with the same path probability."""
 
     tokens, parents = got["tokens"], got["parents"].tolist()
     trace = []
-    _, _, want_logp = tail.reference_tree(*inputs.values(), eps, temperature, forced=(tokens, parents), trace=trace)
+    _, _, want_logp = tail.reference_tree(*inputs.values(), eps, temperature, forced=(tokens, parents), trace=trace, noise=noise)
     spread = max(t["logits"].abs().max().item() for t in trace) / temperature
     depth = [0]
     for node, parent in enumerate(parents):
@@ -386,6 +387,47 @@ def test_tail_tree_q4(cuda_graph):
             depths.append(assert_tree_matches_reference(fake, got, temperature))
         shapes[temperature] = max(max(d) for d in depths)
     assert shapes[0.05] > shapes[8.0], f"the depth of the trees should fall with the temperature: {shapes}"
+
+
+def gumbel_noise(key, position, tokens):
+    """``Qwen4GumbelNoise`` of src/qwen4_plane/qwen4_sample_noise.h."""
+
+    def mix(x):
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        return x ^ (x >> np.uint64(31))
+
+    golden = np.uint64(0x9E3779B97F4A7C15)
+    with np.errstate(over="ignore"):
+        position_key = mix(np.array([key], np.uint64) + golden * np.uint64(position + 1))
+        bits = mix(position_key + golden * (tokens.cpu().numpy().astype(np.uint64) + np.uint64(1)))
+    v = ((bits >> np.uint64(32)).astype(np.float64) + 0.5) * 2.0**-32
+    return torch.tensor(-np.log(-np.log1p(-v)), dtype=torch.float32, device=tokens.device)
+
+
+@pytest.mark.parametrize("cuda_graph", [False, True])
+def test_tail_tree_q4_with_noise(cuda_graph):
+    """The candidates are ranked by logit * edge_scale + noise_scale * noise, at temperature 1; zeros mean no noise."""
+
+    q4_weights, fake_weights = make_q4_weights(FULL_VOCAB)
+    inputs = {**make_dynamic(0, FULL_VOCAB), **q4_weights, "noise": torch.zeros(4, device="cuda", dtype=torch.int64)}
+    fake = {**{name: inputs[name] for name in DYNAMIC}, **fake_weights}
+    plain = make_q4_runner({name: value for name, value in inputs.items() if name != "noise"}, tree_temperature=1.75).run()
+    runner = make_q4_runner(inputs, cuda_graph=cuda_graph, tree_temperature=1.75)
+    quiet = runner.run()
+    assert all(torch.equal(quiet[name], plain[name]) for name in ("tokens", "parents", "log_probs"))
+    edge_scale, noise_scale = 0.7, 0.5
+    scales = int.from_bytes(np.array([edge_scale, noise_scale], np.float32).tobytes(), "little")
+    for seed in range(4):
+        key, anchor = 0x7123456789ABCDEF + seed, 100000 + seed
+        inputs["noise"].copy_(torch.tensor([key, anchor, scales, 0], dtype=torch.int64))
+        for name, value in make_dynamic(seed, FULL_VOCAB).items():
+            inputs[name].copy_(value)
+
+        def noise(row, ids, logits, key=key, anchor=anchor):
+            return logits * edge_scale + noise_scale * gumbel_noise(key, anchor + row + 1, ids)
+
+        assert_tree_matches_reference(fake, runner.run(), 1.0, noise=noise)
 
 
 @pytest.mark.parametrize("tree_temperature", [0.0, 0.3, 1.75])

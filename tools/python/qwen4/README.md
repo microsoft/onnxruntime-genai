@@ -845,8 +845,9 @@ packing on the CPU takes minutes.
 ### Fused drafter ops: `--fused`
 
 The unfused drafter is about 2,100 ONNX nodes and 1,550 CUDA kernels per step. `--fused all` (or a list of the regions of
-`dspine2_onnx.FUSED_REGIONS`) replaces regions by the custom ops of [`dspine2_ops/`](dspine2_ops/README.md) (sm_90 only:
-`--custom-ops-lib` takes a prebuilt `libdspine2_ops.so`, otherwise the builder compiles one with `nvcc`). The drafter becomes 128
+`dspine2_onnx.FUSED_REGIONS`) replaces regions by the custom ops of [`dspine2_ops/`](dspine2_ops/README.md) (for the
+GPU of the package, see `--arch` of `dspine2_ops/build.py`; `--custom-ops-lib` takes a prebuilt library, otherwise the builder
+compiles one with `nvcc`). The drafter becomes 128
 nodes; its CUDA graph takes 0.92 ms on an H200 (unfused about 5 ms, DFlash2: 0.43 ms). The GEMMs of the fused
 regions stay ONNX nodes so that `--quant` still rewrites them, with two exceptions: the GEMMs of the tail (`tail` region: the seven
 sequential steps after the shortlist) run inside the op, which streams them as packed 4-bit weights when `--quant` gives all six
@@ -864,6 +865,10 @@ softens the probabilities that rank the nodes; 1.75 accepted most in teacher-for
 (`dspine2_tf_eal.py --tail chain tree:7:1.75`: T=1 3.07 to 3.64, greedy 3.32 to 4.03 tokens per step). The kernel evaluates four
 nodes per round, the known ones and guesses from the first pass, so a tree takes about three rounds instead of seven; the guesses
 change the time and never the tree.
+
+The config of a tree package sets `sampled_proposal` `shared_noise`: a sampled turn draws with noise that the drafter knows, which
+the tail op adds to the scores of its candidates (input `draft_noise`). On an RTX 5090 that accepts 5% more tokens per step at T=1
+than `greedy_path`.
 
 `tree_budget` is 7 in the config. The runtime drops the last nodes of a tree when they are not worth a verify row; with all
 experts on the GPU DSpine2 trees use a row cost of 0.01, so that is rare.
@@ -913,7 +918,7 @@ session, so its proposals, and with them the tokens at near ties and AL (T=1: +-
 ### Running a DSpine2 package
 
 * The path serves one request at a time: the load rejects `max_batch_size` other than 1, a split (dual-GPU)
-  target, streamed KV and suffix lookup, and `sampled_proposal` other than `greedy_path` / `none`. Prefix snapshots of prompts are
+  target, streamed KV and suffix lookup, and `sampled_proposal` other than `greedy_path`, `shared_noise` (trees) or `none`. Prefix snapshots of prompts are
   off (the tap history of the drafter is not part of a snapshot).
 * The package accepts sessions of up to `kv_capacity - 4` tokens (`model.qwen4_graph.kv_capacity` is 33,032). A 256K session needs
   a config overlay `{"model": {"qwen4_graph": {"kv_capacity": 262152}}}` (`og.Config.overlay`); the `num_blocks` of the package

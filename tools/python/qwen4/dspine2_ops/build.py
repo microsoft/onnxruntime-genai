@@ -22,6 +22,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = sys.platform == "win32"
+PLANE = os.path.join(HERE, "..", "..", "..", "..", "src", "qwen4_plane")  # qwen4_sample_noise.h
 LIBRARY = "dspine2_ops.dll" if WINDOWS else "libdspine2_ops.so"
 DEFAULT_ORT_INCLUDE = os.path.expanduser("~/git/ort_dspine2/include/onnxruntime/core/session")
 
@@ -50,7 +51,7 @@ def main() -> int:
 
     arch = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in args.arch.split(",")]
     host = ["-allow-unsupported-compiler", "--use-local-env", "-Xcompiler", "/Zc:preprocessor,/EHsc"] if WINDOWS else ["-Xcompiler", "-fPIC"]
-    flags = ["-std=c++17", "--expt-relaxed-constexpr", *host, "-I", HERE, "-I", args.ort_include, *arch]
+    flags = ["-std=c++17", "--expt-relaxed-constexpr", *host, "-I", HERE, "-I", PLANE, "-I", args.ort_include, *arch]
     flags += ["-G", "-O0"] if args.debug else ["-O3", "-lineinfo"]
     header_time = newest(headers) if headers else 0.0
 
