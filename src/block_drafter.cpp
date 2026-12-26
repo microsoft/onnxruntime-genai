@@ -37,8 +37,9 @@ namespace {
 
 // A captured step whose every sequence holds more KV positions than this replays on a graph of its
 // own, whose attention metadata promises that much; the drafter's few query rows per sequence then
-// pay for splitting the keys across the GPU.
-constexpr int64_t kDflash2LongKvLength = 1024;
+// pay for splitting the keys across the GPU. 512 is the shortest KV that ORT's PagedAttention splits
+// (H200, 32 heads at 560-960 keys: 15 us per layer split, 29 us unsplit).
+constexpr int64_t kDflash2LongKvLength = 512;
 
 // Empty when ORTGENAI_DFLASH2_ADAPTIVE_GAMMA could not be read; zero when it is unset or out of range.
 const std::optional<float>& Dflash2GammaOverride() {
@@ -837,6 +838,26 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
   }
 }
 
+void BlockDrafterLatticeGreedyConfidence(const BlockDrafterLattice& lattice, size_t steps,
+                                         std::vector<float>& confidence) {
+  confidence.clear();
+  const size_t width = lattice.top_k;
+  if (width == 0 || lattice.scores.size() != lattice.candidate_ids.size() * width) return;
+  steps = std::min(steps, lattice.Steps());
+  confidence.reserve(steps);
+  size_t previous = 0;
+  for (size_t step = 0; step < steps; ++step) {
+    const float* row = lattice.scores.data() + (step * width + previous) * width;
+    const size_t best = static_cast<size_t>(std::max_element(row, row + width) - row);
+    float denom = 0.0f;
+    for (size_t i = 0; i < width; ++i) {
+      denom += std::exp(row[i] - row[best]);
+    }
+    confidence.push_back(denom > 0.0f && std::isfinite(denom) ? 1.0f / denom : 0.0f);
+    previous = best;
+  }
+}
+
 size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
                               size_t sequence_length_after_step, size_t sequence_limit,
                               size_t remaining_turn_tokens_after_step) {
@@ -1300,6 +1321,11 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
 
   const auto& inputs = config_.inputs;
   has_q_row_map_ = model_->session_info_.HasInput(inputs.q_row_map);
+  // Context rows read their query from the first block row through q_row_map, and anchor_row_index has one row per
+  // block, so graphs with either input keep a borrowed block.
+  const auto context_only_env = GetEnv("ORTGENAI_DFLASH2_CONTEXT_ONLY_STEPS");
+  context_only_steps_ = (context_only_env.empty() ? config_.context_only_steps : context_only_env != "0") &&
+                        !fixed_single_request_ && !has_q_row_map_ && inputs.anchor_row_index.empty();
   aux_type_ = model_->session_info_.GetInputDataType(inputs.aux_hidden_states);
   const auto aux_shape = model_->session_info_.GetInputShape(inputs.aux_hidden_states);
   if (aux_shape.size() != 2 || aux_shape[1] <= 0) {
@@ -1951,11 +1977,14 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       block_feed_indices.push_back(i);
     }
   }
-  // The graph reshapes the query rows to [batch, block_size, hidden], so it needs at least one
-  // block. When nothing is eligible, borrow the first served feed's slot and drop its lattice: the
-  // block rows only write scratch K/V at positions a later step overwrites.
+  // When nothing is eligible, the step ingests the context rows alone if the graph accepts zero query blocks
+  // (context_only_steps) and every served feed brings a context row. Otherwise it borrows the first served feed's slot
+  // and drops its lattice: the block rows only write scratch K/V at positions a later step overwrites.
   const bool drafts_wanted = !block_feed_indices.empty();
-  if (!drafts_wanted) {
+  const bool context_only =
+      !drafts_wanted && context_only_steps_ &&
+      std::all_of(served.begin(), served.end(), [&feeds](size_t i) { return feeds[i].aux_row_count > 0; });
+  if (!drafts_wanted && !context_only) {
     block_feed_indices.push_back(served.front());
   }
   std::vector<size_t> block_slot_of_feed(feeds.size(), block_feed_indices.size());
@@ -2139,7 +2168,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
                                       uniform_ingest || padded_multislot_decode || padded_batch_decode_step,
                                       max_blocks, max_block_table_columns_) &&
       (!pinned_width || padded_multislot_decode ||
-       BlockDrafterCapturesPinnedStep(drafts_wanted, num_ctx_rows, block_size, served.size(),
+       BlockDrafterCapturesPinnedStep(drafts_wanted || context_only, num_ctx_rows, block_size, served.size(),
                                       device_selection, padded_batch_decode_step));
   const size_t block_table_columns =
       (fixed_single_request_ || pinned_width)
@@ -2230,7 +2259,9 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
         }
       }
       span.CopyCpuRangeToDevice();
-      if (embeddings) model_->cpu_embedding_->Run(cpu, *embeddings, step_tensors_.embedding_workspace);
+      if (embeddings && num_block_rows > 0) {
+        model_->cpu_embedding_->Run(cpu, *embeddings, step_tensors_.embedding_workspace);
+      }
     }
     input_ids_ptr = &input_ids;
     if (has_q_row_map_) {
@@ -2578,8 +2609,8 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     }
     // Greedy walk of the lattice: slot l's chosen candidate index selects the row of slot l+1's
     // score matrix, so the drafted block is one coherent path rather than seven independent argmaxes.
-    const bool use_adaptive =
-        feeds[feed_index].adaptive_draft_width && block_feed_indices.size() == 1 && num_spec == 7;
+    const bool use_adaptive = feeds[feed_index].adaptive_draft_width && block_feed_indices.size() == 1 &&
+                              !AdaptiveDraftBuckets(num_spec).empty();
 
     auto& out = drafts[feed_index];
     out.reserve(num_spec);
@@ -2600,25 +2631,11 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       previous = best;
     }
 
-    // Confidence-calibrated adaptive verify width (bucketed to K in {2, 4, 7} so target
-    // CUDA graph captures stay bounded to 3 steady widths: M in {3, 5, 8}).
+    // Confidence-calibrated adaptive verify width, cut to one of AdaptiveDraftBuckets so the
+    // target's CUDA graph captures stay bounded to three steady widths.
     if (use_adaptive) {
-      auto& request_state = requests_.at(feeds[feed_index].request);
-      const size_t context_length = CheckedAdd(
-          request_state.cached_positions, 1, "DFlash 2 adaptive draft anchor position");
-      float gamma_override = 0.0f;
-      if (!config_.is_dspark) {
-        const auto& gamma = Dflash2GammaOverride();
-        gamma_unreadable_observed_ |= !gamma;
-        gamma_override = gamma.value_or(0.0f);
-      }
-      const size_t best_k = SelectAdaptiveDraftWidth(
-          std::span<const float>(step_conf.data(), num_spec), config_.is_dspark,
-          AdaptiveVerifyCosts(context_length), context_length, gamma_override);
-      if (!config_.is_dspark) {
-        request_state.adaptive_proposal = {context_length, best_k};
-      }
-      out.resize(best_k);
+      out.resize(SelectAdaptiveDraftWidth(feeds[feed_index].request,
+                                          std::span<const float>(step_conf.data(), num_spec), /*sampled=*/false));
     }
   }
   return true;
@@ -2643,10 +2660,19 @@ void BlockDrafter::LogUnreadableGammaWarning() {
   }
 }
 
+std::span<const size_t> BlockDrafter::AdaptiveDraftBuckets(size_t num_draft_tokens) noexcept {
+  static constexpr std::array<size_t, 3> kSevenDraftBuckets{2, 4, 7};
+  static constexpr std::array<size_t, 3> kFifteenDraftBuckets{3, 7, 15};
+  if (num_draft_tokens == 7) return kSevenDraftBuckets;
+  if (num_draft_tokens == 15) return kFifteenDraftBuckets;
+  return {};
+}
+
 bool BlockDrafter::IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                           bool greedy, size_t max_draft_tokens) noexcept {
-  if (config.filename.empty() || config.num_draft_tokens != 7 ||
-      request_count != 1 || !greedy || max_draft_tokens < 7) return false;
+  const size_t num_spec = config.num_draft_tokens > 0 ? static_cast<size_t>(config.num_draft_tokens) : 0;
+  if (config.filename.empty() || AdaptiveDraftBuckets(num_spec).empty() ||
+      request_count != 1 || max_draft_tokens < num_spec) return false;
   static const bool adaptive_dspark = []() {
     const char* v = std::getenv("ORTGENAI_DSPARK_ADAPTIVE_DRAFT");
     return v == nullptr || std::atoi(v) != 0;
@@ -2655,6 +2681,16 @@ bool BlockDrafter::IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, 
     const char* v = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_DRAFT");
     return v == nullptr || std::atoi(v) != 0;
   }();
+  static const bool adaptive_sampled = []() {
+    const char* v = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_DRAFT");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  if (!greedy &&
+      (config.is_dspark || num_spec != 15 || !adaptive_sampled ||
+       config.sampled_proposal != Config::Model::Dflash2::SampledProposal::Lattice)) {
+    // A sampled turn adapts only a 15-draft lattice proposal, whose sampled path carries its confidences.
+    return false;
+  }
   return config.is_dspark ? adaptive_dspark : (adaptive_dflash2 && config.selector_top_k >= 8);
 }
 
@@ -2664,12 +2700,17 @@ constexpr bool IsLongAdaptiveContext(size_t context_length) noexcept {
   return context_length >= 16 * 1024;
 }
 
-constexpr std::array<size_t, 3> kAdaptiveDraftWidths{2, 4, 7};
+// The adaptive widths whose verify steps train the cost estimates: a 15-draft drafter's, else the 7-draft ones.
+std::span<const size_t> CostedAdaptiveWidths(int num_draft_tokens) noexcept {
+  const auto widths = BlockDrafter::AdaptiveDraftBuckets(static_cast<size_t>(std::max(0, num_draft_tokens)));
+  return widths.empty() ? BlockDrafter::AdaptiveDraftBuckets(7) : widths;
+}
 
-size_t AdaptiveVerifyBucket(size_t verify_tokens) noexcept {
-  const auto it = std::find_if(kAdaptiveDraftWidths.begin(), kAdaptiveDraftWidths.end(),
+// The index of the adaptive width that verifies `verify_tokens` rows, or buckets.size().
+size_t AdaptiveVerifyBucket(std::span<const size_t> buckets, size_t verify_tokens) noexcept {
+  const auto it = std::find_if(buckets.begin(), buckets.end(),
                                [verify_tokens](size_t width) { return width + 1 == verify_tokens; });
-  return static_cast<size_t>(it - kAdaptiveDraftWidths.begin());
+  return static_cast<size_t>(it - buckets.begin());
 }
 
 void UpdateVerifyEma(float& ema, float step_ms) noexcept {
@@ -2688,10 +2729,15 @@ BlockDrafter::AdaptiveProposal BlockDrafter::LastAdaptiveProposal(const Request*
   return it == requests_.end() ? AdaptiveProposal{} : it->second.adaptive_proposal;
 }
 
+std::array<float, 3> BlockDrafter::AdaptiveCostPriors() const noexcept {
+  // A 15-draft H200 round (target verify plus drafter) takes 9.3 / 9.5 / 10.8 ms at 4 / 8 / 16 verify rows.
+  if (config_.num_draft_tokens == 15) return {0.86f, 0.88f, 1.0f};
+  return config_.is_dspark ? std::array<float, 3>{1.000f, 1.161f, 1.300f}
+                           : std::array<float, 3>{1.000f, 1.300f, 1.600f};
+}
+
 std::array<float, 3> BlockDrafter::AdaptiveVerifyCosts(size_t context_length) const noexcept {
-  const std::array<float, 3> prior =
-      config_.is_dspark ? std::array<float, 3>{1.000f, 1.161f, 1.300f}
-                        : std::array<float, 3>{1.000f, 1.300f, 1.600f};
+  const std::array<float, 3> prior = AdaptiveCostPriors();
   const auto& ema = adaptive_verify_ema_ms_[!config_.is_dspark && IsLongAdaptiveContext(context_length)];
   // Anchor unseen widths only to costs measured in this context class, or use the original priors.
   const auto ref = std::find_if(ema.begin(), ema.end(), [](float ms) { return ms > 0.0f; });
@@ -2706,8 +2752,9 @@ std::array<float, 3> BlockDrafter::AdaptiveVerifyCosts(size_t context_length) co
 
 void BlockDrafter::RecordDsparkVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept {
   if (!(step_ms > 0.0f && std::isfinite(step_ms))) return;
-  const size_t bucket = AdaptiveVerifyBucket(verify_tokens);
-  if (bucket == kAdaptiveDraftWidths.size()) return;
+  const auto buckets = CostedAdaptiveWidths(config_.num_draft_tokens);
+  const size_t bucket = AdaptiveVerifyBucket(buckets, verify_tokens);
+  if (bucket == buckets.size()) return;
   if (dspark_verify_warmup_[bucket] < 2) {
     ++dspark_verify_warmup_[bucket];
     return;
@@ -2722,25 +2769,29 @@ void BlockDrafter::RecordDflash2VerifyStepLatency(size_t verify_tokens, float st
   // to either context. The next verify step starts in the new class and can train it normally.
   if (graph_warmup || long_context != IsLongAdaptiveContext(next_context_length) ||
       !(step_ms > 0.0f && std::isfinite(step_ms))) return;
-  const size_t bucket = AdaptiveVerifyBucket(verify_tokens);
-  if (bucket == kAdaptiveDraftWidths.size()) return;
+  const auto buckets = CostedAdaptiveWidths(config_.num_draft_tokens);
+  const size_t bucket = AdaptiveVerifyBucket(buckets, verify_tokens);
+  if (bucket == buckets.size()) return;
   UpdateVerifyEma(adaptive_verify_ema_ms_[long_context][bucket], step_ms);
 }
 
 size_t BlockDrafter::SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
                                               const std::array<float, 3>& cost_ratio,
-                                              size_t context_length, float dflash2_gamma_override) noexcept {
-  if (step_conf.size() < 7) return step_conf.size();
+                                              size_t context_length, float dflash2_gamma_override,
+                                              std::span<const size_t> buckets) noexcept {
+  static constexpr std::array<size_t, 3> kDefaultBuckets{2, 4, 7};
+  if (buckets.size() != kDefaultBuckets.size()) buckets = kDefaultBuckets;
+  if (step_conf.size() < buckets.back()) return step_conf.size();
   // The lower exponent improves 32K verifier throughput but regresses the 8K case.
   const float dflash2_gamma =
       (dflash2_gamma_override > 0.0f)
           ? dflash2_gamma_override
           : (IsLongAdaptiveContext(context_length) ? 1.0f : 1.25f);
   constexpr float kDsparkCalibration = 0.72f;
-  size_t best_k = 7;
+  size_t best_k = buckets.back();
   float best_rate = -1.0f;
-  for (size_t bi = 0; bi < kAdaptiveDraftWidths.size(); ++bi) {
-    const size_t k_cand = kAdaptiveDraftWidths[bi];
+  for (size_t bi = 0; bi < buckets.size(); ++bi) {
+    const size_t k_cand = buckets[bi];
     float exp_tokens = 1.0f;
     float surv = 1.0f;
     for (size_t s = 0; s < k_cand; ++s) {
@@ -2757,6 +2808,37 @@ size_t BlockDrafter::SelectAdaptiveDraftWidth(std::span<const float> step_conf, 
     }
   }
   return best_k;
+}
+
+size_t BlockDrafter::SelectAdaptiveDraftWidth(const Request* request, std::span<const float> step_conf, bool sampled) {
+  const auto buckets = AdaptiveDraftBuckets(static_cast<size_t>(std::max(0, config_.num_draft_tokens)));
+  if (buckets.empty()) return step_conf.size();
+  auto& request_state = requests_.at(request);
+  const size_t context_length = CheckedAdd(
+      request_state.cached_positions, 1, "DFlash 2 adaptive draft anchor position");
+  float gamma_override = 0.0f;
+  if (!config_.is_dspark) {
+    const auto& gamma = Dflash2GammaOverride();
+    gamma_unreadable_observed_ |= !gamma;
+    gamma_override = gamma.value_or(0.0f);
+    // A sampled draft is accepted with min(1, p / q) rather than on an argmax match. On conversation / prose
+    // prompts at temperature 0.6 the greedy calibration did as well as 2 or 3, so it is the default.
+    static const float sampled_gamma = []() {
+      const char* v = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_GAMMA");
+      if (v != nullptr) {
+        const float parsed = std::strtof(v, nullptr);
+        if (parsed > 0.1f && parsed < 10.0f) return parsed;
+      }
+      return 0.0f;
+    }();
+    if (sampled && sampled_gamma > 0.0f) gamma_override = sampled_gamma;
+  }
+  const size_t width = SelectAdaptiveDraftWidth(step_conf, config_.is_dspark, AdaptiveVerifyCosts(context_length),
+                                                context_length, gamma_override, buckets);
+  if (!config_.is_dspark) {
+    request_state.adaptive_proposal = {context_length, width};
+  }
+  return width;
 }
 
 }  // namespace Generators

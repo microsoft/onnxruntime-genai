@@ -625,6 +625,25 @@ TEST(Dflash2ConfigTest, ParsesIndependentSamplingOptions) {
   EXPECT_FLOAT_EQ(config.model.dflash2.sampling_min_p, 0.3f);
 }
 
+TEST(Dflash2ConfigTest, ParsesMultiRequestOptions) {
+  const auto root = fs_std::temp_directory_path() / "ortgenai_dflash_multi_request";
+  std::error_code error;
+  fs_std::remove_all(root, error);
+  fs_std::create_directories(root);
+  std::ofstream out(root / "genai_config.json", std::ios::binary);
+  out << R"({"model":{"type":"tiny-test-model","vocab_size":128,"context_length":32,)"
+         R"("decoder":{"filename":"model.onnx"},"dflash2":{"filename":"dflash2.onnx",)"
+         R"("num_hidden_layers":1,"num_key_value_heads":2,"head_size":8,"block_size":4,)"
+         R"("num_draft_tokens":3,"selector_top_k":4,"mask_token_id":31,"sliding_window":17,)"
+         R"("max_drafting_requests":5,"max_verify_rows":16,"context_only_steps":true}},"search":{}})";
+  out.close();
+
+  Config config(fs::path{root.string()}, "");
+  EXPECT_EQ(config.model.dflash2.max_drafting_requests, 5);
+  EXPECT_EQ(config.model.dflash2.max_verify_rows, 16);
+  EXPECT_TRUE(config.model.dflash2.context_only_steps);
+}
+
 TEST(Dflash2ConfigTest, ParsesSampledProposal) {
   using Proposal = Config::Model::Dflash2::SampledProposal;
   auto parse = [](std::string_view name, std::string_view options) {
@@ -4101,6 +4120,67 @@ TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 6));
 }
 
+TEST(Dflash2ConfigTest, FifteenDraftBlocksAdaptGreedyAndLatticeSampledTurns) {
+  using Proposal = Config::Model::Dflash2::SampledProposal;
+  auto config = MakeDflash2Config().model.dflash2;
+  config.block_size = 16;
+  config.num_draft_tokens = 15;
+  config.selector_top_k = 16;
+  config.sampled_proposal = Proposal::Lattice;
+  EXPECT_TRUE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 15));
+  EXPECT_TRUE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, false, 15));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 2, false, 15));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 7));
+  config.sampled_proposal = Proposal::Independent;
+  EXPECT_TRUE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 15));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, false, 15));
+
+  // Verify rows 4 / 8 / 16 at the H200 round-cost ratios: a confident block keeps 15 drafts, a block whose
+  // confidence collapses after a few steps verifies 8 rows, and an unconfident one 4.
+  const auto buckets = BlockDrafter::AdaptiveDraftBuckets(15);
+  ASSERT_EQ(std::vector<size_t>(buckets.begin(), buckets.end()), (std::vector<size_t>{3, 7, 15}));
+  const std::array<float, 3> cost{0.86f, 0.88f, 1.0f};
+  std::array<float, 15> high{}, mid{}, low{};
+  high.fill(0.99f);
+  mid.fill(0.2f);
+  std::fill(mid.begin(), mid.begin() + 6, 0.97f);
+  low.fill(0.3f);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high, false, cost, 8192, 1.25f, buckets), 15u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid, false, cost, 8192, 1.25f, buckets), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low, false, cost, 8192, 1.25f, buckets), 3u);
+}
+
+TEST(Dflash2ConfigTest, LatticeGreedyConfidenceFollowsTheArgmaxWalk) {
+  // Step 0's leader is candidate 1; step 1 then reads row 1, whose leader holds 1 / (1 + e^-1). The walk reads no
+  // sampled candidate, so a width chosen from it cannot depend on the drafts it keeps.
+  Dflash2Lattice lattice;
+  lattice.top_k = 2;
+  lattice.candidate_ids = {10, 11, 20, 21};
+  lattice.scores = {-100.0f, 0.0f, -100.0f, 0.0f,
+                    0.0f, 0.0f, -1.0f, 0.0f};
+  std::vector<float> confidence;
+  Dflash2LatticeGreedyConfidence(lattice, 2, confidence);
+  ASSERT_EQ(confidence.size(), 2u);
+  EXPECT_NEAR(confidence[0], 1.0f, 1e-6f);
+  EXPECT_NEAR(confidence[1], 1.0f / (1.0f + std::exp(-1.0f)), 1e-6f);
+  Dflash2LatticeGreedyConfidence(lattice, 5, confidence);
+  EXPECT_EQ(confidence.size(), 2u);
+}
+
+TEST(Dflash2ConfigTest, ConcurrencyCapBoundsTheRowsAMultiRequestStepVerifies) {
+  constexpr size_t kUnlimited = std::numeric_limits<size_t>::max();
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(1, 0, 0), kUnlimited);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(1, 0, 16), 15u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 0, 16), 7u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(3, 0, 16), 4u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(8, 0, 16), 1u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(16, 0, 16), 0u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(32, 0, 16), 0u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 0), kUnlimited);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(3, 2, 0), 0u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 16), 7u);
+}
+
 TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {
   ScopedSnapshotDirectory directory{"ortgenai-dflash-verify-cost"};
   const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
@@ -5018,6 +5098,36 @@ TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTarge
   // Single deterministic argmax child (tok 10) could accept at most p(10) = 0.35; SpecInfer
   // multi-sibling without-replacement sampling accepts > 0.80 here.
   EXPECT_GT(static_cast<double>(accepted_root_count) / kTrials, 0.78);
+}
+
+TEST(Dflash2ConfigTest, FifteenDraftAdaptiveCostsUseTheirWidthsAndPriors) {
+  const auto root = WriteAnchorRowIndexDrafterModel(16, 16);
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.string()};
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 16;
+  draft.num_draft_tokens = 15;
+  draft.selector_top_k = 16;
+  draft.sliding_window = 16;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+  const auto costs = [&] { return BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 8192); };
+  const std::array<float, 3> priors{0.86f, 0.88f, 1.0f};
+  EXPECT_EQ(costs(), priors);
+  // Verify rows 3 and 5 are 7-draft widths only, so they train nothing here.
+  drafter.RecordDflash2VerifyStepLatency(3, 5.0f, 8192, 8193, false);
+  drafter.RecordDflash2VerifyStepLatency(5, 5.0f, 8192, 8193, false);
+  EXPECT_EQ(costs(), priors);
+  // 16 verify rows train the 15-draft width; the unseen 3- and 7-draft widths follow it at the priors' ratios.
+  drafter.RecordDflash2VerifyStepLatency(16, 10.0f, 8192, 8193, false);
+  EXPECT_FLOAT_EQ(costs()[0], 8.6f);
+  EXPECT_FLOAT_EQ(costs()[1], 8.8f);
+  EXPECT_FLOAT_EQ(costs()[2], 10.0f);
+  drafter.RecordDflash2VerifyStepLatency(8, 9.5f, 8192, 8193, false);
+  EXPECT_FLOAT_EQ(costs()[1], 9.5f);
 }
 
 #if USE_CUDA

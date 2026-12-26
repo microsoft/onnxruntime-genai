@@ -1059,10 +1059,14 @@ OgaResult* OGA_API_CALL OgaSpeculativeStatsGetCount(
     *value = stats->dflash2_admission_misses;
   else if (key == "dflash2_adaptive_width_2")
     *value = stats->dflash2_adaptive_width_2;
+  else if (key == "dflash2_adaptive_width_3")
+    *value = stats->dflash2_adaptive_width_3;
   else if (key == "dflash2_adaptive_width_4")
     *value = stats->dflash2_adaptive_width_4;
   else if (key == "dflash2_adaptive_width_7")
     *value = stats->dflash2_adaptive_width_7;
+  else if (key == "dflash2_adaptive_width_15")
+    *value = stats->dflash2_adaptive_width_15;
   else if (key == "full_accept_rounds")
     *value = stats->full_accept_rounds;
   else if (key == "partial_accept_rounds")

@@ -170,6 +170,7 @@ struct BlockPool {
   mutable uint64_t validation_epoch_{};
   uint64_t mutation_generation_{};
   size_t highest_allocated_block_count_{};
+  size_t allocated_block_count_{};  // non-null entries of blocks_
   BlockReferenceObserver* reference_observer_{};
   std::function<void(size_t)> high_water_observer_;
 };

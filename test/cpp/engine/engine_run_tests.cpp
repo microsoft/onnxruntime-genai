@@ -3127,7 +3127,9 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
   auto engine = MakeDoublesEngine(model_, /*capacity=*/2, filler);
-  engine.cache->SetMaxDraftTokensPerStep(kMaxDraftTokensPerStep);
+  // Seven drafts: the verify step publishes them and its bonus token, then the two queued requests fail.
+  constexpr size_t kDrafts = 7;
+  engine.cache->SetMaxDraftTokensPerStep(kDrafts);
   auto abandoned = CreateEngineRequest(engine.engine);
   auto survivor = CreateEngineRequest(engine.engine);
   ExternalRequestReference abandoned_external{*abandoned};
