@@ -30,6 +30,10 @@ bool HasLiveAMDGPUModel();
 // pointers from the prior session within the same model.
 void ResetAMDGPUInterfaceAllocatorState();
 
+// Prepare the selected HIP EP reduction before binding decoder logits on device.
+// k == 0 requests ArgMax. Unsupported sessions leave GenAI's CPU path in place.
+bool PrepareAMDGPUFullRowReduction(DeviceInterface& device, ONNXTensorElementDataType type, int vocab_size, int k);
+
 // Full per-model teardown (mirrors CloseDmlInterface): destroys the interface singletons and
 // unregisters the umbrella EP library so the plugin releases its process-global device, allocators,
 // and outstanding allocation handles. Called from Model::~Model. The next model re-registers a fresh
