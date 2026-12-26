@@ -273,6 +273,13 @@ struct Request : std::enable_shared_from_this<Request>,
   ExternalDraftVerification VerifyExternalSampledDraftRow(
       std::span<const float> logits, int32_t draft_token,
       std::span<const int32_t> draft_indices, std::span<const float> draft_probs);
+  // The turn's sampled distribution of one vocabulary-sized logits row (temperature, top-k, top-p), sparse.
+  void ExternalTargetDistribution(std::span<const float> logits, std::vector<int32_t>& indices,
+                                  std::vector<float>& probs);
+  // A uniform draw in [0, 1) from the turn's sampling generator.
+  float SampleExternalUniform();
+  // The request's draft generator, for draft proposals an executor samples itself (an active sampled turn only).
+  std::mt19937& ExternalDraftRng();
 
   /**
    * @brief Model/Engine-configured prefill chunk size, or nothing when chunking is disabled.

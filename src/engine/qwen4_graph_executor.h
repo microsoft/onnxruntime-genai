@@ -6,6 +6,7 @@
 #include <array>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "../decoding/speculative_stats.h"
@@ -114,6 +115,7 @@ class Qwen4GraphSession : public FixedSlotSession {
     size_t accepted{};
     size_t produced{};
     bool count_forward_pass{true};  // one target Run can serve several slots
+    std::optional<Qwen4TreeVerification> tree;
   };
 
   struct SlotState {

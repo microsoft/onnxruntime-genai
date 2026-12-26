@@ -36,6 +36,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
+import onnx_ir as ir
 import pytest
 import torch
 from _qwen4_qmoe_offload_contract import (
@@ -76,6 +77,7 @@ def builders():
             "graph_builder",
             "build_package",
             "rope",
+            "tree_package",
         ):
             sys.modules.pop(name, None)
         if sys.path and sys.path[0] == str(FLASH_NEXT_TOOLS_DIR):
@@ -5045,6 +5047,103 @@ def test_causal_dflash2_aux_taps_the_next_layer_premix(builders):
         assert reshape.input[0] == hc_post_mix(noncausal, lid + 1).output[2]
         assert list(reduce.input) == [reshape.output[0], "dflash_aux_reduce_axis"]
         assert list(reduce.output) == [f"dflash_aux_layer_{lid}_mean"]
+
+
+def test_a_tree_target_is_the_chain_target_with_the_tree_contract(builders, monkeypatch, tmp_path):
+    """Exporting for trees and migrating an exported chain target give the same graph."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "python" / "qwen4_ubtree"))
+    make_tree_target = importlib.import_module("make_tree_target")
+    monkeypatch.delitem(sys.modules, "make_tree_target")
+    gb = builders.gb
+    arch, causal_df, kv_scales = _qwen4_tap_fixture(gb)
+
+    def export(name, **tree):
+        model = gb.build_target_model_proto({}, {}, kv_scales=kv_scales, arch=arch, dflash_arch=causal_df, **tree)
+        for value in [*model.graph.input, *model.graph.output]:
+            if value.name.endswith(".index_buffer"):  # as an fp32 precision profile stores it
+                value.type.tensor_type.elem_type = TensorProto.FLOAT
+        onnx.save(model, tmp_path / name)
+        return model
+
+    export("chain.onnx")
+    exported = export("tree.onnx", tree_verify=True, verify_rows=6)
+    migrated = ir.load(tmp_path / "chain.onnx")
+    make_tree_target.migrate(migrated, tree_budget=5)
+    migrated = ir.to_proto(migrated)
+
+    def nodes(model):
+        flatten = next(node for node in model.graph.node if node.name == "tree/FlattenPositionIds")
+        shape = next(t for t in model.graph.initializer if t.name == flatten.input[1])
+        assert numpy_helper.to_array(shape).tolist() == [-1]
+        flatten.input[1] = "shape"
+        return {
+            node.name: (
+                node.op_type,
+                list(node.input),
+                list(node.output),
+                {a.name: helper.get_attribute_value(a) for a in node.attribute},
+            )
+            for node in model.graph.node
+        }
+
+    def values(infos):
+        return {
+            v.name: (v.type.tensor_type.elem_type, [d.dim_param or d.dim_value for d in v.type.tensor_type.shape.dim])
+            for v in infos
+        }
+
+    assert nodes(exported) == nodes(migrated)
+    assert values(exported.graph.input) == values(migrated.graph.input)
+    assert values(exported.graph.output) == values(migrated.graph.output)
+
+
+def test_a_ubtree_drafter_is_exported_with_its_depth_scales_and_int4_head(builders, tmp_path, monkeypatch):
+    gb = builders.gb
+    _, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+
+    class FakeCheckpoint:
+        def __init__(self, *_):
+            pass
+
+        def read_tensor(self, name):
+            if name.endswith(".base_kernel"):
+                return torch.zeros(2, 2, arch.num_conv_groups, arch.conv_group_size)
+            return torch.zeros(2, 2)
+
+    def fake_quant(weight, **_):
+        return torch.zeros(1, dtype=torch.uint8), torch.zeros(1, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(gb, "CheckpointTensorLoader", FakeCheckpoint)
+    embed = {"location": "model.onnx.data", "offset": 0, "length": 2, "dtype": TensorProto.BFLOAT16, "dims": [1]}
+    # A target whose LM head is not INT8 has only the embedding to share.
+    shared = {"model.embed_tokens.weight": embed, "model.embed_tokens.weight.row_scales": embed}
+    head = {
+        gb.INT4_LM_HEAD[0]: (b"quantized head", TensorProto.UINT8, [14]),
+        gb.INT4_LM_HEAD[1]: (b"head", TensorProto.BFLOAT16, [2]),
+    }
+    alpha, lam = (np.arange(arch.num_draft_tokens, dtype=np.float32) + start for start in (1, 100))
+    options = {"filename": "ubtree.onnx", "int4_lm_head": head, "selector_depth_scales": (alpha, lam)}
+    gb.build_dflash2_from_hf(df_dir, tmp_path, shared, fake_quant, max_position=16, dflash_arch=arch, **options)
+
+    model = onnx.load(tmp_path / "ubtree.onnx", load_external_data=False)
+    nodes = {node.name: node for node in model.graph.node}
+    inits = {tensor.name: tensor for tensor in model.graph.initializer}
+    lm_head = nodes["/lm_head/MatMul"]
+    assert tuple(lm_head.input[1:]) == gb.INT4_LM_HEAD
+    assert next(a.i for a in lm_head.attribute if a.name == "bits") == 4
+    assert not any(name.startswith("lm_head.") for name in inits)
+    external = {entry.key: entry.value for entry in inits[gb.INT4_LM_HEAD[0]].external_data}
+    assert external["location"] == "ubtree.onnx.data"
+    offset = int(external["offset"])
+    assert (tmp_path / "ubtree.onnx.data").read_bytes()[offset : offset + 14] == b"quantized head"
+    # draft_scores = lambda_d * pair + alpha_d * unary
+    producers = {node.output[0]: node for node in model.graph.node}
+    pair, unary = (producers[name] for name in nodes["/dflash2/selector/scores"].input)
+    assert pair.input[0] == "/dflash2/selector/pair_cast/output_0"
+    assert unary.input[0] == "/dflash2/selector/unary4/output_0"
+    np.testing.assert_array_equal(numpy_helper.to_array(inits[pair.input[1]]).ravel(), lam)
+    np.testing.assert_array_equal(numpy_helper.to_array(inits[unary.input[1]]).ravel(), alpha)
 
 
 def test_causal_dflash2_rejects_final_layer_tap_instead_of_changing_every_tap(builders):

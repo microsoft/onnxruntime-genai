@@ -90,7 +90,7 @@ a text manifest) are loaded once to the device and handed to every session with 
 `prefill.enabled=false` keeps the bit-exact muted-fold S=2-step prompt path (the token gate reference); the fast prefill is
 tolerance level and not run-to-run reproducible. The test hook `ORT_QWEN4_FORCE_REJECT=1` (an environment variable of the process,
 read once when the Engine is constructed; it is not a `genai_config.json` key) replaces every draft, so the stream is the no-MTP greedy
-stream; `engine_gate.py --force-reject` and `mmlu_engine_eval.py --force-reject` set it for their Engine and clear an inherited value
+stream (a tree package verifies the root of its tree alone); `engine_gate.py --force-reject` and `mmlu_engine_eval.py --force-reject` set it for their Engine and clear an inherited value
 otherwise.
 
 ### DFlash2 S=8 packages (rc4): `SpeculativePrefixCommit` contract
@@ -330,6 +330,7 @@ python tools/python/qwen4/build_package.py \
     - `separate` (`--no-consolidate-data-files`): keeps separate per-bank `.data` files and `10` `ple/ple_int8_00..09.data` shards.
 
 Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that graph exists; fresh builds, precision conversion and clean export use the base decoder otherwise. Clean export preserves attention operations rather than fusing a saved graph. New CUDA exports emit the fused DSA Q/K normalization, rotary inputs and output gate during graph construction and require ORT's fused `output_gate` ABI (ORT #34462).
+- **Tree verification (`--tree-budget N`)**: exports a target that verifies trees of `N` (2..7) drafts of the package's DFlash2 drafter instead of chains (UBTree, see `src/python/py/models/docs/qwen4.md`), writes `tree_qsa_constants.{txt,bin}` (`tree_package.py`) and configures one request slot in the base config and in every runtime profile. It needs float32 index caches (an `fp32*` precision profile or `--indexer-dtype fp32`); convert an existing package with `tools/python/qwen4_ubtree/build_ubtree_package.py` instead of `--base-pkg` / `--clean-from`.
 - **Clean Runtime-Only Model Packages (`--clean-package` / `--clean-from` / `rc8_*` presets)**:
   - Pass `--clean-package` to `build_package.py` or `build_package_gguf.py` (or `--clean-from <existing_pkg> --out <clean_pkg>` to `build_package.py`) to emit a clean model-data package without bundled `provider/*` runtime binaries, `*.matmulnbits_fpa_intb.tsv` / `*.lock` sidecars, `bank_metadata.json`, `qmoe_bank_metadata.json`, `package_manifest.json`, or `generation_config.json`.
   - `--clean-from` recovers the source target/drafter architecture, refreshes standard hardware tiers, and preserves custom profile IDs and their referenced graphs/data. Exported profiles win over source profiles with the same ID; a source-only profile whose eligibility overlaps an exported profile (the runtime would reject the ambiguity) is omitted, and each omitted ID is printed with the exported profile IDs it conflicts with and returned in `omitted_source_profiles`. Expert popularity files are optional; an existing source filename is reused when present. Qwen4 batched tiers use architecture-specific drafter reservations, not the Qwen3.8-only `6B + 7` formula.

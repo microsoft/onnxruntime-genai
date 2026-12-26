@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1086,6 +1087,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   bool SupportsSampling() const override { return true; }
   void SetTokenSampler(size_t slot, TokenSampler sampler) override;
   void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) override;
+  void SetTokenBudget(size_t slot, size_t tokens) override;
   int32_t SelectPendingToken(size_t slot) override;
   size_t PrefillChunkTokens() const override;
   void ExpectPrefillTokens(size_t total_tokens) override { run_hints_.ExpectPrefillTokens(total_tokens); }
@@ -1149,6 +1151,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     uint8_t* position_ids{};
     uint8_t* committed{};
     uint8_t* ple{};
+    uint8_t* tree_parents{};  // int32 [rows] of a tree-capable target
   };
   struct HeadSession {
     int rows{};
@@ -1195,6 +1198,51 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::array<std::vector<std::vector<int32_t>>, kMaxBatch> sampled_draft_dist_indices_;
   std::array<std::vector<std::vector<float>>, kMaxBatch> sampled_draft_dist_probs_;
   std::array<bool, kMaxBatch> sampled_inflight_{};
+  // ---- speculative tree (UBTree) verification: model.dflash2.tree_budget > 0, a target with tree_parent_ids ----
+  // One request slot. Every step verifies the root (pending token) plus up to verify_rows_ - 1 tree nodes in
+  // topological rows, walks the tree on the host (greedy: argmax rows; sampled: the request's sampler at each visited
+  // node), compacts the accepted rows into a prefix (captures, QSA KV rows, drafter features), re-pools the QSA index
+  // blocks the path closed and replays the path's transitions from the pre-step bank.
+  uint8_t* TreeLinearParents(int64_t rows);
+  void DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor);
+  void SetTreeRows(int32_t anchor, std::span<const int32_t> tokens, std::span<const int32_t> parents,
+                   std::span<const int32_t> depths);
+  // Drafts the tree below the pending token from its committed features and verifies it.
+  void EnqueueNextTreeStep(const uint8_t* features, size_t rows, size_t position);
+  void EnqueueTreeStep();
+  Qwen4CycleRecord WaitTreeStep();
+  // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
+  int32_t HybridTreeNodeStep(std::span<const float> logits, std::span<const int> children, int& child);
+  void CommitTreePath(int source_bank, size_t committed_length);
+  void BuildTreeCommitDescs();
+  Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
+  bool tree_mode_{false};
+  bool tree_inflight_{false};
+  int tree_nodes_{0};
+  std::vector<int32_t> tree_tokens_;   // rows: [0] root, then the nodes; padding rows repeat the root token
+  std::vector<int32_t> tree_parents_;  // rows: -1 for the root, padding rows hang off the root
+  std::vector<int32_t> tree_depths_;
+  // Accepted rows of the step to commit, root first; empty when that step was linear (a guided turn).
+  std::vector<int32_t> tree_path_;
+  size_t tree_token_budget_{kMaxVerifyRows};  // SetTokenBudget: tokens the next walk may produce
+  // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
+  // the sampled one), indexed by row - 1; empty when the tree is deterministic.
+  std::vector<TargetTokenSelection> tree_distributions_;
+  PlaneBuffer tree_linear_parents_;
+  PlaneBuffer tree_tokens_dev_;
+  PlaneHostBuffer tree_host_;         // tokens (int64 rows) | parents (int32 rows) | next_tokens (int64 rows)
+  PlaneHostBuffer tree_logits_host_;  // logits rows of a sampled walk
+  PlaneHostBuffer tree_desc_host_;    // per-step gather descriptors
+  PlaneBuffer tree_rows_descs_dev_;
+  PlaneBuffer tree_pool_descs_dev_[2];  // per source bank
+  std::vector<Qwen4TreeRowsDesc> tree_capture_descs_;
+  int tree_pool_count_{0};
+  PlaneBuffer tree_qsa_constants_;  // float32: QSA key norms, then the indexer cos / sin rows (tree_qsa_constants.txt)
+  uint64_t tree_steps_{0}, tree_accepted_{0};
+  // ORT_QWEN4_TREE_PROFILE=1: host seconds of the tree phases (draft, enqueue, wait, commit), printed on Reset.
+  bool tree_profile_{false};
+  bool tree_profile_verbose_{false};
+  double tree_seconds_[7]{};  // draft, enqueue, wait, commit | draft split: sync, propose, build
   std::array<std::vector<float>, kMaxBatch> sampling_logits_;
   std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
   void FastAppend(std::span<const int32_t> tokens);
@@ -1636,6 +1684,7 @@ struct Qwen4GraphModel : Model {
   Qwen4OrtSetElasticReclaimFn ort_set_elastic_reclaim_fn_{nullptr};
   bool dual_gpu_{false};
   Qwen4ExpertPlacement expert_placement_{Qwen4ExpertPlacement::kUnknown};
+  std::optional<Qwen4GraphLimits> target_limits_;  // declared by the target graph
   int stage0_device_id_{-1};
   int stage1_device_id_{0};
   // Destroyed after the Stage 0 session (declared below), also when the constructor throws after creating it.

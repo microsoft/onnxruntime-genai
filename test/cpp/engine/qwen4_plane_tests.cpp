@@ -9,10 +9,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -347,6 +349,50 @@ TEST(Qwen4QsaConstantsIndexTest, ParsesTheIndex) {
                std::runtime_error);
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4TreeQsaConstantsIndexTest, ParsesTheIndexAndChecksTheRotaryRows) {
+  const auto dir = MakeScratchDir("tree_qsa");
+  const auto index = [](int rows) {
+    return "qwen4_tree_qsa_consts 1\nfile tree.bin\nepsilon 1e-06\nwidth 64\nrows " + std::to_string(rows) +
+           "\nknorm 3 0\nknorm 7 512\ncos 1024\nsin 2048\n";
+  };
+  ForLfAndCrlfLines(index(16), [&](const std::string& lines) {
+    const auto description = ParseQwen4TreeQsaConstantsIndex(WriteFile(dir / "tree.txt", lines), 16);
+    EXPECT_EQ(description.file, "tree.bin");
+    EXPECT_FLOAT_EQ(description.epsilon, 1e-6f);
+    EXPECT_EQ(description.width, 64);
+    EXPECT_EQ(description.rows, 16u);
+    EXPECT_EQ(description.cos_offset, 1024u);
+    EXPECT_EQ(description.sin_offset, 2048u);
+    EXPECT_EQ(description.knorm_offsets, (std::map<int, size_t>{{3, 0}, {7, 512}}));
+  });
+  // The fourth and last block of 16 to 19 positions starts at row 12.
+  const auto thirteen_rows = WriteFile(dir / "thirteen.txt", index(13));
+  EXPECT_NO_THROW(ParseQwen4TreeQsaConstantsIndex(thirteen_rows, 19));
+  EXPECT_THROW(ParseQwen4TreeQsaConstantsIndex(thirteen_rows, 20), std::runtime_error);
+  EXPECT_THROW(ParseQwen4TreeQsaConstantsIndex(WriteFile(dir / "twelve.txt", index(12)), 16), std::runtime_error);
+
+  std::string escaping = index(16);
+  escaping.replace(escaping.find("tree.bin"), 8, "../t.bin");
+  EXPECT_THROW(ParseQwen4TreeQsaConstantsIndex(WriteFile(dir / "escaping.txt", escaping), 16), std::runtime_error);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4TreeKvRowsTest, RejectsRowsTheGatherCannotCopy) {
+  uint8_t base = 0;
+  const auto rows = Qwen4TreeKvRows("past_key_values.3.key", &base, {1, 2, 512, 256}, 1);
+  EXPECT_EQ(rows.base, &base);
+  EXPECT_EQ(rows.row_stride, 256u);
+  EXPECT_EQ(rows.row_bytes, 256u);
+  EXPECT_EQ(rows.set_count, 2u);
+  EXPECT_EQ(rows.set_stride, 512u * 256u);
+  EXPECT_EQ(rows.positional, 1u);
+  EXPECT_NO_THROW(Qwen4TreeKvRows("float32 side plane", &base, {1, 2, 512, 1}, 4));
+  EXPECT_THROW(Qwen4TreeKvRows("float16 side plane", &base, {1, 2, 512, 1}, 2), std::runtime_error);
+  EXPECT_THROW(Qwen4TreeKvRows("five heads", &base, {1, 5, 512, 256}, 1), std::runtime_error);
+  EXPECT_THROW(Qwen4TreeKvRows("rank 3", &base, {1, 512, 256}, 1), std::runtime_error);
 }
 
 // ---- PLE table description -------------------------------------------------------------------
@@ -797,6 +843,50 @@ TEST(Qwen4PleTableTest, Q8_0ShardsUsePackedRowSizesAndRequireCapabilityBeforeMap
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+// Drivers that cannot register a read-only mapping (cudaErrorNotSupported for cudaHostRegisterReadOnly, as the Linux
+// open kernel modules 580) get private copies of the shards pinned instead of falling back to staged reads.
+TEST(Qwen4PleTableTest, PinsPrivateCopiesWhenTheReadOnlyMappingCannotBeRegistered) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "the private-copy fallback is the POSIX loader's";
+#else
+  const auto dir = MakeScratchDir("ple_private_copy");
+  std::filesystem::create_directories(dir / "ple");
+  const auto table_path = WriteFile(dir / "ple_table.txt", kValidPleTable);
+  // Shard a: 11 rows of 4 bytes after a 128-byte header; shard b: 13 rows from the start of its file.
+  std::string a_bytes = std::string(128, 'h');
+  for (int i = 0; i < 44; ++i) a_bytes += static_cast<char>('A' + i % 26);
+  const std::string b_bytes(52, 'b');
+  WriteFile(dir / "ple" / "a.safetensors", a_bytes);
+  WriteFile(dir / "ple" / "b.safetensors", b_bytes);
+  Qwen4Plane plane;
+  InitStubPlane(plane);
+  StubPlaneState::fail_readonly_registration = true;  // 801, then pins without cudaHostRegisterReadOnly succeed
+  {
+    Qwen4PleTable ple{plane, table_path, dir, 64};
+    EXPECT_TRUE(ple.pinned_copy);
+    ASSERT_EQ(StubPlaneState::registered_flags, (std::vector<unsigned>{2u, 2u}));
+    const std::string expected[2] = {a_bytes.substr(128), b_bytes};
+    for (size_t i = 0; i < 2; ++i) {
+      const auto* host = static_cast<const unsigned char*>(StubPlaneState::registered_ptrs[i]);
+      EXPECT_EQ(ple.params.shard_ptr[i], host + StubPlaneState::kDeviceOffset);
+      EXPECT_EQ(std::string(reinterpret_cast<const char*>(host), expected[i].size()), expected[i]) << "shard " << i;
+    }
+  }
+  EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  std::ifstream a_file(dir / "ple" / "a.safetensors", std::ios::binary);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(a_file), {}), a_bytes);  // the copies never write the file
+
+  // Other registration failures (here cudaErrorMemoryAllocation) keep the staged fallback: nothing is copied or pinned.
+  StubPlaneState::Reset();
+  StubPlaneState::fail_readonly_registration = true;
+  StubPlaneState::readonly_registration_error = 2;
+  EXPECT_THROW((Qwen4PleTable{plane, table_path, dir, 64}), std::runtime_error);
+  EXPECT_TRUE(StubPlaneState::registered_flags.empty());
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#endif
 }
 
 TEST(Qwen4PleTableTest, ValidatesShardFileBoundsAndUsesDevicePointer) {
@@ -3429,6 +3519,48 @@ class StagedPleRig {
     EXPECT_EQ(Read<int64_t>(d_state_, kStateWords), std::vector<int64_t>(state.begin(), state.end()));
   }
 
+  // prep_tree_staged of the tree rows `tokens` (parents[0] = -1, parents[r] < r) whose root runs at `position` after
+  // the context `ctx_in`; the rows' outputs follow one another in the rig's buffers.
+  int PrepTree(int64_t position, const std::array<int64_t, 2>& ctx_in, const std::vector<int64_t>& tokens,
+               const std::vector<int32_t>& parents, const std::vector<int32_t>& depths) {
+    std::array<int64_t, QWEN4_PLANE_CTL_WORDS_PER_SLOT> state{};
+    state[1] = position;
+    Upload(d_state_, state.data(), sizeof(state));
+    Upload(d_ctx_in_, ctx_in.data(), sizeof(ctx_in));
+    return plane_.prep_tree_staged(
+        stream_.get(), device_params(), static_cast<int>(tokens.size()), tokens.data(), parents.data(), depths.data(),
+        d_ctx_in_.data(), d_ctx_out_.data(), 2 * sizeof(int64_t), d_input_ids_.data(), d_position_ids_.data(),
+        d_committed_.data(), d_past_pos_.data(), d_out_.data(), kRowWidth * sizeof(uint16_t), d_state_.data());
+  }
+
+  // What PrepTree has to leave in the outputs that FillOutputs(0xAB) set for its first `prepared` rows: each row is a
+  // per-row prep of its token at position + depth whose context is the one its parent produced (row 0: ctx_in), and
+  // only row 0 gives the committed length. The rows past `prepared` are untouched.
+  void ExpectTreeResult(int64_t position, const std::array<int64_t, 2>& ctx_in, const std::vector<int64_t>& tokens,
+                        const std::vector<int32_t>& parents, const std::vector<int32_t>& depths, size_t prepared) {
+    const int64_t filled = static_cast<int64_t>(0xABABABABABABABABull);
+    std::vector<int64_t> input_ids(kMaxFoldRows, filled);
+    std::vector<int64_t> position_ids(kMaxFoldRows, filled);
+    std::vector<int64_t> contexts(2 * kMaxFoldRows, filled);
+    std::vector<int64_t> past_pos(kPositions, filled);
+    for (size_t r = 0; r < prepared; ++r) {
+      const int64_t row_position = position + depths[r];
+      input_ids[r] = tokens[r];
+      position_ids[r] = row_position;
+      contexts[2 * r] = r == 0 ? ctx_in[1] : tokens[static_cast<size_t>(parents[r])];
+      contexts[2 * r + 1] = tokens[r];
+      past_pos[static_cast<size_t>(row_position)] = row_position;
+    }
+    EXPECT_EQ(Read<int64_t>(d_input_ids_, kMaxFoldRows), input_ids);
+    EXPECT_EQ(Read<int64_t>(d_position_ids_, kMaxFoldRows), position_ids);
+    EXPECT_EQ(Read<int64_t>(d_ctx_out_, 2 * kMaxFoldRows), contexts);
+    EXPECT_EQ(Read<int64_t>(d_past_pos_, kPositions), past_pos);
+    if (prepared > 0) EXPECT_EQ(Read<int>(d_committed_, 1)[0], position) << "the committed length is that of row 0";
+    std::vector<uint16_t> ple = ExpectedPle({tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(prepared)});
+    ple.resize(tokens.size() * kRowWidth, 0xABAB);
+    EXPECT_EQ(ReadPle(tokens.size()), ple);
+  }
+
   void FillOutputs(int byte) {
     for (const PlaneBuffer* buffer : Outputs()) {
       plane_.Check(plane_.device_memset(buffer->data(), byte, buffer->size(), stream_.get()), "device_memset");
@@ -4357,7 +4489,10 @@ TEST_F(Qwen4PlaneStagedPleTest, FailuresTheHostToleratesAreNotLeftAsTheLastCudaE
   // The memory was never registered.
   EXPECT_NE(plane_->host_unregister(memory.data()), 0);
   EXPECT_EQ(module_->PeekLastError(), 0);
-  EXPECT_NE(plane_->host_get_device_pointer(&device_pointer, memory.data(), 0), 0);
+
+  // Only a null host pointer fails on every system: where the GPU can access pageable memory (HMM), any other host address
+  // has a device pointer without a registration.
+  EXPECT_NE(plane_->host_get_device_pointer(&device_pointer, nullptr, 0), 0);
   EXPECT_EQ(module_->PeekLastError(), 0);
 }
 
@@ -7377,6 +7512,102 @@ TEST_F(Qwen4PlaneLaunchStatusTest, PleRowsReportsARejectedLaunchOfAStagedTable) 
   ExpectARejectedLaunchIsReported("staged table, ple_rows", [&] { return rig.PleRows({1, 2}); });
 }
 
+// A tree step over a staged table: two siblings at depth 1 and a grandchild of the first, every row prepared as a
+// per-row prep of its token after its parent's context, at the committed length plus its depth.
+const std::vector<int64_t> kTreeTokens = {1, 2, 3, 0};
+const std::vector<int32_t> kTreeParents = {-1, 0, 0, 1};
+const std::vector<int32_t> kTreeDepths = {0, 1, 1, 2};
+constexpr std::array<int64_t, 2> kTreeContext = {7, 9};
+constexpr int64_t kTreePosition = 5;
+
+TEST_F(Qwen4PlaneStagedPleTest, ATreeStepPreparesEveryRowAfterItsParentsContextAtItsDepth) {
+  ASSERT_TRUE(plane_->prep_tree_staged != nullptr) << "the plane library has no qwen4_plane_prep_tree_staged";
+  StagedPleRig rig{*plane_, kAscendingRows};
+  rig.FillOutputs(0xAB);
+  const Qwen4PlaneTestStats before = Stats();
+  ASSERT_EQ(rig.PrepTree(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths), 0);
+  const Qwen4PlaneTestStats after = Stats();
+  EXPECT_EQ(after.staged_launches, before.staged_launches + 4);
+  EXPECT_EQ(after.gather_rows, before.gather_rows + 4);
+  rig.ExpectTreeResult(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths, kTreeTokens.size());
+}
+
+TEST_F(Qwen4PlaneStagedPleTest, ATreeStepWithAnInvalidShapeIsRefusedBeforeItPreparesAnyRow) {
+  ASSERT_TRUE(plane_->prep_tree_staged != nullptr) << "the plane library has no qwen4_plane_prep_tree_staged";
+  StagedPleRig rig{*plane_, kAscendingRows};
+  struct Case {
+    const char* name;
+    std::vector<int64_t> tokens;
+    std::vector<int32_t> parents;
+    std::vector<int32_t> depths;
+  };
+  const std::vector<Case> cases = {
+      {"root with a parent", {1, 2}, {0, 0}, {0, 1}},
+      {"a parent after its child", {1, 2, 3}, {-1, 2, 0}, {0, 2, 1}},
+      {"a row that is its own parent", {1, 2}, {-1, 1}, {0, 1}},
+      {"a negative parent", {1, 2}, {-1, -1}, {0, 1}},
+      {"a depth that skips a level", {1, 2, 3}, {-1, 0, 1}, {0, 1, 3}},
+      {"a sibling one level deeper", {1, 2, 3}, {-1, 0, 0}, {0, 1, 2}},
+      {"no rows", {}, {-1}, {0}},
+      {"more rows than a tree has", std::vector<int64_t>(QWEN4_PLANE_MAX_TREE_ROWS + 1, 1),
+       std::vector<int32_t>(QWEN4_PLANE_MAX_TREE_ROWS + 1, -1), std::vector<int32_t>(QWEN4_PLANE_MAX_TREE_ROWS + 1, 0)},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    rig.FillOutputs(0xAB);
+    const Qwen4PlaneTestStats before = Stats();
+    EXPECT_EQ(rig.PrepTree(kTreePosition, kTreeContext, c.tokens, c.parents, c.depths), 1 /*cudaErrorInvalidValue*/);
+    const Qwen4PlaneTestStats after = Stats();
+    EXPECT_EQ(after.staged_launches, before.staged_launches);
+    EXPECT_EQ(after.gather_rows, before.gather_rows);
+    EXPECT_TRUE(rig.OutputsAre(0xAB));
+  }
+}
+
+// A table the GPU addresses is not staged: the call says so and leaves the rows to the per-row prep.
+TEST_F(Qwen4PlaneStagedPleTest, ATreeStepOfADeviceTableIsLeftToThePerRowPrep) {
+  ASSERT_TRUE(plane_->prep_tree_staged != nullptr) << "the plane library has no qwen4_plane_prep_tree_staged";
+  StagedPleRig rig{*plane_, kAscendingRows, 1.0f, /*staged=*/false};
+  rig.FillOutputs(0xAB);
+  const Qwen4PlaneTestStats before = Stats();
+  EXPECT_EQ(rig.PrepTree(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths),
+            801 /*cudaErrorNotSupported*/);
+  EXPECT_EQ(Stats().staged_launches, before.staged_launches);
+  EXPECT_TRUE(rig.OutputsAre(0xAB));
+}
+
+TEST_F(Qwen4PlaneLaunchStatusTest, ATreeStepReportsARejectedLaunchOfItsFirstRow) {
+  ASSERT_TRUE(plane_->prep_tree_staged != nullptr) << "the plane library has no qwen4_plane_prep_tree_staged";
+  StagedPleRig rig{*plane_, kAscendingRows};
+  ExpectARejectedLaunchIsReported("staged table, prep_tree_staged", [&] {
+    return rig.PrepTree(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths);
+  });
+}
+
+// A launch rejected after the first rows stops the step there: the rows before it are prepared and tracked as in
+// flight, so the next tree step, on another stream that reuses their staging slots, waits for them and runs cleanly.
+TEST_F(Qwen4PlaneLaunchStatusTest, ATreeStepStopsAtTheRowWhoseLaunchWasRejected) {
+  ASSERT_TRUE(plane_->prep_tree_staged != nullptr) << "the plane library has no qwen4_plane_prep_tree_staged";
+  StagedPleRig rig{*plane_, kAscendingRows};
+  const int rejected_status = StatusOfALaunchOfNoBlocks();
+  ASSERT_NE(rejected_status, 0) << "the runtime accepts a launch of no blocks";
+  rig.FillOutputs(0xAB);
+  const Qwen4PlaneTestStats before = Stats();
+  Arm(QWEN4_PLANE_FAULT_LAUNCH, /*skip=*/2, rejected_status);
+  const int status = rig.PrepTree(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths);
+  module_->Disarm();
+  EXPECT_EQ(status, rejected_status);
+  EXPECT_EQ(Stats().staged_launches, before.staged_launches + 3) << "rows 0 and 1 launch, row 2 is rejected";
+  EXPECT_EQ(module_->PeekLastError(), 0);
+  // The injected rejection is a launch of no blocks ahead of row 2's kernel, which still runs; row 3 never launches.
+  rig.ExpectTreeResult(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths, 3);
+
+  StagedPleRig other{*plane_, rig};
+  other.FillOutputs(0xAB);
+  ASSERT_EQ(other.PrepTree(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths), 0);
+  other.ExpectTreeResult(kTreePosition, kTreeContext, kTreeTokens, kTreeParents, kTreeDepths, kTreeTokens.size());
+}
+
 // The staged prep launches once per slot: a launch that is rejected after the first slot is reported, and the slots after it
 // are not prepared.
 TEST_F(Qwen4PlaneLaunchStatusTest, ABatchStopsAtTheSlotWhoseLaunchWasRejected) {
@@ -8332,6 +8563,220 @@ TEST_F(Qwen4PlaneDflashSelectTest, AnErrorAnEarlierCallLeftUnreadDoesNotFailTheL
   const DflashLattice lattice{2, 2, {1, 2, 3, 4}, {0, 1, 2, 0, 5, 3, 1, 1}};
   device.LeaveAnUnreadError();
   EXPECT_EQ(SelectOnTheDevice(device, lattice), SelectOnTheHost(lattice));
+}
+
+// The speculative-tree commit: tree_gather_rows compacts the accepted root-to-leaf path into prefix order and
+// tree_pool_index_keys re-pools the QSA index blocks the path closed, both checked against a host reference.
+class Qwen4PlaneTreeCommitTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const std::filesystem::path plane_lib = GetBuiltPlaneLibraryPath();
+    if (!std::filesystem::exists(plane_lib)) {
+      GTEST_SKIP() << plane_lib.string() << " not present";
+    }
+    plane_ = std::make_unique<Qwen4Plane>(plane_lib);
+    if (plane_->set_device(0) != 0) {
+      GTEST_SKIP() << "No CUDA device available";
+    }
+    ASSERT_TRUE(plane_->tree_gather_rows != nullptr && plane_->tree_pool_index_keys != nullptr)
+        << "the plane library has no tree commit exports";
+    stream_ = std::make_unique<PlaneStream>(*plane_);
+  }
+
+  void TearDown() override {
+    stream_.reset();
+    plane_.reset();
+  }
+
+  template <typename T>
+  PlaneBuffer Upload(const std::vector<T>& values) {
+    PlaneBuffer buffer{*plane_, values.size() * sizeof(T), stream_->get()};
+    Write(buffer, values);
+    return buffer;
+  }
+
+  template <typename T>
+  void Write(const PlaneBuffer& buffer, const std::vector<T>& values) {
+    plane_->Check(plane_->memcpy_h2d(buffer.data(), values.data(), values.size() * sizeof(T), stream_->get()),
+                  "memcpy_h2d");
+  }
+
+  template <typename T>
+  std::vector<T> Read(const PlaneBuffer& buffer) {
+    std::vector<T> values(buffer.size() / sizeof(T));
+    plane_->Check(plane_->memcpy_d2h(values.data(), buffer.data(), buffer.size(), stream_->get()), "memcpy_d2h");
+    plane_->Check(plane_->stream_sync(stream_->get()), "stream_sync");
+    return values;
+  }
+
+  std::unique_ptr<Qwen4Plane> plane_;
+  std::unique_ptr<PlaneStream> stream_;
+};
+
+// Moves row path[i] to row i (i ascending) in every row set of a descriptor, as tree_gather_rows does.
+void GatherRowsOnTheHost(std::vector<uint32_t>& words, const Qwen4TreeRowsDesc& d, const std::vector<int32_t>& path,
+                         int64_t row_offset) {
+  const int64_t offset = d.positional ? row_offset : 0;
+  for (uint64_t set = 0; set < d.set_count; ++set) {
+    for (size_t i = 1; i < path.size(); ++i) {
+      const uint64_t source = (set * d.set_stride + static_cast<uint64_t>(offset + path[i]) * d.row_stride) / 4;
+      const uint64_t destination =
+          (set * d.set_stride + static_cast<uint64_t>(offset + static_cast<int64_t>(i)) * d.row_stride) / 4;
+      std::copy_n(words.begin() + static_cast<std::ptrdiff_t>(source), d.row_bytes / 4,
+                  words.begin() + static_cast<std::ptrdiff_t>(destination));
+    }
+  }
+}
+
+TEST_F(Qwen4PlaneTreeCommitTest, GatherRowsCompactsTheAcceptedPathOfEveryRowSet) {
+  // A plain capture (rows in row order, only the first 16 of 32 bytes move) and a positional KV cache of two heads
+  // whose rows sit after the committed length.
+  constexpr uint64_t kPlainRows = 8;
+  constexpr uint64_t kKvRows = 16;
+  constexpr int64_t kCommitted = 3;
+  std::vector<uint32_t> plain(kPlainRows * 8);
+  std::vector<uint32_t> kv(2 * kKvRows * 4);
+  for (size_t i = 0; i < plain.size(); ++i) plain[i] = 0x10000u + static_cast<uint32_t>(i);
+  for (size_t i = 0; i < kv.size(); ++i) kv[i] = 0x20000u + static_cast<uint32_t>(i);
+  PlaneBuffer d_plain = Upload(plain);
+  PlaneBuffer d_kv = Upload(kv);
+  std::vector<Qwen4TreeRowsDesc> descs(2);
+  descs[0].base = d_plain.data();
+  descs[0].row_stride = 32;
+  descs[0].row_bytes = 16;
+  descs[0].set_count = 1;
+  descs[1].base = d_kv.data();
+  descs[1].row_stride = 16;
+  descs[1].row_bytes = 16;
+  descs[1].set_count = 2;
+  descs[1].set_stride = kKvRows * 16;
+  descs[1].positional = 1;
+  PlaneBuffer d_descs = Upload(descs);
+  const auto gather = [&](const std::vector<int32_t>& path) {
+    return plane_->tree_gather_rows(stream_->get(), d_descs.data(), 2, path.data(), static_cast<int>(path.size()),
+                                    kCommitted);
+  };
+
+  // Root only and a linear path (every row accepted) move nothing.
+  for (const std::vector<int32_t>& path : {std::vector<int32_t>{0}, std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6, 7}}) {
+    ASSERT_EQ(gather(path), 0);
+    EXPECT_EQ(Read<uint32_t>(d_plain), plain);
+    EXPECT_EQ(Read<uint32_t>(d_kv), kv);
+  }
+
+  // A path through rejected siblings: rows 2, 3 and 6 become rows 1..3, the rest stay.
+  const std::vector<int32_t> path = {0, 2, 3, 6};
+  ASSERT_EQ(gather(path), 0);
+  GatherRowsOnTheHost(plain, descs[0], path, kCommitted);
+  GatherRowsOnTheHost(kv, descs[1], path, kCommitted);
+  EXPECT_EQ(Read<uint32_t>(d_plain), plain);
+  EXPECT_EQ(Read<uint32_t>(d_kv), kv);
+
+  // Paths that do not start at the root or do not increase are refused and move nothing.
+  for (const std::vector<int32_t>& invalid :
+       {std::vector<int32_t>{1, 2}, std::vector<int32_t>{0, 2, 2}, std::vector<int32_t>{0, 3, 1},
+        std::vector<int32_t>(QWEN4_PLANE_MAX_TREE_ROWS + 1, 0)}) {
+    EXPECT_EQ(gather(invalid), 1 /*cudaErrorInvalidValue*/);
+  }
+  EXPECT_EQ(plane_->tree_gather_rows(stream_->get(), d_descs.data(), 2, path.data(), 0, kCommitted), 1);
+  EXPECT_EQ(Read<uint32_t>(d_plain), plain);
+  EXPECT_EQ(Read<uint32_t>(d_kv), kv);
+}
+
+TEST_F(Qwen4PlaneTreeCommitTest, PoolIndexKeysPoolsEveryBlockTheBufferedTokensAndThePathClose) {
+  constexpr int kChannels = 128;
+  constexpr int kWidth = 64;
+  constexpr int kCapacity = 8;
+  constexpr int kPositions = 64;
+  constexpr float kEpsilon = 1e-6f;
+  constexpr float kUntouched = 123.0f;
+  std::mt19937 rng{1234};
+  std::uniform_real_distribution<float> value{-1.0f, 1.0f};
+  const auto random_values = [&](size_t count) {
+    std::vector<float> values(count);
+    for (float& v : values) v = value(rng);
+    return values;
+  };
+  const std::vector<float> buffer = random_values(3 * kChannels);
+  const std::vector<float> raw_keys = random_values(QWEN4_PLANE_MAX_TREE_ROWS * kChannels);
+  const std::vector<float> knorm = random_values(kChannels);
+  const std::vector<float> cos_table = random_values(kPositions * kWidth);
+  const std::vector<float> sin_table = random_values(kPositions * kWidth);
+  PlaneBuffer d_index_key{*plane_, kCapacity * kChannels * sizeof(float), stream_->get()};
+  PlaneBuffer d_buffer = Upload(buffer);
+  PlaneBuffer d_raw_keys = Upload(raw_keys);
+  PlaneBuffer d_knorm = Upload(knorm);
+  PlaneBuffer d_cos = Upload(cos_table);
+  PlaneBuffer d_sin = Upload(sin_table);
+  PlaneBuffer d_lengths = Upload(std::vector<int32_t>{0, 0});
+  std::vector<Qwen4TreePoolDesc> descs(1);
+  descs[0].index_key = reinterpret_cast<float*>(d_index_key.data());
+  descs[0].buffer = reinterpret_cast<const float*>(d_buffer.data());
+  descs[0].lengths = reinterpret_cast<const int32_t*>(d_lengths.data());
+  descs[0].raw_keys = reinterpret_cast<const float*>(d_raw_keys.data());
+  descs[0].knorm = reinterpret_cast<const float*>(d_knorm.data());
+  descs[0].cos = reinterpret_cast<const float*>(d_cos.data());
+  descs[0].sin = reinterpret_cast<const float*>(d_sin.data());
+  descs[0].width = kWidth;
+  descs[0].epsilon = kEpsilon;
+  descs[0].state_capacity = kCapacity;
+  PlaneBuffer d_descs = Upload(descs);
+
+  struct Case {
+    int committed;
+    int buffered;
+    int kept;
+  };
+  std::vector<Case> cases;
+  for (int buffered = 0; buffered <= 3; ++buffered) {
+    for (int kept : {1, 3, 4, 5, 8}) cases.push_back({2, buffered, kept});
+  }
+  cases.push_back({7, 3, 8});  // the second closed block lies past the slot's capacity
+  for (const Case& c : cases) {
+    SCOPED_TRACE("committed " + std::to_string(c.committed) + ", buffered " + std::to_string(c.buffered) + ", kept " +
+                 std::to_string(c.kept));
+    std::vector<float> expected(kCapacity * kChannels, kUntouched);
+    Write(d_index_key, expected);
+    Write(d_lengths, std::vector<int32_t>{c.committed, c.buffered});
+    for (int k = 0; k < (c.buffered + c.kept) / 4 && c.committed + k < kCapacity; ++k) {
+      std::array<float, kChannels> pooled{};
+      double square_sum = 0.0;
+      for (int ch = 0; ch < kChannels; ++ch) {
+        float sum = 0.0f;
+        for (int t = 0; t < 4; ++t) {
+          const int v = k * 4 + t;
+          sum += v < c.buffered ? buffer[static_cast<size_t>(v * kChannels + ch)]
+                                : raw_keys[static_cast<size_t>((v - c.buffered) * kChannels + ch)];
+        }
+        pooled[static_cast<size_t>(ch)] = sum / 4.0f;
+        square_sum += static_cast<double>(pooled[static_cast<size_t>(ch)]) * pooled[static_cast<size_t>(ch)];
+      }
+      const float inverse_rms = static_cast<float>(1.0 / std::sqrt(square_sum / kChannels + kEpsilon));
+      for (int ch = 0; ch < kChannels; ++ch) {
+        pooled[static_cast<size_t>(ch)] *= inverse_rms * knorm[static_cast<size_t>(ch)];
+      }
+      const int entry = c.committed + k;
+      const size_t row = static_cast<size_t>(entry) * 4 * kWidth;
+      for (int ch = 0; ch < kChannels; ++ch) {
+        float result = pooled[static_cast<size_t>(ch)];
+        if (ch < kWidth) {
+          const int half = kWidth / 2;
+          const float paired =
+              ch < half ? -pooled[static_cast<size_t>(ch + half)] : pooled[static_cast<size_t>(ch - half)];
+          result = pooled[static_cast<size_t>(ch)] * cos_table[row + static_cast<size_t>(ch)] +
+                   paired * sin_table[row + static_cast<size_t>(ch)];
+        }
+        expected[static_cast<size_t>(entry * kChannels + ch)] = result;
+      }
+    }
+    ASSERT_EQ(plane_->tree_pool_index_keys(stream_->get(), d_descs.data(), 1, c.kept), 0);
+    const std::vector<float> actual = Read<float>(d_index_key);
+    for (size_t i = 0; i < actual.size(); ++i) {
+      ASSERT_NEAR(actual[i], expected[i], 1e-4f * (1.0f + std::fabs(expected[i]))) << "index " << i;
+    }
+  }
+  EXPECT_EQ(plane_->tree_pool_index_keys(stream_->get(), d_descs.data(), 1, 0), 1 /*cudaErrorInvalidValue*/);
+  EXPECT_EQ(plane_->tree_pool_index_keys(stream_->get(), d_descs.data(), 1, QWEN4_PLANE_MAX_TREE_ROWS + 1), 1);
 }
 
 }  // namespace

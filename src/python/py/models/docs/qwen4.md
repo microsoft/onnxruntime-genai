@@ -44,6 +44,52 @@ On Qwen3.8-27B with temperature 1.0, top-k 20 and top-p 0.95 (MMLU-Pro, 800 prom
 
 These measurements motivate the default `sampled_proposal` policy. See the [Engine guide](../../../../../docs/paged_attention_engine.md) for the general proposal and verification contracts.
 
+## UBTree tree verification
+
+A `qwen4_graph` package whose target graph has the int32 `tree_parent_ids` input (wired to every GatedDeltaNet,
+CausalConvWithState and QSA PackedSparseAttentionIndexer node) and
+whose `model.dflash2` drafter has a `tree_budget` verifies a token tree instead of a chain: the UBTree drafter's
+candidate lattice becomes a pruned tree of `tree_budget` nodes (`supertree_width` beams per depth, at most
+`verify rows - 1`), the target verifies it in one step (row 0 the pending token, parents in `tree_parent_ids`, row
+depth added to the position), the host walks it (greedy: the argmax; sampled: the target's sample, following the
+matching child, or with `sampled_proposal` `lattice` a hybrid tree checked by recursive rejection), and the plane copies
+the accepted path's captured rows, QSA KV rows and re-pooled index keys into place before replaying the kept state
+updates. `tools/python/qwen4/build_package.py --tree-budget N` exports such a package from the checkpoints: the exporter
+emits the tree inputs and one capture row per verify row, and the package drafts with its DFlash2 drafter.
+`tools/python/qwen4_ubtree/build_ubtree_package.py` builds one from a DFlash2 package, optionally with a trained UBTree
+drafter; a chain target of an older package is migrated to the same graph (`make_tree_target.py`). The tree operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
+([microsoft/onnxruntime#34735](https://github.com/microsoft/onnxruntime/pull/34735)).
+
+- Tree verification serves one request slot (every `max_batch_size` is 1), needs a `sampled_proposal` other than
+  `none` (sampled turns draft their tree from the features prefill saves for the proposal), and does not support KV
+  hot-cache streaming: the builders set `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. `build_ubtree_package.py` also leaves
+  target variants that only verify chains (`model*.onnx`, `target/model_s*.onnx`) out of the package and points the
+  profiles that named them, or another drafter file, at the graphs of the package.
+- `--tree-budget` lies in 2..7: the folded `SpeculativePrefixCommit` serves 3..8 verify rows (`head_rows`, equal to the
+  capture rows). Without `--lm-head-bits` the trained drafter uses the source DFlash-2 drafter's
+  INT4 LM head when it has one, otherwise the target's INT8 head. QSA key norms and rotary tables may be float32,
+  float16 or bfloat16 (written as float32), and every indexer must use the same epsilon and tables; the index caches must
+  be float32, as an fp32 precision profile of `build_package.py` exports them (for example `fp32_int8kv_v2`).
+- `build_ubtree_package.py` refuses a source target with fused `GatedDeltaNetMixer` nodes (`--gdn-mixer`), which take no
+  tree parents, and a `--drafter` checkpoint trained on other target layers or another vocabulary. It builds the package in
+  a sibling staging folder and replaces a previous package at `--out` as a whole once the new one is complete.
+- A pool of several slots (`num_blocks`) is cut to one slot's share plus the drafter's reservation, so the slot keeps its
+  context. Each runtime profile is resolved with the settings it inherits first: a profile that already served one slot from
+  the base `num_blocks` gets those blocks written out.
+- `speculative.max_draft_tokens` limits the tree nodes of a step below `tree_budget`; the target graph still runs all its
+  verify rows. Turns with guidance decode without drafts, as on a chain package: their steps run on linear rows and commit
+  like those of a chain.
+- A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible. The walk
+  stops at a stop token and at the last token the turn or session may still produce: it draws nothing for tokens that would
+  be dropped, so a later turn of the request continues the random stream where the output ended.
+- `ORT_QWEN4_FORCE_REJECT=1` verifies the root of every tree alone and does not run the drafter, in greedy and sampled
+  turns.
+- With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
+  committed length and root context (each row's context follows its parent on the host); without it every row would
+  read its token, position and context back with a stream synchronization.
+- `ORT_QWEN4_TREE_PROFILE=1` prints the host time of the tree phases (draft, enqueue, wait, commit) at every reset;
+  `2` also reports slow drafter runs.
+
 ## Static backend that selects its own tokens
 
 The `qwen4_graph` model type (Qwen3.8-Flash CUDA-graph decode with a built-in multi-token-prediction loop: an MTP head
@@ -173,6 +219,15 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   of `0` disables any of them.
 - On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
   access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
+- On Linux, a driver that cannot register the read-only PLE mapping (the 580 open kernel modules return
+  `cudaErrorNotSupported` for `cudaHostRegisterReadOnly` on any memory, and a writable pin of the read-only mapping
+  fails with `cudaErrorInvalidValue`) gets private copies of the shards pinned instead, like `Qwen4FileMapping`: each
+  shard is remapped `MAP_PRIVATE` writable, its copy-on-write pages are materialized and pinned with
+  `cudaHostRegisterMapped`. The host memory is the same as pinning the file's pages and the file is not modified; other
+  registration errors keep the staged fallback.
+- `ORT_QWEN4_DEVICE_PLE=1` copies the PLE table into VRAM (11.5 GB for Qwen4-35B-A3B) instead of pinning it in host
+  memory. On H200 both run at the same speed. It is POSIX only (Windows rejects it) and conflicts with an explicit
+  `ORT_QWEN4_PIN_PLE=0`.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen4Graph::kMaxBatchSize`): the JSON parser rejects any other
   `max_batch_size` and names the key and the value, and the other settings that can choose the count
   (`engine.dynamic_batching.max_batch_size`, `search.batch_size`) are held to the same range at model creation instead
@@ -326,6 +381,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   draft included, plus the rejected position only when the turn got as far as the correction token), so `acceptance_rate` is not
   diluted by drafts after the end of the turn. Rounds are classified like `Engine::RecordSpeculativeCommit` does, by the number
   of accepted drafts that were delivered: none is a zero-accept round, all of the proposed ones a full-accept round and anything
-  in between a partial-accept round (`partial_accept_rounds`, counted whether or not a correction token was delivered).- The model's device state is leased to one Engine at a time (`Qwen4GraphModel::AcquireDevice`); a second Engine over the same
+  in between a partial-accept round (`partial_accept_rounds`, counted whether or not a correction token was delivered). A
+  tree step reports its walk: `draft_tokens_evaluated` counts the siblings compared at each node up to the confirmed one, and
+  the token after the last confirmed draft is a bonus when that draft has no children, otherwise a correction.
+- The model's device state is leased to one Engine at a time (`Qwen4GraphModel::AcquireDevice`); a second Engine over the same
   model fails with a clear error until the first one is destroyed, and a poisoned context cannot be leased again. The model has
   no Generator API support.
