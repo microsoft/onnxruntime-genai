@@ -24,7 +24,7 @@ from onnx import TensorProto, helper
 
 DOMAIN = "com.dspine2"
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_LIB = os.environ.get("DSPINE2_OPS_LIB", os.path.join(HERE, "build", "libdspine2_ops.so"))
+DEFAULT_LIB = os.environ.get("DSPINE2_OPS_LIB", os.path.join(HERE, "build", "dspine2_ops.dll" if os.name == "nt" else "libdspine2_ops.so"))
 
 ONNX_TYPE = {
     torch.float32: TensorProto.FLOAT,
@@ -46,7 +46,8 @@ def cuda_ep_device():
     global _plugin_registered
     if not _plugin_registered:
         capi = os.path.join(os.path.dirname(ort.__file__), "capi")
-        ort.register_execution_provider_library("CudaPlugin", os.path.join(capi, "libonnxruntime_providers_cuda.so"))
+        plugin = "onnxruntime_providers_cuda.dll" if os.name == "nt" else "libonnxruntime_providers_cuda.so"
+        ort.register_execution_provider_library("CudaPlugin", os.path.join(capi, plugin))
         _plugin_registered = True
     devices = [d for d in ort.get_ep_devices() if d.ep_name == "CUDAExecutionProvider"]
     if not devices:

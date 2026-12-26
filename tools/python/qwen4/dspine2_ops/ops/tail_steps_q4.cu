@@ -29,6 +29,8 @@
 // order. The exact logits of the candidates read BF16 rows of lm_head_w (the shortlist is dynamic).
 #include "common.h"
 
+#include <cstdlib>
+
 namespace dspine2 {
 namespace {
 namespace tailq4 {
@@ -51,7 +53,6 @@ constexpr int kWarps = 16;
 constexpr int kThreads = kWarps * 32;
 constexpr int kCtas = 128;         // the packed weights are laid out for this grid
 constexpr int kSlots = 2;          // ring slots per warp
-constexpr int kSlotBytes = 4096;   // the largest chunk of weights is 3456 B; a candidate row is 4096 B
 constexpr int kUnits = kCandidates / kCtas;  // candidates per CTA and node
 
 constexpr int kBlockBytes = 288;  // (16 rows, 32 inputs): 256 B codes + 32 B scales
@@ -101,18 +102,30 @@ struct Search {
 constexpr int kXsElems = kJoint + kSpine;  // GEMV input vectors of a node in the order of the MMA B registers
 constexpr int kXsBytes = kXsElems * 2;
 constexpr int kSumValues = 4;  // per node: values a phase reduces over the CTA
-constexpr int kRingBytes = kWarps * kSlots * kSlotBytes;
-constexpr int kSmemXs = kRingBytes;                                    // BF16 [kBatch][kXsElems]
-constexpr int kSmemPart = kSmemXs + kBatch * kXsBytes;                 // float [kBatch][3 tiles][16 warps][16 rows] partial sums
-constexpr int kSmemRed = kSmemPart + kBatch * 3 * kWarps * 16 * 4;     // float [kBatch * kSumValues][16] block reductions
-constexpr int kSmemCand = kSmemRed + kBatch * kSumValues * kWarps * 4;  // int [7][kUnits] candidate ids of this CTA
-constexpr int kSmemKeys = kSmemCand + 256;                             // u64 [2][16]
-constexpr int kSmemNodes = kSmemKeys + 256;                            // Nodes
-constexpr int kSmemSearch = kSmemNodes + 3072;                         // Search
-constexpr int kSmemChunks = kSmemSearch + 512;                         // Chunk [16][kMaxChunks]
 constexpr int kMaxChunks = 7 + (kBatch * kUnits + kWarps - 1) / kWarps;  // of a warp and a round
-constexpr int kSmemBar = kSmemChunks + kWarps * kMaxChunks * 16;       // u64 [16][kSlots] mbarriers
-constexpr int kSmemBytes = kSmemBar + kWarps * kSlots * 8;
+// The largest chunk of weights is 3456 B and a candidate row 4096 B, so a slot of 4096 B takes any chunk. That needs 200 KB
+// of shared memory, which data center GPUs have. Consumer GPUs allow 99 KB per CTA: kCompact copies the chunks in pieces of
+// three weight blocks or a quarter of a candidate row, and keeps the partial sums of the third tile of a phase in the part
+// of the vectors that only the innovation uses. Every sum adds the same terms in the same order in both layouts.
+template <bool kCompact>
+struct Smem {
+  static constexpr int kSlotBytes = kCompact ? 1024 : 4096;
+  static constexpr int kPieceBlocks = 3;
+  static constexpr int kPieces = kCompact ? 4 : 1;  // of a candidate row
+  static constexpr int kPartTiles = kCompact ? 2 : 3;
+  static constexpr int kXs = kWarps * kSlots * kSlotBytes;                  // BF16 [kBatch][kXsElems]
+  static constexpr int kPart = kXs + kBatch * kXsBytes;                     // float [kBatch][tiles][16 warps][16 rows] partial sums
+  static constexpr int kRed = kPart + kBatch * kPartTiles * kWarps * 16 * 4;  // float [kBatch * kSumValues][16] block reductions
+  static constexpr int kCand = kRed + kBatch * kSumValues * kWarps * 4;     // int [7][kUnits] candidate ids of this CTA
+  static constexpr int kKeys = kCand + 256;                                 // u64 [2][16]
+  static constexpr int kNodes = kKeys + 256;                                // Nodes
+  static constexpr int kSearch = kNodes + (kCompact ? (sizeof(Nodes) + 15) / 16 * 16 : 3072);   // Search
+  static constexpr int kChunks = kSearch + (kCompact ? (sizeof(Search) + 15) / 16 * 16 : 512);  // Chunk [16][kMaxChunks]
+  static constexpr int kBar = kChunks + kWarps * kMaxChunks * 16;           // u64 [16][kSlots] mbarriers
+  static constexpr int kBytes = kBar + kWarps * kSlots * 8;
+};
+static_assert(Smem<true>::kBytes <= 99 * 1024 && 3 * kBlockBytes <= Smem<true>::kSlotBytes, "consumer GPUs allow 99 KB");
+static_assert(2 * kSpine == kWarps * 16 * 4, "the third tile of a node fits in its spine");
 static_assert(sizeof(Nodes) <= 3072 && sizeof(Search) <= 512 && kSteps * kUnits * 4 <= 256, "shared memory layout");
 static_assert(kMaxNodes <= 32 && kBatch == 4, "the search keeps a node per lane, the MMA two nodes per lane");
 
@@ -306,24 +319,32 @@ __device__ __forceinline__ void StoreX4(unsigned char* base, int idx, uint2 v) {
   *reinterpret_cast<uint32_t*>(p) = v.x;
   *reinterpret_cast<uint32_t*>(p + 8) = v.y;
 }
-__device__ __forceinline__ int PartIndex(int node, int tile, int warp, int row) { return ((node * 3 + tile) * kWarps + warp) * 16 + row; }
+template <bool kCompact>
+__device__ __forceinline__ float* PartAt(float* part, int node, int tile, int warp, int row) {
+  if (kCompact && tile == 2) {
+    unsigned char* xs = reinterpret_cast<unsigned char*>(part) - kBatch * kXsBytes;
+    return reinterpret_cast<float*>(xs + node * kXsBytes + 2 * kJoint) + warp * 16 + row;
+  }
+  return part + ((node * Smem<kCompact>::kPartTiles + tile) * kWarps + warp) * 16 + row;
+}
 // the partial dot products of a warp: a lane holds the columns 2 t and 2 t + 1 (t = lane % 4) of the rows g and g + 8
-template <int NTILE>
+template <bool kCompact, int NTILE>
 __device__ __forceinline__ void PartStore(float* part, int warp, int lane, const float (&acc)[NTILE][4], int tile0 = 0) {
   const int t = lane & 3, g = lane >> 2;
   if (t < kBatch / 2) {
 #pragma unroll
     for (int j = 0; j < NTILE; ++j) {
-      part[PartIndex(2 * t, tile0 + j, warp, g)] = acc[j][0];
-      part[PartIndex(2 * t + 1, tile0 + j, warp, g)] = acc[j][1];
-      part[PartIndex(2 * t, tile0 + j, warp, g + 8)] = acc[j][2];
-      part[PartIndex(2 * t + 1, tile0 + j, warp, g + 8)] = acc[j][3];
+      *PartAt<kCompact>(part, 2 * t, tile0 + j, warp, g) = acc[j][0];
+      *PartAt<kCompact>(part, 2 * t + 1, tile0 + j, warp, g) = acc[j][1];
+      *PartAt<kCompact>(part, 2 * t, tile0 + j, warp, g + 8) = acc[j][2];
+      *PartAt<kCompact>(part, 2 * t + 1, tile0 + j, warp, g + 8) = acc[j][3];
     }
   }
 }
-__device__ __forceinline__ float PartSum(const float* part, int node, int tile, int row, int nwarps) {
+template <bool kCompact>
+__device__ __forceinline__ float PartSum(float* part, int node, int tile, int row, int nwarps) {
   float s = 0.f;
-  for (int w = 0; w < nwarps; ++w) s += part[PartIndex(node, tile, w, row)];
+  for (int w = 0; w < nwarps; ++w) s += *PartAt<kCompact>(part, node, tile, w, row);
   return s;
 }
 
@@ -353,7 +374,9 @@ struct Chunk {
   uint32_t bytes, pad;
 };
 
+template <bool kCompact>
 struct Ring {
+  using Layout = Smem<kCompact>;
   Chunk* chunks;  // shared: the copies of a round in the order of their use, the candidate rows last
   uint32_t ring_addr, bar_addr;
   int lane;
@@ -362,6 +385,7 @@ struct Ring {
   // The next chunk to copy, and the chunks of a round. The candidate rows of a round (which depend on its nodes) come after
   // more than kSlots chunks of weights, so none of them is copied before the round has set them.
   int fill, weights, size;
+  uint32_t copied;  // bytes of the chunk `fill` that are already copied (kCompact)
 
   // the slabs of the packed weights that belong to this warp
   __device__ __forceinline__ void Init(const Params& p, int warp, int cta) {
@@ -383,6 +407,7 @@ struct Ring {
     add(p.w_o, slab, 4 * kBlockBytes);
     weights = size = n;
     fill = slot = 0;
+    copied = 0;
     parity = 0;
   }
   // the candidate rows of the round: rows[b] is the block row of its node b
@@ -401,12 +426,24 @@ struct Ring {
   // (whole warp) starts the next copy into ring slot s
   __device__ __forceinline__ void IssueNext(int s) {
 #if DSPINE2_TAILQ4_SUPPORTED
-    if (lane == 0) {
+    if constexpr (kCompact) {
+      const uint32_t left = chunks[fill].bytes - copied;
+      const uint32_t bytes = min(left, static_cast<uint32_t>(fill < weights ? Layout::kPieceBlocks * kBlockBytes : Layout::kSlotBytes));
+      if (lane == 0) {
+        const uint32_t bar = bar_addr + 8 * s;
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        MbarExpectTx(bar, bytes);
+        BulkLoad(ring_addr + s * Layout::kSlotBytes, static_cast<const unsigned char*>(chunks[fill].source) + copied, bytes, bar);
+      }
+      copied += bytes;
+      if (bytes < left) return;
+      copied = 0;
+    } else if (lane == 0) {
       const uint32_t bar = bar_addr + 8 * s;
       const uint32_t bytes = chunks[fill].bytes;
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
       MbarExpectTx(bar, bytes);
-      BulkLoad(ring_addr + s * kSlotBytes, chunks[fill].source, bytes, bar);
+      BulkLoad(ring_addr + s * Layout::kSlotBytes, chunks[fill].source, bytes, bar);
     }
     if (++fill == size) fill = 0;
 #endif
@@ -414,7 +451,7 @@ struct Ring {
   // waits for the oldest chunk and returns its shared memory address
   __device__ __forceinline__ uint32_t Wait() {
     MbarWait(bar_addr + 8 * slot, parity);
-    return ring_addr + slot * kSlotBytes;
+    return ring_addr + slot * Layout::kSlotBytes;
   }
   __device__ __forceinline__ void NextSlot() {
     if (++slot == kSlots) {
@@ -439,33 +476,51 @@ struct Ring {
   // a tensor core GEMV over one chunk: NTILE tiles x NG groups, of which the warp `warp` handles its share
   template <int NTILE, int NG, bool kInnovation = false>
   __device__ __forceinline__ void Mma(uint32_t xs, int warp, float (&acc)[NTILE][4]) {
-    const uint32_t slab = Wait();
-    MmaSlab<NTILE, NG, kInnovation>(slab, xs, NG * warp, lane, acc);
-    Release();
+    if constexpr (kCompact) {
+      constexpr int kBlocks = NTILE * NG;
+#pragma unroll
+      for (int first = 0; first < kBlocks; first += Layout::kPieceBlocks) {
+        const uint32_t piece = Wait();
+#pragma unroll
+        for (int i = first; i < kBlocks && i < first + Layout::kPieceBlocks; ++i) {
+          MmaSlab<1, 1, kInnovation>(piece + (i - first) * kBlockBytes, xs, NG * warp + i % NG, lane,
+                                     *reinterpret_cast<float(*)[1][4]>(&acc[i / NG]));
+        }
+        Release();
+      }
+    } else {
+      const uint32_t slab = Wait();
+      MmaSlab<NTILE, NG, kInnovation>(slab, xs, NG * warp, lane, acc);
+      Release();
+    }
   }
   // <w, x> of a BF16 row of 2048 elements (natural order) into a0 / a1
   __device__ __forceinline__ void Dot2048(uint32_t x_addr, float& a0, float& a1) {
-    const uint32_t w_addr = Wait();
-    uint4 wv[8], xv[8];
+    constexpr int kLoads = 8 / Layout::kPieces;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      wv[j] = LdShared16(w_addr + 16 * (lane + 32 * j));
-      xv[j] = LdShared16(x_addr + 16 * (lane + 32 * j));
-    }
+    for (int piece = 0; piece < Layout::kPieces; ++piece) {
+      const uint32_t w_addr = Wait();
+      uint4 wv[kLoads], xv[kLoads];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      float2 w0 = Bf2(wv[j].x), x0 = Bf2(xv[j].x), w1 = Bf2(wv[j].y), x1 = Bf2(xv[j].y);
-      float2 w2 = Bf2(wv[j].z), x2 = Bf2(xv[j].z), w3 = Bf2(wv[j].w), x3 = Bf2(xv[j].w);
-      a0 = fmaf(w0.x, x0.x, a0);
-      a1 = fmaf(w0.y, x0.y, a1);
-      a0 = fmaf(w1.x, x1.x, a0);
-      a1 = fmaf(w1.y, x1.y, a1);
-      a0 = fmaf(w2.x, x2.x, a0);
-      a1 = fmaf(w2.y, x2.y, a1);
-      a0 = fmaf(w3.x, x3.x, a0);
-      a1 = fmaf(w3.y, x3.y, a1);
+      for (int j = 0; j < kLoads; ++j) {
+        wv[j] = LdShared16(w_addr + 16 * (lane + 32 * j));
+        xv[j] = LdShared16(x_addr + 16 * (lane + 32 * (piece * kLoads + j)));
+      }
+#pragma unroll
+      for (int j = 0; j < kLoads; ++j) {
+        float2 w0 = Bf2(wv[j].x), x0 = Bf2(xv[j].x), w1 = Bf2(wv[j].y), x1 = Bf2(xv[j].y);
+        float2 w2 = Bf2(wv[j].z), x2 = Bf2(xv[j].z), w3 = Bf2(wv[j].w), x3 = Bf2(xv[j].w);
+        a0 = fmaf(w0.x, x0.x, a0);
+        a1 = fmaf(w0.y, x0.y, a1);
+        a0 = fmaf(w1.x, x1.x, a0);
+        a1 = fmaf(w1.y, x1.y, a1);
+        a0 = fmaf(w2.x, x2.x, a0);
+        a1 = fmaf(w2.y, x2.y, a1);
+        a0 = fmaf(w3.x, x3.x, a0);
+        a1 = fmaf(w3.y, x3.y, a1);
+      }
+      Release();
     }
-    Release();
   }
 };
 
@@ -821,17 +876,19 @@ __device__ __forceinline__ void SearchTree(const Params& p, int known, Nodes* no
 }
 
 // ---- the kernel ----------------------------------------------------------------------------------------------------
+template <bool kCompact>
 __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
 #if DSPINE2_TAILQ4_SUPPORTED
+  using Layout = Smem<kCompact>;
   extern __shared__ __align__(128) unsigned char smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, cta = blockIdx.x;
-  unsigned char* xs = smem + kSmemXs;
-  float* part = reinterpret_cast<float*>(smem + kSmemPart);
-  float* red = reinterpret_cast<float*>(smem + kSmemRed);
-  int* cand = reinterpret_cast<int*>(smem + kSmemCand);
-  unsigned long long* keys = reinterpret_cast<unsigned long long*>(smem + kSmemKeys);
-  Nodes* nodes = reinterpret_cast<Nodes*>(smem + kSmemNodes);
-  Search* search = reinterpret_cast<Search*>(smem + kSmemSearch);
+  unsigned char* xs = smem + Layout::kXs;
+  float* part = reinterpret_cast<float*>(smem + Layout::kPart);
+  float* red = reinterpret_cast<float*>(smem + Layout::kRed);
+  int* cand = reinterpret_cast<int*>(smem + Layout::kCand);
+  unsigned long long* keys = reinterpret_cast<unsigned long long*>(smem + Layout::kKeys);
+  Nodes* nodes = reinterpret_cast<Nodes*>(smem + Layout::kNodes);
+  Search* search = reinterpret_cast<Search*>(smem + Layout::kSearch);
   const uint32_t xs_addr = SmemAddr(xs);
   __nv_bfloat16* scratch = p.scratch;
   float* logits = reinterpret_cast<float*>(scratch + kOffLogits);
@@ -839,10 +896,10 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
   // candidate ids of the units this CTA handles
   if (tid < kSteps * kUnits) cand[tid] = __ldg(p.candidates + (tid / kUnits) * kCandidates + (tid % kUnits) * kCtas + cta);
   LoadGuesses(p, search);
-  Ring ring;
-  ring.chunks = reinterpret_cast<Chunk*>(smem + kSmemChunks) + warp * kMaxChunks;
-  ring.ring_addr = SmemAddr(smem) + warp * kSlots * kSlotBytes;
-  ring.bar_addr = SmemAddr(smem + kSmemBar) + warp * kSlots * 8;
+  Ring<kCompact> ring;
+  ring.chunks = reinterpret_cast<Chunk*>(smem + Layout::kChunks) + warp * kMaxChunks;
+  ring.ring_addr = SmemAddr(smem) + warp * kSlots * Layout::kSlotBytes;
+  ring.bar_addr = SmemAddr(smem + Layout::kBar) + warp * kSlots * 8;
   ring.lane = lane;
   ring.Init(p, warp, cta);
   if (lane == 0) {
@@ -906,12 +963,12 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
       }
       __syncthreads();
       float acc[1][4] = {};  // one tile of 16 latent rows per CTA, K = 2560 = 80 groups, 5 per warp
-      ring.Mma<1, 5, true>(xs_addr, warp, acc);
-      PartStore<1>(part, warp, lane, acc);
+      ring.template Mma<1, 5, true>(xs_addr, warp, acc);
+      PartStore<kCompact, 1>(part, warp, lane, acc);
       __syncthreads();
       if (tid < 16 * count) {
         const int b = tid >> 4, r = tid & 15;
-        scratch[kOffLat + b * kLatent + 16 * cta + r] = __float2bfloat16_rn(Silu(RoundBf16(PartSum(part, b, 0, r, kWarps))));
+        scratch[kOffLat + b * kLatent + 16 * cta + r] = __float2bfloat16_rn(Silu(RoundBf16(PartSum<kCompact>(part, b, 0, r, kWarps))));
       }
     } else if (cta < kIDownCtas + 2 * count) {
       const int b = (cta - kIDownCtas) / 2;
@@ -935,14 +992,14 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
     {
       float acc[1][4] = {};
       if (warp < kIUpWarps) {  // K = 384 = 12 groups, 1 per warp
-        ring.Mma<1, 1>(xs_addr, warp, acc);
-        PartStore<1>(part, warp, lane, acc);
+        ring.template Mma<1, 1>(xs_addr, warp, acc);
+        PartStore<kCompact, 1>(part, warp, lane, acc);
       }
       __syncthreads();
       if (tid < 16 * count) {
         const int b = tid >> 4, r = tid & 15, unit = 16 * cta + r;
         const float base = __bfloat162float(__ldg(p.h_raw + nodes->row[known + b] * kHidden + unit));
-        scratch[kOffHBase + b * kHidden + unit] = __float2bfloat16_rn(base + RoundBf16(PartSum(part, b, 0, r, kIUpWarps)));
+        scratch[kOffHBase + b * kHidden + unit] = __float2bfloat16_rn(base + RoundBf16(PartSum<kCompact>(part, b, 0, r, kIUpWarps)));
       }
     }
     joint.Store<false>(xs, kHidden);
@@ -954,14 +1011,14 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
     // K = 6144 = 192 groups, 12 per warp; chunk 0 = the gate tile, chunk 1 = the up tile
     for (int tile = 0; tile < 2; ++tile) {
       float acc[1][4] = {};
-      ring.Mma<1, 12>(xs_addr, warp, acc);
-      PartStore<1>(part, warp, lane, acc, tile);
+      ring.template Mma<1, 12>(xs_addr, warp, acc);
+      PartStore<kCompact, 1>(part, warp, lane, acc, tile);
     }
     __syncthreads();
     if (tid < 16 * count) {
       const int b = tid >> 4, r = tid & 15;
-      const float gv = RoundBf16(PartSum(part, b, 0, r, kWarps));
-      const float uv = RoundBf16(PartSum(part, b, 1, r, kWarps));
+      const float gv = RoundBf16(PartSum<kCompact>(part, b, 0, r, kWarps));
+      const float uv = RoundBf16(PartSum<kCompact>(part, b, 1, r, kWarps));
       scratch[kOffAct + b * kHidden + 16 * cta + r] = __float2bfloat16_rn(Silu(gv) * uv);
     }
     GridSync(p.sync, epoch);
@@ -971,13 +1028,13 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
     __syncthreads();
     {
       float acc[1][4] = {};
-      ring.Mma<1, 4>(xs_addr, warp, acc);
-      PartStore<1>(part, warp, lane, acc);
+      ring.template Mma<1, 4>(xs_addr, warp, acc);
+      PartStore<kCompact, 1>(part, warp, lane, acc);
       __syncthreads();
       if (tid < 16 * count) {
         const int b = tid >> 4, r = tid & 15, unit = b * kHidden + 16 * cta + r;
         const float base = Bf1(LdCg16(scratch + kOffHBase + unit));
-        scratch[kOffM + unit] = __float2bfloat16_rn(base + RoundBf16(PartSum(part, b, 0, r, kWarps)));
+        scratch[kOffM + unit] = __float2bfloat16_rn(base + RoundBf16(PartSum<kCompact>(part, b, 0, r, kWarps)));
       }
     }
     GridSync(p.sync, epoch);
@@ -987,12 +1044,12 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
     __syncthreads();
     {
       float acc[3][4] = {};  // three consecutive tiles of 16 rows per CTA
-      ring.Mma<3, 4>(xs_addr, warp, acc);
-      PartStore<3>(part, warp, lane, acc);
+      ring.template Mma<3, 4>(xs_addr, warp, acc);
+      PartStore<kCompact, 3>(part, warp, lane, acc);
       __syncthreads();
       if (tid < 48 * count) {
         const int b = tid / 48, r = tid - 48 * b;
-        scratch[kOffQkv + (known + b) * kQkv + 48 * cta + r] = __float2bfloat16_rn(PartSum(part, b, r >> 4, r & 15, kWarps));
+        scratch[kOffQkv + (known + b) * kQkv + 48 * cta + r] = __float2bfloat16_rn(PartSum<kCompact>(part, b, r >> 4, r & 15, kWarps));
       }
     }
     GridSync(p.sync, epoch);
@@ -1006,13 +1063,13 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
     __syncthreads();
     {
       float acc[1][4] = {};
-      ring.Mma<1, 4>(xs_addr, warp, acc);
-      PartStore<1>(part, warp, lane, acc);
+      ring.template Mma<1, 4>(xs_addr, warp, acc);
+      PartStore<kCompact, 1>(part, warp, lane, acc);
       __syncthreads();
       if (tid < 16 * count) {
         const int b = tid >> 4, r = tid & 15, unit = b * kHidden + 16 * cta + r;
         const float base = Bf1(LdCg16(scratch + kOffM + unit));
-        scratch[kOffX + unit] = __float2bfloat16_rn(base + RoundBf16(PartSum(part, b, 0, r, kWarps)));
+        scratch[kOffX + unit] = __float2bfloat16_rn(base + RoundBf16(PartSum<kCompact>(part, b, 0, r, kWarps)));
       }
     }
     GridSync(p.sync, epoch);
@@ -1062,9 +1119,14 @@ struct TailStepsQ4 {
     DSPINE2_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
     DSPINE2_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     if (major < 9) throw std::runtime_error("Dspine2TailStepsQ4: needs the bulk copy engine of sm_90");
-    DSPINE2_CUDA_CHECK(cudaFuncSetAttribute(TailKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+    int shared_bytes = 0;
+    DSPINE2_CUDA_CHECK(cudaDeviceGetAttribute(&shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    compact_ = shared_bytes < Smem<false>::kBytes || std::getenv("DSPINE2_TAIL_COMPACT") != nullptr;
+    const auto kernel = compact_ ? TailKernel<true> : TailKernel<false>;
+    const int smem_bytes = compact_ ? Smem<true>::kBytes : Smem<false>::kBytes;
+    DSPINE2_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
     int per_sm = 0;
-    DSPINE2_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, TailKernel, kThreads, kSmemBytes));
+    DSPINE2_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kThreads, smem_bytes));
     if (per_sm < 1) throw std::runtime_error("Dspine2TailStepsQ4: the persistent kernel does not fit on an SM");
     if (sms < kCtas)
       throw std::runtime_error("Dspine2TailStepsQ4: needs a GPU with at least 128 SMs (the packed weights are laid out for 128 CTAs)");
@@ -1131,12 +1193,17 @@ struct TailStepsQ4 {
     p.sync = reinterpret_cast<unsigned int*>(sync.Allocate({kSyncWords}));
     cudaStream_t stream = Stream(context);
     DSPINE2_CUDA_CHECK(cudaMemsetAsync(p.sync, 0, kSyncWords * sizeof(unsigned int), stream));
-    TailKernel<<<kCtas, kThreads, kSmemBytes, stream>>>(p);
+    if (compact_) {
+      TailKernel<true><<<kCtas, kThreads, Smem<true>::kBytes, stream>>>(p);
+    } else {
+      TailKernel<false><<<kCtas, kThreads, Smem<false>::kBytes, stream>>>(p);
+    }
     DSPINE2_CUDA_CHECK(cudaGetLastError());
   }
 
   float epsilon_{};
   float tree_temperature_{};
+  bool compact_{};
 };
 
 DSPINE2_REGISTER_OP(Ort::Custom::CreateLiteCustomOp<TailStepsQ4>("Dspine2TailStepsQ4", kProvider));
