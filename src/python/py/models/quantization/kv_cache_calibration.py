@@ -46,7 +46,7 @@ supported. Paged capture preserves GPU cache aliases and reads only populated sl
 **Rotary models:** keep ``k_rotary_envelope=True`` (the default). K is quantized *after*
 RoPE, and the low-frequency RoPE dimensions barely rotate inside a short calibration
 window, so raw post-RoPE thresholds are only valid near the calibration length. See
-:func:`_pair_envelope`. On gpt-oss-20b, disabling it inflates the K quantization RMS error
+:func:`rotary_pair_norms`. On gpt-oss-20b, disabling it inflates the K quantization RMS error
 at position 32k by ~11x (0.86% -> 9.32%) and costs several points of accuracy on long
 chain-of-thought workloads.
 """
@@ -256,7 +256,7 @@ def _get_quant_type_max(quant_type: str) -> float:
     raise ValueError(f"Unsupported kv_cache quant_type '{quant_type}' (expect int8/int4/fp8 prefix).")
 
 
-def _pair_envelope(x: np.ndarray, num_kv_heads: int, head_size: int) -> np.ndarray:
+def rotary_pair_norms(x: np.ndarray, num_kv_heads: int, head_size: int) -> np.ndarray:
     """Map post-RoPE K to its rotation-invariant per-pair envelope.
 
     RoPE rotates the channel pair ``(d, d + head_size/2)`` of each head as a 2-vector:
@@ -273,7 +273,7 @@ def _pair_envelope(x: np.ndarray, num_kv_heads: int, head_size: int) -> np.ndarr
     itself is observed), yet reach theta = O(1) rad during a long reasoning generation, at which
     point they pick up the partner component ``k_{d+h}`` that calibration never saw.
 
-    Returns an array shaped like ``x`` where both channels of every pair hold the pair norm.
+    Returns one norm per pair, shaped [tokens, num_kv_heads, head_size // 2].
 
     Assumes the half-rotated (non-interleaved) RoPE layout that the builder emits
     (``rotary_interleaved=0``), where the partner of channel ``d`` is ``d + head_size/2``. For
@@ -288,7 +288,12 @@ def _pair_envelope(x: np.ndarray, num_kv_heads: int, head_size: int) -> np.ndarr
         )
     half = head_size // 2
     pairs = x.reshape(x.shape[0], num_kv_heads, head_size)
-    norm = np.sqrt(pairs[:, :, :half].astype(np.float32) ** 2 + pairs[:, :, half:].astype(np.float32) ** 2)
+    return np.sqrt(pairs[:, :, :half].astype(np.float32) ** 2 + pairs[:, :, half:].astype(np.float32) ** 2)
+
+
+def _pair_envelope(x: np.ndarray, num_kv_heads: int, head_size: int) -> np.ndarray:
+    """Return an array shaped like x with the pair norm in both channels of each pair."""
+    norm = rotary_pair_norms(x, num_kv_heads, head_size)
     return np.concatenate([norm, norm], axis=-1).reshape(x.shape[0], -1)
 
 
@@ -760,7 +765,7 @@ def _calibrate_kv_scales(
     retain FP32 sample storage so finite values outside FP16 range remain calibratable.
 
     ``k_rotary_envelope`` calibrates the K threshold on the rotation-invariant pair norm
-    (see :func:`_pair_envelope`) instead of the raw post-RoPE values. Without it, the K scales
+    (see :func:`rotary_pair_norms`) instead of the raw post-RoPE values. Without it, the K scales
     are only valid for positions inside the calibration window: measured on gpt-oss-20b, the
     worst channel overshoots its 512-token threshold by 25x at position 32k and the K
     quantization RMS error grows 11x (0.86% -> 9.32%), which shows up as a large accuracy loss
@@ -979,7 +984,9 @@ def _calibrate_kv_scales(
         qmax,
     )
 
-    k_amax = np.zeros((num_layers, channels), dtype=np.float32)
+    # Both channels in a rotary pair have identical samples and thresholds.
+    k_channels = channels // 2 if k_rotary_envelope else channels
+    k_amax = np.zeros((num_layers, k_channels), dtype=np.float32)
     v_amax = np.zeros((num_layers, channels), dtype=np.float32)
     need_samples = method in {"percentile", "mse"}
     per_seq_budget = max(1, sample_budget // max(1, len(seqs)))
@@ -1054,7 +1061,7 @@ def _calibrate_kv_scales(
                     k = np.transpose(k, (1, 0, 2)).reshape(seq_len, channels)
                     v = np.transpose(v, (1, 0, 2)).reshape(seq_len, channels)
                 if k_rotary_envelope:
-                    k = _pair_envelope(k, num_kv_heads, head_size)
+                    k = rotary_pair_norms(k, num_kv_heads, head_size).reshape(seq_len, k_channels)
                 k_amax[i] = np.maximum(k_amax[i], np.abs(k).max(axis=0))
                 v_amax[i] = np.maximum(v_amax[i], np.abs(v).max(axis=0))
                 if need_samples:
@@ -1101,6 +1108,9 @@ def _calibrate_kv_scales(
     if not per_channel:
         k_thr = k_thr.max(axis=1, keepdims=True)
         v_thr = v_thr.max(axis=1, keepdims=True)
+    elif k_rotary_envelope:
+        pairs = k_thr.reshape(num_layers, num_kv_heads, head_size // 2)
+        k_thr = np.concatenate([pairs, pairs], axis=-1).reshape(num_layers, channels)
 
     k_scales = np.maximum(k_thr, 1e-6) / qmax
     v_scales = np.maximum(v_thr, 1e-6) / qmax
