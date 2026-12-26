@@ -182,6 +182,7 @@ struct DecoderState : State {
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   void SnapshotState(size_t position) override;
+  KvHandoff GetKvHandoff() override;
   OrtValue* GetRotaryPositionIds() override { return position_inputs_->GetRotaryPositionIds(); }
   void SetRotaryPositionIds(OrtValue* positions) override { position_inputs_->SetRotaryPositionIds(positions); }
   bool HasCroppableRecurrentState() const override;
@@ -243,6 +244,9 @@ struct MultiModalPipelineState : State {
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   void SnapshotState(size_t position) override;
+  KvHandoff GetKvHandoff() override;
+  void SetKvMirror(std::shared_ptr<KvBuffer> buffer) override;
+  KvMirror* GetKvMirror() override { return decoder_state_->GetKvMirror(); }
   OrtValue* GetRotaryPositionIds() override { return decoder_state_->GetRotaryPositionIds(); }
   void SetRotaryPositionIds(OrtValue* positions) override { decoder_state_->SetRotaryPositionIds(positions); }
   bool HasCroppableRecurrentState() const override;

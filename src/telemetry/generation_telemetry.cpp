@@ -104,6 +104,13 @@ void GenerationTelemetry::OnRewind(int64_t rewound_token_count) {
   CloseRequestBoundary();
 }
 
+void GenerationTelemetry::OnImportedRequest(size_t prompt_token_count) {
+  CloseRequestBoundary();
+  Reset();
+  prompt_tokens_ = static_cast<int64_t>(prompt_token_count);
+  input_modality_ = "text";
+}
+
 GenerationTelemetry::AppendTrackingSuppression GenerationTelemetry::SuppressAppendTracking() {
   return AppendTrackingSuppression{*this};
 }

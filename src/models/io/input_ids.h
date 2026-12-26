@@ -25,6 +25,9 @@ struct DefaultInputIDs : InputIDs {
   // Update value with next_tokens.
   void Update(DeviceSpan<int32_t> next_tokens,
               std::optional<ValidTokenRange> valid_token_range = std::nullopt) override;
+  // A real EOS can share the padding ID, so preserve the counter maintained by Update().
+  size_t ValidTokenCount(size_t token_count) const;
+  void RestoreSequenceLengths(size_t valid_tokens);
 
   std::array<int64_t, 2> GetShape() const override { return shape_; }
   const char* name_;

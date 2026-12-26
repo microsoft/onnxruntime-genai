@@ -41,6 +41,7 @@
 #include "../tracing.h"
 #include "../engine/kv_cache_plan.h"
 #include "model.h"
+#include "kv_mirror.h"
 #include "threadpool.h"
 #include "runtime_profiles.h"
 #include "model_package.h"
@@ -779,6 +780,7 @@ void AddSessionConfigEntry(const Config& config, OrtSessionOptions& session_opti
 State::State(const GeneratorParams& params, const Model& model, DeviceInterface* session_device)
     : model_{model},
       params_{params.shared_from_this()},
+      kv_buffer_{params.kv_buffer},
       p_session_device_{session_device ? session_device : model.p_device_},
       // p_device_inputs_ was picked for the model's device (e.g. CPU for WebGPU without graph
       // capture), so only a state on that device may use it.
@@ -906,6 +908,11 @@ void State::Run(OrtSession& session, bool graph_capture_this_run, int graph_capt
     run_options_->AddConfigEntry("disable_synchronize_execution_providers", "1");
   }
 
+  if (kv_mirror_) {
+    const auto [start, end] = GetKvHandoff().cache.KvMirrorWindow();
+    kv_mirror_->BeforeRun(start, end);
+  }
+
   if (binding) {
     session.Run(run_options_.get(), *binding);
     binding->SynchronizeOutputs();
@@ -913,11 +920,43 @@ void State::Run(OrtSession& session, bool graph_capture_this_run, int graph_capt
     session.Run(run_options_.get(), input_names_.data(), inputs_.data(), input_names_.size(),
                 output_names_.data(), outputs_.data(), output_names_.size());
   }
+  if (kv_mirror_) kv_mirror_->AfterRun();
 
   extra_outputs_.RegisterOutputs();
 
   DumpOutputs();
 }
+
+std::vector<KvMirrorSource> KvHandoff::CollectSources() const {
+  std::vector<KvMirrorSource> sources;
+  cache.CollectKvMirrorSources(sources);
+  if (recurrent) recurrent->CollectKvMirrorSources(sources);
+  return sources;
+}
+
+void KvHandoff::PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens) const {
+  const int length = static_cast<int>(tokens.size());
+  if (recurrent) recurrent->InvalidateSnapshot();
+  cache.RewindTo(tokens.size());  // Full-length shared cache: set logical length, leave rows intact.
+  if (input_ids) input_ids->RestoreSequenceLengths(valid_tokens);
+  positions.RewindTo(0);
+  positions.Update(tokens, length, length);
+}
+
+void State::RejectIfKvHandoffActive(const char* feature) {
+  if (kv_buffer_ || GetKvMirror())
+    throw std::runtime_error(std::string("KV handoff does not support ") + feature);
+}
+
+void State::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
+  // Keep the table alive if clearing its run option fails.
+  if (kv_mirror_) kv_mirror_->Detach();
+  kv_mirror_.reset();
+  if (!buffer) return;
+  kv_mirror_ = std::make_unique<KvMirror>(*this, std::move(buffer), GetKvHandoff().CollectSources());
+}
+
+KvMirror* State::GetKvMirror() { return kv_mirror_.get(); }
 
 void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* value) {
   if (strcmp(key, "terminate_session") == 0) {
@@ -994,6 +1033,7 @@ void State::ClearIO() {
 }
 
 void State::SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) {
+  RejectIfKvHandoffActive("LoRA adapters");
   if (!adapters_) {
     adapters_ = adapters->shared_from_this();
   } else if (adapters_.get() != adapters) {

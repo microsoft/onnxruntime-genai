@@ -22,7 +22,25 @@ namespace Generators {
 
 struct Tokenizer;
 struct MultiModalProcessor;
+struct KvBuffer;
+struct KvMirror;
+struct KvMirrorSource;
+struct KeyValueCache;
+struct RecurrentState;
+struct DefaultInputIDs;
 class ThreadPool;
+
+// The decoder components that belong to one request, shared by decoder-only
+// models and the text path of a multimodal pipeline.
+struct KvHandoff {
+  KeyValueCache& cache;
+  PositionInputs& positions;
+  RecurrentState* recurrent;
+  DefaultInputIDs* input_ids;
+
+  std::vector<KvMirrorSource> CollectSources() const;
+  void PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens) const;
+};
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
 void CheckResult(extError_t error);
@@ -86,6 +104,15 @@ struct State {
   // Stage a hidden_states input value for the next Run (models with a hidden_states input,
   // e.g. the MTP self-speculative head). Default no-op.
   virtual void SetHiddenStates(OrtValue* hidden_states) { (void)hidden_states; }
+
+  // Validate support before changing the request. A pipeline delegates to its decoder.
+  void RejectIfKvHandoffActive(const char* feature);
+  virtual void SetKvMirror(std::shared_ptr<KvBuffer> buffer);
+  virtual KvMirror* GetKvMirror();
+  virtual KvHandoff GetKvHandoff() {
+    throw std::runtime_error("KV handoff buffers are not supported for this model type.");
+  }
+
   virtual OrtValue* GetRotaryPositionIds() { return nullptr; }
   virtual void SetRotaryPositionIds(OrtValue* positions) { (void)positions; }
 
@@ -124,6 +151,8 @@ struct State {
   const Model& model_;
   bool session_terminated_{};
   std::shared_ptr<const GeneratorParams> params_;
+  // Wrapped cache tensors borrow this allocation even if the caller reuses params.
+  const std::shared_ptr<KvBuffer> kv_buffer_;
 
   // Devices to allocate this state's tensors from. They mirror Model::p_device_ /
   // Model::p_device_inputs_ unless this state drives a sub-model session (vision, speech,
@@ -148,6 +177,7 @@ struct State {
   std::vector<size_t> prefill_row_valid_lengths_{};
 
   std::unique_ptr<OrtRunOptions> run_options_;
+  std::unique_ptr<KvMirror> kv_mirror_;
 
  private:
   // Capture identity includes input length, execution variant, and active adapters.

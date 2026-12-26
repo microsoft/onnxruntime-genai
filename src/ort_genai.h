@@ -602,7 +602,39 @@ struct OgaGeneratorParams : OgaAbstract {
     return value;
   }
 
+  // Before creating the decoder, set max_length to the buffer capacity to use its KV rows in place.
+  void SetKvBuffer(OgaKvBuffer& buffer) {
+    OgaCheckResult(OgaGeneratorParams_SetKvBuffer(this, &buffer));
+  }
+
   static void operator delete(void* p) { OgaDestroyGeneratorParams(reinterpret_cast<OgaGeneratorParams*>(p)); }
+};
+
+struct OgaKvBuffer : OgaAbstract {
+  // Required bytes for the specified capacity in tokens.
+  static size_t Size(const OgaModel& model, size_t capacity) {
+    size_t out;
+    OgaCheckResult(OgaModel_GetKvBufferSize(&model, capacity, &out));
+    return out;
+  }
+
+  static std::unique_ptr<OgaKvBuffer> Create(const OgaModel& model, size_t capacity) {
+    OgaKvBuffer* p;
+    OgaCheckResult(OgaCreateKvBuffer(&model, capacity, &p));
+    return std::unique_ptr<OgaKvBuffer>(p);
+  }
+
+  // Borrow trusted, 8-byte aligned memory. Zero a new allocation before first use.
+  // Keep it mapped for all users and serialize access across processes through in-place decode.
+  // See OgaCreateKvBufferFromMemory for the full lifetime and synchronization contract.
+  static std::unique_ptr<OgaKvBuffer> Create(const OgaModel& model, size_t capacity, void* host, void* device,
+                                             size_t bytes) {
+    OgaKvBuffer* p;
+    OgaCheckResult(OgaCreateKvBufferFromMemory(&model, capacity, host, device, bytes, &p));
+    return std::unique_ptr<OgaKvBuffer>(p);
+  }
+
+  static void operator delete(void* p) { OgaDestroyKvBuffer(reinterpret_cast<OgaKvBuffer*>(p)); }
 };
 
 struct OgaGenerator : OgaAbstract {
@@ -689,6 +721,23 @@ struct OgaGenerator : OgaAbstract {
 
   void SnapshotState() {
     OgaCheckResult(OgaGenerator_SnapshotState(this));
+  }
+
+  // Reserve the buffer before AppendTokens until export succeeds or nullptr stops mirroring.
+  void SetKvMirror(OgaKvBuffer* buffer) {
+    OgaCheckResult(OgaGenerator_SetKvMirror(this, buffer));
+  }
+
+  // Export after AppendTokens, while the next token's logits are still pending. Success stops mirroring.
+  void ExportStateTo(OgaKvBuffer& buffer) {
+    OgaCheckResult(OgaGenerator_ExportStateToKvBuffer(this, &buffer));
+  }
+
+  // Replace the request. Call GenerateNextToken next, without appending the prompt again.
+  // Use GetLogits until the next model run makes GetInput and GetOutput available.
+  // Sampling restarts from the decoder's explicit seed; otherwise it keeps its random stream.
+  void ImportStateFrom(OgaKvBuffer& buffer) {
+    OgaCheckResult(OgaGenerator_ImportStateFromKvBuffer(this, &buffer));
   }
 
   void SetHiddenStates(OgaTensor& hidden_states) {
