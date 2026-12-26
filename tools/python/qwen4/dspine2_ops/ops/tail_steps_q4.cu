@@ -112,7 +112,8 @@ constexpr int kSumValues = 4;  // per node: values a phase reduces over the CTA
 constexpr int kMaxChunks = 7 + (kBatch * kUnits + kWarps - 1) / kWarps;  // of a warp and a round
 // The largest chunk of weights is 3456 B and a candidate row 4096 B, so a slot of 4096 B takes any chunk. That needs 200 KB
 // of shared memory, which data center GPUs have. Consumer GPUs allow 99 KB per CTA: kCompact copies the chunks in pieces of
-// three weight blocks or a quarter of a candidate row, and keeps the partial sums of the third tile of a phase in the part
+// three weight blocks or a quarter of a candidate row, without the bulk copy engine (the driver reserves 3.4 GB for it on an
+// RTX 5090 when a kernel first uses it), and keeps the partial sums of the third tile of a phase in the part
 // of the vectors that only the innovation uses. Every sum adds the same terms in the same order in both layouts.
 template <bool kCompact>
 struct Smem {
@@ -437,12 +438,15 @@ struct Ring {
     if constexpr (kCompact) {
       const uint32_t left = chunks[fill].bytes - copied;
       const uint32_t bytes = min(left, static_cast<uint32_t>(fill < weights ? Layout::kPieceBlocks * kBlockBytes : Layout::kSlotBytes));
-      if (lane == 0) {
-        const uint32_t bar = bar_addr + 8 * s;
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        MbarExpectTx(bar, bytes);
-        BulkLoad(ring_addr + s * Layout::kSlotBytes, static_cast<const unsigned char*>(chunks[fill].source) + copied, bytes, bar);
+      const unsigned char* source = static_cast<const unsigned char*>(chunks[fill].source) + copied;
+      const uint32_t destination = ring_addr + s * Layout::kSlotBytes;
+#pragma unroll
+      for (uint32_t offset = 16 * lane; offset < Layout::kSlotBytes; offset += 512) {
+        if (offset < bytes) {
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(destination + offset), "l"(source + offset) : "memory");
+        }
       }
+      asm volatile("cp.async.commit_group;" ::: "memory");
       copied += bytes;
       if (bytes < left) return;
       copied = 0;
@@ -458,7 +462,12 @@ struct Ring {
   }
   // waits for the oldest chunk and returns its shared memory address
   __device__ __forceinline__ uint32_t Wait() {
-    MbarWait(bar_addr + 8 * slot, parity);
+    if constexpr (kCompact) {
+      asm volatile("cp.async.wait_group %0;" ::"n"(kSlots - 1) : "memory");  // all but the later slots
+      __syncwarp();
+    } else {
+      MbarWait(bar_addr + 8 * slot, parity);
+    }
     return ring_addr + slot * Layout::kSlotBytes;
   }
   __device__ __forceinline__ void NextSlot() {
@@ -475,6 +484,10 @@ struct Ring {
   }
   // waits for the chunks nobody will read
   __device__ __forceinline__ void Drain() {
+    if constexpr (kCompact) {
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+      return;
+    }
 #pragma unroll
     for (int s = 0; s < kSlots; ++s) {
       MbarWait(bar_addr + 8 * slot, parity);
@@ -979,7 +992,7 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
   ring.bar_addr = SmemAddr(smem + Layout::kBar) + warp * kSlots * 8;
   ring.lane = lane;
   ring.Init(p, warp, cta);
-  if (lane == 0) {
+  if (!kCompact && lane == 0) {
     for (int s = 0; s < kSlots; ++s) MbarInit(ring.bar_addr + 8 * s, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
@@ -1175,7 +1188,7 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
   // the ring is always ahead: its last copies must land before the shared memory is reused
   ring.Drain();
   __syncwarp();
-  if (lane == 0) {
+  if (!kCompact && lane == 0) {
     for (int s = 0; s < kSlots; ++s) MbarInval(ring.bar_addr + 8 * s);
   }
 #else

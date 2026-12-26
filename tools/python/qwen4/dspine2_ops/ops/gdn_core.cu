@@ -324,7 +324,8 @@ __global__ void __launch_bounds__(kThreads)
 // slice arrives by TMA bulk copies; everything that is a dot product over the 128 keys (q . S, k . S and the 14 x 14
 // Gram matrix of the q / k rows) runs on the tensor cores as 3xTF32 (fp32 accuracy) with fragments read straight from
 // shared memory. The only cross-CTA exchange is the 7 sums of squares of the final rmsnorm (st.async into the
-// distributed shared memory of the peers, completed on an mbarrier).
+// distributed shared memory of the peers, completed on an mbarrier). Without kBulk the slice arrives by 16-byte copies: on
+// consumer GPUs the driver reserves gigabytes (3.4 GB on an RTX 5090) when a kernel first uses the bulk copy engine.
 // ---------------------------------------------------------------------------------------------------------------------
 constexpr int kCluster = 4;               // CTAs per v-head
 constexpr int kVR = kHeadDim / kCluster;  // V rows (state rows) per CTA
@@ -511,7 +512,7 @@ __device__ __forceinline__ void MmaRows128(const float* a_row0, const float* a_r
   for (int e = 0; e < 4; ++e) d[e] = (acc[0][e] + acc[1][e]) + (acc[2][e] + acc[3][e]);
 }
 
-template <bool kWy>
+template <bool kWy, bool kBulk>
 __global__ void __launch_bounds__(kCThreads, 1)
     GdnCoreClusterKernel(const __nv_bfloat16* __restrict__ y, const int* __restrict__ valid,
                          const float* __restrict__ state, const __nv_bfloat16* __restrict__ conv_w,
@@ -536,18 +537,28 @@ __global__ void __launch_bounds__(kCThreads, 1)
     // mbarriers (state slice, exchange of the sums of squares), then the state slice of this CTA: kGroups bulk copies
     // of 4 rows (2 KB) each, one per lane
     if (lane == 0) {
-      MbarrierInit(bar_state, 1);
+      if constexpr (kBulk) MbarrierInit(bar_state, 1);
       MbarrierInit(bar_recv, 1);
       FenceMbarrierInit();
-      MbarrierExpectTx(bar_state, kStateBytes);
+      if constexpr (kBulk) MbarrierExpectTx(bar_state, kStateBytes);
       MbarrierExpectTx(bar_recv, kRecvBytes);
     }
     __syncwarp();
     ClusterArriveRelaxed();  // the peers' shared memory (mbarrier, recv) is only touched after the matching wait
-    if (lane < kGroups) {
-      BulkCopy(SharedAddr(sm.tile + lane * kGroupStride),
-               state + (static_cast<size_t>(head) * kHeadDim + v0 + kGroupRows * lane) * kHeadDim,
-               kGroupRows * kHeadDim * sizeof(float), bar_state);
+    const float* slice = state + (static_cast<size_t>(head) * kHeadDim + v0) * kHeadDim;
+    constexpr int kGroupFloats = kGroupRows * kHeadDim;
+    if constexpr (kBulk) {
+      if (lane < kGroups) {
+        BulkCopy(SharedAddr(sm.tile + lane * kGroupStride), slice + lane * kGroupFloats, kGroupFloats * sizeof(float), bar_state);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kGroups * kGroupFloats / (4 * 32); ++i) {
+        const int column = (4 * (32 * i + lane)) % kGroupFloats, group = (32 * i + lane) / (kGroupFloats / 4);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(SharedAddr(sm.tile + group * kGroupStride + column)),
+                     "l"(slice + group * kGroupFloats + column) : "memory");
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
     }
   } else {
     ClusterArriveRelaxed();
@@ -624,6 +635,7 @@ __global__ void __launch_bounds__(kCThreads, 1)
     const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
     *reinterpret_cast<float4*>(sm.xs + 7 * kCStride + 4 * lane) = zero;
     *reinterpret_cast<float4*>(sm.xs + 15 * kCStride + 4 * lane) = zero;
+    if constexpr (!kBulk) asm volatile("cp.async.wait_group 0;" ::: "memory");  // the state slice
   }
   __syncthreads();  // q / k rows, v, z, decay ready
 
@@ -640,7 +652,7 @@ __global__ void __launch_bounds__(kCThreads, 1)
       const int r1 = (g + 2 * mt + 1) & 3;
       const float* a_row0 = sm.tile + g * kGroupStride + r0 * kHeadDim + 4 * t;
       const float* a_row1 = sm.tile + g * kGroupStride + r1 * kHeadDim + 4 * t;
-      MbarrierWait(bar_state, 0);  // the state slice has arrived
+      if constexpr (kBulk) MbarrierWait(bar_state, 0);  // the state slice has arrived
       float d[4];
       MmaRows128(a_row0, a_row1, sm.xs + (8 * nt + g) * kCStride + 4 * t, d);
       *reinterpret_cast<float2*>(sm.dsm + (4 * g + r0) * kDsmStride + 8 * nt + 2 * t) = make_float2(d[0], d[1]);
@@ -753,6 +765,7 @@ struct GdnCore {
     // clusters of CTAs need sm_90; DSPINE2_GDN_LEGACY_CORE=1 selects the one-CTA-per-head kernel on any device
     const char* legacy = std::getenv("DSPINE2_GDN_LEGACY_CORE");
     use_cluster_ = major >= 9 && !(legacy != nullptr && legacy[0] == '1');
+    use_bulk_copies_ = major == 9;
     if (!use_cluster_) {
       DSPINE2_CUDA_CHECK(cudaFuncSetAttribute(GdnCoreKernel<kWy>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                               static_cast<int>(kSmemBytes)));
@@ -786,7 +799,8 @@ struct GdnCore {
       attribute.val.clusterDim.z = 1;
       config.attrs = &attribute;
       config.numAttrs = 1;
-      DSPINE2_CUDA_CHECK(cudaLaunchKernelEx(&config, GdnCoreClusterKernel<kWy>, Ptr(y), valid.Data(), state.Data(),
+      const auto kernel = use_bulk_copies_ ? GdnCoreClusterKernel<kWy, true> : GdnCoreClusterKernel<kWy, false>;
+      DSPINE2_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, Ptr(y), valid.Data(), state.Data(),
                                             Ptr(conv_w), Ptr(norm_w), a_log, dt_bias, out_ptr, eps_));
     } else {
       GdnCoreKernel<kWy><<<kVHeads, kThreads, kSmemBytes, Stream(context)>>>(
@@ -796,6 +810,7 @@ struct GdnCore {
 
   float eps_{};
   bool use_cluster_{};
+  bool use_bulk_copies_{};
 };
 
 struct GdnCoreRo : GdnCore<false> {
