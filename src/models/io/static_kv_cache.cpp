@@ -304,7 +304,10 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
 
   // Compute the capacity for sliding-window layers and apply it to the cache shapes.
   // ComputeWindowedKvCacheSize() returns 0 when the config does not call for a windowed cache.
-  const int max_length = state_.params_->search.max_length;
+  // Expert placement persists across Generators. Size shared storage for
+  // the package capacity even when this Generator stops earlier.
+  const auto& budget = model_.config_->generator_budget;
+  const int max_length = budget ? static_cast<int>(budget->context_limit) : state_.params_->search.max_length;
   const int windowed_cache_size =
       GetWindowedKeyValueCacheSize(model_, state_.params_->search, max_length);
   const int64_t aligned_max_length =
@@ -407,7 +410,8 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         << "batch_size (" << shape_[0] << "), num_key_value_heads ("
         << shape_[1] << "), max_length (" << shape_[2] << "), head_size ("
         << shape_[3] << ")] for " << layer_count_ << " layers. "
-        << "Try reducing the max_length requested or reducing the batch size.";
+        << (budget ? "Increase the device memory budget to cover the package's full cache capacity."
+                   : "Try reducing the max_length requested or reducing the batch size.");
     throw std::runtime_error(oss.str());
   }
 }

@@ -199,6 +199,7 @@ struct PinnedMemory final : DeviceBuffer {
 };
 
 struct InterfaceImpl : DeviceInterface {
+  explicit InterfaceImpl(int device_id = 0) : device_id_{device_id} {}
   DeviceType GetType() const override { return DeviceType::AMDGPU; }
 
   // Defensively force encoder capture off by default on AMDGPU: captured-graph replay of the
@@ -525,26 +526,40 @@ static std::unique_ptr<AMDGPU::PinnedInputsImpl> g_amdgpu_pinned_inputs;
 // Live Models sharing the process-global AMDGPU interface singleton. Several can be alive at once
 // (e.g. a target + draft decoder pair), so the full teardown must run only when the last one goes away.
 //
-// Unsynchronized, mirroring the DML interface (g_dml_device) and its assumption of a serialized Model
-// lifecycle; it shares the same limitation, where overlapping lifetimes (e.g. the C# GC finalizer
-// thread) can race this counter.
-static int g_amdgpu_model_refcount = 0;
+// Registration and release can nest during model construction and teardown.
+std::recursive_mutex& AMDGPUInterfaceMutex() {
+  static std::recursive_mutex mutex;
+  return mutex;
+}
 
-void AcquireAMDGPUInterface() {
-  ++g_amdgpu_model_refcount;
+static int g_amdgpu_model_refcount = 0;
+// A model with private allocators pins the registration only. It must not
+// block initialization of an ordinary model's shared allocator.
+static int g_amdgpu_private_refcount = 0;
+
+void AcquireAMDGPUInterface(bool model_owned) {
+  std::lock_guard lock(AMDGPUInterfaceMutex());
+  ++(model_owned ? g_amdgpu_private_refcount : g_amdgpu_model_refcount);
 }
 
 bool HasLiveAMDGPUModel() {
+  std::lock_guard lock(AMDGPUInterfaceMutex());
   return g_amdgpu_model_refcount > 0;
 }
 
+std::unique_ptr<DeviceInterface> CreateAMDGPUModelInterface(int device_id) {
+  return std::make_unique<AMDGPU::InterfaceImpl>(device_id);
+}
+
 DeviceInterface* GetAMDGPUInterface() {
+  std::lock_guard lock(AMDGPUInterfaceMutex());
   if (!g_amdgpu_device)
     g_amdgpu_device = std::make_unique<AMDGPU::InterfaceImpl>();
   return g_amdgpu_device.get();
 }
 
 void ResetAMDGPUInterfaceAllocatorState() {
+  std::lock_guard lock(AMDGPUInterfaceMutex());
   // Null the cached allocator pointers in place without destroying the singleton (it is p_device_ for
   // the model's lifetime). Called per session, in lockstep with the per-session device_allocators_
   // reset, so the next InitOrt (which asserts !ort_allocator_) and InitDeviceAllocators rebind cleanly.
@@ -561,12 +576,12 @@ void ReplayAMDGPUStateUpdates(DeviceInterface& device, OrtSession* session,
   static_cast<AMDGPU::InterfaceImpl&>(device).ReplayStateUpdates(session, descriptors.data(), descriptors.size());
 }
 
-void CloseAMDGPUInterface() {
-  // Release this model's hold; only the last model standing runs the real teardown. Freeing the shared
-  // singleton while another AMDGPU model is alive would dangle its p_device_.
-  if (g_amdgpu_model_refcount > 0)
-    --g_amdgpu_model_refcount;
-  if (g_amdgpu_model_refcount > 0)
+void CloseAMDGPUInterface(bool model_owned) {
+  std::lock_guard lock(AMDGPUInterfaceMutex());
+  auto& count = model_owned ? g_amdgpu_private_refcount : g_amdgpu_model_refcount;
+  if (count > 0)
+    --count;
+  if (g_amdgpu_model_refcount > 0 || g_amdgpu_private_refcount > 0)
     return;
 
   // Full per-model teardown, mirroring the DML path's CloseDmlInterface(). The plugin caches a

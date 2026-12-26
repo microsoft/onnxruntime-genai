@@ -475,6 +475,8 @@ struct SessionOptions_Element : JSON::Element {
     } else if (name == "custom_ops_libraries") {
       throw std::runtime_error("custom_ops_libraries must be an array of strings");
     } else {
+      if (name.starts_with("genai.model_budget."))
+        throw std::runtime_error("genai.model_budget.* session entries are reserved");
       // Session options that are set with AddConfigEntry
       v_.config_entries.emplace_back(name, JSON::Get<std::string_view>(value));
     }
@@ -3065,6 +3067,14 @@ static void CheckQwen4GraphSpelling(std::optional<std::string>& seen, std::strin
   seen = std::string(name);
 }
 
+uint64_t ParseRuntimeProfileMemoryBytes(JSON::Value& value, std::string_view name);
+
+uint64_t ParseDeviceMemoryBudget(JSON::Value& value) {
+  auto bytes = ParseRuntimeProfileMemoryBytes(value, "device_memory_budget_bytes");
+  if (!bytes) throw std::out_of_range("device_memory_budget_bytes must be > 0");
+  return bytes;
+}
+
 struct Model_Element : JSON::Element {
   explicit Model_Element(Config::Model& v)
       : v_{v}, block_drafter_alias_{v_.dflash2.configured_alias_is_dspark} {}
@@ -3075,7 +3085,9 @@ struct Model_Element : JSON::Element {
   }
 
   void OnValue(std::string_view name, JSON::Value value) override {
-    if (name == "type") {
+    if (name == "device_memory_budget_bytes") {
+      v_.device_memory_budget_bytes = ParseDeviceMemoryBudget(value);
+    } else if (name == "type") {
       v_.type = JSON::Get<std::string_view>(value);
     } else if (name == "tokenizer_dir") {
       v_.tokenizer_dir = JSON::Get<std::string_view>(value);
@@ -3479,8 +3491,6 @@ struct Speculative_Element : JSON::Element {
   bool allow_target_only_{};
 };
 
-uint64_t ParseRuntimeProfileMemoryBytes(JSON::Value& value, std::string_view name);
-
 struct SnapshotCache_Element : JSON::Element {
   explicit SnapshotCache_Element(Config::Engine::DynamicBatching::SnapshotCache& v) : v_{v} {}
   void OnValue(std::string_view name, JSON::Value value) override {
@@ -3505,12 +3515,22 @@ struct SnapshotCache_Element : JSON::Element {
 };
 
 struct DynamicBatching_Element : JSON::Element {
-  explicit DynamicBatching_Element(std::optional<Config::Engine::DynamicBatching>& v) : v_{v} {}
+  explicit DynamicBatching_Element(Config::Engine& engine) : engine_{engine}, v_{engine.dynamic_batching} {}
+
+  void EnsureScheduler() {
+    engine_.static_batching.reset();
+    if (!v_) {
+      v_.emplace().device_memory_budget_bytes = std::exchange(engine_.legacy_budget_bytes, std::nullopt);
+    }
+  }
 
   void OnValue(std::string_view name, JSON::Value value) override {
-    if (!v_)
-      v_ = Config::Engine::DynamicBatching{};
-
+    if (name == "device_memory_budget_bytes") {
+      auto& budget = v_ ? v_->device_memory_budget_bytes : engine_.legacy_budget_bytes;
+      budget = ParseDeviceMemoryBudget(value);
+      return;
+    }
+    EnsureScheduler();
     if (name == "block_size") {
       const auto parsed_value = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (parsed_value <= 0)
@@ -3521,11 +3541,6 @@ struct DynamicBatching_Element : JSON::Element {
       if (parsed_value <= 0)
         throw std::out_of_range("num_blocks must be > 0");
       v_->num_blocks = static_cast<size_t>(parsed_value);
-    } else if (name == "device_memory_budget_bytes") {
-      const auto bytes = ParseRuntimeProfileMemoryBytes(value, name);
-      if (bytes == 0)
-        throw std::out_of_range("device_memory_budget_bytes must be > 0");
-      v_->device_memory_budget_bytes = bytes;
     } else if (name == "device_memory_headroom_bytes") {
       v_->device_memory_headroom_bytes = ParseRuntimeProfileMemoryBytes(value, name);
     } else if (name == "media_host_bytes" || name == "media_device_bytes") {
@@ -3569,7 +3584,7 @@ struct DynamicBatching_Element : JSON::Element {
 
   Element& OnObject(std::string_view name) override {
     if (name != "snapshot_cache") throw JSON::unknown_value_error{};
-    if (!v_) v_ = Config::Engine::DynamicBatching{};
+    EnsureScheduler();
     v_->snapshot_cache = {};
     v_->snapshot_cache.explicitly_set = true;
     snapshot_cache_ = std::make_unique<SnapshotCache_Element>(v_->snapshot_cache);
@@ -3577,6 +3592,7 @@ struct DynamicBatching_Element : JSON::Element {
   }
 
  private:
+  Config::Engine& engine_;
   std::optional<Config::Engine::DynamicBatching>& v_;
   std::unique_ptr<SnapshotCache_Element> snapshot_cache_;
 };
@@ -3607,12 +3623,12 @@ struct Engine_Element : JSON::Element {
 
   Element& OnObject(std::string_view name) override {
     if (name == "dynamic_batching") {
-      if (v_.static_batching)
-        v_.static_batching.reset();
       return dynamic_batching_;
     } else if (name == "static_batching") {
-      if (v_.dynamic_batching)
+      if (v_.dynamic_batching) {
+        v_.legacy_budget_bytes = v_.dynamic_batching->device_memory_budget_bytes;
         v_.dynamic_batching.reset();
+      }
       return static_batching_;
     }
     throw JSON::unknown_value_error{};
@@ -3620,7 +3636,7 @@ struct Engine_Element : JSON::Element {
 
  private:
   Config::Engine& v_;
-  DynamicBatching_Element dynamic_batching_{v_.dynamic_batching};
+  DynamicBatching_Element dynamic_batching_{v_};
   StaticBatching_Element static_batching_{v_.static_batching};
 };
 
@@ -4587,6 +4603,11 @@ void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config
     throw std::runtime_error(oss.str());
   }
 
+  // Shape limits belong to the package. A smaller per-request max_length
+  // does not shrink the state reserved for a later Generator.
+  if (config.search.max_length > 0)
+    config.package_context_limit = static_cast<size_t>(config.search.max_length);
+  config.package_chunk_limit = config.search.chunk_size;
   if (!json_overlay.empty()) {
     try {
       JSON::Parse(root_object, json_overlay);
@@ -4596,6 +4617,7 @@ void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config
       throw std::runtime_error(oss.str());
     }
   }
+  config.DeviceMemoryBudgetBytes();
   ValidateSpeculativeConfig(config);
   ValidateRuntimeProfiles(config);
 }
@@ -4701,11 +4723,24 @@ namespace {
 void ValidateModelPaths(const Config& config);
 }  // namespace
 
+std::optional<uint64_t> Config::DeviceMemoryBudgetBytes() const {
+  auto legacy = engine.legacy_budget_bytes;
+  if (!legacy && engine.dynamic_batching)
+    legacy = engine.dynamic_batching->device_memory_budget_bytes;
+  const auto total = model.device_memory_budget_bytes;
+  if (total && legacy && total != legacy)
+    throw std::runtime_error("Conflicting model and engine.dynamic_batching device_memory_budget_bytes");
+  if (total.value_or(1) == 0 || legacy.value_or(1) == 0)
+    throw std::runtime_error("device_memory_budget_bytes must be > 0");
+  return total ? total : legacy;
+}
+
 void OverlayConfig(Config& config, std::string_view json) {
   Config candidate{config};
   Root_Element root{candidate};
   RootObject_Element element{root};
   JSON::Parse(element, json);
+  candidate.DeviceMemoryBudgetBytes();
   RefreshEngramProviders(candidate);
   ValidateSpeculativeConfig(candidate);
   ValidateRuntimeProfiles(candidate);

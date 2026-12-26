@@ -5,12 +5,16 @@
 
 #pragma once
 
+#include <mutex>
+
 namespace Generators {
 
 // Name the EP library is registered under, and that its OrtEpDevice is discovered by.
 constexpr const char* kAMDGPUExecutionProviderName = "AMDGPUExecutionProvider";
 
+std::recursive_mutex& AMDGPUInterfaceMutex();
 DeviceInterface* GetAMDGPUInterface();
+std::unique_ptr<DeviceInterface> CreateAMDGPUModelInterface(int device_id);
 std::unique_ptr<OrtSession> CreateAMDGPUReplaySession(const OrtSessionOptions& model_options);
 void ReplayAMDGPUStateUpdates(DeviceInterface& device, OrtSession* session,
                               std::span<const StateUpdateReplayDesc> descriptors);
@@ -18,9 +22,9 @@ void ReplayAMDGPUStateUpdates(DeviceInterface& device, OrtSession* session,
 // Acquire a reference to the shared AMDGPU interface singleton, once per Model whose device is AMDGPU.
 // Pairs with the release in CloseAMDGPUInterface so the singleton outlives every model using it (e.g.
 // a target + draft decoder pair); the full teardown runs only on the last release.
-void AcquireAMDGPUInterface();
+void AcquireAMDGPUInterface(bool model_owned = false);
 
-// True while at least one AMDGPU Model is live. Lets the per-session allocator reset skip when a model
+// True while a Model uses the shared AMDGPU allocator. Lets the per-session allocator reset skip when a model
 // is already alive, so it never destroys an allocator that model's buffers still reference.
 bool HasLiveAMDGPUModel();
 
@@ -35,6 +39,6 @@ void ResetAMDGPUInterfaceAllocatorState();
 // and outstanding allocation handles. Called from Model::~Model. The next model re-registers a fresh
 // EP (and fresh device) via EnsureUmbrellaEpRegistered. Required so a GPU hang cannot leave stale
 // device-backed allocation handles alive into the next model (dangling-handle access violation).
-void CloseAMDGPUInterface();
+void CloseAMDGPUInterface(bool model_owned = false);
 
 }  // namespace Generators

@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation. All rights reserved.
+// Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
 // Modifications Copyright(C) 2026 Advanced Micro Devices, Inc. All rights reserved.
@@ -629,10 +629,24 @@ std::mt19937 CreateRandomGenerator(int random_seed) {
   return std::mt19937{seed_sequence};
 }
 
-Generator::Generator(const Model& model, const GeneratorParams& params)
+Generator::Generator(const Model& model, const GeneratorParams& input_params)
     : model_{model.shared_from_this()},
       generation_telemetry_{model.telemetry_session_id_, ModelType::IsTransducer(model.config_->model.type)},
-      rng_{CreateRandomGenerator(params.search.random_seed)} {
+      rng_{CreateRandomGenerator(input_params.search.random_seed)} {
+  if (model.config_->DeviceMemoryBudgetBytes() && !model.device_budget_) {
+    throw std::runtime_error("This Model's device_memory_budget_bytes can only be enforced by the Engine");
+  }
+
+  // An application may reuse and mutate GeneratorParams. Keep the validated
+  // limits immutable for the lifetime of this Generator and its State.
+  std::shared_ptr<GeneratorParams> snapshot;
+  if (model.device_budget_) {
+    snapshot = std::make_shared<GeneratorParams>(model);
+    snapshot->search = input_params.search;
+    snapshot->speculative = input_params.speculative;
+    snapshot->guidance_type = input_params.guidance_type;
+  }
+  const auto& params = snapshot ? *snapshot : input_params;
   ValidateStandaloneSpeculativeWidths(model.config_->model, params.speculative);
   if (params.speculative.ngram_chained_lookup && params.speculative.ngram_size == 0)
     throw std::runtime_error(
@@ -682,8 +696,27 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
   if (params.search.num_beams > 1 && params.config.model.vocab_size < 2)
     throw std::runtime_error("vocab_size (" + std::to_string(params.config.model.vocab_size) + ") must be 2 or greater when using beam search (num_beams=" + std::to_string(params.search.num_beams) + ")");
 
-  search_ = CreateSearch(params);
-  state_ = model.CreateState(search_->GetSequenceLengths(), params);    // Search sequence lengths set when creating state
+  if (const auto& budget = model.config_->generator_budget) {
+    const size_t chunk = params.search.chunk_size.value_or(0);
+    if (static_cast<size_t>(params.search.max_length) > budget->context_limit || chunk == 0 ||
+        chunk > budget->chunk_limit || params.search.batch_size != 1 ||
+        params.search.num_beams != 1 || !params.search.past_present_share_buffer ||
+        params.speculative.ngram_size > 0 || !params.guidance_type.empty()) {
+      throw std::runtime_error("Generator settings are outside the qualified device memory budget envelope");
+    }
+    budget_lease_ = std::make_unique<DeviceMemoryBudget::GeneratorLease>(
+        *model.device_budget_);
+  }
+  try {
+    search_ = CreateSearch(params);
+    state_ = model.CreateState(search_->GetSequenceLengths(), params);
+  } catch (const std::exception& e) {
+    if (!model.device_budget_)
+      throw;
+    throw std::runtime_error(model.device_budget_->Describe() + "; Generator state admission failed: " + e.what());
+  }
+  if (model.device_budget_ && g_log.enabled)
+    Log("device_memory_budget") << model.device_budget_->Describe() << std::endl;
   guidance_logits_processor_ = CreateGuidanceLogitsProcessor(*state_);  // Could be nullptr if use_guidance (constrained decoding) is not used
 
   InitializePhi3RopeThreshold(params);
@@ -796,7 +829,7 @@ void Generator::ThrowIfAppendExceedsMaxLength(size_t input_ids_count) {
     throw std::runtime_error("input_ids size (" + std::to_string(input_ids_count) + ") + current sequence length (" + std::to_string(search_->GetSequenceLength()) + ") exceeds max length (" + std::to_string(state_->params_->search.max_length) + ")");
 }
 
-void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
+void Generator::AppendTokensImpl(std::variant<cpu_span<const int32_t>, DeviceSpan<int32_t>> tokens,
                                  bool is_prefill,
                                  bool pad_to_window,
                                  size_t telemetry_token_count,
@@ -804,10 +837,17 @@ void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
                                  std::vector<size_t> explicit_row_valid_lengths) {
   DurationTrace trace{"Generator::AppendTokens"};
 
+  ThrowIfBudgetedRunFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
-  if (input_ids.size() == 0)
+  auto* device_tokens = std::get_if<DeviceSpan<int32_t>>(&tokens);
+  const auto input_ids = device_tokens ? cpu_span<const int32_t>{} : std::get<cpu_span<const int32_t>>(tokens);
+  const size_t count = device_tokens ? device_tokens->size() : input_ids.size();
+  if (count == 0)
     throw std::runtime_error("input_ids is empty");
-  ThrowIfAppendExceedsMaxLength(pad_to_window ? PaddedInputIdsSize(input_ids.size()) : input_ids.size());
+  const auto* budget = model_->device_budget_.get();
+  if (budget && (explicit_valid_range || !explicit_row_valid_lengths.empty()))
+    throw std::runtime_error("device memory budgeting requires unpadded text tokens");
+  ThrowIfAppendExceedsMaxLength(pad_to_window ? PaddedInputIdsSize(count) : count);
   if (search_->GetSequenceLength() != 0 && state_->params_->search.batch_size > 1)
     throw std::runtime_error("AppendTokens can only be called once for batch_size > 1. To call AppendTokens again, use RewindToLength(0)");
 
@@ -818,6 +858,7 @@ void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
                              "). Please recreate the generator instance to avoid using continuous decoding.");
 
   std::string_view append_input_modality = transducer_state_ ? "audio" : "text";
+  ValidateExtraInputs(!extra_inputs_.empty());
   if (generation_telemetry_.BeginAppend()) {
     bool used_vision = false, used_audio = false;
     for (const auto& extra : extra_inputs_) {
@@ -849,7 +890,7 @@ void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
   strategy_->PrepareForAppend(*this);
   RunGeneratedToken();
   // Running the last generated token can append the tokens the grammar forces after it.
-  const size_t padded_input_ids_size = pad_to_window ? PaddedInputIdsSize(input_ids.size()) : input_ids.size();
+  const size_t padded_input_ids_size = pad_to_window ? PaddedInputIdsSize(count) : count;
   ThrowIfAppendExceedsMaxLength(padded_input_ids_size);
   state_->StartTurn();
   if (is_prefill) {
@@ -862,21 +903,43 @@ void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
     }
   }
 
-  auto input_ids_device = AllocateInputIdsOnDevice(input_ids, pad_to_window);
-  computed_logits_ = false;
-  if (auto* bolt = dynamic_cast<NemotronBoltState*>(state_.get())) {
-    const auto bolt_tokens = explicit_valid_range.has_value()
-                                 ? input_ids.subspan(explicit_valid_range->begin, explicit_valid_range->size())
-                                 : input_ids;
-    bolt->Prefill(bolt_tokens);
-    search_->AppendTokens(input_ids_device);
+  const auto run_chunk = [&](DeviceSpan<int32_t> chunk) {
+    computed_logits_ = false;
+    search_->AppendTokens(chunk);
+    ComputeLogits(chunk);
+  };
+  if (budget) {
+    const size_t chunk_size = *state_->params_->search.chunk_size;
+    try {
+      if (device_tokens)
+        device_tokens->CopyDeviceToCpu();  // CPU search and the text preprocessing stages read the IDs.
+      for (size_t offset = 0; offset < count; offset += chunk_size) {
+        const auto chunk_count = std::min(chunk_size, count - offset);
+        run_chunk(device_tokens ? device_tokens->subspan(offset, chunk_count)
+                                : AllocateInputIdsOnDevice({input_ids.data() + offset, chunk_count}, /*pad_to_window=*/false));
+      }
+    } catch (...) {
+      budgeted_run_failed_ = true;
+      throw;
+    }
   } else {
-    search_->AppendTokens(input_ids_device);
-    ComputeLogits(input_ids_device);
+    auto input_ids_device = AllocateInputIdsOnDevice(input_ids, pad_to_window);
+    if (auto* bolt = dynamic_cast<NemotronBoltState*>(state_.get())) {
+      computed_logits_ = false;
+      const std::span<const int32_t> bolt_tokens = explicit_valid_range.has_value()
+                                   ? input_ids.subspan(explicit_valid_range->begin, explicit_valid_range->size())
+                                   : std::span<const int32_t>{input_ids};
+      bolt->Prefill(bolt_tokens);
+      search_->AppendTokens(input_ids_device);
+    } else {
+      run_chunk(input_ids_device);
+    }
   }
 
   generation_telemetry_.CompleteAppend(
       telemetry_token_count, state_->params_->search.num_beams, append_input_modality);
+  if (budget && g_log.enabled)
+    Log("device_memory_budget") << budget->Describe() << std::endl;
 }
 
 void Generator::AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill) {
@@ -1009,6 +1072,11 @@ void Generator::AppendTokenSequences(std::span<std::span<const int32_t>> sequenc
 void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {
   DurationTrace trace{"Generator::AppendTokensDevice"};
 
+  if (model_->device_budget_) {
+    AppendTokensImpl(input_ids, /*is_prefill=*/true, /*pad_to_window=*/false,
+                     input_ids.size(), std::nullopt, {});
+    return;
+  }
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (input_ids.empty())
     throw std::runtime_error("input_ids is empty");
@@ -1056,7 +1124,16 @@ void Generator::RunGeneratedToken() {
   last_action_ = Action::generated;
 }
 
+void Generator::ValidateExtraInputs(bool has_extras) const {
+  if (model_->device_budget_ && has_extras)
+    throw std::runtime_error("device memory budgeting supports text token input only");
+}
+
 void Generator::SetInputs(const NamedTensors& named_tensors) {
+  ThrowIfBudgetedRunFailed();
+  ValidateExtraInputs(std::any_of(named_tensors.begin(), named_tensors.end(), [](const auto& entry) {
+    return entry.first != Config::Defaults::InputIdsName;
+  }));
   const auto& model_type = model_->config_->model.type;
   if (ModelType::IsLLM(model_type) ||
       (ModelType::IsPipe(model_type) && !ModelType::IsVLM(model_type) && !ModelType::IsMMM(model_type))) {
@@ -1131,7 +1208,15 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
     guidance_logits_processor_->CommitTokens(next_tokens_span);
   }
 
-  auto logits = RunWithRopeCache(next_tokens);
+  DeviceSpan<float> logits;
+  try {
+    logits = RunWithRopeCache(next_tokens);
+  } catch (const std::exception& e) {
+    if (!model_->device_budget_)
+      throw;
+    budgeted_run_failed_ = true;
+    throw std::runtime_error(model_->device_budget_->Describe() + "; inference failed: " + e.what());
+  }
   if (g_log.enabled && g_log.model_logits) {
     auto& stream = Log("model_logits");
     DumpValues(stream, Ort::TypeToTensorType<float>, logits.CopyDeviceToCpu().data(), logits.size());
@@ -1269,6 +1354,7 @@ void Generator::PrepareForSetLogits() {
 
 void Generator::GenerateNextToken() {
   DurationTrace trace{"Generator::GenerateNextToken"};
+  ThrowIfBudgetedRunFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
 
   if (!transducer_state_ &&
@@ -1283,6 +1369,11 @@ void Generator::GenerateNextToken() {
                                          ? static_cast<int64_t>(transducer_state_->GetStepTokens().size())
                                          : static_cast<int64_t>(search_->params_->BatchBeamSize());
   generation_telemetry_.OnTokenGenerated(active_token_count);
+}
+
+void Generator::ThrowIfBudgetedRunFailed() const {
+  if (budgeted_run_failed_)
+    throw std::runtime_error("AMDGPU inference failed after Generator state advanced. Create a new Generator to retry.");
 }
 
 TokenOutputs Generator::GetTokenOutputs() const {
@@ -1304,6 +1395,7 @@ SpeculativeStats Generator::GetSpeculativeStats() const {
 }
 
 void Generator::RewindToLength(size_t new_length) {
+  ThrowIfBudgetedRunFailed();
   const auto& model_type = model_->config_->model.type;
   if (model_type == "nemotron_bolt" && new_length != 0)
     throw std::runtime_error("nemotron_bolt: only reset-to-zero rewind is supported");
@@ -1346,6 +1438,7 @@ void Generator::RewindToLength(size_t new_length) {
 }
 
 DeviceSpan<float> Generator::GetLogits() {
+  ThrowIfBudgetedRunFailed();
   DeviceSpan<float> strategy_logits;
   if (strategy_->TryGetExternalLogits(*this, strategy_logits)) {
     return strategy_logits;

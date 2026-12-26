@@ -27,16 +27,7 @@ constexpr const char* kEpFilename = "amdgpu-ep.dll";
 constexpr const char* kEpFilename = "libamdgpu-ep.so";
 #endif
 
-// A plugin EP is only discoverable once its library is registered on the OrtEnv. Hosts that can
-// supply a path do that themselves; resolve it here for the ones that cannot. No-op if the EP is
-// already registered or the library is not found, so an explicit registration always wins.
-void EnsureUmbrellaEpRegistered() {
-  if (!FindRegisteredEpDevices(kAMDGPUExecutionProviderName).empty()) {
-    // Already registered (by a host, or by a prior genai model). genai introduces nothing here, so it
-    // does not claim ownership — a host-owned registration must keep the ownership flag false.
-    return;
-  }
-
+std::filesystem::path ResolveUmbrellaEpPath() {
   std::error_code ec;
   std::filesystem::path ep_path = GetEnv(kEpPathEnvKey);
 
@@ -76,7 +67,35 @@ void EnsureUmbrellaEpRegistered() {
   if (ep_path.empty())
     ep_path = std::filesystem::current_path(ec) / kEpFilename;
 
-  if (!std::filesystem::exists(ep_path, ec))
+  return std::filesystem::exists(ep_path, ec) ? ep_path : std::filesystem::path{};
+}
+
+}  // namespace
+
+BudgetProvider OpenBudgetProvider() {
+  struct Registration {
+    Registration() { AcquireAMDGPUInterface(true); }
+    ~Registration() { CloseAMDGPUInterface(true); }
+  };
+  std::lock_guard lock(AMDGPUInterfaceMutex());
+  auto devices = FindRegisteredEpDevices(kAMDGPUExecutionProviderName);
+  if (devices.empty())
+    devices = FindRegisteredEpDevices("AMDGPU");
+  if (devices.empty()) {
+    EnsureUmbrellaEpRegistered();
+    devices = FindRegisteredEpDevices(kAMDGPUExecutionProviderName);
+  }
+  if (devices.empty())
+    throw std::runtime_error("The registered AMDGPU provider is unavailable");
+  return {std::move(devices), CreateAMDGPUModelInterface, std::make_shared<Registration>()};
+}
+
+void EnsureUmbrellaEpRegistered() {
+  std::lock_guard lock(AMDGPUInterfaceMutex());
+  if (!FindRegisteredEpDevices(kAMDGPUExecutionProviderName).empty())
+    return;
+  const auto ep_path = ResolveUmbrellaEpPath();
+  if (ep_path.empty())
     return;
 
   try {
@@ -92,6 +111,8 @@ void EnsureUmbrellaEpRegistered() {
       throw;
   }
 }
+
+namespace {
 
 // Emit static-padding hints so the EP pads the prefill token axis to max_length and
 // compiles it once, instead of recompiling per prompt length.
@@ -158,6 +179,7 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
                                          const Config::ProviderOptions& provider_options,
                                          const Config& config,
                                          bool disable_graph_capture) {
+  std::lock_guard lock(AMDGPUInterfaceMutex());
   EnsureUmbrellaEpRegistered();
 
   SetStaticPaddingConfig(session_options, config);

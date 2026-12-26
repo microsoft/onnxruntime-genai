@@ -2525,3 +2525,39 @@ def test_runtime_accepts_parser_typed_session_options():
     updated = apply_runtime_config(generated, {"model": {"decoder": {"session_options": session_options}}})
 
     assert updated["model"]["decoder"]["session_options"] == session_options
+
+
+def test_model_budget_normalizes_engine_alias_without_selecting_a_scheduler():
+    key = "device_memory_budget_bytes"
+    budget = 14 << 30
+    canonical = {"model": {key: budget}}
+    legacy = {"engine": {"dynamic_batching": {key: budget}}}
+    assert apply_runtime_config({}, canonical) == canonical
+    assert apply_runtime_config({}, legacy) == canonical
+    assert apply_runtime_config(legacy, canonical) == canonical
+    assert apply_runtime_config(canonical, legacy) == canonical
+    assert apply_runtime_config(canonical, {"model": {key: 123}})["model"][key] == 123
+    with pytest.raises(ValueError, match="Conflicting"):
+        apply_runtime_config(legacy, {"model": {key: 123}})
+    assert legacy["engine"]["dynamic_batching"][key] == budget
+
+
+@pytest.mark.parametrize("value", [0, -1, 0.5, True, None, 2**53])
+def test_model_budget_rejects_invalid_bytes(value):
+    with pytest.raises(ValueError, match="positive integer"):
+        apply_runtime_config({}, {"model": {"device_memory_budget_bytes": value}})
+
+
+@pytest.mark.parametrize("headroom", [0, 3 << 30])
+def test_runtime_config_preserves_engine_memory_headroom(headroom):
+    config = {"engine": {"dynamic_batching": {"max_batch_size": 2}}}
+    overlay = {"engine": {"dynamic_batching": {"device_memory_headroom_bytes": headroom}}}
+    assert apply_runtime_config(config, overlay)["engine"]["dynamic_batching"]["device_memory_headroom_bytes"] == headroom
+
+
+@pytest.mark.parametrize("headroom", [-1, 0.5, True, None, 2**53])
+def test_runtime_config_rejects_invalid_engine_memory_headroom(headroom):
+    config = {"engine": {"dynamic_batching": {"max_batch_size": 2}}}
+    overlay = {"engine": {"dynamic_batching": {"device_memory_headroom_bytes": headroom}}}
+    with pytest.raises(ValueError, match="device_memory_headroom_bytes must be a non-negative integer"):
+        apply_runtime_config(config, overlay)
