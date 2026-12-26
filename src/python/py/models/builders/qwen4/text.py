@@ -1265,22 +1265,29 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             weights_prepacked=-1,
         )
         names = self.make_moe_expert_names(layer_id)
-        projections = [getattr(moe.experts, str(index)) for index in range(self.moe_attrs["num_experts"])]
-        gate = torch.stack([expert.gate_proj.weight for expert in projections])
-        gate_scales = torch.stack([expert.gate_proj.weight_scale_inv for expert in projections])
-        up = torch.stack([expert.up_proj.weight for expert in projections])
-        up_scales = torch.stack([expert.up_proj.weight_scale_inv for expert in projections])
-        down = torch.stack([expert.down_proj.weight for expert in projections])
-        down_scales = torch.stack([expert.down_proj.weight_scale_inv for expert in projections])
+        experts = [getattr(moe.experts, str(index)) for index in range(self.moe_attrs["num_experts"])]
         scale_dtype = ir.DataType.FLOAT if self.ep == "webgpu" else None
-        self.make_initializer(gate, names["gate_up_weight"])
-        self.make_initializer(gate_scales, names["gate_up_scales"], to=scale_dtype)
+
+        def make_projection(projections, weight_name, scale_name):
+            weights = [projection.weight for projection in projections]
+            if not weights or any(w.shape != weights[0].shape or w.dtype != torch.float8_e4m3fn for w in weights):
+                raise ValueError(f"{weight_name} requires equally shaped E4M3 expert weights.")
+            # Stack one projection at serialization time so the graph only retains the checkpoint views.
+            stacked = ir.LazyTensor(
+                lambda: ir.tensor(torch.stack(weights), name=weight_name),
+                dtype=ir.DataType.FLOAT8E4M3FN,
+                shape=ir.Shape([len(weights), *weights[0].shape]),
+                name=weight_name,
+            )
+            self.make_initializer(stacked, weight_name)
+            scales = torch.stack([projection.weight_scale_inv for projection in projections])
+            self.make_initializer(scales, scale_name, to=scale_dtype)
+
         prefix = f"model.layers.{layer_id}.moe.experts.up_proj"
         self.moe_attrs["up_projection_names"] = (f"{prefix}.qweight", f"{prefix}.scales")
-        self.make_initializer(up, f"{prefix}.qweight")
-        self.make_initializer(up_scales, f"{prefix}.scales", to=scale_dtype)
-        self.make_initializer(down, names["down_weight"])
-        self.make_initializer(down_scales, names["down_scales"], to=scale_dtype)
+        make_projection([expert.gate_proj for expert in experts], names["gate_up_weight"], names["gate_up_scales"])
+        make_projection([expert.up_proj for expert in experts], *self.moe_attrs["up_projection_names"])
+        make_projection([expert.down_proj for expert in experts], names["down_weight"], names["down_scales"])
         return None
 
     def make_moe_expert_names(self, layer_id):
