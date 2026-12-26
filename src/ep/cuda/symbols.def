@@ -52,6 +52,7 @@ EXPORTS
    qwen4_plane_walk_tree
    qwen4_plane_build_tree
    qwen4_plane_prep_tree_rows
+   qwen4_plane_prep_drafted_tree
    qwen4_plane_submit
    qwen4_plane_replay_state_updates
    qwen4_plane_get_device
