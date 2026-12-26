@@ -1764,8 +1764,9 @@ class Model:
         it invents the tool's result instead of yielding to the caller.
         """
         try:
+            tokenizer_name = (getattr(self, "extra_options", None) or {}).get("tokenizer_name_or_path") or self.model_name_or_path
             tokenizer = AutoTokenizer.from_pretrained(
-                self.model_name_or_path, token=self.hf_token, trust_remote_code=self.hf_remote, **extra_kwargs
+                tokenizer_name, token=self.hf_token, trust_remote_code=self.hf_remote, **extra_kwargs
             )
         except Exception as e:
             print(f"Warning: could not resolve tokenizer special tokens ({e}).")
@@ -1816,8 +1817,9 @@ class Model:
         return AutoTokenizer.from_pretrained(source, trust_remote_code=extra_options.get("hf_remote", False), **kwargs)
 
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
+        tokenizer_name = (getattr(self, "extra_options", None) or {}).get("tokenizer_name_or_path") or model_name_or_path
         tokenizer = AutoTokenizer.from_pretrained(
-            model_name_or_path, token=self.hf_token, trust_remote_code=self.hf_remote, **extra_kwargs
+            tokenizer_name, token=self.hf_token, trust_remote_code=self.hf_remote, **extra_kwargs
         )
         # Overwrite model_max_length with the model's context_length so it is a normal integer
         # (HF often uses 1e30 for "no limit", which can serialize to a huge decimal in JSON)

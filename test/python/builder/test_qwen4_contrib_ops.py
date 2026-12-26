@@ -748,6 +748,123 @@ def test_qwen_attention_projection_selection_does_not_mutate_torch_module():
     assert torch.equal(gate.weight, original[[2, 3, 6, 7]])
 
 
+@pytest.mark.parametrize("block", [32, 64, 128])
+def test_qwen4_compact_fp8_experts_preserve_block_scales_and_interleave_gate_up(block):
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
+
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_type = "fp8"
+    loader.quant_attrs = {
+        "compact_fp8_to_int4": True,
+        "compact_moe_block_size": block,
+        "compact_moe_scale_dtype": torch.float16,
+    }
+
+    def projection(rows, cols, sign):
+        codes = sign * torch.arange(-8, 8).repeat(rows, cols // 16)
+        scales = torch.arange(1, rows * cols // (128 * 128) + 1).view(rows // 128, cols // 128) / 8
+        expected = codes * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        return SimpleNamespace(weight=codes.to(torch.float8_e4m3fn), weight_scale_inv=scales), expected
+
+    def unpack(raw, scales):
+        low, high = raw & 15, raw >> 4
+        codes = torch.stack((low, high), dim=-1).flatten(-2).to(torch.float32)
+        return (codes - 8) * scales.float().repeat_interleave(block, -1)
+
+    experts, gate_up, down = [], [], []
+    for sign in (1, -1):
+        gate_proj, gate = projection(128, 256, sign)
+        up_proj, up = projection(128, 256, -sign)
+        down_proj, result = projection(256, 128, sign)
+        experts.append(SimpleNamespace(gate_proj=gate_proj, up_proj=up_proj, down_proj=down_proj))
+        gate_up.append(torch.stack((gate, up), dim=1).flatten(0, 1))
+        down.append(result)
+    packed = loader.prepare_qmoe_experts(experts)
+    assert packed.quant_type == "int"
+    assert packed.gate_up_qweight.shape == (2, 256, 128)
+    assert packed.down_qweight.shape == (2, 256, 64)
+    assert packed.gate_up_scales.min() < 0 < packed.gate_up_scales.max()
+    torch.testing.assert_close(unpack(packed.gate_up_qweight, packed.gate_up_scales), torch.stack(gate_up))
+    torch.testing.assert_close(unpack(packed.down_qweight, packed.down_scales), torch.stack(down))
+
+
+def test_qwen4_compact_layers_load_on_demand_and_close_on_cancel(monkeypatch):
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
+
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_attrs = {"compact_fp8_to_int4": True}
+    loader.num_layers = 2
+    loader.embedding, loader.lm_head = object(), object()
+    events = []
+    monkeypatch.setattr(loader, "make_layer", lambda index: events.append(index) or index)
+    monkeypatch.setattr(loader, "close", lambda: events.append("closed"))
+
+    modules = loader.modules()
+    assert next(modules) is loader.embedding
+    assert events == []
+    assert next(modules) == 0
+    assert events == [0]
+    modules.close()
+    assert events == [0, "closed"]
+
+    events.clear()
+    assert list(loader.modules()) == [loader.embedding, 0, 1, loader.lm_head]
+    assert events == [0, 1, "closed"]
+
+
+def test_qwen4_staged_experts_round_trip_to_self_contained_external_data(tmp_path):
+    model = object.__new__(Qwen4ExpTextModel)
+    model.cache_dir = str(tmp_path / "cache")
+    model.filename = "model.onnx"
+    model.quant_type = "fp8"
+    model.onnx_dtype = ir.DataType.INT4
+    model.moe_attrs = {"op_type": "QMoE", "quant_type": "int", "weights_prepacked": 0}
+    model.ep = "webgpu"
+    model.matmul_attrs = {"weights_prepacked": 0}
+    model.quant_attrs = {
+        "use_qdq": False,
+        "nodes_to_exclude": [],
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 0,
+        "op_types_to_quantize": ("MatMul",),
+    }
+    graph = ir.Graph([], [], nodes=[], opset_imports={"": 21}, name="expert_weights")
+    model.model = ir.Model(graph, ir_version=10)
+    expected = []
+    for layer in range(2):
+        names = model.make_moe_expert_names(layer)
+        for i, key in enumerate(("gate_up_weight", "gate_up_scales", "down_weight", "down_scales")):
+            data = (np.arange(512) + 10 * layer + i).astype(np.float16 if "scales" in key else np.uint8)
+            tensor = ir.tensor(data, name=names[key])
+            value = ir.Value(name=tensor.name, type=ir.TensorType(tensor.dtype), shape=tensor.shape, const_value=tensor)
+            graph.register_initializer(value)
+            graph.outputs.append(value)
+            expected.append(data)
+        model.stage_compact_experts(layer)
+
+    staging_dir = model.expert_storage.name
+    out_dir_1 = tmp_path / "out1"
+    out_dir_2 = tmp_path / "out2"
+    out_dir_1.mkdir()
+    out_dir_2.mkdir()
+
+    model.save_model(str(out_dir_1))
+    assert not hasattr(model, "expert_storage")
+    assert not (tmp_path / staging_dir).exists()
+
+    # Re-saving to the same directory (retry) and to a second directory must both succeed after staging cleanup.
+    model.save_model(str(out_dir_1))
+    model.save_model(str(out_dir_2))
+
+    for out_dir in (out_dir_1, out_dir_2):
+        reloaded = ir.load(out_dir / "model.onnx")
+        assert len(reloaded.graph.outputs) == len(expected)
+        for output, data in zip(reloaded.graph.outputs, expected, strict=True):
+            np.testing.assert_array_equal(output.const_value.numpy(), data)
+
+
 def test_qwen_moe_emits_separate_shared_gate_up_and_router_matmuls():
     model = object.__new__(Qwen4ExpTextModel)
     model.use_paged_attention = False
@@ -1035,7 +1152,8 @@ def test_qwen_hyper_connection_expansions_use_provider_normalization(ep):
     model.hyper_connection_attrs = {"num_branches": 4}
     model.hidden_size = 8
     model.layernorm_attrs = {"epsilon": 1e-6}
-    model.values = {"/norm/Reshape/output_0": SimpleNamespace(shape=ir.Shape(["batch_size", "sequence_length", 4, 8]))}
+    grouped_value = SimpleNamespace(shape=ir.Shape(["batch_size", "sequence_length", 4, 8]))
+    model.values = {"/norm/Reshape/output_0": grouped_value, "/norm/Cast/output_0": grouped_value}
     model.ep = ep
     model.extra_options = {}
     model.make_ep_expansions_init()
@@ -1064,7 +1182,9 @@ def test_qwen_hyper_connection_expansions_use_provider_normalization(ep):
 
     standard_nodes = [op_type for op_type, _ in emitted_nodes(model)]
     assert standard_nodes == (
-        ["Cast", "Pow", "Sqrt", "Cast", "Mul", "Add"] if ep == "trt-rtx" else ["SimplifiedLayerNormalization", "Add"]
+        ["Cast", "Pow", "Sqrt", "Cast", "Mul", "Add"]
+        if ep == "trt-rtx"
+        else ["SimplifiedLayerNormalization", "Add"]
     )
     assert all(onnx.defs.has(op_type) for op_type in standard_nodes if op_type != "SimplifiedLayerNormalization")
     assert not {
@@ -1413,8 +1533,10 @@ def test_paged_ple_consumes_standalone_embeddings():
     assert not any(op_type == "CausalConvWithState" for op_type, _ in nodes)
 
 
-def test_paged_ple_appends_compact_token_and_conv_updates():
+@pytest.mark.parametrize("compact_fp8_export", [False, True])
+def test_paged_ple_appends_compact_token_and_conv_updates(compact_fp8_export):
     model, ple = make_ple_model(paged=True)
+    model.compact_fp8_export = compact_fp8_export
     model.context_length_attrs = {"state_update_capacity": 7}
     model.input_names.update(
         {
@@ -1437,7 +1559,10 @@ def test_paged_ple_appends_compact_token_and_conv_updates():
     updates = next(kwargs for op, kwargs in nodes if op == "Where" and kwargs["name"].endswith("token_state/Output"))
     assert updates["outputs"] == ["state_update.1.ple_tokens"]
     conv = next(kwargs for op_type, kwargs in nodes if op_type == "VarlenCausalConvWithState")
-    assert conv["inputs"][5:] == ["state_update_capture_count", "state_update_active"]
+    expected_capture = ["state_update_capture_count"]
+    if not compact_fp8_export:
+        expected_capture.append("state_update_active")
+    assert conv["inputs"][5:] == expected_capture
     assert conv["outputs"][2] == "state_update.1.ple_conv_value"
     assert conv["state_update_capacity"] == 7
     projections = [
@@ -1541,6 +1666,45 @@ def test_qwen4_exp_engram_model_extracts_cpu_lookup_graph(tmp_path, ple_layer_id
     )
     np.testing.assert_array_equal(next_embeddings, full_embeddings[:, -1:, :])
     np.testing.assert_array_equal(next_history, full_history)
+
+
+def test_qwen4_streamed_engram_keeps_fp8_bytes_and_cpu_lookup(tmp_path):
+    values = (torch.arange(56).reshape(28, 2) / 4 - 7).to(torch.float8_e4m3fn)
+    table = SimpleNamespace(weight_shards=list(values.split([7, 12, 9])),
+                            weight_scale=torch.tensor([0.125]))
+    embedding = SimpleNamespace(
+        layer_multipliers=torch.tensor([0, 1, 2], dtype=torch.int64),
+        ngram_heads_vocab_sizes=torch.tensor([7, 7, 7, 7], dtype=torch.int64),
+        ngram_heads_offsets=torch.tensor([0, 7, 14, 21], dtype=torch.int64),
+        eos_token_id=0,
+        ngram_embedding=table,
+    )
+    config = SimpleNamespace(ngram_size=3, heads_per_ngram=2, ple_embed_dim=8, ple_layer_ids=[2])
+    model = Qwen4ExpEngramModel(SimpleNamespace(ple_embedding=embedding), config, ir.DataType.FLOAT16,
+                               scale_dtype=ir.DataType.FLOAT)
+    model.save_model(tmp_path)
+    model_path = tmp_path / "engram.onnx"
+    proto = onnx.load(model_path, load_external_data=False)
+    weights = next(t for t in proto.graph.initializer if t.name == "model.ple.ngram_embedding.weight")
+    assert weights.data_type == onnx.TensorProto.FLOAT8E4M3FN
+    assert list(weights.dims) == [28, 2]
+    ext = {entry.key: entry.value for entry in weights.external_data}
+    offset, length = int(ext.get("offset", 0)), int(ext["length"])
+    assert (tmp_path / ext["location"]).read_bytes()[offset:offset + length] == values.view(torch.uint8).numpy().tobytes()
+    if not ort_runs_engram_op("NGramHashMapping"):
+        pytest.skip("Installed ORT wheel lacks NGramHashMapping; serialized FP8 bytes verified")
+
+    session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    feeds = {"input_ids": np.array([[1, 2, 3]], dtype=np.int64), "past.1.ple_tokens": np.zeros((1, 2), np.int64)}
+    actual = session.run(None, feeds)
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    embedding.ngram_embedding = SimpleNamespace(weight=values, weight_scale=table.weight_scale)
+    Qwen4ExpEngramModel(SimpleNamespace(ple_embedding=embedding), config, ir.DataType.FLOAT16,
+                       scale_dtype=ir.DataType.FLOAT).save_model(reference)
+    expected = ort.InferenceSession(str(reference / "engram.onnx"), providers=["CPUExecutionProvider"]).run(None, feeds)
+    for result, control in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(result, control)
 
 
 @pytest.mark.parametrize("text_only", [False, True])
@@ -1889,3 +2053,918 @@ def test_qwen4_external_engram_keeps_decoder_cuda_only():
     model.update_genai_config(genai_config)
 
     assert "session.layer_assignment_settings" not in genai_config["model"]["decoder"]["session_options"]
+
+
+def test_qwen4_streamed_engram_validates_shards_and_is_idempotent(tmp_path):
+    def base_embedding(table):
+        return SimpleNamespace(
+            layer_multipliers=torch.tensor([0, 1, 2], dtype=torch.int64),
+            ngram_heads_vocab_sizes=torch.tensor([7, 7, 7, 7], dtype=torch.int64),
+            ngram_heads_offsets=torch.tensor([0, 7, 14, 21], dtype=torch.int64),
+            eos_token_id=0,
+            ngram_embedding=table,
+        )
+
+    config = SimpleNamespace(ngram_size=3, heads_per_ngram=2, ple_embed_dim=8, ple_layer_ids=[2])
+
+    with pytest.raises(ValueError, match="nonempty 2D FP8 E4M3"):
+        Qwen4ExpEngramModel(
+            SimpleNamespace(
+                ple_embedding=base_embedding(SimpleNamespace(weight_shards=[], weight_scale=torch.ones(1)))
+            ),
+            config,
+            ir.DataType.FLOAT16,
+        )
+    with pytest.raises(ValueError, match="nonempty 2D FP8 E4M3"):
+        Qwen4ExpEngramModel(
+            SimpleNamespace(
+                ple_embedding=base_embedding(
+                    SimpleNamespace(weight_shards=[torch.ones((4, 2), dtype=torch.float16)], weight_scale=torch.ones(1))
+                )
+            ),
+            config,
+            ir.DataType.FLOAT16,
+        )
+
+    # Non-contiguous shard slices must serialize identical FP8 bytes and support repeated saves to nonexistent dirs.
+    full = (torch.arange(112).reshape(28, 4) / 8 - 7).to(torch.float8_e4m3fn)
+    sliced = full[:, ::2]
+    assert not sliced.is_contiguous()
+    shards = [sliced[:10], sliced[10:]]
+    model = Qwen4ExpEngramModel(
+        SimpleNamespace(
+            ple_embedding=base_embedding(SimpleNamespace(weight_shards=shards, weight_scale=torch.tensor([0.5])))
+        ),
+        config,
+        ir.DataType.FLOAT16,
+        scale_dtype=ir.DataType.FLOAT,
+    )
+    assert "model.ple.ngram_embedding.weight" in model.graph.initializers
+
+    out_a = tmp_path / "nested" / "a"
+    out_b = tmp_path / "nested" / "b"
+    model.save_model(str(out_a))
+    model.save_model(str(out_b))
+
+    expected_bytes = sliced.contiguous().view(torch.uint8).numpy().tobytes()
+    for out_dir in (out_a, out_b):
+        proto = onnx.load(out_dir / "engram.onnx", load_external_data=False)
+        weights = next(t for t in proto.graph.initializer if t.name == "model.ple.ngram_embedding.weight")
+        ext = {entry.key: entry.value for entry in weights.external_data}
+        offset, length = int(ext.get("offset", 0)), int(ext["length"])
+        assert (out_dir / ext["location"]).read_bytes()[offset : offset + length] == expected_bytes
+
+
+def test_qwen4_compact_expert_storage_preserves_staging_for_retry_and_cleans_up_on_success(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "cache_retry"
+    model = object.__new__(Qwen4ExpTextModel)
+    model.cache_dir = str(cache_dir)
+    model.make_graph("compact_experts")
+    model.make_initializer(torch.ones((2, 4), dtype=torch.uint8), "model.layers.0.mlp.moe.fc1.weight")
+    model.make_initializer(torch.ones((2, 2), dtype=torch.float16), "model.layers.0.mlp.moe.fc1.scales")
+    model.make_initializer(torch.ones((2, 4), dtype=torch.uint8), "model.layers.0.mlp.moe.fc2.weight")
+    model.make_initializer(torch.ones((2, 2), dtype=torch.float16), "model.layers.0.mlp.moe.fc2.scales")
+    model.make_moe_expert_names = lambda layer_id: {
+        "gate_up_weight": f"model.layers.{layer_id}.mlp.moe.fc1.weight",
+        "gate_up_scales": f"model.layers.{layer_id}.mlp.moe.fc1.scales",
+        "down_weight": f"model.layers.{layer_id}.mlp.moe.fc2.weight",
+        "down_scales": f"model.layers.{layer_id}.mlp.moe.fc2.scales",
+    }
+    model.stage_compact_experts(0)
+    staging_dir = model.expert_storage.name
+    assert cache_dir.is_dir()
+
+    attempts = {"count": 0}
+
+    def flaky_save(self, out_dir):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient disk error")
+
+    monkeypatch.setattr(Model, "save_model", flaky_save)
+    with pytest.raises(RuntimeError, match="transient disk error"):
+        model.save_model(str(tmp_path / "out"))
+    # Staging directory must remain intact so retry can succeed.
+    assert hasattr(model, "expert_storage")
+    assert (tmp_path / staging_dir).is_dir()
+
+    model.save_model(str(tmp_path / "out"))
+    assert not hasattr(model, "expert_storage")
+    assert not (tmp_path / staging_dir).exists()
+    assert not cache_dir.exists()
+
+
+def test_qwen4_load_config_fallback_uses_real_lazy_config_mapping(monkeypatch):
+    from transformers import CONFIG_MAPPING, PretrainedConfig  # noqa: PLC0415
+
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": {"model_type": "qwen4_moe_text", "hidden_size": 32},
+    }
+    monkeypatch.setattr(PretrainedConfig, "get_config_dict", classmethod(lambda cls, name, **kw: (raw, kw)))
+
+    if "qwen4_exp" in CONFIG_MAPPING:
+        resolved = Qwen4ExpModel.load_config("org/qwen4-remote", token="tok", revision="main")
+        assert resolved is not None
+        assert resolved.model_type == "qwen4_exp"
+        assert resolved.text_config.model_type == "qwen4_exp_text"
+        assert resolved.name_or_path == "org/qwen4-remote"
+        assert raw["model_type"] == "qwen4_moe"
+    else:
+        assert Qwen4ExpModel.load_config("org/qwen4-remote") is None
+
+    # Also verify a lazy-mapping-like object whose .get() returns None still resolves via __contains__ + __getitem__.
+    class FakeConfig:
+        @classmethod
+        def from_dict(cls, data):
+            return SimpleNamespace(model_type=data["model_type"], text_config=data["text_config"])
+
+    class LazyMappingLike:
+        def __contains__(self, key):
+            return key == "qwen4_exp"
+
+        def __getitem__(self, key):
+            if key == "qwen4_exp":
+                return FakeConfig
+            raise KeyError(key)
+
+        def get(self, key, default=None):
+            return default
+
+    monkeypatch.setattr("models.builders.qwen4.model.CONFIG_MAPPING", LazyMappingLike())
+    resolved = Qwen4ExpModel.load_config("org/qwen4-remote")
+    assert resolved.model_type == "qwen4_exp"
+    assert resolved.text_config["model_type"] == "qwen4_exp_text"
+
+    monkeypatch.setattr("models.builders.qwen4.model.CONFIG_MAPPING", {})
+    assert Qwen4ExpModel.load_config("org/qwen4-remote") is None
+
+    monkeypatch.setattr(
+        PretrainedConfig, "get_config_dict", classmethod(lambda cls, name, **kw: ({"model_type": "llama"}, kw))
+    )
+    assert Qwen4ExpModel.load_config("org/llama") is None
+
+    def raise_missing(cls, name, **kw):
+        raise OSError("repo not found")
+
+    monkeypatch.setattr(PretrainedConfig, "get_config_dict", classmethod(raise_missing))
+    assert Qwen4ExpModel.load_config("org/missing") is None
+
+
+def test_qwen4_moe_fp8_accepted_by_check_extra_options(monkeypatch):
+    import models.builder as builder_module  # noqa: PLC0415
+
+    fake_config = SimpleNamespace(
+        model_type="qwen4_moe",
+        quantization_config={"quant_method": "fp8"},
+        vision_config=SimpleNamespace(out_hidden_size=128),
+    )
+    monkeypatch.setattr(builder_module, "get_hf_details", lambda *args, **kwargs: {"hf_config": fake_config})
+    extra_options = {"use_paged_attention": "true", "exclude_embeds": "true", "num_blocks": "16"}
+    builder_module.check_extra_options("org/qwen4", "", "", "int4", "webgpu", "", extra_options)
+    assert extra_options["hf_details"]["hf_config"] is fake_config
+
+
+def test_qwen4_loader_converts_non_compact_fp8_block_for_matmul_quantized():
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
+
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_type = "fp8"
+    loader.quant_attrs = {}
+
+    model = object.__new__(Qwen4ExpTextModel)
+    model.compact_fp8_export = False
+    model.io_dtype = ir.DataType.FLOAT16
+    model.use_paged_attention = True
+    model.hidden_rows_dim = "num_tokens"
+    model.make_graph("fp8_block_non_compact")
+    weight = torch.ones((4, 128), dtype=torch.float8_e4m3fn)
+    scale_inv = torch.tensor([[0.5]], dtype=torch.float32)
+    matmul = SimpleNamespace(weight=weight, bias=None, weight_scale_inv=scale_inv, quant_type="none")
+    loader.convert_fp8_linear(matmul, "model.language_model.layers.0.proj")
+    assert matmul.quant_type == "fp8"
+    assert matmul.block_size == 128
+    assert tuple(matmul.weight_scale.shape) == (4, 1)
+
+    name = model.make_matmul_quantized(matmul, "/model/layers.0/proj/MatMul", "x")
+    assert name == "/model/layers.0/proj/MatMul"
+    node = next(n for n in model.graph if n.op_type == "MatMulBlockQuantizedFp8Weight")
+    assert node.attributes["block_size"].value == 128
+
+    bad_matmul = SimpleNamespace(
+        weight=weight, bias=None, weight_scale_inv=torch.ones((2, 2), dtype=torch.float32), quant_type="none"
+    )
+    with pytest.raises(ValueError, match="FP8"):
+        loader.convert_fp8_linear(bad_matmul, "model.language_model.layers.0.bad")
+
+
+def test_qwen4_pack_fp8_experts_int4_preserves_small_scales_and_rejects_overflow():
+    from models.loaders.qwen4 import pack_fp8_experts_int4  # noqa: PLC0415
+
+    # Small nonzero FP8 block whose ideal signed scale (~5.96e-8) is representable in FP16 subnormals.
+    small_w = torch.full((4, 32), 1.0, dtype=torch.float8_e4m3fn)
+    small_scale = torch.tensor([[4.7683716e-7]], dtype=torch.float32)
+    proj = SimpleNamespace(weight=small_w, weight_scale_inv=small_scale)
+    experts = SimpleNamespace(**{"0": SimpleNamespace(gate_proj=proj, up_proj=proj, down_proj=proj)})
+
+    packed = pack_fp8_experts_int4(experts, num_experts=1, block_size=32, scale_dtype=torch.float16)
+    assert torch.isfinite(packed.down_scales).all()
+    assert (packed.down_scales != 0).all()
+    # Reconstruct quantized nibbles and confirm nonzero signal was preserved instead of zeroed out.
+    q = packed.down_qweight[0].to(torch.int16)
+    lo = (q & 0xF) - 8
+    hi = ((q >> 4) & 0xF) - 8
+    dequant = torch.stack((lo, hi), dim=-1).reshape(4, 32).float() * packed.down_scales[0].float()
+    assert torch.allclose(dequant, torch.full((4, 32), 4.7683716e-7), rtol=0.15, atol=1e-7)
+
+    # Overflowing scale (> FP16 max 65504) must fail explicitly instead of emitting inf scales.
+    huge_w = torch.full((4, 32), 256.0, dtype=torch.float8_e4m3fn)
+    huge_scale = torch.tensor([[1.0e5]], dtype=torch.float32)
+    huge_proj = SimpleNamespace(weight=huge_w, weight_scale_inv=huge_scale)
+    huge_experts = SimpleNamespace(**{"0": SimpleNamespace(gate_proj=huge_proj, up_proj=huge_proj, down_proj=huge_proj)})
+    with pytest.raises(ValueError, match="overflows"):
+        pack_fp8_experts_int4(huge_experts, num_experts=1, block_size=32, scale_dtype=torch.float16)
+
+
+def test_block_drafter_fp8_lm_head_pre_nbits_adoption_and_native_fp8_guard():
+    from models.builders.block_drafter import BlockDrafterBuilder  # noqa: PLC0415
+
+    def make_drafter(target_init_name, lm_head_quant, scale_shape=(1, 1)):
+        drafter = object.__new__(BlockDrafterBuilder)
+        drafter.make_graph("drafter_lm_head")
+        drafter.vocab_size = 16
+        drafter.hidden_size = 32
+        drafter.io_dtype = ir.DataType.FLOAT16
+        drafter.external_dtype = ir.DataType.FLOAT16
+        drafter.lm_head_quant = dict(lm_head_quant) if lm_head_quant is not None else None
+        drafter.lm_head_adoption = None
+        drafter.weights = {
+            "lm_head.weight": torch.ones((16, 32), dtype=torch.float8_e4m3fn),
+            "lm_head.weight_scale_inv": torch.ones(scale_shape, dtype=torch.float32),
+        }
+        target = Model.__new__(Model)
+        target.make_graph("target")
+        if target_init_name is not None:
+            target.make_initializer(torch.ones((1,), dtype=torch.float32), target_init_name)
+        drafter.target_model = target.model
+        return drafter
+
+    # Pre-to_nbits compact target has float `lm_head.MatMul.weight` -> drafter must adopt target MatMulNBits.
+    d_adopt = make_drafter("lm_head.MatMul.weight", {"bits": 4, "block_size": 32, "adopt_target": True})
+    d_adopt.make_lm_head("hidden")
+    assert d_adopt.lm_head_adoption is not None
+    assert any(n.op_type == "MatMulNBits" for n in d_adopt.graph)
+
+    # Native block-FP8 target has `lm_head.MatMul.fp8_weight` -> drafter must clear lm_head_quant and emit FP8 head.
+    d_fp8 = make_drafter("lm_head.MatMul.fp8_weight", {"bits": 4, "block_size": 32, "adopt_target": True})
+    d_fp8.make_lm_head("hidden")
+    assert d_fp8.lm_head_adoption is None
+    assert d_fp8.lm_head_quant is None
+    assert any(n.op_type == "MatMulBlockQuantizedFp8Weight" for n in d_fp8.graph)
+
+    # Malformed block scale shape must fail explicitly before repeat_interleave.
+    d_bad = make_drafter(None, {"bits": 4, "block_size": 32, "adopt_target": False}, scale_shape=(2, 2))
+    with pytest.raises(ValueError, match="FP8 LM head block scale"):
+        d_bad.make_lm_head("hidden")
+
+
+def test_qwen4_existing_cache_dir_is_not_removed_on_expert_storage_cleanup(tmp_path, monkeypatch):
+    existing_cache = tmp_path / "preexisting_cache"
+    existing_cache.mkdir()
+    model = object.__new__(Qwen4ExpTextModel)
+    model.cache_dir = str(existing_cache)
+    model.make_graph("compact_experts_existing_cache")
+    model.make_initializer(torch.ones((2, 4), dtype=torch.uint8), "model.layers.0.mlp.moe.fc1.weight")
+    model.make_initializer(torch.ones((2, 2), dtype=torch.float16), "model.layers.0.mlp.moe.fc1.scales")
+    model.make_initializer(torch.ones((2, 4), dtype=torch.uint8), "model.layers.0.mlp.moe.fc2.weight")
+    model.make_initializer(torch.ones((2, 2), dtype=torch.float16), "model.layers.0.mlp.moe.fc2.scales")
+    model.make_moe_expert_names = lambda layer_id: {
+        "gate_up_weight": f"model.layers.{layer_id}.mlp.moe.fc1.weight",
+        "gate_up_scales": f"model.layers.{layer_id}.mlp.moe.fc1.scales",
+        "down_weight": f"model.layers.{layer_id}.mlp.moe.fc2.weight",
+        "down_scales": f"model.layers.{layer_id}.mlp.moe.fc2.scales",
+    }
+    model.stage_compact_experts(0)
+    monkeypatch.setattr(Model, "save_model", lambda self, out_dir: None)
+    model.save_model(str(tmp_path / "out"))
+    assert existing_cache.is_dir()
+
+
+def test_qwen4_tokenizer_compat_fallback_and_processing_separation(tmp_path, monkeypatch):
+    import builder as builder_module  # noqa: PLC0415
+    from transformers import AutoTokenizer  # noqa: PLC0415
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    compat = ckpt / "tokenizer-compat"
+    fake_config = SimpleNamespace(architectures=["Qwen4MoeForConditionalGeneration"])
+    fail_root = {"value": False}
+
+    def fake_from_pretrained(name, **kwargs):
+        if fail_root["value"] and name == str(ckpt):
+            raise ValueError("incompatible root tokenizer")
+        return SimpleNamespace(bos_token_id=1, eos_token_id=2, pad_token_id=0, get_vocab=dict)
+
+    monkeypatch.setattr(builder_module.AutoConfig, "from_pretrained", lambda *args, **kwargs: fake_config)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", fake_from_pretrained)
+
+    # Without tokenizer-compat directory: stays on hf_name
+    details = builder_module.get_hf_details(str(ckpt), str(ckpt), str(tmp_path / "cache"), {})
+    assert details["tokenizer_name"] == str(ckpt)
+
+    # With tokenizer-compat directory AND valid root tokenizer: keeps root tokenizer
+    compat.mkdir()
+    details = builder_module.get_hf_details(str(ckpt), str(ckpt), str(tmp_path / "cache"), {})
+    assert details["tokenizer_name"] == str(ckpt)
+
+    # With tokenizer-compat directory AND failing root tokenizer: falls back to tokenizer-compat
+    fail_root["value"] = True
+    details = builder_module.get_hf_details(str(ckpt), str(ckpt), str(tmp_path / "cache"), {})
+    assert details["tokenizer_name"] == str(compat)
+    fail_root["value"] = False
+
+    # Remote Hugging Face repo ID stays unchanged
+    details = builder_module.get_hf_details("Qwen/Qwen4-Test", "", str(tmp_path / "cache"), {})
+    assert details["tokenizer_name"] == "Qwen/Qwen4-Test"
+
+    # With explicit model_specific_hf tokenizer override: preserves override
+    details = builder_module.get_hf_details(
+        str(ckpt),
+        str(ckpt),
+        str(tmp_path / "cache"),
+        {"_model_specific_hf": {"base_model": str(ckpt), "tokenizer": "explicit/tok"}},
+    )
+    assert details["tokenizer_name"] == "explicit/tok"
+
+    # save_processing uses tokenizer_name_or_path for tokenizer while keeping model_name_or_path for image processor
+    saved = {}
+    monkeypatch.setattr(
+        "models.builders.base.AutoTokenizer.from_pretrained",
+        lambda name, **kwargs: (
+            saved.setdefault("tok_src", name)
+            and SimpleNamespace(save_pretrained=lambda out: saved.setdefault("tok_out", out))
+        ),
+    )
+    monkeypatch.setattr(
+        "models.builders.qwen4.model.save_image_processor",
+        lambda name, extra, out, token: saved.update(img_src=name, img_out=out),
+    )
+    wrapper = object.__new__(Qwen4ExpModel)
+    wrapper.text_only = False
+    wrapper.hf_token = True
+    wrapper.decoder = object.__new__(Model)
+    wrapper.decoder.hf_token = True
+    wrapper.decoder.hf_remote = False
+    wrapper.decoder.context_length = 128
+    wrapper.decoder.extra_options = {"tokenizer_name_or_path": str(compat)}
+    wrapper.save_processing(str(ckpt), {}, str(tmp_path / "out"))
+    assert saved["tok_src"] == str(compat)
+    assert saved["img_src"] == str(ckpt)
+
+
+def test_qwen4_fp8_hyperconnections_and_fp32_expert_scales_and_dflash_fp8_head():
+    from models.builders.block_drafter import BlockDrafterBuilder  # noqa: PLC0415
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
+
+    # 1) FP8 hyperconnection down/inject projections: loader unpacks for compact export, converts to fp8 for native.
+    for compact in (True, False):
+        loader = object.__new__(Qwen4ModeloptModel)
+        loader.quant_type = "fp8"
+        loader.quant_attrs = {"compact_fp8_to_int4": compact}
+
+        model = object.__new__(Qwen4ExpTextModel)
+        model.io_dtype = ir.DataType.FLOAT16
+        model.compact_fp8_export = compact
+        record_calls(model, ["make_matmul", "make_split"])
+        down = SimpleNamespace(
+            weight=torch.ones((128, 128), dtype=torch.float8_e4m3fn),
+            weight_scale_inv=torch.full((1, 1), 0.5),
+            out_features=128,
+            quant_type="none",
+        )
+        inject = SimpleNamespace(
+            weight=torch.full((4, 128), 2.0, dtype=torch.float8_e4m3fn),
+            weight_scale_inv=torch.full((1, 1), 0.25),
+            out_features=4,
+            quant_type="none",
+        )
+        loader.convert_fp8_linear(down, "attn_hyper_connection.input_mix_weight_down")
+        loader.convert_fp8_linear(inject, "attn_hyper_connection.block_inject_weight")
+        hc = SimpleNamespace(input_mix_weight_down=down, block_inject_weight=inject)
+        down_name, inject_name = model.make_hyper_connection_down_inject_proj("/hc", hc, "norm", ["num_tokens"])
+        assert down_name.endswith("input_mix_weight_down/MatMul")
+        assert inject_name.endswith("block_inject_weight/MatMul")
+        matmuls = [call for call in model.calls if call[0] == "make_matmul"]
+        if compact:
+            assert len(matmuls) == 1
+            assert matmuls[0][1][0].weight.shape == (132, 128)
+            torch.testing.assert_close(matmuls[0][1][0].weight[:128], torch.full((128, 128), 0.5))
+            torch.testing.assert_close(matmuls[0][1][0].weight[128:], torch.full((4, 128), 0.5))
+        else:
+            assert len(matmuls) == 2
+
+    # 2) FP32 I/O preserves FP32 expert scales so large finite scales (1e8) do not overflow to Inf.
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_type = "fp8"
+    loader.quant_attrs = {
+        "compact_fp8_to_int4": True,
+        "compact_moe_block_size": 32,
+        "compact_moe_scale_dtype": torch.float32,
+    }
+    proj = SimpleNamespace(
+        weight=torch.ones((128, 128), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=torch.full((1, 1), 1e8, dtype=torch.float32),
+    )
+    experts = SimpleNamespace(**{"0": SimpleNamespace(gate_proj=proj, up_proj=proj, down_proj=proj)})
+    packed = loader.pack_compact_experts(experts, 1)
+    assert packed.gate_up_scales.dtype == torch.float32
+    assert torch.isfinite(packed.gate_up_scales).all()
+    assert packed.down_scales.dtype == torch.float32
+    assert torch.isfinite(packed.down_scales).all()
+
+    # 3) DFlash2 block drafter adopts converted target INT4 LM head when target checkpoint has block-FP8 lm_head.
+    drafter = object.__new__(BlockDrafterBuilder)
+    drafter.vocab_size = 128
+    drafter.hidden_size = 128
+    drafter.io_dtype = ir.DataType.FLOAT16
+    drafter.external_dtype = ir.DataType.FLOAT16
+    drafter.weights = {
+        "lm_head.weight": torch.ones((128, 128), dtype=torch.float8_e4m3fn),
+        "lm_head.weight_scale_inv": torch.ones((1, 1), dtype=torch.float32),
+    }
+    drafter.lm_head_quant = {"bits": 4, "block_size": 32, "prepack": 0, "adopt_target": True}
+    target_graph = ir.Graph([], [], nodes=[], opset_imports={"": 21}, name="target")
+    for init_name in ("lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"):
+        t = ir.tensor(np.zeros((1,), dtype=np.uint8), name=init_name)
+        target_graph.register_initializer(
+            ir.Value(name=init_name, type=ir.TensorType(t.dtype), shape=t.shape, const_value=t)
+        )
+    drafter.target_model = ir.Model(target_graph, ir_version=10)
+    record_calls(drafter, ["make_node", "make_value", "make_initializer"])
+    drafter.out = lambda name: f"{name}/output_0"
+    drafter.make_lm_head("hsel", "num_sample")
+    assert emitted_nodes(drafter)[0][0] == "MatMulNBits"
+    assert drafter.lm_head_adoption["op_type"] == "MatMulNBits"
+
+
+def test_qwen4_compact_fp8_rejects_use_qdq_and_configures_mtp(monkeypatch):
+    from quantization.quant_config import QuantConfig  # noqa: PLC0415
+
+    config = QuantConfig.from_dict(
+        {"io_dtype": "fp16", "weights": {"type": "int4"}, "moe": {"type": "int4", "block_size": 64}}
+    )
+    wrapper = object.__new__(Qwen4ExpModel)
+    wrapper.decoder = SimpleNamespace(quant_type="fp8", quant_config=config, compact_fp8_export=True)
+    wrapper.mtp_attrs = {"multimodal_rotary": False}
+    captured = {}
+
+    def mtp_builder(cfg, io_dtype, onnx_dtype, ep, cache_dir, extra_options, multimodal_rotary=False):
+        captured.update(onnx_dtype=onnx_dtype, options=extra_options)
+        return SimpleNamespace(sparse_indexer_attrs={"index_share": {"enabled": True}})
+
+    monkeypatch.setitem(Qwen4ExpModel.make_mtp_model.__globals__, "Qwen4ExpMTPTextModel", mtp_builder)
+    wrapper.make_mtp_model(
+        SimpleNamespace(),
+        ir.DataType.FLOAT16,
+        ir.DataType.INT4,
+        "webgpu",
+        None,
+        {"_quant_config": config, "aux_hidden_state_layers": "2,4", "text_only": True},
+    )
+    assert captured["onnx_dtype"] == ir.DataType.INT4
+    assert captured["options"]["_quant_config"].weights.type == "int4"
+    assert captured["options"]["_quant_config"].moe.type == "int4"
+    assert "aux_hidden_state_layers" not in captured["options"]
+
+    # Reject use_qdq=True under compact_fp8_export
+    qdq_config = QuantConfig.from_dict(
+        {
+            "io_dtype": "fp16",
+            "weights": {"type": "int4"},
+            "moe": {"type": "int4", "block_size": 64},
+            "format": {"use_qdq": True},
+        }
+    )
+    text_config = tiny_qwen4_config()
+    text_config.quantization_config = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    with pytest.raises(ValueError, match="use_qdq=True"):
+        Qwen4ExpTextModel(
+            text_config,
+            ir.DataType.FLOAT16,
+            ir.DataType.INT4,
+            "webgpu",
+            "",
+            {"text_only": True, "_quant_config": qdq_config},
+        )
+
+
+def test_standard_branchwise_rms_norm_fp16_emits_fusable_simplified_layernorm(tmp_path):
+    model = object.__new__(Qwen4ExpTextModel)
+    model.ep = "webgpu"
+    model.io_dtype = ir.DataType.FLOAT16
+    model.compact_fp8_export = True
+    model.use_paged_attention = False
+    model.hidden_size = 8
+    model.hyper_connection_attrs = {"num_branches": 4, "hidden_size": 32}
+    model.layernorm_attrs = {"epsilon": 1e-6}
+    model.values = {}
+    model.node_names = set()
+    model.quant_attrs = {"nodes_to_exclude": []}
+    model.extra_options = {}
+    model.make_graph("branchwise_rms_fusable")
+    model.make_ep_expansions_init()
+
+    rng = np.random.default_rng(7)
+    x_fp16 = rng.normal(size=(2, 3, 32)).astype(np.float16)
+    weight = torch.from_numpy(rng.normal(size=32).astype(np.float32))
+
+    model.graph.inputs.append(model.make_value("streams", ir.DataType.FLOAT16, list(x_fp16.shape)))
+    output = model.make_branchwise_rms_norm("/norm", "streams", SimpleNamespace(weight=weight), 8)
+    model.graph.outputs.append(model.values[output])
+    assert [node.op_type for node in model.graph if node.op_type != "Constant"] == [
+        "Reshape",
+        "SimplifiedLayerNormalization",
+        "Reshape",
+        "Mul",
+    ]
+    assert model.graph.initializers["norm.norm_scale"].dtype == ir.DataType.FLOAT16
+    assert model.graph.initializers["norm.weight"].dtype == ir.DataType.FLOAT16
+
+    path = tmp_path / "branchwise_rms.onnx"
+    ir.save(model.model, path)
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    actual = session.run(None, {"streams": x_fp16})[0]
+
+    grouped = x_fp16.astype(np.float32).reshape(2, 3, 4, 8)
+    inv_rms = 1.0 / np.sqrt(np.mean(grouped**2, axis=-1, keepdims=True) + 1e-6)
+    normalized = (grouped * inv_rms).reshape(2, 3, 32).astype(np.float16)
+    expected = (normalized * (weight.numpy() + 1.0).astype(np.float16)).astype(np.float16)
+    np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3)
+
+
+def test_qwen4_compact_fp8_large_finite_weight_quantizes_without_fp16_overflow():
+    model = object.__new__(Qwen4ExpTextModel)
+    model.ep = "webgpu"
+    model.io_dtype = ir.DataType.FLOAT16
+    model.onnx_dtype = ir.DataType.INT4
+    model.compact_fp8_export = True
+    model.use_paged_attention = False
+    model.values = {}
+    model.node_names = set()
+    model.quant_type = "fp8"
+    model.quantization_algo = "default"
+    model.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul",),
+        "nodes_to_exclude": [],
+        "use_qdq": False,
+    }
+    model.matmul_attrs = {"weights_prepacked": 0}
+    model.extra_options = {}
+    model.make_graph("large_fp8_linear")
+    model.graph.inputs.append(model.make_value("x", ir.DataType.FLOAT16, [1, 1, 32]))
+    # Finite FP8 weight 448 * 256 = 114688 overflows FP16 (max 65504) but INT4 scale (-14336) fits FP16.
+    w = torch.full((32, 32), 114688.0, dtype=torch.float32)
+    name = model.make_matmul_float(SimpleNamespace(weight=w), "/proj/MatMul", "x")
+    model.graph.outputs.append(model.values[f"{name}/output_0"])
+
+    quantized = model.to_nbits()
+    scales = quantized.graph.initializers["proj.MatMul.weight_scales"]
+    assert scales.dtype == ir.DataType.FLOAT16
+    scale_arr = scales.const_value.numpy()
+    assert np.isfinite(scale_arr).all()
+    np.testing.assert_allclose(scale_arr, -14336.0)
+
+    # Excluded from quantization -> unquantized FP32 overflow must raise clearly instead of casting to Inf.
+    model2 = object.__new__(Qwen4ExpTextModel)
+    model2.ep = "webgpu"
+    model2.io_dtype = ir.DataType.FLOAT16
+    model2.onnx_dtype = ir.DataType.INT4
+    model2.compact_fp8_export = True
+    model2.use_paged_attention = False
+    model2.values = {}
+    model2.node_names = set()
+    model2.quant_type = "fp8"
+    model2.quantization_algo = "default"
+    model2.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul",),
+        "nodes_to_exclude": ["/proj/MatMul"],
+        "use_qdq": False,
+    }
+    model2.matmul_attrs = {"weights_prepacked": 0}
+    model2.extra_options = {}
+    model2.make_graph("large_fp8_linear_excluded")
+    model2.graph.inputs.append(model2.make_value("x", ir.DataType.FLOAT16, [1, 1, 32]))
+    name2 = model2.make_matmul_float(SimpleNamespace(weight=w), "/proj/MatMul", "x")
+    model2.graph.outputs.append(model2.values[f"{name2}/output_0"])
+    with pytest.raises(ValueError, match="overflows FLOAT16"):
+        model2.to_nbits()
+
+
+def test_qwen4_pack_fp8_experts_rerounds_nibbles_after_fp16_scale_cast():
+    import models.loaders.qwen4 as qwen4_loader  # noqa: PLC0415
+
+    # Construct a block whose exact FP32 scale rounds noticeably when cast to FP16 so nibbles change.
+    block = torch.zeros((1, 32), dtype=torch.float32)
+    block[0, 0] = -8.0 * 1.00048828125  # scale = 1.00048828125 -> FP16 rounds to 1.0
+    block[0, 1] = 3.501  # 3.501 / 1.000488 = 3.499 -> rounds to 3; 3.501 / 1.0 = 3.501 -> rounds to 4
+    weight_fp8 = torch.zeros((1, 32), dtype=torch.float8_e4m3fn)
+    scale_inv = torch.ones((1, 1), dtype=torch.float32)
+    proj = SimpleNamespace(weight=weight_fp8, weight_scale_inv=scale_inv)
+    experts = SimpleNamespace(**{"0": SimpleNamespace(gate_proj=proj, up_proj=proj, down_proj=proj)})
+
+    orig_unpack = qwen4_loader.unpack_block_fp8
+    try:
+        qwen4_loader.unpack_block_fp8 = lambda _p: block.clone()
+        packed = qwen4_loader.pack_fp8_experts_int4(experts, 1, 32, scale_dtype=torch.float16)
+    finally:
+        qwen4_loader.unpack_block_fp8 = orig_unpack
+
+    assert float(packed.down_scales[0, 0, 0].item()) == 1.0
+    byte0 = int(packed.down_qweight[0, 0, 0].item())
+    nibble1 = ((byte0 >> 4) & 0xF) - 8
+    assert nibble1 == 4
+
+
+def test_standard_branchwise_rms_norm_bf16_weight_adds_one_in_fp32():
+    model = object.__new__(Qwen4ExpTextModel)
+    model.ep = "webgpu"
+    model.io_dtype = ir.DataType.FLOAT16
+    model.compact_fp8_export = True
+    model.use_paged_attention = False
+    model.hidden_size = 4
+    model.hyper_connection_attrs = {"num_branches": 2, "hidden_size": 8}
+    model.layernorm_attrs = {"epsilon": 1e-6}
+    model.values = {}
+    model.node_names = set()
+    model.quant_attrs = {"nodes_to_exclude": []}
+    model.extra_options = {}
+    model.make_graph("bf16_norm_plus_one")
+    model.make_ep_expansions_init()
+    model.graph.inputs.append(model.make_value("streams", ir.DataType.FLOAT16, [1, 1, 8]))
+    # 2^-8 = 0.00390625 is lost in BF16 (1.0 + 2^-8 == 1.0) but exact in FP16!
+    bf16_weight = torch.full((8,), 2.0**-8, dtype=torch.bfloat16)
+    model.make_branchwise_rms_norm("/norm", "streams", SimpleNamespace(weight=bf16_weight), 4)
+    stored = model.graph.initializers["norm.weight"].const_value.numpy()
+    np.testing.assert_allclose(stored, np.full((8,), 1.0 + 2.0**-8, dtype=np.float16))
+
+
+def test_make_dflash2_model_passes_decoder_graph_when_exclude_embeds_true(monkeypatch, tmp_path):
+    from models.builders.mtp import BlockDrafterModel  # noqa: PLC0415
+
+    captured = {}
+
+    class DummyDFlash2:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+        def make_model(self):
+            pass
+
+    import models.builders.dflash2 as dflash2_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(dflash2_mod, "DFlash2Builder", DummyDFlash2)
+    decoder_model = object()
+    embed_model = object()
+    host = object.__new__(BlockDrafterModel)
+    host.dflash2_path = str(tmp_path)
+    host.dflash2_attrs = {
+        "io_dtype": ir.DataType.FLOAT16,
+        "num_draft_tokens": 7,
+        "precision": "int4",
+        "quant_config": None,
+        "compute_dtype": ir.DataType.FLOAT16,
+    }
+    host.block_drafter_quant = lambda *a: None
+    host.block_drafter_lm_head_quant = lambda: None
+    host.block_drafter_embed_quant = lambda: None
+    host.decoder = SimpleNamespace(
+        model_name_or_path=str(tmp_path),
+        cache_dir=str(tmp_path),
+        hf_token=None,
+        attention_attrs={"paged_block_size": 256},
+        context_length=4096,
+        ep="cuda",
+        exclude_embeds=True,
+        model=decoder_model,
+        embedding_model=SimpleNamespace(model=embed_model),
+    )
+    host.make_dflash2_model(str(tmp_path))
+    assert captured["target_model"] is decoder_model
+    assert captured["exclude_embeds"] is True
+
+
+def test_qwen4_compact_package_save_model_is_repeatable(tmp_path):
+    embedding = SimpleNamespace(
+        layer_multipliers=torch.tensor([0, 1, 2], dtype=torch.int64),
+        ngram_heads_vocab_sizes=torch.tensor([7, 7, 7, 7], dtype=torch.int64),
+        ngram_heads_offsets=torch.tensor([0, 7, 14, 21], dtype=torch.int64),
+        eos_token_id=0,
+        ngram_embedding=torch.nn.Embedding(28, 8),
+    )
+    ple = SimpleNamespace(ple_embedding=embedding)
+    text_config = SimpleNamespace(ngram_size=3, heads_per_ngram=2, ple_embed_dim=8, ple_layer_ids=[2])
+
+    decoder = Model.__new__(Model)
+    decoder.make_graph("compact_decoder")
+    decoder.make_initializer(torch.ones(8), "decoder.weight")
+    decoder.filename = "model.onnx"
+    decoder.cache_dir = str(tmp_path / "cache")
+    decoder.quant_type = None
+    decoder.onnx_dtype = ir.DataType.FLOAT16
+    decoder.io_dtype = ir.DataType.FLOAT16
+    decoder.use_paged_attention = True
+    decoder.ple_attrs = {"layer_ids": {1}}
+    decoder.hidden_size = 8
+    decoder.compact_fp8_export = True
+    decoder.engram_weights = ple
+    reloads = []
+    decoder.load_weights = lambda _: reloads.append(1) or SimpleNamespace(
+        model=SimpleNamespace(language_model=SimpleNamespace(layers=[None, SimpleNamespace(ple=ple)]))
+    )
+
+    wrapper = object.__new__(Qwen4ExpModel)
+    wrapper.text_only = True
+    wrapper.input_path = "unused"
+    wrapper.extra_options = {}
+    wrapper.config = SimpleNamespace(text_config=text_config)
+    wrapper.decoder = decoder
+    wrapper.mtp = None
+    wrapper.dflash2 = None
+
+    out1 = tmp_path / "save1"
+    out2 = tmp_path / "save2"
+    out1.mkdir()
+    out2.mkdir()
+    wrapper.save_model(out1)
+    assert not hasattr(decoder, "engram_weights")
+    assert reloads == []
+    wrapper.save_model(out2)
+    assert reloads == [1]
+    assert (out2 / "engram.onnx").is_file()
+
+
+def test_qwen4_compact_package_save_model_reloads_ple_with_deferred_modelopt_loader(tmp_path):
+    from safetensors.torch import save_file  # noqa: PLC0415
+
+    import models.loaders.qwen4 as qwen4_loader  # noqa: PLC0415
+
+    model_dir = tmp_path / "fp8_ckpt"
+    model_dir.mkdir()
+    config = {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "quantization_config": {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+            "activation_scheme": "dynamic",
+        },
+        "text_config": {
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "eos_token_id": 0,
+            "num_experts": 1,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ple_embed_dim": 8,
+            "ple_layer_ids": [2],
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(config))
+    tensors = {
+        "model.language_model.embed_tokens.weight": torch.zeros((16, 8), dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros((16, 8), dtype=torch.bfloat16),
+        "model.language_model.norm.weight": torch.ones((8,), dtype=torch.bfloat16),
+        "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": torch.tensor([0, 1, 2], dtype=torch.int64),
+        "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": torch.tensor([7, 7, 7, 7], dtype=torch.int64),
+        "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": torch.tensor([0, 7, 14, 21], dtype=torch.int64),
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight": torch.randn((28, 8), dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(model_dir / "model.safetensors"))
+
+    quant_attrs = {"compact_fp8_to_int4": True, "stream_qwen4_engram": True}
+
+    def load_deferred(path):
+        loader = qwen4_loader.Qwen4ModeloptModel(
+            "fp8", str(path), q_size=8, kv_size=8, intermediate_size=16, num_layers=2, quant_attrs=quant_attrs
+        )
+        assert loader.layers == []
+        return loader
+
+    initial_loader = load_deferred(model_dir)
+    cached_ple = initial_loader.load_ple(1)
+
+    decoder = Model.__new__(Model)
+    decoder.make_graph("compact_deferred_decoder")
+    decoder.make_initializer(torch.ones(8), "decoder.weight")
+    decoder.filename = "model.onnx"
+    decoder.cache_dir = str(tmp_path / "cache")
+    decoder.quant_type = "fp8"
+    decoder.quant_attrs = {"use_qdq": False}
+    decoder.onnx_dtype = ir.DataType.FLOAT16
+    decoder.io_dtype = ir.DataType.FLOAT16
+    decoder.use_paged_attention = True
+    decoder.ple_attrs = {"layer_ids": {1}}
+    decoder.hidden_size = 8
+    decoder.compact_fp8_export = True
+    decoder.engram_weights = cached_ple
+    decoder.load_weights = load_deferred
+
+    wrapper = object.__new__(Qwen4ExpModel)
+    wrapper.text_only = True
+    wrapper.input_path = str(model_dir)
+    wrapper.extra_options = {}
+    wrapper.config = SimpleNamespace(
+        text_config=SimpleNamespace(ngram_size=3, heads_per_ngram=2, ple_embed_dim=8, ple_layer_ids=[2])
+    )
+    wrapper.decoder = decoder
+    wrapper.mtp = None
+    wrapper.dflash2 = None
+
+    out1 = tmp_path / "deferred_save1"
+    out2 = tmp_path / "deferred_save2"
+    out1.mkdir()
+    out2.mkdir()
+    wrapper.save_model(out1)
+    assert not hasattr(decoder, "engram_weights")
+    wrapper.save_model(out2)
+    assert (out2 / "engram.onnx").is_file()
+
+
+def test_qwen4_compact_fp8_rejects_uint4_and_asymmetric(tmp_path):
+    from quantization.quant_config import QuantConfig  # noqa: PLC0415
+
+    cfg = tiny_qwen4_config()
+    cfg.quantization_config = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    with pytest.raises(ValueError, match="requires symmetric INT4"):
+        Qwen4ExpTextModel(cfg, ir.DataType.FLOAT16, ir.DataType.UINT4, "webgpu", str(tmp_path), {"text_only": True})
+
+    asym_cfg = QuantConfig.from_dict({"io_dtype": "fp16", "weights": {"type": "int4", "symmetric": False}})
+    with pytest.raises(ValueError, match="requires symmetric INT4"):
+        Qwen4ExpTextModel(
+            cfg,
+            ir.DataType.FLOAT16,
+            ir.DataType.INT4,
+            "webgpu",
+            str(tmp_path),
+            {"text_only": True, "_quant_config": asym_cfg},
+        )
+
+
+def test_qwen4_compact_dense_int4_clamps_underflowing_scale():
+    model = object.__new__(Qwen4ExpTextModel)
+    model.ep = "webgpu"
+    model.io_dtype = ir.DataType.FLOAT16
+    model.onnx_dtype = ir.DataType.INT4
+    model.compact_fp8_export = True
+    model.use_paged_attention = False
+    model.values = {}
+    model.node_names = set()
+    model.quant_type = "fp8"
+    model.quantization_algo = "default"
+    model.quant_attrs = {
+        "bits": 4,
+        "matmul_block_size": 32,
+        "is_symmetric": True,
+        "accuracy_level": 4,
+        "op_types_to_quantize": ("MatMul",),
+        "nodes_to_exclude": [],
+        "use_qdq": False,
+    }
+    model.matmul_attrs = {"weights_prepacked": 0}
+    model.extra_options = {}
+    model.make_graph("underflow_dense_int4")
+    model.graph.inputs.append(model.make_value("x", ir.DataType.FLOAT16, [1, 1, 32]))
+    # Row 0 has a tiny nonzero value whose FP32 scale (~1e-8) underflows FP16 smallest subnormal (2^-24).
+    # Row 1 is all zero and must keep a zero scale without producing NaNs.
+    # Row 2 exceeds FP16 max (65504) so make_matmul_float routes this matrix through compact_fp32_weights.
+    w = torch.zeros((3, 32), dtype=torch.float32)
+    w[0, 0] = 8.0e-8
+    w[2, 0] = 70000.0
+    name = model.make_matmul_float(SimpleNamespace(weight=w), "/proj/MatMul", "x")
+    model.graph.outputs.append(model.values[f"{name}/output_0"])
+
+    nbits_model = model.to_nbits()
+    inits = nbits_model.graph.initializers
+    scale_key = next(k for k in inits if k.endswith("_scales") or k.endswith("_scale"))
+    qw_key = next(k for k in inits if "_Q4" in k)
+    scales = inits[scale_key].const_value.numpy()
+    assert scales.dtype == np.float16
+    assert np.isfinite(scales).all()
+    min_fp16 = float(np.nextafter(np.float16(0.0), np.float16(1.0)))
+    assert abs(float(scales.reshape(3, 1)[0, 0])) == pytest.approx(min_fp16)
+    assert float(scales.reshape(3, 1)[1, 0]) == 0.0
+    assert abs(float(scales.reshape(3, 1)[2, 0])) > 1000.0
+    qw = inits[qw_key].const_value.numpy().reshape(3, 1, 16)
+    nibble0 = int(qw[0, 0, 0] & 0xF) - 8
+    assert abs(nibble0) == 1
+
+
+

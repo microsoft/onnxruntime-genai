@@ -24,6 +24,7 @@ class Qwen4ExpMTPTextModel(Qwen4ExpTextModel):
         extra_options = copy.deepcopy(extra_options)
         extra_options["num_hidden_layers"] = 1
         extra_options["text_only"] = True
+        extra_options.pop("aux_hidden_state_layers", None)
         super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
         self.make_sparse_rotary_init(multimodal_rotary)
 
