@@ -363,7 +363,16 @@ struct ProviderOptions_Element : JSON::Element {
   explicit ProviderOptions_Element(Config::ProviderOptions& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
-    v_.options.emplace_back(name, JSON::Get<std::string_view>(value));
+    // An overlay (runtime profile or Config::Overlay) re-enters an existing provider entry: a key it sets replaces
+    // the earlier value instead of adding a duplicate, so every consumer sees the same (last) value.
+    const auto new_value = JSON::Get<std::string_view>(value);
+    for (auto& [key, existing] : v_.options) {
+      if (key == name) {
+        existing = new_value;
+        return;
+      }
+    }
+    v_.options.emplace_back(name, new_value);
   }
 
   JSON::Element& OnObject(std::string_view name) override {
@@ -947,6 +956,13 @@ struct StateUpdate_Element : JSON::Element {
         throw std::runtime_error("Decoder state update key_head_count must be positive");
       }
       v_.key_head_count = static_cast<int>(count);
+    } else if (name == "transitions_per_token") {
+      const auto count = SafeDoubleToInt64(
+          JSON::Get<double>(value), "model.decoder.state_groups.state_update.transitions_per_token");
+      if (count < 1 || count > 8) {
+        throw std::runtime_error("Decoder state update transitions_per_token must be in [1, 8]");
+      }
+      v_.transitions_per_token = static_cast<int>(count);
     } else if (name == "compress_ratio") {
       const auto ratio = SafeDoubleToInt64(
           JSON::Get<double>(value), "model.decoder.state_groups.state_update.compress_ratio");
@@ -3823,17 +3839,31 @@ struct RuntimeProfileQwen4Graph_Element : JSON::Element {
   RuntimeProfileQwen4GraphPrefill_Element prefill_;
 };
 
+struct RuntimeProfileMtp_Element : JSON::Element {
+  explicit RuntimeProfileMtp_Element(std::optional<bool>& enabled) : enabled_{enabled} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name != "enabled") throw JSON::unknown_value_error{};
+    enabled_ = JSON::Get<bool>(value);
+  }
+
+ private:
+  std::optional<bool>& enabled_;
+};
+
 struct RuntimeProfileModel_Element : JSON::Element {
   explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v)
       : decoder_{v},
         embedding_{v.embedding_filename},
         dflash2_{v.dflash2_filename},
+        mtp_{v.mtp_enabled},
         qwen4_graph_{v.qwen4_graph_prefill} {}
 
   Element& OnObject(std::string_view name) override {
     if (name == "decoder") return decoder_;
     if (name == "embedding") return embedding_;
     if (name == "dflash2" || name == "ubtree") return dflash2_;
+    if (name == "mtp") return mtp_;
     if (name == "qwen4_graph" || name == "qwen38_graph") {
       CheckQwen4GraphSpelling(graph_spelling_, name, "overlay.model");
       return qwen4_graph_;
@@ -3847,6 +3877,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
   RuntimeProfileDecoder_Element decoder_;
   RuntimeProfileFilename_Element embedding_;
   RuntimeProfileFilename_Element dflash2_;
+  RuntimeProfileMtp_Element mtp_;
   RuntimeProfileQwen4Graph_Element qwen4_graph_;
   std::optional<std::string> graph_spelling_;
 };
@@ -4134,7 +4165,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
-        !profile.overlay.model.decoder_kv_cache &&
+        !profile.overlay.model.decoder_kv_cache && !profile.overlay.model.mtp_enabled &&
         !profile.overlay.model.qwen4_graph_prefill.chunk &&
         !profile.overlay.model.qwen4_graph_prefill.max_chunk &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
@@ -4801,6 +4832,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.dflash2_filename) {
     candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
+  }
+  if (selected->overlay.model.mtp_enabled) {
+    candidate.model.mtp.enabled = *selected->overlay.model.mtp_enabled;
   }
   if (selected->overlay.model.qwen4_graph_prefill.chunk) {
     candidate.model.qwen4_graph.prefill.chunk = *selected->overlay.model.qwen4_graph_prefill.chunk;

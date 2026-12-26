@@ -294,7 +294,8 @@ class FixedStatePool {
   size_t StateUpdateCapacity() const;
   // True when every fixed-state tensor can replay an accepted tree path. Only causal-conv and
   // GatedDeltaNet replay consume accepted node indices; snapshot (PLE) and indexer replay commit a
-  // contiguous token prefix, which would keep rejected tree branches.
+  // contiguous token prefix, which would keep rejected tree branches. The indices address tokens, so a
+  // GatedDeltaNet capsule with several transitions per token cannot replay a tree path either.
   bool SupportsTreeReplay() const;
   size_t PrefixCheckpointCapacity() const;
   size_t AvailablePrefixCheckpoints() const;
