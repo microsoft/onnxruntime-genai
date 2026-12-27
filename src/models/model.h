@@ -22,10 +22,6 @@ namespace Generators {
 
 struct Tokenizer;
 struct MultiModalProcessor;
-struct Logits;
-enum class TokenConsumer { Decoder,
-                           Embedding,
-                           Engram };
 class ThreadPool;
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
@@ -47,6 +43,11 @@ void ApplySessionOptionsFromConfig(
 inline bool SessionCanAccess(const DeviceInterface& session_device, const DeviceInterface& buffer_device) {
   return buffer_device.IsHostAccessible() || buffer_device.GetType() == session_device.GetType();
 }
+
+struct Logits;
+enum class TokenConsumer { Decoder,
+                           Embedding,
+                           Engram };
 
 struct State {
   // `session_device` is the device the ORT session this state drives runs on. Null means the
