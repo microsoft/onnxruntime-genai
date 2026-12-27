@@ -15,13 +15,13 @@ namespace Generators::AMDGPU {
 // CPU memory. k == 0 identifies ArgMax, and positive k identifies TopK.
 class LogitReductions {
  public:
-  void SetDevice(const OrtEpDevice* device);
-  bool Prepare(ONNXTensorElementDataType type, int vocab_size, int k);
-  bool Run(const OrtMemoryInfo& logits_memory, const void* logits, ONNXTensorElementDataType type,
-           int num_rows, int vocab_size, int k, int32_t* ids, float* scores);
+  void Clear();
+  bool Prepare(const OrtValue& row, int vocab_size, int k);
+  bool Run(const OrtValue& row, int vocab_size, int k, int32_t* ids, float* scores);
 
  private:
   using Key = std::tuple<ONNXTensorElementDataType, int, int>;
+  const OrtEpDevice* GetDevice(const OrtMemoryInfo& memory);
   const OrtEpDevice* device_{};
   std::mutex mutex_;
   std::map<Key, std::unique_ptr<OrtSession>> sessions_;

@@ -8,7 +8,9 @@
 #include <initializer_list>
 
 #include "ep/amdgpu/logit_reductions.h"
+#include "ep/amdgpu/interface.h"
 #include "generator/generators.h"
+#include "models/session_options.h"
 #include "models/utils.h"
 
 namespace Generators::AMDGPU {
@@ -34,12 +36,21 @@ void AddNode(OrtGraph& graph, const char* op, const char* name,
     attribute_ptrs.push_back(owned_attributes.back().get());
   }
   std::vector<const char*> input_names(inputs), output_names(outputs);
-  auto node = OrtNode::Create(op, "", name, input_names.data(), input_names.size(), output_names.data(), output_names.size(),
-                              attribute_ptrs.data(), attribute_ptrs.size());
+  OrtNode* raw_node = nullptr;
+  auto* status = Ort::GetModelEditorApi().CreateNode(op, "", name,
+                                                     input_names.data(), input_names.size(),
+                                                     output_names.data(), output_names.size(),
+                                                     attribute_ptrs.data(), attribute_ptrs.size(), &raw_node);
+  // CreateNode clears each attribute slot as it consumes ownership, including
+  // when it fails after consuming some attributes.
+  for (size_t i = 0; i < attribute_ptrs.size(); ++i) {
+    if (!attribute_ptrs[i])
+      owned_attributes[i].release();
+  }
+  Ort::ThrowOnError(status);
+  std::unique_ptr<OrtNode> node(raw_node);
   graph.AddNode(node.get());
   node.release();
-  for (auto& attr : owned_attributes)
-    attr.release();
 }
 
 std::unique_ptr<OrtSession> CreateReductionSession(const OrtEpDevice& device,
@@ -104,42 +115,84 @@ bool SupportsReduction(ONNXTensorElementDataType type, int vocab_size, int k) {
          vocab_size > 0 && k >= 0 && k <= vocab_size && k <= kMaxCandidates;
 }
 
-}  // namespace
-
-void LogitReductions::SetDevice(const OrtEpDevice* device) {
-  std::lock_guard lock(mutex_);
-  if (device_ != device) {
-    sessions_.clear();
-    device_ = device;
-  }
+ONNXTensorElementDataType GetRowType(const OrtValue& row, int vocab_size) {
+  if (!row.IsTensor() || row.GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_GPU)
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+  const auto info = row.GetTensorTypeAndShapeInfo();
+  const auto shape = info->GetShape();
+  if (shape.size() != 3 || shape[0] != 1 || shape[1] != 1 || shape[2] != vocab_size)
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+  return info->GetElementType();
 }
 
-bool LogitReductions::Prepare(ONNXTensorElementDataType type, int vocab_size, int k) {
+bool MatchesMemory(const OrtEpDevice& device, const OrtMemoryInfo& memory) {
+  const auto* info = device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+  return info && info->GetDeviceType() == memory.GetDeviceType() &&
+         info->GetDeviceId() == memory.GetDeviceId() &&
+         info->GetMemoryType() == memory.GetMemoryType() &&
+         info->GetAllocatorName() == memory.GetAllocatorName();
+}
+
+void LogReductionError(const char* action, const Ort::Exception& error) {
+  const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
+  if (diagnostics && std::string_view(diagnostics) == "1")
+    std::fprintf(stderr, "AMDGPU logit reduction %s: %s\n", action, error.what());
+}
+
+}  // namespace
+
+void LogitReductions::Clear() {
   std::lock_guard lock(mutex_);
-  if (!device_ || !SupportsReduction(type, vocab_size, k))
+  sessions_.clear();
+  device_ = nullptr;
+}
+
+const OrtEpDevice* LogitReductions::GetDevice(const OrtMemoryInfo& memory) {
+  if (device_)
+    return MatchesMemory(*device_, memory) ? device_ : nullptr;
+
+  const OrtEpDevice* candidate = nullptr;
+  for (const auto* device : FindRegisteredEpDevices(kAMDGPUExecutionProviderName)) {
+    if (!MatchesMemory(*device, memory))
+      continue;
+    if (candidate)
+      return nullptr;
+    candidate = device;
+  }
+  return device_ = candidate;
+}
+
+bool LogitReductions::Prepare(const OrtValue& row, int vocab_size, int k) {
+  std::lock_guard lock(mutex_);
+  const auto type = GetRowType(row, vocab_size);
+  if (!SupportsReduction(type, vocab_size, k))
+    return false;
+  const auto* device = GetDevice(row.GetTensorMemoryInfo());
+  if (!device)
     return false;
   auto [entry, inserted] = sessions_.try_emplace(Key{type, vocab_size, k});
   if (inserted) {
     try {
-      entry->second = CreateReductionSession(*device_, type, vocab_size, k);
+      entry->second = CreateReductionSession(*device, type, vocab_size, k);
     } catch (const Ort::Exception& error) {
-      // Older HIP EP packages can reject individual ONNX ops. Cache that
-      // result for this shape and leave selection to GenAI.
-      const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
-      if (diagnostics && std::string_view(diagnostics) == "1")
-        std::fprintf(stderr, "AMDGPU logit reduction session unavailable: %s\n", error.what());
+      // Cache unsupported sessions and leave selection to GenAI.
+      LogReductionError("session unavailable", error);
       return false;
     }
   }
   return entry->second != nullptr;
 }
 
-bool LogitReductions::Run(const OrtMemoryInfo& logits_memory, const void* logits,
-                          ONNXTensorElementDataType type, int num_rows, int vocab_size, int k,
-                          int32_t* ids, float* scores) {
-  if (num_rows != 1 || !logits || !ids || (k > 0 && !scores) || !SupportsReduction(type, vocab_size, k))
+bool LogitReductions::Run(const OrtValue& row, int vocab_size, int k, int32_t* ids, float* scores) {
+  if (!ids || (k > 0 && !scores))
     return false;
   std::lock_guard lock(mutex_);
+  const auto type = GetRowType(row, vocab_size);
+  if (!SupportsReduction(type, vocab_size, k))
+    return false;
+  const auto& memory = row.GetTensorMemoryInfo();
+  if (!device_ || !MatchesMemory(*device_, memory))
+    return false;
   auto entry = sessions_.find(Key{type, vocab_size, k});
   if (entry == sessions_.end() || !entry->second)
     return false;
@@ -152,7 +205,7 @@ bool LogitReductions::Run(const OrtMemoryInfo& logits_memory, const void* logits
   std::array<float, kMaxCandidates> scores32{};
   int32_t has_nan = 0;
   auto cpu = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
-  auto input = OrtValue::CreateTensor(logits_memory, const_cast<void*>(logits),
+  auto input = OrtValue::CreateTensor(memory, const_cast<void*>(row.GetTensorRawData()),
                                       static_cast<size_t>(vocab_size) * Ort::SizeOf(type), std::array<int64_t, 2>{1, vocab_size}, type);
   auto output_ids = OrtValue::CreateTensor<int64_t>(*cpu, {indices.data(), count}, shape);
   auto output_scores = OrtValue::CreateTensor(*cpu, half ? static_cast<void*>(scores16.data()) : static_cast<void*>(scores32.data()),
@@ -162,7 +215,15 @@ bool LogitReductions::Run(const OrtMemoryInfo& logits_memory, const void* logits
   const OrtValue* inputs[]{input.get()};
   const char* output_names[]{"ids", "scores", "has_nan"};
   OrtValue* outputs[]{output_ids.get(), output_scores.get(), output_has_nan.get()};
-  entry->second->Run(nullptr, input_names, inputs, 1, output_names, outputs, k > 0 ? 3 : 2);
+  try {
+    entry->second->Run(nullptr, input_names, inputs, 1, output_names, outputs, k > 0 ? 3 : 2);
+  } catch (const Ort::Exception& error) {
+    // The decoder already produced this row. Let GenAI select from it on the
+    // CPU and prevent this failing reduction session from running again.
+    entry->second.reset();
+    LogReductionError("execution failed", error);
+    return false;
+  }
   if (has_nan)
     return false;
   if (half)
