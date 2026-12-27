@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -17,13 +16,13 @@ namespace Generators {
 namespace {
 
 constexpr char kBufferMagic[8] = {'O', 'G', 'A', 'K', 'V', 'B', '0', '1'};
-constexpr uint32_t kBufferVersion = 4;
+constexpr uint32_t kBufferVersion = 5;
 constexpr size_t kPage = 4096;
 
 struct BufferHeader {
   char magic[8];
   uint32_t version;
-  uint32_t reserved;
+  uint32_t position_prefix;
   uint64_t capacity;
   uint64_t fingerprint;
   uint64_t exported_tokens;  // 0 until a prefill exported into the buffer
@@ -94,9 +93,9 @@ LayoutPlan MakePlan(const Model& model, size_t capacity) {
   if (capacity == 0 || capacity > std::numeric_limits<int32_t>::max())
     throw std::runtime_error("KvBuffer: capacity must be a positive int32 token count");
   const auto& device = *model.p_device_kvcache_;
-  if ((device.GetType() != DeviceType::CPU && device.GetType() != DeviceType::AMDGPU) ||
+  if ((device.GetType() != DeviceType::CPU && !device.SupportsDeviceKvMirror()) ||
       !device.SupportsOffsetTensorViews())
-    throw std::runtime_error("KvBuffer: requires CPU or AMDGPU with offset tensor views");
+    throw std::runtime_error("KvBuffer: requires CPU or a device with KV mirroring and offset tensor views");
   const auto& decoder = model.config_->model.decoder;
   const auto& info = model.session_info_;
   LayoutPlan plan;
@@ -209,6 +208,9 @@ KvBuffer::KvBuffer(std::shared_ptr<const Model> model, size_t capacity)
   host_ = static_cast<uint8_t*>(allocator_->Alloc(bytes_));
   if (!host_) throw std::runtime_error("KvBuffer: could not allocate " + std::to_string(bytes_) + " bytes");
   device_ = host_;  // hipHostMalloc'd mapped memory has the same address on the GPU
+  // In-place decode can read masked rows beyond the prompt. Even a zero
+  // attention weight does not suppress a NaN left by the previous allocation.
+  std::memset(host_, 0, bytes_);
   SetExported({});
 }
 
@@ -255,13 +257,14 @@ KvBuffer::Export KvBuffer::ReadExport() const {
   BufferHeader header;
   std::memcpy(&header, host_, sizeof(header));
   if (std::memcmp(header.magic, kBufferMagic, sizeof(kBufferMagic)) != 0 || header.version != kBufferVersion ||
-      header.reserved != 0 || header.fingerprint != fingerprint_ || header.capacity != capacity_ ||
+      header.fingerprint != fingerprint_ || header.capacity != capacity_ ||
       header.storage_id != storage_id_ || header.storage_id == std::array<uint32_t, 4>{})
     throw std::runtime_error("KvBuffer: invalid header or incompatible model or capacity");
   if (header.exported_tokens > capacity_ || header.valid_tokens > header.exported_tokens ||
+      header.position_prefix > header.exported_tokens || (header.position_prefix == 0) != (header.exported_tokens == 0) ||
       header.exported_logits != (header.exported_tokens ? logits_capacity_ : 0))
-    throw std::runtime_error("KvBuffer: invalid exported token or logit count");
-  return {static_cast<size_t>(header.exported_tokens), static_cast<size_t>(header.valid_tokens)};
+    throw std::runtime_error("KvBuffer: invalid exported token, position prefix or logit count");
+  return {static_cast<size_t>(header.exported_tokens), static_cast<size_t>(header.valid_tokens), header.position_prefix};
 }
 
 bool KvBuffer::SameStorage(const KvBuffer& other) const {
@@ -277,6 +280,7 @@ void KvBuffer::SetExported(Export request) {
   BufferHeader header{};
   std::memcpy(header.magic, kBufferMagic, sizeof(kBufferMagic));
   header.version = kBufferVersion;
+  header.position_prefix = static_cast<uint32_t>(request.position_prefix);
   header.capacity = capacity_;
   header.fingerprint = fingerprint_;
   header.exported_tokens = request.tokens;
@@ -380,17 +384,13 @@ KvMirror::KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<K
     Entries()[i].host_base = buffer_->Host() + buffer_->Region(sources_[i].name).offset;
   }
 
-  const auto type = KvDevice(state_.model_).GetType();
-  if (type == DeviceType::AMDGPU) {
-    ep_copies_ = true;
-    char hex[32];
-    snprintf(hex, sizeof(hex), "%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(table_.data())));
-    state_.SetRunOption("hipdnn_ep.kv_mirror", hex);
-  }
+  auto& device = KvDevice(state_.model_);
+  ep_copies_ = device.SupportsDeviceKvMirror();
+  if (ep_copies_) device.SetKvMirrorTable(state_, header);
 }
 
 void KvMirror::Detach() {
-  if (ep_copies_) state_.SetRunOption("hipdnn_ep.kv_mirror", "0");
+  if (ep_copies_) KvDevice(state_.model_).SetKvMirrorTable(state_, nullptr);
 }
 
 void KvMirror::BeforeRun(size_t start, size_t end) {

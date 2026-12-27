@@ -93,6 +93,7 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   struct Export {
     size_t tokens{};
     size_t valid_tokens{};
+    size_t position_prefix{};  // Tokens used to initialize positions before any continuation.
   };
   Export ReadExport() const;
   void BeginWrite(size_t first_row = 0);
@@ -116,8 +117,8 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   const OrtMemoryInfo* memory_info_{};
 };
 
-// The AMDGPU run option "hipdnn_ep.kv_mirror" points to this process-local table,
-// not the shared KvBuffer. Match hip-ep's lib/Runtime/real/kv_mirror.h and
+// Device mirrors use this process-local table, not the shared KvBuffer header.
+// Match hip-ep's lib/Runtime/real/kv_mirror.h and
 // bump the table version on both sides when changing the layout.
 constexpr uint32_t kKvMirrorMagic = 0x544D564Bu;  // "KVMT"
 constexpr uint32_t kKvMirrorVersion = 3;

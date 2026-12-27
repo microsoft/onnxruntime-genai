@@ -39,7 +39,7 @@ struct KvHandoff {
   DefaultInputIDs* input_ids;
 
   std::vector<KvMirrorSource> CollectSources() const;
-  void PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens) const;
+  void PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens, size_t position_prefix) const;
 };
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);

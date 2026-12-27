@@ -445,10 +445,20 @@ void Qwen2VLPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
     }
   }
 
+  if (is_first_update_) initial_length_ = static_cast<size_t>(new_length);
   is_first_update_ = false;
 }
 
+size_t Qwen2VLPositionInputs::KvHandoffPrefixLength(size_t length) const {
+  if (!initial_length_ || initial_length_ > length)
+    throw std::runtime_error("KV handoff requires the complete initial Qwen-VL position prefix.");
+  return initial_length_;
+}
+
 void Qwen2VLPositionInputs::RewindTo(size_t index) {
+  // A partial rewind keeps the original mRoPE delta. If it drops part of
+  // the initial prompt, the remaining tokens cannot reconstruct that delta.
+  if (index < initial_length_) initial_length_ = 0;
   if (index == 0) {
     is_first_update_ = true;
     position_ids_shape_[1] = state_.params_->search.batch_size;
@@ -456,7 +466,6 @@ void Qwen2VLPositionInputs::RewindTo(size_t index) {
     rope_deltas_.clear();
     return;
   }
-  // Partial rewinds during generation retain the prompt's mRoPE deltas.
   if (has_posid_input_) {
     position_ids_shape_[2] = static_cast<int64_t>(index);
   }
@@ -466,12 +475,6 @@ void Qwen2VLPositionInputs::RewindTo(size_t index) {
   if (rotary_history_) {
     rotary_history_->Forecast(index);
     PublishRotaryHistory();
-  }
-  if (index == 0) {
-    is_first_update_ = true;
-    position_ids_shape_[1] = state_.params_->search.batch_size;
-    attention_mask_shape_[0] = state_.params_->search.batch_size;
-    rope_deltas_.clear();
   }
 }
 

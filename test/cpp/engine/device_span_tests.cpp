@@ -101,6 +101,12 @@ TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeGeneratorParamsKvBuffe
   EXPECT_THROW(CheckDeviceInterfaceVersion(kVersionOfGeneratorParamsKvBuffer - 1), std::runtime_error);
 }
 
+TEST(DeviceInterfaceVersionTest, RejectsAnAddOnWithoutKvMirrorRegistrationAndPositionPrefix) {
+  constexpr uint32_t kVersionOfKvMirrorRegistration = 38;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfKvMirrorRegistration);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kVersionOfKvMirrorRegistration - 1), std::runtime_error);
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();

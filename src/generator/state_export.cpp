@@ -94,6 +94,7 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
 
   const auto handoff = state_->GetKvHandoff();
   const size_t valid_tokens = handoff.input_ids ? handoff.input_ids->ValidTokenCount(length) : length;
+  const size_t position_prefix = handoff.positions.KvHandoffPrefixLength(length);
   std::vector<KvMirrorSource> to_copy;
   auto* mirror = state_->GetKvMirror();
   if (mirror) {
@@ -125,7 +126,7 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
   // Once published, the buffer can be reused by another request. Later exports must
   // copy the live cache, not rely on coverage from this prefill.
   if (mirror) state_->SetKvMirror(nullptr);
-  buffer.SetExported({length, valid_tokens});
+  buffer.SetExported({length, valid_tokens, position_prefix});
 }
 
 void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
@@ -175,7 +176,7 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
 
     search_->RewindTo(0);
     search_->AppendTokens(tokens_device);
-    handoff.PrepareImport(tokens_device, request.valid_tokens);
+    handoff.PrepareImport(tokens_device, request.valid_tokens, request.position_prefix);
 
     if (backing && !in_place) backing->BeginWrite();
     CopyKvRows(buffer, sources, length, KvCopyDirection::FromBuffer, in_place);

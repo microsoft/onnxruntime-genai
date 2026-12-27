@@ -241,6 +241,15 @@ def test_mirrored_handoff_matches_reference(model):
     _assert_same(_decode(decode, DECODE_STEPS), expected)
 
 
+def test_new_owned_cache_starts_zeroed(model):
+    # Adoption bypasses the normal KV allocator. Inspect every row before the first forward.
+    decoder = _generator(model, og.KvBuffer(model, CAPACITY))
+    for name in ("past_key_values.0.key", "past_key_values.0.value"):
+        rows = decoder.get_input(name)
+        assert rows.shape == (1, KV_HEADS, CAPACITY, HEAD_SIZE)
+        np.testing.assert_array_equal(rows, 0)
+
+
 @pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
 def test_two_wrappers_share_the_same_export(model):
     # As in a cross-process handoff, the decoder opens the allocation after prefill has exported.
@@ -249,8 +258,10 @@ def test_two_wrappers_share_the_same_export(model):
     exported = og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes)
     _prefill(model, exported)
 
+    saved = storage.copy()
     adopted = og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes)
     decode = _generator(model, adopted)
+    np.testing.assert_array_equal(storage, saved)
     # Priming must preserve the first row even though the two Python handles are different.
     decode.import_state_from_kv_buffer(buffer=exported)
     _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
@@ -272,8 +283,9 @@ def test_external_header_is_revalidated_before_replacing_request(model):
     original = header.unpack_from(storage)
     for field, value in (
         (0, b"badmagic"),
-        (1, 3),  # Old headers lack the valid token count and storage identity.
-        (2, 1),
+        (1, 4),  # The old format cannot distinguish initial positions from continuation.
+        (2, 0),
+        (2, len(PROMPT) + 1),
         (3, CAPACITY + 1),
         (4, 0),
         (5, 2**64 - 1),
@@ -753,6 +765,87 @@ def test_aliased_mappings_preserve_export(model):
             again.import_state_from_kv_buffer(exported)
             _assert_same(_decode(again, DECODE_STEPS), _reference(model))
             del decode, adopted, exported
+
+
+@pytest.fixture(scope="module")
+def qwen_vl_model(tmp_path_factory):
+    """Make the text decoder's logits depend on all three mRoPE axes."""
+    path = tmp_path_factory.mktemp("kv_qwen_vl")
+    _build_model(path)
+    model = onnx.load(path / "model.onnx")
+    graph = model.graph
+    # GQA needs the physical row count, including pad IDs that Qwen-VL masks
+    # during initialization. Summing the mask would give fewer rows than queries.
+    mask_sum = next(node for node in graph.node if node.output[0] == "mask_sum")
+    mask_sum.CopyFrom(helper.make_node("Shape", ["attention_mask"], ["mask_sum"], start=1))
+    graph.input.append(helper.make_tensor_value_info("position_ids", TensorProto.INT64, [3, "batch", "seq"]))
+    # Bypass the recurrent layer so a partial rewind does not require a snapshot.
+    graph.node[-1].input[0] = "h0"
+    graph.node[-1].output[0] = "scores"
+    graph.node.extend(
+        [
+            helper.make_node("ReduceSum", ["position_ids"], ["position_sum"], keepdims=0),
+            helper.make_node("Cast", ["position_sum"], ["position_bias"], to=TensorProto.FLOAT),
+            helper.make_node("Add", ["scores", "position_bias"], ["logits"]),
+        ]
+    )
+    model = onnx.utils.Extractor(model).extract_model(
+        ["input_ids", "attention_mask", "position_ids", "past_key_values.0.key", "past_key_values.0.value"],
+        ["logits", "present.0.key", "present.0.value"],
+    )
+    onnx.checker.check_model(model)
+    onnx.save(model, path / "model.onnx")
+    config_path = path / "genai_config.json"
+    config = json.loads(config_path.read_text())
+    config["model"]["type"] = "qwen3_vl_text"
+    config["model"]["decoder"]["num_hidden_layers"] = 1
+    config["model"]["decoder"]["inputs"]["position_ids"] = "position_ids"
+    config_path.write_text(json.dumps(config))
+    return _load_model(path)
+
+
+@pytest.mark.parametrize(
+    "turns, next_position",
+    [
+        ([[3, 7, 0, 5]], 3),  # Initialization skips the pad ID.
+        ([[3, 7], [0, 5]], 4),  # Same tokens, but the second turn counts every position.
+        ([[3, 7, 12, 5, 0, 5]], 6),  # The second chunk also counts the pad ID.
+    ],
+)
+@pytest.mark.parametrize("mirror", [False, True])
+def test_qwen_vl_position_prefix_survives_handoff(qwen_vl_model, turns, next_position, mirror):
+    buffer = og.KvBuffer(qwen_vl_model, CAPACITY)
+    producer = _generator(qwen_vl_model)
+    if mirror:
+        producer.set_kv_mirror(buffer)
+    for turn in turns:
+        producer.append_tokens(turn)
+    producer.export_state_to_kv_buffer(buffer)
+    decoder = _generator(qwen_vl_model, buffer if mirror else None)
+    decoder.import_state_from_kv_buffer(buffer)
+    # The first step uses exported logits; only the next forward exercises restored positions.
+    _assert_same(_decode(decoder, 2), _decode(producer, 2))
+    np.testing.assert_array_equal(decoder.get_input("position_ids"), next_position)
+
+
+def test_qwen_vl_rewind_into_initial_prefix_preserves_previous_export(qwen_vl_model):
+    buffer = og.KvBuffer(qwen_vl_model, CAPACITY)
+    producer = _generator(qwen_vl_model)
+    producer.append_tokens([3, 7, 0, 5])
+    producer.export_state_to_kv_buffer(buffer)
+    producer.rewind_to(2)
+    producer.append_tokens([6, 7])  # Same length again, but the original mRoPE delta is still active.
+    with pytest.raises(RuntimeError, match="initial Qwen-VL position prefix"):
+        producer.export_state_to_kv_buffer(buffer)
+    decoder = _generator(qwen_vl_model)
+    decoder.import_state_from_kv_buffer(buffer)
+    np.testing.assert_array_equal(decoder.get_sequence(0), [3, 7, 0, 5])
+
+    producer.rewind_to(0)
+    producer.append_tokens([5, 6, 7])
+    producer.export_state_to_kv_buffer(buffer)
+    decoder.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decoder, 2), _decode(producer, 2))
 
 
 def _build_length_aware_model(path, input_width=None):

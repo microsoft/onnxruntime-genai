@@ -901,7 +901,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SnapshotState(OgaGenerator* gene
 OGA_EXPORT OgaResult* OGA_API_CALL OgaModel_GetKvBufferSize(const OgaModel* model, size_t capacity, size_t* out);
 
 /**
- * \brief Allocates a KV handoff buffer in host memory (pinned and mapped on AMDGPU).
+ * \brief Allocates a KV handoff buffer with zero-initialized storage (pinned and mapped on AMDGPU).
  * \param[in] model The model that will use the buffer.
  * \param[in] capacity Maximum sequence length in tokens.
  * \param[out] out Buffer handle. Release it with OgaDestroyKvBuffer.
@@ -956,8 +956,9 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* genera
  * \brief Export after appending the prompt and before generating the next token.
  *        Without a mirror, export copies all KV rows and state. With a mirror, the entire prompt
  *        must already be covered. Export then copies only tokens, logits and any missing state.
- *        Both the stored rows and the decoder's valid token count are preserved. A failed
- *        write invalidates the old export; only a successful export publishes a new one.
+ *        Preserves stored rows, the valid token count and the initial position prefix. Qwen-VL
+ *        cannot export after a partial rewind into that prefix. A failed write invalidates
+ *        the old export; only a successful export publishes a new one.
  *        Success disables mirroring, so the producer can continue without changing the export.
  *        Extra model inputs, LoRA adapters and hidden_states inputs are not supported.
  * \param[in] generator Standard text decoder with batch size 1, one beam and no guidance.

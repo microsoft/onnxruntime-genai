@@ -934,13 +934,19 @@ std::vector<KvMirrorSource> KvHandoff::CollectSources() const {
   return sources;
 }
 
-void KvHandoff::PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens) const {
-  const int length = static_cast<int>(tokens.size());
+void KvHandoff::PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens, size_t position_prefix) const {
   if (recurrent) recurrent->InvalidateSnapshot();
   cache.RewindTo(tokens.size());  // Full-length shared cache: set logical length, leave rows intact.
   if (input_ids) input_ids->RestoreSequenceLengths(valid_tokens);
+  // Rebuild only position inputs, not the model forward. Qwen-VL skips pad
+  // IDs in its first update but advances every position in later chunks or turns.
   positions.RewindTo(0);
-  positions.Update(tokens, length, length);
+  const int prefix = static_cast<int>(position_prefix);
+  positions.Update(tokens.subspan(0, position_prefix), prefix, prefix);
+  if (position_prefix < tokens.size()) {
+    const auto remaining = tokens.size() - position_prefix;
+    positions.Update(tokens.subspan(position_prefix, remaining), static_cast<int>(tokens.size()), static_cast<int>(remaining));
+  }
 }
 
 void State::RejectIfKvHandoffActive(const char* feature) {

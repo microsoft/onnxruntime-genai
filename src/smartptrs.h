@@ -29,6 +29,7 @@ struct GeneratorParams;
 struct Config;
 struct State;
 struct KeyValueCache;
+struct KvMirrorTableHeader;
 struct PositionInputs;
 struct DeviceInterface;
 
@@ -163,6 +164,9 @@ struct PositionInputs {
                                    int new_length) {
     Update(window_tokens, total_length, new_length);
   }
+  // Most text positions can be initialized from the whole sequence. Some models
+  // treat tokens after the first update differently, even for text-only prompts.
+  virtual size_t KvHandoffPrefixLength(size_t length) const { return length; }
 };
 
 struct BatchedSamplerState {
@@ -310,7 +314,8 @@ struct TableRowCompactionDesc {
 // Version 36: DeviceInterface gained UsesInitSessionAllocator, shifting the virtual slots that follow
 //             ShapeInitSessionProviderOptions.
 // Version 37: KV handoff added a buffer to GeneratorParams and virtual methods to State and KeyValueCache.
-inline constexpr uint32_t kDeviceInterfaceVersion = 37;
+// Version 38: PositionInputs gained KvHandoffPrefixLength and DeviceInterface gained KV mirror registration.
+inline constexpr uint32_t kDeviceInterfaceVersion = 38;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
@@ -529,6 +534,12 @@ struct DeviceInterface {
                      static_cast<size_t>(d.row_bytes));
       }
     }
+  }
+  // Device mirrors copy rows during a run. The state owns the table until it
+  // unregisters it with nullptr or is destroyed.
+  virtual bool SupportsDeviceKvMirror() const { return false; }
+  virtual void SetKvMirrorTable(State& /*state*/, KvMirrorTableHeader* /*table*/) {
+    throw std::logic_error("Device does not support KV mirroring.");
   }
 };
 
