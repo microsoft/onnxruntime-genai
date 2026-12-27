@@ -10,11 +10,11 @@
 #include "models/decoder_only.h"
 #include "models/multi_modal.h"
 #include "models/io/logits.h"
+#include "models/env_utils.h"
 #include "sampling_distribution.h"
 
 #include <array>
 #include <cstdio>
-#include <cstdlib>
 
 namespace Generators {
 
@@ -53,8 +53,7 @@ std::optional<int32_t> SelectTokenFromDevice(DeviceInterface& device, const OrtV
 }  // namespace
 
 StandardDecodingStrategy::~StandardDecodingStrategy() {
-  const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
-  if (diagnostics && std::string_view(diagnostics) == "1" && amdgpu_selection_attempts_ > 0)
+  if (amdgpu_selection_attempts_ > 0 && GetEnv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS", 1) == "1")
     std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu in_graph=%zu decoder_handoffs=%zu embedding_handoffs=%zu engram_handoffs=%zu\n",
                  amdgpu_selection_attempts_, amdgpu_selection_commits_,
                  amdgpu_selection_attempts_ - amdgpu_selection_commits_, amdgpu_in_graph_commits_,
@@ -120,8 +119,7 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
       g.guidance_logits_processor_ || g_log.enabled || search.repetition_penalty != 1.0f ||
       search.no_repeat_ngram_size != 0 || g.sampling_method_ == Generator::SamplingMethod::kTopP)
     return false;
-  const char* enabled = std::getenv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION");
-  if (!enabled || std::string_view(enabled) != "1")
+  if (GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", 1) != "1")
     return false;
   const bool hip_profile = std::any_of(decoder.session_options.provider_options.begin(),
                                        decoder.session_options.provider_options.end(), [](const auto& options) {

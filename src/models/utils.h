@@ -8,6 +8,7 @@
 #include "ortx_utils.h"
 #include "../span.h"
 #include "onnxruntime_api.h"
+#include "config.h"
 
 namespace Generators {
 

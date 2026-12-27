@@ -1940,12 +1940,10 @@ OrtSessionOptions* Model::GetSessionOptions(const std::string& model_id) const {
 
 std::unique_ptr<OrtSession> Model::TryCreateDecoderWithArgMax(OrtEnv& ort_env, const std::string& model_filename,
                                                               const OrtSessionOptions& options) {
-  const char* enabled = std::getenv("ORTGENAI_ENABLE_AMDGPU_IN_GRAPH_ARGMAX");
   const auto& decoder = config_->model.decoder;
-  if (!enabled || std::string_view(enabled) != "1" || model_filename != decoder.filename)
+  if (model_filename != decoder.filename || GetEnv("ORTGENAI_ENABLE_AMDGPU_IN_GRAPH_ARGMAX", 1) != "1")
     return {};
-  const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
-  const bool report = diagnostics && std::string_view(diagnostics) == "1";
+  const bool report = GetEnv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS", 1) == "1";
   if (config_->memory_assets_only_ || config_->model_data_spans_.contains(model_filename) ||
       !config_->package_root.string().empty() || !decoder.pipeline.empty() ||
       p_device_->GetType() != DeviceType::AMDGPU ||

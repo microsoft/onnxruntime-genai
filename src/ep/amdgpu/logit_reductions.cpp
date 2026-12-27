@@ -144,12 +144,10 @@ std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T
                                                     const OrtSessionOptions& options, const char* logits_name,
                                                     int vocab_size, std::span<const int32_t> eos_ids) {
   const auto& editor = Ort::GetModelEditorApi();
-  const char* handoff = std::getenv("ORTGENAI_ENABLE_AMDGPU_TOKEN_HANDOFF");
-  const bool enable_handoff = handoff && std::string_view(handoff) == "1";
+  const bool enable_handoff = GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_HANDOFF", 1) == "1";
   auto gpu_options = options.Clone();
   gpu_options->AddConfigEntry("session.disable_cpu_ep_fallback", "1");
-  const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
-  const bool report = diagnostics && std::string_view(diagnostics) == "1";
+  const bool report = GetEnv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS", 1) == "1";
   if (report)
     gpu_options->AddConfigEntry("session.record_ep_graph_assignment_info", "1");
   OrtSession* raw = nullptr;
