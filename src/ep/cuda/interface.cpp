@@ -66,6 +66,14 @@ const char* device_label = "cuda";
 std::mutex g_stream_mutex;
 cuda_stream_holder g_stream;
 
+void ShutdownStream() {
+  std::lock_guard<std::mutex> lock{g_stream_mutex};
+  UseBoundDevice();
+  g_stream_device_id.store(-1, std::memory_order_release);
+  g_stream.Destroy();
+  g_bound_device_id.store(-1, std::memory_order_release);
+}
+
 // Creates the stream on first use and returns the device it belongs to. A negative `requested_device_id` binds a new
 // stream to the calling thread's current device. An explicit id also selects that device on the calling thread, and
 // is rejected when the existing stream belongs to another device, because every session shares one stream.
@@ -756,16 +764,9 @@ struct CudaBatchedSampler final : BatchedSampler {
 struct CudaInterfaceImplBase : DeviceInterface {
   CudaInterfaceImplBase() = default;
 
-  // The stream and the allocator pointer belong to this interface. The library is not always unloaded when the interface is
-  // destroyed (the qwen4 plane built into it keeps a reference on it, see Qwen4Plane), so it must not be entered again
-  // with them still set.
   ~CudaInterfaceImplBase() {
     ort_allocator_ = nullptr;
     PinnedHostPool::Instance().Reset();
-    std::lock_guard<std::mutex> lock{g_stream_mutex};
-    g_stream_device_id.store(-1, std::memory_order_release);
-    g_stream.Destroy();
-    g_bound_device_id.store(-1, std::memory_order_release);
   }
 
   void ShapeInitSessionProviderOptions(Config::ProviderOptions& init_options,
@@ -1768,9 +1769,8 @@ struct NvTensorRtRtxInterfaceImpl final : CudaInterfaceImplBase {
 
 std::unique_ptr<DeviceInterface> g_cuda_device;
 
-// Set once this library's statics are being destroyed, which happens before ShutdownInterface() is called by a host that
-// exits without OgaShutdown(). g_cuda_device is already destroyed then and must not be reset again. The marker is defined
-// after g_cuda_device so that it is destroyed first. The flag is constant-initialized, so it stays valid during teardown.
+// The host can call the teardown exports after this library's static destructors at process exit.
+// Set the flag before g_cuda_device or g_stream is destroyed so neither is accessed again.
 bool g_statics_destroyed = false;
 struct StaticsDestroyedMarker {
   ~StaticsDestroyedMarker() { g_statics_destroyed = true; }
@@ -1829,24 +1829,28 @@ uint32_t GetInterfaceVersion() {
   return Generators::kDeviceInterfaceVersion;
 }
 
-void ShutdownInterface() {
+void ReleaseInterface() {
   if (Generators::g_statics_destroyed) return;
   Generators::g_cuda_device.reset();
 }
 
+void ShutdownInterface() {
+  if (Generators::g_statics_destroyed) return;
+  ReleaseInterface();
+  Generators::ShutdownStream();
+}
+
 Generators::DeviceInterface* GetInterface(GenaiInterface* p_genai, const char* deviceType, const OrtApi* ort_api) {
   if (!deviceType) {
-    Generators::g_cuda_device.reset();
+    ShutdownInterface();
     return nullptr;
   }
   Generators::gp_genai = p_genai;
   // Ensure Ort::api is initialized in this shared library (onnxruntime-genai-cuda add-on) immediately. Delaying the
   // initialization to CudaInterfaceImplBase::InitOrt would be inadequate, as GetMemoryInfo runs before InitOrt.
   Ort::api = ort_api;
-  // A library that is still mapped from an earlier init (OgaShutdown() does not unload it while a qwen4 plane built into it
-  // is loaded) still holds that init's interface. Destroy it first: it releases the stream and the allocator pointer that the
-  // new interface takes over.
-  Generators::g_cuda_device.reset();
+  if (Generators::g_cuda_device)
+    ShutdownInterface();
   if (strcasecmp(deviceType, "NvTensorRtRtx") == 0) {
     Generators::g_cuda_device = std::make_unique<Generators::NvTensorRtRtxInterfaceImpl>();
   } else {

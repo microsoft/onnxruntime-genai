@@ -1,5 +1,6 @@
 GetInterface
 GetInterfaceVersion
+ReleaseInterface
 ShutdownInterface
 qwen4_plane_abi_version
 qwen4_plane_sizeof_ple_params

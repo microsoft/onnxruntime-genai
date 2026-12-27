@@ -3,6 +3,7 @@ VERS_1.0 {
   global:
     GetInterface;
     GetInterfaceVersion;
+    ReleaseInterface;
     ShutdownInterface;
     qwen4_plane_*;
 

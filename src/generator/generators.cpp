@@ -332,26 +332,25 @@ OrtGlobals::~OrtGlobals() {
   //    gone per the lifetime contract; drop the genai-side session caches here.
   graph_session_cache_.sessions_.clear();
 
-  // 2. Device interfaces + the CUDA add-on library. Interfaces cache the trivial-session allocator
-  //    (via device_allocators_), and the CUDA add-on interface lives inside cuda_library_. Destroy
-  //    them here so all allocator usage ends before the env. device_interfaces_ is only a
-  //    non-owning index (cleared first); owned_interfaces_ and cuda_library_ are the real owners.
+  // 2. Release the interfaces while their allocators and streams are still valid.
   device_interfaces_.clear();
   owned_interfaces_.clear();
-  if (cuda_library_ && *cuda_library_) {
-    using ShutdownInterfaceFn = void (*)();
-    if (auto shutdown_interface = reinterpret_cast<ShutdownInterfaceFn>(cuda_library_->GetSymbol("ShutdownInterface"))) {
-      shutdown_interface();
-    }
-  }
-  cuda_library_.reset();
+  if (release_cuda_interface_)
+    release_cuda_interface_();
   // The elastic KV/MoE coordinators are keyed by the interfaces destroyed above; retire them with them. The floor of
   // pages abandoned in the still-live CUDA context is kept for the interfaces of a later reinitialization.
   ElasticKvMoeCoordinator::ForgetAllDevices();
 
-  // 3. The trivial-session env-derived allocators, now unreferenced by any interface. Within each
-  //    entry session_ is declared before allocator_, so ~allocator_ runs first.
-  for (auto& a : device_allocators_) a = {};
+  // 3. The trivial sessions can borrow GenAI's CUDA stream (including TensorRT-RTX).
+  //    Release each allocator before its session and keep the add-on mapped through both.
+  for (auto& a : device_allocators_) {
+    a.allocator_.reset();
+    a.session_.reset();
+    a.session_options_.reset();
+  }
+  if (shutdown_cuda_interface_)
+    shutdown_cuda_interface_();
+  cuda_library_.reset();
 
   // 3.5 Release a genai-owned AMDGPU umbrella-EP registration while env_ is still valid, in case a host
   //     retains the env past step 4 (then ORT's auto-unregister never fires) or a Model ctor threw
@@ -387,11 +386,18 @@ DeviceInterface* OrtGlobals::LoadCudaInterface(DeviceType type) {
           "CUDA add-on library does not export GetInterfaceVersion; install a matching onnxruntime-genai-cuda package");
     CheckDeviceInterfaceVersion(get_interface_version());
 
+    auto release_interface = reinterpret_cast<CudaTeardownFn>(cuda_library_->GetSymbol("ReleaseInterface"));
+    auto shutdown_interface = reinterpret_cast<CudaTeardownFn>(cuda_library_->GetSymbol("ShutdownInterface"));
+    if (!release_interface || !shutdown_interface)
+      throw std::runtime_error("CUDA add-on library does not export ReleaseInterface and ShutdownInterface");
+
     Generators::DeviceInterface* GetInterface(GenaiInterface * p_genai, const char* deviceType, const OrtApi* ort_api);
     auto get_interface = reinterpret_cast<decltype(&GetInterface)>(cuda_library_->GetSymbol("GetInterface"));
     if (!get_interface)
       throw std::runtime_error("CUDA add-on library does not export GetInterface");
 
+    release_cuda_interface_ = release_interface;
+    shutdown_cuda_interface_ = shutdown_interface;
     return get_interface(&g_genai, to_string(type).c_str(), Ort::api);
   } catch (const std::exception& e) {
     throw std::runtime_error("Cuda interface not available: " + std::string(e.what()));
