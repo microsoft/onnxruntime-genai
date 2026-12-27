@@ -2155,10 +2155,9 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
 void Qwen4GraphEngine::BindTargetCacheReaders() {
   const auto& info = dflash_model_->session_info_;
   if (!info.HasInput("target_kv_rows")) return;
-  if (max_batch_ != 1 || !tree_mode_ || model_.dual_gpu_ || kv_streaming_) {
+  if (max_batch_ != 1 || !tree_mode_ || model_.dual_gpu_) {
     throw std::runtime_error(
-        "qwen4_graph: a drafter that reads the target's KV cache needs a tree target with one slot on one GPU and its "
-        "whole KV cache in device memory");
+        "qwen4_graph: a drafter that reads the target's KV cache needs a tree target with one slot on one GPU");
   }
   std::vector<std::pair<std::string, OrtValue*>> inputs;
   for (int layer = 0; layer < model_.config_->model.decoder.num_hidden_layers; ++layer) {
