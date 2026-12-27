@@ -216,7 +216,7 @@ TEST(AmdGpuLogitReductionsTests, ContinuesFromTheProducedRowAfterReductionFailur
   auto params = OgaGeneratorParams::Create(*model);
   params->SetSearchOption("max_length", 8);
   params->SetSearchOption("min_length", 8);
-  params->SetSearchOption("do_sample", false);
+  params->SetSearchOptionBool("do_sample", false);
   params->SetSearchOption("top_k", 1);
   auto generate = [&](bool device_selection) {
     ScopedEnvironmentVariable selection{"ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", device_selection ? "1" : "0"};
