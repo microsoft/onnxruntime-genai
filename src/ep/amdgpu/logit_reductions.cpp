@@ -8,8 +8,8 @@
 #include <initializer_list>
 
 #include "ep/amdgpu/logit_reductions.h"
-#include "ep/amdgpu/interface.h"
 #include "generator/generators.h"
+#include "ep/amdgpu/interface.h"
 #include "models/session_options.h"
 #include "models/utils.h"
 
