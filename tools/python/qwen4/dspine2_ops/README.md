@@ -35,8 +35,11 @@ GEMV (about 10 us for the `Wy` layers); an ORT without that takes a CUTLASS tact
 `Dspine2AuxRows` (`ops/aux_rows.cu`) is the one op of the *target* graph: it builds the wide `aux_hidden_states` output.
 
 The two tail ops are persistent kernels with software grid barriers (one CTA per SM, all resident): `TailSteps` needs at least
-64 SMs, `TailStepsQ4` an sm_90 GPU with at least 128 SMs (its packed weights are laid out for 128 CTAs); the host op throws
-otherwise. An `--arch 80,90` library compiles, but the sm_80 body of `TailStepsQ4` only traps.
+64 SMs, `TailStepsQ4` at least 128 SMs (its packed weights are laid out for 128 CTAs); the host op throws otherwise.
+
+Below sm_90 (an RTX 4090 has the 128 SMs) three ops take kernels without clusters and bulk copies: `TailStepsQ4` its compact
+layout, `ProMid` two kernels instead of one (`DSPINE2_PRO_LEGACY_MID=1` selects them on any device) and `GdnCore` one CTA per
+head. `--arch 89,120` builds one library for the RTX 4090 and the RTX 5090.
 
 ## Layout
 

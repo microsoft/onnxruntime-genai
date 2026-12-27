@@ -18,6 +18,8 @@
 // the FP32 reductions differs. The weights are BF16; the GEMM inputs are BF16.
 #include <cooperative_groups.h>
 
+#include <cstdlib>
+
 #include "common.h"
 
 namespace dspine2 {
@@ -177,6 +179,109 @@ __device__ __forceinline__ float ReduceScatter16(const float (&v)[16], int lane)
   return pair + __shfl_xor_sync(0xffffffffu, pair, 1);
 }
 
+// The h path of the CTA `rank`: its slice of the embedding halves of x_c, and its 128 values of
+// h_fused = bf16(h_prev + bf16(aux_up @ silu(aux_down output))) in h_values. Returns the sum of their squares.
+__device__ __forceinline__ float MidHidden(int rank, const __nv_bfloat16* __restrict__ y_a, const __nv_bfloat16* __restrict__ x_a,
+                                           const __nv_bfloat16* __restrict__ e_n, const __nv_bfloat16* __restrict__ aux_up,
+                                           __nv_bfloat16* __restrict__ x_c, float* latent, float* h_values, float* warp_sum) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int out_base = rank * kOutPerCta;
+
+  // x_c = [mtp_e | h_mtp ; si_e | h_si]: this CTA's slice of the embedding halves
+  if (threadIdx.x >= 16 && threadIdx.x < 48) {
+    const int row = (threadIdx.x - 16) >> 4;
+    const int c = out_base + ((threadIdx.x - 16) & 15) * kVec;
+    StoreVec(x_c + row * kMtpCols + c, LoadVec(e_n + row * kHidden + c));
+  }
+
+  // the weights of the GEMV are requested first: their latency overlaps the SiLU. A lane reads the 16 byte slices
+  // k = 8 lane and k = 256 + 8 lane of the 512 reduction elements of each row (coalesced)
+  const int warp_base = out_base + warp * kRowsPerWarp;
+  uint4 w[kRowsPerWarp][2];
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    const __nv_bfloat16* src = aux_up + static_cast<size_t>(warp_base + r) * kLatent + lane * kVec;
+    w[r][0] = LoadVec(src);
+    w[r][1] = LoadVec(src + kLatent / 2);
+  }
+
+  // latent = silu(aux_down output) rounded to BF16
+  for (int k = threadIdx.x; k < kLatent; k += kThreads) {
+    const float pre = __bfloat162float(y_a[k]);
+    latent[k] = RoundBf16(Silu(pre));
+  }
+  __syncthreads();
+
+  // aux_up GEMV: a warp owns 16 outputs, the lanes split each row
+  float a[kLaneK];
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const float4* src = reinterpret_cast<const float4*>(latent + q * (kLatent / 2) + lane * kVec);
+    const float4 t0 = src[0];
+    const float4 t1 = src[1];
+    a[q * kVec] = t0.x;
+    a[q * kVec + 1] = t0.y;
+    a[q * kVec + 2] = t0.z;
+    a[q * kVec + 3] = t0.w;
+    a[q * kVec + 4] = t1.x;
+    a[q * kVec + 5] = t1.y;
+    a[q * kVec + 6] = t1.z;
+    a[q * kVec + 7] = t1.w;
+  }
+  float sums[kRowsPerWarp];
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    float f0[kVec], f1[kVec];
+    Unpack(w[r][0], f0);
+    Unpack(w[r][1], f1);
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) sum = fmaf(a[j], f0[j], sum);
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) sum = fmaf(a[kVec + j], f1[j], sum);
+    sums[r] = sum;
+  }
+  const float gemv = ReduceScatter16(sums, lane);  // output (lane / 2) of this warp, in both lanes of a pair
+  const int row = lane >> 1;
+  const float prev = __bfloat162float(x_a[kTapsCols + kFeatureCols + warp_base + row]);
+  const float h = RoundBf16(prev + RoundBf16(gemv));  // h_fused = bf16(h_prev + bf16(aux_lat @ aux_up^T))
+  if ((lane & 1) == 0) h_values[warp * kRowsPerWarp + row] = h;
+  const float square = WarpSum((lane & 1) == 0 ? h * h : 0.f);
+  if (lane == 0) warp_sum[warp] = square;
+  __syncthreads();
+  float cta_sum = 0.f;
+#pragma unroll
+  for (int i = 0; i < kThreads / 32; ++i) cta_sum += warp_sum[i];
+  return cta_sum;
+}
+
+// context row i: raw_ctx = bf16(base_ctx + bf16(taps6^T @ probs[:, i])), then its norm
+__device__ __forceinline__ void MidContext(int i, const __nv_bfloat16* __restrict__ y_a, const __nv_bfloat16* __restrict__ x_a,
+                                           const __nv_bfloat16* __restrict__ probs, const __nv_bfloat16* __restrict__ ctx_norm_w,
+                                           __nv_bfloat16* __restrict__ x_e, float eps, float* scratch) {
+  const int col = threadIdx.x * kVec;
+  float base[kVec];
+  Unpack(LoadVec(y_a + kYaCols + kLatent + col), base);
+  float res[kVec];
+#pragma unroll
+  for (int j = 0; j < kVec; ++j) res[j] = 0.f;
+#pragma unroll
+  for (int t = 0; t <= kTaps; ++t) {
+    const float p = __bfloat162float(probs[t * kTaps + i]);
+    float tap[kVec];
+    Unpack(LoadVec(x_a + kTapsCols + t * kHidden + col), tap);
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) res[j] = fmaf(tap[j], p, res[j]);
+  }
+  float raw[kVec];
+#pragma unroll
+  for (int j = 0; j < kVec; ++j) raw[j] = RoundBf16(base[j] + RoundBf16(res[j]));
+  const float total = BlockSum(SquareSum(raw), scratch);
+  const float scale = rsqrtf(total / kHidden + eps);
+  StoreVec(x_e + i * kHidden + col, ScaleVec(raw, scale, LoadVec(ctx_norm_w + col)));
+}
+
 __global__ void __launch_bounds__(kThreads)
     MidKernel(const __nv_bfloat16* __restrict__ y_a, const __nv_bfloat16* __restrict__ x_a,
               const __nv_bfloat16* __restrict__ e_n, const __nv_bfloat16* __restrict__ aux_up,
@@ -189,80 +294,13 @@ __global__ void __launch_bounds__(kThreads)
   __shared__ float warp_sum[kThreads / 32];
   __shared__ float cta_sums[kCluster];  // the sums of squares of the CTAs of the cluster, pushed by the peers
   __shared__ float scratch[kThreads / 32];
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
 
   if (blockIdx.x < kCluster) {
     cg::cluster_group cluster = cg::this_cluster();
     const int rank = static_cast<int>(cluster.block_rank());
     const int out_base = rank * kOutPerCta;
     ClusterArrive();  // this CTA is running: its shared memory may be written once every peer has arrived
-
-    // x_c = [mtp_e | h_mtp ; si_e | h_si]: this CTA's slice of the embedding halves
-    if (threadIdx.x >= 16 && threadIdx.x < 48) {
-      const int row = (threadIdx.x - 16) >> 4;
-      const int c = out_base + ((threadIdx.x - 16) & 15) * kVec;
-      StoreVec(x_c + row * kMtpCols + c, LoadVec(e_n + row * kHidden + c));
-    }
-
-    // the weights of the GEMV are requested first: their latency overlaps the SiLU. A lane reads the 16 byte slices
-    // k = 8 lane and k = 256 + 8 lane of the 512 reduction elements of each row (coalesced)
-    const int warp_base = out_base + warp * kRowsPerWarp;
-    uint4 w[kRowsPerWarp][2];
-#pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) {
-      const __nv_bfloat16* src = aux_up + static_cast<size_t>(warp_base + r) * kLatent + lane * kVec;
-      w[r][0] = LoadVec(src);
-      w[r][1] = LoadVec(src + kLatent / 2);
-    }
-
-    // latent = silu(aux_down output) rounded to BF16
-    for (int k = threadIdx.x; k < kLatent; k += kThreads) {
-      const float pre = __bfloat162float(y_a[k]);
-      latent[k] = RoundBf16(Silu(pre));
-    }
-    __syncthreads();
-
-    // aux_up GEMV: a warp owns 16 outputs, the lanes split each row
-    float a[kLaneK];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-      const float4* src = reinterpret_cast<const float4*>(latent + q * (kLatent / 2) + lane * kVec);
-      const float4 t0 = src[0];
-      const float4 t1 = src[1];
-      a[q * kVec] = t0.x;
-      a[q * kVec + 1] = t0.y;
-      a[q * kVec + 2] = t0.z;
-      a[q * kVec + 3] = t0.w;
-      a[q * kVec + 4] = t1.x;
-      a[q * kVec + 5] = t1.y;
-      a[q * kVec + 6] = t1.z;
-      a[q * kVec + 7] = t1.w;
-    }
-    float sums[kRowsPerWarp];
-#pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) {
-      float f0[kVec], f1[kVec];
-      Unpack(w[r][0], f0);
-      Unpack(w[r][1], f1);
-      float sum = 0.f;
-#pragma unroll
-      for (int j = 0; j < kVec; ++j) sum = fmaf(a[j], f0[j], sum);
-#pragma unroll
-      for (int j = 0; j < kVec; ++j) sum = fmaf(a[kVec + j], f1[j], sum);
-      sums[r] = sum;
-    }
-    const float gemv = ReduceScatter16(sums, lane);  // output (lane / 2) of this warp, in both lanes of a pair
-    const int row = lane >> 1;
-    const float prev = __bfloat162float(x_a[kTapsCols + kFeatureCols + warp_base + row]);
-    const float h = RoundBf16(prev + RoundBf16(gemv));  // h_fused = bf16(h_prev + bf16(aux_lat @ aux_up^T))
-    if ((lane & 1) == 0) h_values[warp * kRowsPerWarp + row] = h;
-    const float square = WarpSum((lane & 1) == 0 ? h * h : 0.f);
-    if (lane == 0) warp_sum[warp] = square;
-    __syncthreads();
-    float cta_sum = 0.f;
-#pragma unroll
-    for (int i = 0; i < kThreads / 32; ++i) cta_sum += warp_sum[i];
+    const float cta_sum = MidHidden(rank, y_a, x_a, e_n, aux_up, x_c, latent, h_values, warp_sum);
 
     // sum of squares of the whole h: every CTA pushes its partial sum into the slot [rank] of all the CTAs
     ClusterWait();
@@ -282,34 +320,48 @@ __global__ void __launch_bounds__(kThreads)
       StoreVec(x_c + kHidden + c, ScaleVec(x, scale, LoadVec(mtp_hw + c)));
       StoreVec(x_c + kMtpCols + kHidden + c, ScaleVec(x, scale, LoadVec(si_hw + c)));
     }
-  } else {
-    // context row i: raw_ctx = bf16(base_ctx + bf16(taps6^T @ probs[:, i])), then its norm
-    const int i = blockIdx.x - kCluster;
-    if (i >= kTaps) return;
-    const int col = threadIdx.x * kVec;
-    float base[kVec];
-    Unpack(LoadVec(y_a + kYaCols + kLatent + col), base);
-    float res[kVec];
-#pragma unroll
-    for (int j = 0; j < kVec; ++j) res[j] = 0.f;
-#pragma unroll
-    for (int t = 0; t <= kTaps; ++t) {
-      const float p = __bfloat162float(probs[t * kTaps + i]);
-      float tap[kVec];
-      Unpack(LoadVec(x_a + kTapsCols + t * kHidden + col), tap);
-#pragma unroll
-      for (int j = 0; j < kVec; ++j) res[j] = fmaf(tap[j], p, res[j]);
-    }
-    float raw[kVec];
-#pragma unroll
-    for (int j = 0; j < kVec; ++j) raw[j] = RoundBf16(base[j] + RoundBf16(res[j]));
-    const float total = BlockSum(SquareSum(raw), scratch);
-    const float scale = rsqrtf(total / kHidden + eps);
-    StoreVec(x_e + i * kHidden + col, ScaleVec(raw, scale, LoadVec(ctx_norm_w + col)));
+  } else if (blockIdx.x < kCluster + kTaps) {
+    MidContext(blockIdx.x - kCluster, y_a, x_a, probs, ctx_norm_w, x_e, eps, scratch);
   }
 #else
   __trap();  // clusters need sm_90
 #endif
+}
+
+// The same without clusters, for GPUs below sm_90: MidPartsKernel leaves h_fused where x_c gets h_mtp, and one CTA turns it
+// into the two norms.
+__global__ void __launch_bounds__(kThreads)
+    MidPartsKernel(const __nv_bfloat16* __restrict__ y_a, const __nv_bfloat16* __restrict__ x_a,
+                   const __nv_bfloat16* __restrict__ e_n, const __nv_bfloat16* __restrict__ aux_up,
+                   const __nv_bfloat16* __restrict__ probs, const __nv_bfloat16* __restrict__ ctx_norm_w,
+                   __nv_bfloat16* __restrict__ x_c, __nv_bfloat16* __restrict__ x_e, float eps) {
+  __shared__ __align__(16) float latent[kLatent];
+  __shared__ __align__(16) float h_values[kOutPerCta];
+  __shared__ float scratch[kThreads / 32];
+  const int block = blockIdx.x;
+  if (block < kCluster) {
+    MidHidden(block, y_a, x_a, e_n, aux_up, x_c, latent, h_values, scratch);
+    if (threadIdx.x < kOutPerCta / kVec) {
+      float x[kVec];
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) x[i] = h_values[threadIdx.x * kVec + i];
+      StoreVec(x_c + kHidden + block * kOutPerCta + threadIdx.x * kVec, Pack(x));
+    }
+  } else {
+    MidContext(block - kCluster, y_a, x_a, probs, ctx_norm_w, x_e, eps, scratch);
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    MidNormKernel(const __nv_bfloat16* __restrict__ mtp_hw, const __nv_bfloat16* __restrict__ si_hw, __nv_bfloat16* x_c, float eps) {
+  __shared__ float scratch[kThreads / 32];
+  const int col = threadIdx.x * kVec;
+  float x[kVec];
+  Unpack(*reinterpret_cast<const uint4*>(x_c + kHidden + col), x);
+  const float total = BlockSum(SquareSum(x), scratch);
+  const float scale = rsqrtf(total / kHidden + eps);
+  StoreVec(x_c + kHidden + col, ScaleVec(x, scale, LoadVec(mtp_hw + col)));
+  StoreVec(x_c + kMtpCols + kHidden + col, ScaleVec(x, scale, LoadVec(si_hw + col)));
 }
 
 // ---- Dspine2ProPack ---------------------------------------------------------------------------------------------
@@ -427,7 +479,9 @@ struct ProMid {
     int device = 0, major = 0;
     DSPINE2_CUDA_CHECK(cudaGetDevice(&device));
     DSPINE2_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-    if (major < 9) throw std::runtime_error("Dspine2ProMid needs thread block clusters (sm_90 or newer)");
+    // DSPINE2_PRO_LEGACY_MID=1 selects the kernels without clusters on any device
+    const char* legacy = std::getenv("DSPINE2_PRO_LEGACY_MID");
+    use_cluster_ = major >= 9 && !(legacy != nullptr && legacy[0] == '1');
   }
 
   void Compute(OrtKernelContext* context, const Ort::Custom::Tensor<BF16>& y_a, const Ort::Custom::Tensor<BF16>& x_a,
@@ -441,6 +495,14 @@ struct ProMid {
     CheckShape("Dspine2ProMid", "probs", probs.Shape(), {kTaps + 1, kTaps});
     __nv_bfloat16* x_c_out = Alloc(x_c, {2, kMtpCols});
     __nv_bfloat16* x_e_out = Alloc(x_e, {kTaps, kHidden});
+
+    if (!use_cluster_) {
+      MidPartsKernel<<<kCluster + kTaps, kThreads, 0, Stream(context)>>>(Ptr(y_a), Ptr(x_a), Ptr(e_n), Ptr(aux_up), Ptr(probs),
+                                                                         Ptr(ctx_norm_w), x_c_out, x_e_out, epsilon_);
+      MidNormKernel<<<1, kThreads, 0, Stream(context)>>>(Ptr(mtp_hw), Ptr(si_hw), x_c_out, epsilon_);
+      DSPINE2_CUDA_CHECK(cudaGetLastError());
+      return;
+    }
 
     // a cluster of 16 CTAs is above the portable limit of 8
     DSPINE2_CUDA_CHECK(cudaFuncSetAttribute(MidKernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -460,6 +522,7 @@ struct ProMid {
   }
 
   float epsilon_{};
+  bool use_cluster_{};
 };
 
 struct ProPack {

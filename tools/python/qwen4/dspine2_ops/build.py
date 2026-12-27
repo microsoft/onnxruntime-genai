@@ -7,7 +7,7 @@ CUDA EP).
     python build.py                      # build/libdspine2_ops.so, every ops/*.cu
     python build.py --out /tmp/x/lib.so  # private build directory (parallel agents must not share one)
     python build.py ops/my_op.cu         # only library.cu + the listed ops (faster iteration)
-    python build.py --arch 120           # for GeForce RTX 50; on Windows run it in a Visual Studio x64 prompt
+    python build.py --arch 89,120        # for the RTX 4090 and GeForce RTX 50; on Windows run it in a Visual Studio x64 prompt
 
 Objects are rebuilt when the source or any header is newer. Needs nvcc (CUDA 13.x) and the ORT headers (the directory
 holding onnxruntime_cxx_api.h and onnxruntime_lite_custom_op.h)."""

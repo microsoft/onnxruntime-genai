@@ -174,24 +174,25 @@ struct Params {
 // ---- PTX helpers ------------------------------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t SmemAddr(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 
+// The bulk copy engine and its barriers need sm_90. Below that only the compact kernel, which does without them, is launched.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-#define DSPINE2_TAILQ4_SUPPORTED 0  // the weight ring needs the bulk copy engine of sm_90
+#define DSPINE2_TAILQ4_BULK_ASM(...) __trap()
 #else
-#define DSPINE2_TAILQ4_SUPPORTED 1
+#define DSPINE2_TAILQ4_BULK_ASM(...) asm volatile(__VA_ARGS__)
 #endif
 
 __device__ __forceinline__ void MbarInit(uint32_t bar, uint32_t count) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
+  DSPINE2_TAILQ4_BULK_ASM("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
 }
 __device__ __forceinline__ void MbarInval(uint32_t bar) {
-  asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(bar) : "memory");
+  DSPINE2_TAILQ4_BULK_ASM("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(bar) : "memory");
 }
 __device__ __forceinline__ void MbarExpectTx(uint32_t bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
+  DSPINE2_TAILQ4_BULK_ASM("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ bool MbarTryWait(uint32_t bar, uint32_t parity) {
-  uint32_t ok;
-  asm volatile(
+  uint32_t ok = 0;
+  DSPINE2_TAILQ4_BULK_ASM(
       "{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}"
       : "=r"(ok)
       : "r"(bar), "r"(parity)
@@ -206,7 +207,7 @@ __device__ __forceinline__ void MbarWait(uint32_t bar, uint32_t parity) {
 }
 // no L2 cache hint: the 27 MB of weights then stay resident in the L2 between the rounds (evict_first: +19 us)
 __device__ __forceinline__ void BulkLoad(uint32_t dst, const void* src, uint32_t bytes, uint32_t bar) {
-  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(dst), "l"(src),
+  DSPINE2_TAILQ4_BULK_ASM("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(dst), "l"(src),
                "r"(bytes), "r"(bar)
                : "memory");
 }
@@ -434,7 +435,6 @@ struct Ring {
   }
   // (whole warp) starts the next copy into ring slot s
   __device__ __forceinline__ void IssueNext(int s) {
-#if DSPINE2_TAILQ4_SUPPORTED
     if constexpr (kCompact) {
       const uint32_t left = chunks[fill].bytes - copied;
       const uint32_t bytes = min(left, static_cast<uint32_t>(fill < weights ? Layout::kPieceBlocks * kBlockBytes : Layout::kSlotBytes));
@@ -453,12 +453,11 @@ struct Ring {
     } else if (lane == 0) {
       const uint32_t bar = bar_addr + 8 * s;
       const uint32_t bytes = chunks[fill].bytes;
-      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      DSPINE2_TAILQ4_BULK_ASM("fence.proxy.async.shared::cta;" ::: "memory");
       MbarExpectTx(bar, bytes);
       BulkLoad(ring_addr + s * Layout::kSlotBytes, chunks[fill].source, bytes, bar);
     }
     if (++fill == size) fill = 0;
-#endif
   }
   // waits for the oldest chunk and returns its shared memory address
   __device__ __forceinline__ uint32_t Wait() {
@@ -967,7 +966,6 @@ __device__ __forceinline__ void SearchTree(const Params& p, int known, Nodes* no
 // ---- the kernel ----------------------------------------------------------------------------------------------------
 template <bool kCompact>
 __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
-#if DSPINE2_TAILQ4_SUPPORTED
   using Layout = Smem<kCompact>;
   extern __shared__ __align__(128) unsigned char smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, cta = blockIdx.x;
@@ -994,7 +992,7 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
   ring.Init(p, warp, cta);
   if (!kCompact && lane == 0) {
     for (int s = 0; s < kSlots; ++s) MbarInit(ring.bar_addr + 8 * s, 1);
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    DSPINE2_TAILQ4_BULK_ASM("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   __syncthreads();
 #pragma unroll
@@ -1191,9 +1189,6 @@ __global__ void __launch_bounds__(kThreads, 1) TailKernel(Params p) {
   if (!kCompact && lane == 0) {
     for (int s = 0; s < kSlots; ++s) MbarInval(ring.bar_addr + 8 * s);
   }
-#else
-  __trap();
-#endif
 }
 
 // ---- ORT kernel ---------------------------------------------------------------------------------------------------
@@ -1208,10 +1203,10 @@ struct TailStepsQ4 {
     int sms = 0, major = 0;
     DSPINE2_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
     DSPINE2_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-    if (major < 9) throw std::runtime_error("Dspine2TailStepsQ4: needs the bulk copy engine of sm_90");
+    if (major < 8) throw std::runtime_error("Dspine2TailStepsQ4: needs the BF16 tensor cores of sm_80");
     int shared_bytes = 0;
     DSPINE2_CUDA_CHECK(cudaDeviceGetAttribute(&shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    compact_ = shared_bytes < Smem<false>::kBytes || std::getenv("DSPINE2_TAIL_COMPACT") != nullptr;
+    compact_ = major < 9 || shared_bytes < Smem<false>::kBytes || std::getenv("DSPINE2_TAIL_COMPACT") != nullptr;
     const auto kernel = compact_ ? TailKernel<true> : TailKernel<false>;
     const int smem_bytes = compact_ ? Smem<true>::kBytes : Smem<false>::kBytes;
     DSPINE2_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
