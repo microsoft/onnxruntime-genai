@@ -6,12 +6,13 @@
 //
 // UBTreeKvRows
 //   aux [rows, width] BF16, cumulative [2] int32, past [1] int32, kv_rows [8] int32
-//   -> positions [layers, 2048] int32, counts [layers + 1] int32
+//   -> positions [layers, 2048] int32, counts [layers + 1] int32, features [rows, id_column] BF16
 //   The rows of aux are the target's features of the tokens a step committed. From column `id_column` on they hold the blocks
 //   that the target's indexer selected, per reader layer 512 ids as id + 1 = hi * 256 + lo (hi, then lo). The ids of the last
 //   committed row give the positions a layer reads: the first 1,536 selected tokens that are older than the last 512, then
 //   those 512. A history of at most 2,048 tokens is read completely. counts[layers] is the committed length. After a tree
-//   step the cache still holds the rows of the tree: accepted token i of the step is at past + kv_rows[i].
+//   step the cache still holds the rows of the tree: accepted token i of the step is at past + kv_rows[i]. `features` are
+//   the columns in front of the ids; as the drafter begins with them, this operator runs at the start of its graph.
 // UBTreeBlockIds
 //   selection [rows, >= 2048] int32, the packed token list of the target's indexer, -> ids [1, rows, 1024] BF16 for aux
 // UBTreeKvAttention
@@ -20,12 +21,33 @@
 //   channels. `sink` is the logit of an extra key with the value zero.
 //
 // Tensor cores of SM 8.0 (mma.sync) and 75 KB of shared memory per block, so it runs on every GPU from the RTX 30 series on.
+// From SM 9.0 on the other kernels start while the one in front of them drains (programmatic dependent launch). The attention
+// does not: its blocks would share the SMs that are free by then instead of having one each.
 #include <cmath>
 
 #include "common.h"
+#include "glue_common.h"
 
 namespace dspine2 {
 namespace {
+
+using glue::GridDependencyTrigger;
+using glue::GridDependencyWait;
+
+template <bool kEarly = true, typename... KernelArgs, typename... Args>
+void Launch(void (*kernel)(KernelArgs...), dim3 grid, int block, size_t shared, cudaStream_t stream, Args... args) {
+  cudaLaunchConfig_t config{};
+  config.gridDim = grid;
+  config.blockDim = dim3(block);
+  config.dynamicSmemBytes = shared;
+  config.stream = stream;
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attribute.val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = &attribute;
+  config.numAttrs = kEarly && glue::SupportsProgrammaticLaunch() ? 1 : 0;
+  DSPINE2_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, args...));
+}
 
 constexpr int kRows = 8;  // rows of a draft block
 constexpr int kKvHeads = 2;
@@ -97,6 +119,11 @@ __device__ __forceinline__ void LoadTransposed(uint32_t (&r)[4], const void* p) 
                : "memory");
 }
 
+// One 16-byte store. The compiler splits an assignment to a float4 into four, and each writes a part of a memory sector.
+__device__ __forceinline__ void Store4(float* p, float a, float b, float c, float d) {
+  asm volatile("st.global.v4.f32 [%0], {%1, %2, %3, %4};\n" ::"l"(p), "f"(a), "f"(b), "f"(c), "f"(d) : "memory");
+}
+
 __device__ __forceinline__ uint32_t SubHalf2(uint32_t a, uint32_t b) {
   uint32_t d;
   asm("sub.f16x2 %0, %1, %2;\n" : "=r"(d) : "r"(a), "r"(b));
@@ -117,9 +144,8 @@ __device__ __forceinline__ uint32_t BytesToHalf(uint32_t w) {
 
 // 8 channels of a head row: RMS norm times weight, then the rotation of the first 64 channels. `lane` holds the channels
 // 8 lane .. 8 lane + 7.
-__device__ __forceinline__ void NormRotate(const __nv_bfloat16* src, const float (&weight)[8], const float* cos_row,
-                                           const float* sin_row, float eps, int lane, float (&x)[8]) {
-  const uint4 raw = *reinterpret_cast<const uint4*>(src + lane * 8);
+__device__ __forceinline__ void NormRotate(uint4 raw, const float (&weight)[8], const float* cos_row, const float* sin_row,
+                                           float eps, int lane, float (&x)[8]) {
   const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
   float sum = 0.f;
 #pragma unroll
@@ -144,6 +170,10 @@ __device__ __forceinline__ void NormRotate(const __nv_bfloat16* src, const float
   }
 }
 
+__device__ __forceinline__ uint4 LoadRow(const __nv_bfloat16* src, int lane) {
+  return __ldcg(reinterpret_cast<const uint4*>(src + lane * 8));
+}
+
 __device__ __forceinline__ void Load8(const float* p, float (&v)[8]) {
 #pragma unroll
   for (int i = 0; i < 8; ++i) v[i] = __ldg(p + i);
@@ -157,64 +187,74 @@ __device__ __forceinline__ float* Partial(const Args& a, int h, int query, int p
   return a.partials + ((static_cast<size_t>(h) * kQueries + query) * kParts + part) * kPartial;
 }
 
-// Part 0: the keys of the block. Row r sees the rows 0 .. r. 32 queries x 8 keys need no tensor cores.
+// Part 0: the keys of the block. Row r sees the rows 0 .. r. 32 queries x 8 keys need no tensor cores. The loads come first,
+// so that their latencies overlap.
 __device__ void BlockRows(const Args& a, int h, int half, unsigned char* smem) {
+  constexpr int kHalfRows = kRows / kHalves;
   float* cos_table = reinterpret_cast<float*>(smem);
   float* sin_table = cos_table + kRows * 32;
   float* keys = sin_table + kRows * 32;             // [8][256]
   float* scores = keys + kRows * kDim;              // [32][8]
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int committed = *a.committed;
-  if (tid < kRows * 32) {
-    const float angle = static_cast<float>(committed + warp) * a.inv_freq[lane];
-    sincosf(angle, &sin_table[tid], &cos_table[tid]);
-  }
+  uint4 raw_q[kHalfRows];
+#pragma unroll
+  for (int i = 0; i < kHalfRows; ++i) raw_q[i] = LoadRow(QueryRow(a, h * kGroup + warp, half * kHalfRows + i), lane);
+  const uint4 raw_k = LoadRow(a.qkv + static_cast<size_t>(warp) * kQkvWidth + kKvColumn + h * kDim, lane);
+  const __nv_bfloat16* values = a.qkv + kKvColumn + (kKvHeads + h) * kDim + tid;
+  __nv_bfloat16 raw_v[kRows];
+#pragma unroll
+  for (int key = 0; key < kRows; ++key) raw_v[key] = __ldcg(values + static_cast<size_t>(key) * kQkvWidth);
   float wq[8], wk[8];
   Load8(a.q_norm + lane * 8, wq);
   Load8(a.k_norm + lane * 8, wk);
+  const float inv_freq = __ldg(a.inv_freq + lane);
+  const float angle = static_cast<float>(__ldcg(a.committed) + warp) * inv_freq;
+  sincosf(angle, &sin_table[tid], &cos_table[tid]);
   __syncthreads();
-  {
-    float k[8];
-    NormRotate(a.qkv + static_cast<size_t>(warp) * kQkvWidth + kKvColumn + h * kDim, wk, cos_table + warp * 32,
-               sin_table + warp * 32, a.eps, lane, k);
+  float k[8];
+  NormRotate(raw_k, wk, cos_table + warp * 32, sin_table + warp * 32, a.eps, lane, k);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) keys[warp * kDim + lane * 8 + i] = k[i];
-  }
+  for (int i = 0; i < 8; ++i) keys[warp * kDim + lane * 8 + i] = k[i];
   __syncthreads();
-  // warp = query head; its queries of the 4 rows, one after the other
-  for (int i = 0; i < kRows / kHalves; ++i) {
-    const int row = half * (kRows / kHalves) + i;
+  // warp = query head
+#pragma unroll
+  for (int i = 0; i < kHalfRows; ++i) {
+    const int row = half * kHalfRows + i;
     float q[8];
-    NormRotate(QueryRow(a, h * kGroup + warp, row), wq, cos_table + row * 32, sin_table + row * 32, a.eps, lane, q);
+    NormRotate(raw_q[i], wq, cos_table + row * 32, sin_table + row * 32, a.eps, lane, q);
+    float dot[kRows];
 #pragma unroll
     for (int key = 0; key < kRows; ++key) {
-      float dot = 0.f;
+      dot[key] = 0.f;
 #pragma unroll
-      for (int c = 0; c < 8; ++c) dot = fmaf(q[c], keys[key * kDim + lane * 8 + c], dot);
-      dot = WarpSum(dot) * 0.0625f;
-      if (lane == 0) scores[(i * kGroup + warp) * kRows + key] = key <= row ? dot : -INFINITY;
+      for (int c = 0; c < 8; ++c) dot[key] = fmaf(q[c], keys[key * kDim + lane * 8 + c], dot[key]);
     }
+    const float score = glue::WarpSumMany<kRows, 16>(dot, lane) * 0.0625f;  // of the key lane / 4
+    const int key = lane >> 2;
+    if ((lane & 3) == 0) scores[(i * kGroup + warp) * kRows + key] = key <= row ? score : -INFINITY;
   }
   __syncthreads();
-  const __nv_bfloat16* values = a.qkv + kKvColumn + (kKvHeads + h) * kDim;
+  // thread = (query, key)
+  float top = scores[tid];
+#pragma unroll
+  for (int offset = 1; offset < kRows; offset <<= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, offset));
+  const float weight = expf(scores[tid] - top);
+  float sum = weight;
+#pragma unroll
+  for (int offset = 1; offset < kRows; offset <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+  __syncthreads();
+  scores[tid] = weight;
+  if (tid % kRows == 0) *reinterpret_cast<float2*>(Partial(a, h, half * kBlockQueries + tid / kRows, 0)) = make_float2(top, sum);
+  __syncthreads();
   float v[kRows];
 #pragma unroll
-  for (int key = 0; key < kRows; ++key) v[key] = __bfloat162float(values[static_cast<size_t>(key) * kQkvWidth + tid]);
+  for (int key = 0; key < kRows; ++key) v[key] = __bfloat162float(raw_v[key]);
+#pragma unroll 4
   for (int i = 0; i < kBlockQueries; ++i) {
-    const float* s = scores + i * kRows;
-    float top = -INFINITY;
+    float out = 0.f;
 #pragma unroll
-    for (int key = 0; key < kRows; ++key) top = fmaxf(top, s[key]);
-    float sum = 0.f, out = 0.f;
-#pragma unroll
-    for (int key = 0; key < kRows; ++key) {
-      const float p = expf(s[key] - top);
-      sum += p;
-      out = fmaf(p, v[key], out);
-    }
-    float* dst = Partial(a, h, half * kBlockQueries + i, 0);
-    dst[8 + tid] = out;
-    if (tid == 0) *reinterpret_cast<float2*>(dst) = make_float2(top, sum);
+    for (int key = 0; key < kRows; ++key) out = fmaf(scores[i * kRows + key], v[key], out);
+    Partial(a, h, half * kBlockQueries + i, 0)[8 + tid] = out;
   }
 }
 
@@ -228,8 +268,18 @@ __global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(const Args a) {
   }
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int tile = part - 1;
-  const int valid = min(kTile, *a.counts - tile * kTile);
   const int first_query = half * kBlockQueries;
+  // Everything that depends on nothing is loaded at once.
+  uint4 raw[kRows / kHalves];
+#pragma unroll
+  for (int i = 0; i < kRows / kHalves; ++i) raw[i] = LoadRow(QueryRow(a, h * kGroup + warp, half * (kRows / kHalves) + i), lane);
+  const int position = tid < kTile ? __ldcg(a.positions + tile * kTile + tid) : 0;
+  const int committed = __ldcg(a.committed);
+  float weight[8], key_scale[8];
+  Load8(a.q_norm + lane * 8, weight);
+  Load8(a.k_scale + h * kDim + lane * 8, key_scale);
+  const float inv_freq = __ldg(a.inv_freq + lane);
+  const int valid = min(kTile, __ldcg(a.counts) - tile * kTile);
   if (valid <= 0) {  // the merge skips a part whose maximum is -infinity
     if (tid < kBlockQueries) *reinterpret_cast<float2*>(Partial(a, h, first_query + tid, part)) = make_float2(-INFINITY, 0.f);
     return;
@@ -241,16 +291,8 @@ __global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(const Args a) {
   float* cos_table = scores + kBlockQueries * kScoreStride;
   float* sin_table = cos_table + kRows * 32;
   int* positions = reinterpret_cast<int*>(sin_table + kRows * 32);
-
-  const int committed = *a.committed;
-  if (tid < kTile) positions[tid] = tid < valid ? a.positions[tile * kTile + tid] : 0;
-  if (tid < kRows * 32) {
-    const float angle = static_cast<float>(committed + warp) * a.inv_freq[lane];
-    sincosf(angle, &sin_table[tid], &cos_table[tid]);
-  }
-  float weight[8], key_scale[8];
-  Load8(a.q_norm + lane * 8, weight);
-  Load8(a.k_scale + h * kDim + lane * 8, key_scale);
+  if (tid < kTile) positions[tid] = tid < valid ? position : 0;
+  sincosf(static_cast<float>(committed + warp) * inv_freq, &sin_table[tid], &cos_table[tid]);
   __syncthreads();
 
   const int64_t base = static_cast<int64_t>(h) * a.capacity;
@@ -265,10 +307,11 @@ __global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(const Args a) {
   }
   CommitCopies();
   // Queries times key scale: the keys stay INT8. FP16 has more mantissa bits than the BF16 inputs.
+#pragma unroll
   for (int i = 0; i < kRows / kHalves; ++i) {
     const int row = half * (kRows / kHalves) + i;
     float q[8];
-    NormRotate(QueryRow(a, h * kGroup + warp, row), weight, cos_table + row * 32, sin_table + row * 32, a.eps, lane, q);
+    NormRotate(raw[i], weight, cos_table + row * 32, sin_table + row * 32, a.eps, lane, q);
 #pragma unroll
     for (int c = 0; c < 8; ++c) q[c] *= key_scale[c] * (0.0625f * kUp);
     *reinterpret_cast<uint4*>(queries + (i * kGroup + warp) * kStride + lane * 8) =
@@ -365,6 +408,7 @@ __global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(const Args a) {
       }
     }
   }
+  GridDependencyTrigger();  // the merge waits for the partials
   const int query = first_query + qt * 16 + g;
   float* out0 = Partial(a, h, query, part);
   float* out1 = Partial(a, h, query + 8, part);
@@ -376,10 +420,8 @@ __global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(const Args a) {
   for (int i = 0; i < 4; ++i) {
     const int channel = 8 + (warp & 3) * 64 + 16 * i + 4 * t;
     const float(&f)[4] = value_scale[i];
-    *reinterpret_cast<float4*>(out0 + channel) =
-        make_float4(o[i][0][0] * f[0], o[i][1][0] * f[1], o[i][0][1] * f[2], o[i][1][1] * f[3]);
-    *reinterpret_cast<float4*>(out1 + channel) =
-        make_float4(o[i][0][2] * f[0], o[i][1][2] * f[1], o[i][0][3] * f[2], o[i][1][3] * f[3]);
+    Store4(out0 + channel, o[i][0][0] * f[0], o[i][1][0] * f[1], o[i][0][1] * f[2], o[i][1][1] * f[3]);
+    Store4(out1 + channel, o[i][0][2] * f[0], o[i][1][2] * f[1], o[i][0][3] * f[2], o[i][1][3] * f[3]);
   }
 }
 
@@ -394,6 +436,8 @@ __global__ void __launch_bounds__(kMergeThreads)
   const int query = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
   const int row = query / kGroup, head = h * kGroup + query % kGroup;
   const float* base = partials + (static_cast<size_t>(h) * kQueries + query) * kParts * kPartial;
+  GridDependencyTrigger();
+  GridDependencyWait();
   float2 x[kParts];
 #pragma unroll
   for (int i = 0; i < kParts; ++i) x[i] = __ldcg(reinterpret_cast<const float2*>(base + i * kPartial + 8 + 2 * tid));
@@ -432,13 +476,23 @@ __global__ void __launch_bounds__(kMergeThreads)
 
 constexpr int kGroups = 512, kRatio = 4, kWindow = 512, kSparse = kSlots - kWindow;
 
-// Grid (layers): one thread per selected block.
+// Grid (layers + rows): one block per reader layer, with a thread per selected block, then one per row for the features.
 __global__ void __launch_bounds__(kGroups)
     KvRowsKernel(const __nv_bfloat16* __restrict__ aux, const int32_t* __restrict__ cumulative, const int32_t* __restrict__ past,
-                 const int32_t* __restrict__ kv_rows, int32_t* __restrict__ positions, int32_t* __restrict__ counts, int width, int id_column, int layers) {
+                 const int32_t* __restrict__ kv_rows, int32_t* __restrict__ positions, int32_t* __restrict__ counts,
+                 __nv_bfloat16* __restrict__ features, int width, int id_column, int layers) {
   __shared__ int list[kSparse];
   __shared__ int warp_sum[kGroups / 32];
   const int layer = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  GridDependencyTrigger();
+  GridDependencyWait();
+  if (layer >= layers) {
+    const size_t row = layer - layers;
+    const auto* source = reinterpret_cast<const uint4*>(aux + row * width);
+    auto* destination = reinterpret_cast<uint4*>(features + row * id_column);
+    for (int i = tid; i < id_column / 8; i += kGroups) destination[i] = source[i];
+    return;
+  }
   const int rows = max(1, cumulative[1] - kRows);  // committed rows of this step
   const int committed = past[0] + rows;
   const int tail = committed - kWindow;
@@ -489,6 +543,8 @@ __global__ void __launch_bounds__(kGroups)
 // Grid (rows): the ids of one row, 0 for the padding.
 __global__ void __launch_bounds__(kGroups) BlockIdsKernel(const int32_t* __restrict__ selection, int columns,
                                                           __nv_bfloat16* __restrict__ ids) {
+  GridDependencyTrigger();
+  GridDependencyWait();
   const int tid = threadIdx.x;
   const int id = (selection[static_cast<size_t>(blockIdx.x) * columns + tid * kRatio] + kRatio) / kRatio;
   __nv_bfloat16* row = ids + static_cast<size_t>(blockIdx.x) * 2 * kGroups;
@@ -504,8 +560,8 @@ struct BlockIds {
     if (shape.size() != 2 || shape[1] < kSlots) throw std::invalid_argument("UBTreeBlockIds: selection must be [rows, >= 2048]");
     __nv_bfloat16* out = Alloc(ids, {1, shape[0], 2 * kGroups});
     if (shape[0] == 0) return;
-    BlockIdsKernel<<<static_cast<unsigned>(shape[0]), kGroups, 0, Stream(context)>>>(selection.Data(), static_cast<int>(shape[1]), out);
-    DSPINE2_CUDA_CHECK(cudaGetLastError());
+    Launch(BlockIdsKernel, dim3(static_cast<unsigned>(shape[0])), kGroups, 0, Stream(context), selection.Data(),
+           static_cast<int>(shape[1]), out);
   }
 };
 
@@ -518,8 +574,8 @@ struct KvRows {
 
   void Compute(OrtKernelContext* context, const Ort::Custom::Tensor<BF16>& aux, const Ort::Custom::Tensor<int32_t>& cumulative,
                const Ort::Custom::Tensor<int32_t>& past, const Ort::Custom::Tensor<int32_t>& kv_rows,
-               Ort::Custom::Tensor<int32_t>& positions,
-               Ort::Custom::Tensor<int32_t>& counts) {
+               Ort::Custom::Tensor<int32_t>& positions, Ort::Custom::Tensor<int32_t>& counts,
+               Ort::Custom::Tensor<BF16>& features) {
     const auto& shape = aux.Shape();
     if (shape.size() != 2 || shape[1] < id_column_ + layers_ * 2 * kGroups) {
       throw std::invalid_argument("UBTreeKvRows: aux must be [rows, width] with the block ids of every layer");
@@ -528,9 +584,12 @@ struct KvRows {
     if (past.NumberOfElement() != 1) throw std::invalid_argument("UBTreeKvRows: a step has one sequence");
     int32_t* position_data = positions.Allocate({layers_, kSlots});
     int32_t* count_data = counts.Allocate({layers_ + 1});
-    KvRowsKernel<<<layers_, kGroups, 0, Stream(context)>>>(Ptr(aux), cumulative.Data(), past.Data(), kv_rows.Data(), position_data, count_data,
-                                                           static_cast<int>(shape[1]), id_column_, layers_);
-    DSPINE2_CUDA_CHECK(cudaGetLastError());
+    __nv_bfloat16* feature_data = Alloc(features, {shape[0], id_column_});
+    if (shape[1] % 8 != 0 || id_column_ % 8 != 0 || reinterpret_cast<uintptr_t>(aux.Data()) % 16 != 0) {
+      throw std::invalid_argument("UBTreeKvRows: the rows of aux must be aligned to 16 bytes");
+    }
+    Launch(KvRowsKernel, dim3(static_cast<unsigned>(layers_ + shape[0])), kGroups, 0, Stream(context), Ptr(aux), cumulative.Data(),
+           past.Data(), kv_rows.Data(), position_data, count_data, feature_data, static_cast<int>(shape[1]), id_column_, layers_);
   }
 
   int layers_{};
@@ -581,9 +640,8 @@ struct KvAttention {
     args.eps = epsilon_;
     __nv_bfloat16* result = Alloc(out, {kRows, kKvHeads * kGroup * kDim});
     const cudaStream_t stream = Stream(context);
-    KvAttentionKernel<<<dim3(kParts, kKvHeads, kHalves), kThreads, kSharedBytes, stream>>>(args);
-    KvMergeKernel<<<dim3(kQueries, kKvHeads), kMergeThreads, 0, stream>>>(args.partials, args.qkv, sink.Data(), result);
-    DSPINE2_CUDA_CHECK(cudaGetLastError());
+    Launch<false>(KvAttentionKernel, dim3(kParts, kKvHeads, kHalves), kThreads, kSharedBytes, stream, args);
+    Launch(KvMergeKernel, dim3(kQueries, kKvHeads), kMergeThreads, 0, stream, args.partials, args.qkv, sink.Data(), result);
   }
 
   int layer_{};
