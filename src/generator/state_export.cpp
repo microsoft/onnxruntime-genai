@@ -18,6 +18,15 @@
 namespace Generators {
 namespace {
 
+// At this exact length StandardDecodingStrategy::Step replays the prompt
+// before sampling, discarding the imported logits and overwriting adopted KV.
+// Explicit LongRoPE models leave the legacy threshold disabled.
+void RejectLegacyRopeReplay(size_t length, int threshold) {
+  if (threshold != 0 && length == static_cast<size_t>(threshold))
+    throw std::runtime_error("KV handoff is not supported at the legacy Phi-3 RoPE replay threshold (" +
+                             std::to_string(length) + " tokens)");
+}
+
 // Priming a fresh decoder writes position zero in every KV head. If it shares
 // the exported allocation, restore those rows even when AppendTokens throws.
 struct ScopedFirstTokenBackup {
@@ -87,6 +96,7 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
   if (length > buffer.Capacity())
     throw std::runtime_error("ExportStateToKvBuffer: " + std::to_string(length) + " tokens exceed buffer capacity " +
                              std::to_string(buffer.Capacity()));
+  RejectLegacyRopeReplay(length, phi3_rope_threshold_);
   auto logits = search_->GetLogits();
   if (logits.size() != buffer.LogitsCapacity())
     throw std::runtime_error("ExportStateToKvBuffer: the model's logits have " + std::to_string(logits.size()) +
@@ -143,6 +153,7 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
   if (length > static_cast<size_t>(state_->params_->search.max_length))
     throw std::runtime_error("ImportStateFromKvBuffer: " + std::to_string(length) + " tokens exceed max_length " +
                              std::to_string(state_->params_->search.max_length));
+  RejectLegacyRopeReplay(length, phi3_rope_threshold_);
   // Check cache support and layout before priming or replacing a running request.
   auto sources = handoff.CollectSources();
   buffer.ValidateSources(sources, length);

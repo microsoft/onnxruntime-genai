@@ -729,6 +729,7 @@ struct OgaGenerator : OgaAbstract {
   }
 
   // Export after AppendTokens, while the next token's logits are still pending. Success stops mirroring.
+  // Export and import reject the legacy RoPE replay threshold (4097 tokens for phi3/phimoe, 8193 for phi3small).
   void ExportStateTo(OgaKvBuffer& buffer) {
     OgaCheckResult(OgaGenerator_ExportStateToKvBuffer(this, &buffer));
   }

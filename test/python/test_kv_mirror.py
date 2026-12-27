@@ -32,6 +32,7 @@ KV_HEADS = 1
 HEAD_SIZE = HIDDEN // HEADS
 CAPACITY = 64
 CHUNK = 4
+BUFFER_HEADER = struct.Struct("=8sIIQQQQQ16s")
 
 
 def _build_model(path, present_length="max_seq", kv_heads=KV_HEADS):
@@ -279,7 +280,7 @@ def test_external_header_is_revalidated_before_replacing_request(model):
     logits = decode.get_logits().copy()
 
     # Simulate a mapping being reused between calls, not concurrent access to the payload.
-    header = struct.Struct("=8sIIQQQQQ16s")
+    header = BUFFER_HEADER
     original = header.unpack_from(storage)
     for field, value in (
         (0, b"badmagic"),
@@ -343,6 +344,54 @@ def test_import_checks_decoder_capacity_before_priming(model):
     with pytest.raises(RuntimeError, match="exceed max_length"):
         decode.import_state_from_kv_buffer(buffer)
     assert decode.token_count() == 0
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
+@pytest.mark.parametrize("model_type, threshold", [("phi3", 4097), ("phimoe", 4097), ("phi3small", 8193)])
+def test_legacy_phi3_replay_boundary_preserves_buffer_and_request(tmp_path, model_type, threshold):
+    _build_model(tmp_path)
+    capacity = threshold + 4
+    config_path = tmp_path / "genai_config.json"
+    config = json.loads(config_path.read_text())
+    config["model"].update(type=model_type, context_length=capacity)
+    config["search"].update(max_length=capacity, chunk_size=128)
+    config_path.write_text(json.dumps(config))
+    model = _load_model(tmp_path)
+    storage = np.zeros(og.KvBuffer.size(model, capacity), dtype=np.uint8)
+    buffer = og.KvBuffer.from_memory(model, capacity, storage.ctypes.data, nbytes=storage.nbytes)
+    producer = og.Generator(model, og.GeneratorParams(model))
+    decoder = _generator(model, max_length=capacity)
+    producer.append_tokens([3] * (threshold - 1))
+    producer.export_state_to_kv_buffer(buffer)
+    decoder.import_state_from_kv_buffer(buffer)
+    decoder.generate_next_token()
+    assert decoder.token_count() == threshold
+
+    saved = storage.copy()
+    producer.append_tokens([3])
+    with pytest.raises(RuntimeError, match="RoPE replay threshold"):
+        producer.export_state_to_kv_buffer(buffer)
+    np.testing.assert_array_equal(storage, saved)
+
+    producer.append_tokens([3])
+    producer.export_state_to_kv_buffer(buffer)
+    decoder.import_state_from_kv_buffer(buffer)
+    logits = decoder.get_logits().copy()
+    assert decoder.token_count() == threshold + 1
+
+    # Simulate a boundary export from an earlier producer using the same header layout.
+    fields = list(BUFFER_HEADER.unpack_from(storage))
+    fields[2] = fields[5] = fields[7] = threshold  # Position prefix, stored rows and valid tokens.
+    BUFFER_HEADER.pack_into(storage, 0, *fields)
+    saved = storage.copy()
+    adopted = _generator(model, buffer, max_length=capacity)
+    for reader in (decoder, adopted):
+        with pytest.raises(RuntimeError, match="RoPE replay threshold"):
+            reader.import_state_from_kv_buffer(buffer)
+    assert adopted.token_count() == 0
+    assert decoder.token_count() == threshold + 1
+    np.testing.assert_array_equal(decoder.get_logits(), logits)
+    np.testing.assert_array_equal(storage, saved)
 
 
 def test_speculative_decode_rejected_before_import_or_adoption(model):
@@ -409,6 +458,20 @@ def test_multi_head_copy_with_different_cache_pitches(tmp_path, mirror):
     decode = _generator(model, max_length=CAPACITY // 2)
     decode.import_state_from_kv_buffer(buffer)
     _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+def test_copy_between_distinct_buffers_with_private_recurrent_state(model):
+    # On AMDGPU the adopted rows are pinned, but the state tensors use device
+    # memory. ORT requires separate copy batches for those two locations.
+    source = og.KvBuffer(model, CAPACITY)
+    _prefill(model, source, mirror=False)
+    adopted = _generator(model, og.KvBuffer(model, CAPACITY))
+    adopted.import_state_from_kv_buffer(source)
+    destination = og.KvBuffer(model, CAPACITY)
+    adopted.export_state_to_kv_buffer(destination)
+    reader = _generator(model)
+    reader.import_state_from_kv_buffer(destination)
+    _assert_same(_decode(reader, DECODE_STEPS), _reference(model))
 
 
 @pytest.mark.parametrize("adopt", [False, True])

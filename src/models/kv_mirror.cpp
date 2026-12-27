@@ -324,31 +324,49 @@ KvMirrorRange KvMirrorRangeFor(const KvMirrorSource& source, size_t capacity, si
 
 void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length,
                 KvCopyDirection direction, bool in_place) {
+  struct CopyBatch {
+    explicit CopyBatch(const OrtMemoryInfo& info) : device_info{info} {}
+    const OrtMemoryInfo& device_info;
+    std::vector<std::unique_ptr<OrtValue>> views;  // Keep both sides alive until CopyTensors returns.
+    std::vector<const OrtValue*> src;
+    std::vector<OrtValue*> dst;
+  };
+  std::vector<CopyBatch> batches;
   const bool cpu = KvDevice(buffer.GetModel()).GetType() == DeviceType::CPU;
   const auto& cpu_info = buffer.GetModel().allocator_cpu_.GetInfo();
   const bool to_buffer = direction == KvCopyDirection::ToBuffer;
   for (const auto& source : sources) {
     // Aliased mappings need not have matching addresses. State tensors are always private.
     if (in_place && source.kind != KvBufferRegion::Kind::State) continue;
-    auto* tensor = static_cast<uint8_t*>(source.value->GetTensorMutableRawData());
-    const auto& region = buffer.Region(source.name);
+    auto* region = buffer.Host() + buffer.Region(source.name).offset;
     const auto range = KvMirrorRangeFor(source, buffer.Capacity(), 0, length);
-    ForEachRowOffset(range, [&](size_t tensor_offset, size_t buffer_offset) {
-      auto* buffer_row = buffer.Host() + region.offset + buffer_offset;
-      if (cpu) {
+    if (cpu) {
+      auto* tensor = static_cast<uint8_t*>(source.value->GetTensorMutableRawData());
+      ForEachRowOffset(range, [&](size_t tensor_offset, size_t buffer_offset) {
+        auto* buffer_row = region + buffer_offset;
         auto* tensor_row = tensor + tensor_offset;
         std::memcpy(to_buffer ? buffer_row : tensor_row, to_buffer ? tensor_row : buffer_row, range.width);
-        return;
-      }
-      // MakePlan requires offset views. Preserve the tensor's own device and memory type.
-      const int64_t shape[] = {static_cast<int64_t>(range.width)};
+      });
+      continue;
+    }
+
+    // ORT requires one memory location per side of a batch. The KV tensors
+    // come first and may be pinned, while recurrent state stays device-local.
+    const auto& info = source.value->GetTensorMemoryInfo();
+    if (batches.empty() || !(batches.back().device_info == info)) batches.emplace_back(info);
+    auto& batch = batches.back();
+    const int64_t shape[] = {static_cast<int64_t>(range.width)};
+    ForEachRowOffset(range, [&](size_t tensor_offset, size_t buffer_offset) {
       auto view = source.value->CreateTensorView(tensor_offset, range.width, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
-      auto host = OrtValue::CreateTensor(cpu_info, buffer_row, range.width, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
-      if (to_buffer)
-        GetOrtEnv().CopyTensors({view.get()}, {host.get()});
-      else
-        GetOrtEnv().CopyTensors({host.get()}, {view.get()});
+      auto host = OrtValue::CreateTensor(cpu_info, region + buffer_offset, range.width, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+      batch.src.push_back(to_buffer ? view.get() : host.get());
+      batch.dst.push_back(to_buffer ? host.get() : view.get());
+      batch.views.push_back(std::move(view));
+      batch.views.push_back(std::move(host));
     });
+  }
+  for (const auto& batch : batches) {
+    if (!batch.src.empty()) GetOrtEnv().CopyTensors(batch.src, batch.dst);
   }
 }
 

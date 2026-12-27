@@ -959,6 +959,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* genera
  *        Preserves stored rows, the valid token count and the initial position prefix. Qwen-VL
  *        cannot export after a partial rewind into that prefix. A failed write invalidates
  *        the old export; only a successful export publishes a new one.
+ *        Legacy Phi-3 models cannot hand off at the RoPE replay threshold: 4097 tokens
+ *        for phi3/phimoe or 8193 for phi3small. Models with explicit LongRoPE context are unaffected.
  *        Success disables mirroring, so the producer can continue without changing the export.
  *        Extra model inputs, LoRA adapters and hidden_states inputs are not supported.
  * \param[in] generator Standard text decoder with batch size 1, one beam and no guidance.
@@ -970,6 +972,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerat
 /**
  * \brief Replace the current request and invalidate its snapshots. Disable any active mirror first.
  *        Call OgaGenerator_GenerateNextToken next; it uses the exported logits without replaying the prompt.
+ *        Import rejects the same legacy Phi-3 RoPE replay thresholds as export.
  *        OgaGenerator_GetLogits returns the pending logits. Raw model inputs and outputs are unavailable
  *        until the next model run. Sampling restarts from the decoder's explicit random_seed, if set.
  *        Otherwise the decoder keeps its random stream. The producer's random state is not transferred.

@@ -867,9 +867,11 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("export_state_to_kv_buffer", &PyGenerator::ExportStateToKvBuffer, pybind11::arg("buffer"),
            "Export after append_tokens and before sampling. Success stops mirroring. "
            "Export preserves the valid token count separately from padded rows. A failed write invalidates the export. "
+           "Legacy Phi-3 handoff is unsupported at the RoPE replay threshold (4097 for phi3/phimoe, 8193 for phi3small). "
            "Extra model inputs and LoRA adapters are unsupported.")
       .def("import_state_from_kv_buffer", &PyGenerator::ImportStateFromKvBuffer, pybind11::arg("buffer"),
            "Replace the request. Disable mirroring before import, then call generate_next_token. "
+           "Import rejects the same legacy Phi-3 RoPE replay thresholds as export. "
            "Use get_logits until the next model run makes get_input and get_output available. "
            "Sampling restarts from the decoder's explicit random_seed; otherwise it keeps its random stream. "
            "Validation errors preserve the request. A failure during replacement resets the request to empty "
