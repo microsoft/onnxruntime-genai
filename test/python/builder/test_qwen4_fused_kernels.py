@@ -403,6 +403,8 @@ def package(tool, tmp_path, monkeypatch):
         "use_active_verify_rows",
         "defer_state_updates",
         "fuse_draft_transitions",
+        "fuse_draft_scores",
+        "fuse_engram_injection",
     ):
         count(name)
     for path, weight in (("target/decoder.onnx", "gate"), ("draft.onnx", "head")):
@@ -465,6 +467,132 @@ def test_profiles_adapt_only_where_everything_stays_on_the_gpu(tool, drafter, co
     assert one["engine"]["dynamic_batching"] == batching
     assert several["engine"]["dynamic_batching"] == {"max_batch_size": 4, "max_scheduled_tokens": 16384}
     assert profiles[2:] == unchanged
+
+
+def _engram(package, change=""):
+    """The n-gram embeddings behind a hyper connection, for two streams of 8 values."""
+    for name, values in (("to_4d", [0, 0, 2, 8]), ("to_3d", [0, 0, -1]), ("last", [-1]), ("before_last", [-2])):
+        package.ints(name, values)
+    package.ints("sizes", [16, 8])
+    package.value("divisor", 2.5)
+    package.value("floor", 0.25)
+    package.node("Reshape", ["streams", "to_4d"], ["streams_4d"])
+    package.node("Unsqueeze", ["post_gate", "last"], ["post_gate_4d"])
+    package.node("Unsqueeze", ["block", "before_last"], ["block_4d"])
+    package.node("Mul", ["post_gate_4d", "block_4d"], ["gated_block"])
+    package.node("Add", ["streams_4d", "gated_block"], ["x_4d"])
+    package.node("Reshape", ["x_4d", "to_3d"], ["x"])
+    package.node("Split", ["memory", "sizes"], ["key", "value"], axis=-1)
+    for name, source in (("key", "key"), ("query", "x")):
+        package.node("BranchwiseRMSNorm", [source, f"{name}_scale"], [f"{name}_n"], epsilon=1e-6, num_branches=2)
+        package.node("Reshape", [f"{name}_n", "to_4d"], [f"{name}_4d"])
+    package.node("Mul", ["key_4d", "query_4d"], ["product"])
+    package.node("ReduceSum", ["product", "last"], ["sum"], keepdims=1)
+    package.node("CastLike", ["divisor", "sum"], ["divisor_t"])
+    package.node("Div", ["sum", "divisor_t"], ["score"])
+    package.node("Sign", ["score"], ["sign"])
+    package.node("Abs", ["score"], ["magnitude"])
+    package.node("CastLike", ["floor", "score"], ["floor_t"])
+    package.node("Max", ["magnitude", "floor_t"], ["clamped"])
+    package.node("Sqrt", ["clamped"], ["root"])
+    package.node("Mul", ["sign", "root"], ["logit"])
+    package.node("Tanh" if change == "gate" else "Sigmoid", ["logit"], ["gate"])
+    package.node("Unsqueeze", ["value", "before_last"], ["value_4d"])
+    package.node("Mul", ["gate", "value_4d"], ["gated_4d"])
+    package.node("Reshape", ["gated_4d", "to_3d"], ["gated"])
+    package.node("BranchwiseRMSNorm", ["gated", "value_scale"], ["normed"], epsilon=1e-6, num_branches=2)
+    package.node(
+        "CausalConvWithState",
+        ["normed", "conv_weight", "", "past", "tree_parent_ids"],
+        ["conv", "present", "state_update.1.value"],
+        activation="silu",
+        channels_last=1,
+        dilation=3,
+        input_channel_offset=0,
+        ndim=1,
+        state_channels_last=0,
+        state_length=9,
+        state_update_capacity=8,
+    )
+    package.node("Add", ["gated", "conv"], ["added"])
+    package.node("Add", ["x", "added"], ["y"])
+
+
+def test_ngram_embeddings_become_one_operator(tool, tmp_path):
+    package = _Package(tmp_path)
+    _engram(package)
+    model = package.model(["streams", "block", "post_gate", "memory"], ["y", "present", "state_update.1.value"])
+    assert tool.fuse_engram_injection(model) == 1
+    (node,) = model.graph.node
+    assert node.op_type == "EngramInjection" and node.domain == "com.microsoft"
+    inputs = ["streams", "block", "post_gate", "memory", "key_scale", "query_scale", "value_scale", "conv_weight"]
+    assert list(node.input) == [*inputs, "past", "tree_parent_ids"]
+    assert list(node.output) == ["y", "present", "state_update.1.value"]
+    attributes = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    assert attributes.pop("epsilon") == pytest.approx(1e-6)
+    assert attributes == {
+        "num_branches": 2,
+        "score_divisor": 2.5,
+        "score_epsilon": 0.25,
+        "dilation": 3,
+        "state_length": 9,
+        "state_update_capacity": 8,
+    }
+    assert not model.graph.initializer
+    assert tool.fuse_engram_injection(model) == 0
+
+
+def test_other_ngram_embeddings_are_rejected(tool, tmp_path):
+    package = _Package(tmp_path)
+    _engram(package, "gate")
+    with pytest.raises(ValueError, match="unexpected n-gram embedding"):
+        tool.fuse_engram_injection(package.model(["streams"], ["y", "present"]))
+
+
+def _selector(package, mapped):
+    package.node("MatMulNBits", ["hidden", "head"], ["logits"])
+    package.node("Cast", ["logits"], ["logits_f32"], to=TensorProto.FLOAT)
+    for name, values in (("k", [16]), ("ids_shape", [-1, 7, 16]), ("starts", [0]), ("ends", [6]), ("one", [1])):
+        package.ints(name, values)
+    package.node("TopK", ["logits_f32", "k"], ["values", "rows"])
+    if mapped:
+        package.node("Gather", ["token_ids", "rows"], ["tokens"])
+    package.node("Reshape", ["tokens" if mapped else "rows", "ids_shape"], ["ids"])
+    package.node("Cast", ["ids"], ["draft_candidate_ids"], to=TensorProto.INT32)
+    package.node("MatMul", ["hidden", "projection"], ["projected"])
+    package.node("Reshape", ["projected", "ids_shape"], ["projected_4d"])
+    package.node("Reshape", ["input_ids", "ids_shape"], ["blocks"])
+    package.node("Slice", ["blocks", "starts", "one", "one"], ["anchor"])
+    package.node("Reshape", ["anchor", "ids_shape"], ["anchor_3d"])
+    package.node("Tile", ["anchor_3d", "ids_shape"], ["anchors"])
+    package.node("Slice", ["ids", "starts", "ends", "one"], ["earlier"])
+    package.node("Concat", ["anchors", "earlier"], ["previous"], axis=1)
+    package.node("Gather", ["first_codes", "previous"], ["first"])
+    package.node("Gather", ["second_codes", "ids"], ["second"])
+    package.node("Mul", ["first", "projected_4d"], ["left"])
+    package.node("Transpose", ["second"], ["right"], perm=[0, 1, 3, 2])
+    package.node("MatMul", ["left", "right"], ["pair"])
+    package.node("Cast", ["pair"], ["pair_f32"], to=TensorProto.FLOAT)
+    package.node("Reshape", ["values", "ids_shape"], ["unary"])
+    package.node("Reshape", ["unary", "ids_shape"], ["unary_4d"])
+    package.node("Mul", ["unary_4d", "unary_scale"], ["unary_scaled"])
+    package.node("Mul", ["pair_f32", "pair_scale"], ["pair_scaled"])
+    package.node("Add", ["pair_scaled", "unary_scaled"], ["draft_scores"])
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+def test_draft_selector_becomes_one_operator(tool, tmp_path, mapped):
+    package = _Package(tmp_path)
+    _selector(package, mapped)
+    model = package.model(["hidden", "input_ids"], ["draft_candidate_ids", "draft_scores"])
+    assert tool.fuse_draft_scores(model) == 1
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "MatMul", "DraftCandidateScores"]
+    node = model.graph.node[-1]
+    codes = ["first_codes", "second_codes", "unary_scale", "pair_scale"]
+    assert list(node.input) == ["logits", "projected", "input_ids", *codes, "token_ids" if mapped else ""]
+    assert list(node.output) == ["draft_candidate_ids", "draft_scores"]
+    assert {a.name: a.i for a in node.attribute} == {"top_k": 16}
+    assert tool.fuse_draft_scores(model) == 0
 
 
 def test_attention_projections_move_behind_the_indexer(tool, tmp_path):

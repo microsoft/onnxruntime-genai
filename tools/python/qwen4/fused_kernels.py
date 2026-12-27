@@ -12,12 +12,13 @@ Target graph:
     the mixer: the mixer loads its states while that projection runs.
   * The projections of a sparse-attention layer run before its indexer: they load their weights while the hyper connection
     in front of them runs, and the attention starts its loads next to the indexer.
+  * EngramInjection: everything that adds the n-gram embeddings to the streams after the first layer.
   * With --int4-dense, the dense projections that tolerate it become INT4, without the columns nothing reads. A
     sparse-attention projection that is split right after it becomes one MatMulNBits per part: the kernels cost the same and
     prompts save the copy.
 
 Drafter graph (dflash2.onnx): the LM head keeps the frequent tokens only, and everything between two projections of a
-sublayer becomes one ShiftMixTransition.
+sublayer becomes one ShiftMixTransition. DraftCandidateScores computes everything behind the LM head.
 
 Weights that change go to new files. The result needs an ONNX Runtime with these operators and inputs.
 """
@@ -485,6 +486,201 @@ def use_active_verify_rows(model):
     return len(nodes)
 
 
+def _remove_dead_nodes(graph):
+    """Removes the nodes that no output of the graph needs, and the initializers only they read."""
+    needed, live = {o.name for o in graph.output}, []
+    for node in reversed(graph.node):
+        if any(o in needed for o in node.output if o):
+            live.append(node)
+            needed.update(name for name in node.input if name)
+    del graph.node[:]
+    graph.node.extend(reversed(live))
+    _remove_unused_initializers(graph)
+
+
+class _Pattern:
+    """Follows a subgraph from its end to its beginning. Every step raises ValueError when the graph looks different."""
+
+    def __init__(self, graph, what):
+        self.index, self.what = _Index(graph), what
+
+    def check(self, condition, name):
+        if not condition:
+            raise ValueError(f"unexpected {self.what} at {name}")
+
+    def producer(self, name, *op_types):
+        """The node behind a chain of single-input steps: producer(x, "Cast", "TopK") is the TopK in front of the Cast."""
+        node = None
+        for op_type in op_types:
+            node = self.index.producer.get(name if node is None else node.input[0])
+            self.check(node is not None and node.op_type == op_type, name)
+        return node
+
+    def operands(self, node, first):
+        """The two inputs of a commutative node, the one that `first` produces before the other."""
+        a, b = node.input
+        found = self.index.producer.get(a)
+        if found is None or found.op_type != first:
+            a, b = b, a
+        self.producer(a, first)
+        return a, b
+
+    def reader(self, name, op_type):
+        nodes = [n for n in self.index.consumers.get(name, []) if n.op_type == op_type]
+        self.check(len(nodes) == 1, name)
+        return nodes[0]
+
+    def value(self, name):
+        """A small constant. CastLike and Reshape of it count as well."""
+        node = self.index.producer.get(name)
+        while node is not None and node.op_type in ("CastLike", "Reshape"):
+            name = node.input[0]
+            node = self.index.producer.get(name)
+        tensor = self.index.initializers.get(name)
+        if tensor is None and node is not None and node.op_type == "Constant":
+            tensor = _attributes(node).get("value")
+        self.check(tensor is not None and tensor.data_location != TensorProto.EXTERNAL, name)
+        return numpy_helper.to_array(tensor)
+
+
+def fuse_engram_injection(model):
+    """Replaces everything between the projection of the n-gram embeddings and the streams they are added to by one
+    EngramInjection, and with it the end of the hyper connection of the layer in front of it."""
+    graph = model.graph
+    nodes = {}
+    for conv in graph.node:
+        attributes = _attributes(conv)
+        if conv.op_type != "CausalConvWithState" or attributes.get("state_channels_last") != 0:
+            continue
+        p = _Pattern(graph, "n-gram embedding")
+        expected = {"activation": b"silu", "channels_last": 1, "input_channel_offset": 0, "ndim": 1}
+        p.check(all(attributes.get(k) == v for k, v in expected.items()) and not conv.input[2], conv.name)
+        value_norm = p.producer(conv.input[0], "BranchwiseRMSNorm")
+        gate_name, value_name = p.operands(p.producer(value_norm.input[0], "Reshape", "Mul"), "Sigmoid")
+        split = p.producer(value_name, "Unsqueeze", "Split")
+        sign, root = p.operands(p.producer(gate_name, "Sigmoid", "Mul"), "Sign")
+        clamp = p.producer(root, "Sqrt", "Max")
+        magnitude, score_epsilon = p.operands(clamp, "Abs")
+        score = p.producer(sign, "Sign", "Div")
+        p.check(p.producer(magnitude, "Abs", "Div") is score, magnitude)
+        product = p.producer(score.input[0], "ReduceSum", "Mul")
+        norms = [p.producer(name, "Reshape", "BranchwiseRMSNorm") for name in product.input]
+        if norms[0].input[0] != split.output[0]:
+            norms.reverse()
+        key_norm, query_norm = norms
+        p.check(
+            key_norm.input[0] == split.output[0] and value_name in p.reader(split.output[1], "Unsqueeze").output,
+            split.name,
+        )
+        norm_attributes = [_attributes(n) for n in (key_norm, query_norm, value_norm)]
+        p.check(norm_attributes[0] == norm_attributes[1] == norm_attributes[2], value_norm.name)
+        x = query_norm.input[0]
+        added = p.reader(conv.output[0], "Add")
+        p.check(value_norm.input[0] in added.input, added.name)
+        total = p.reader(added.output[0], "Add")
+        p.check(x in total.input, total.name)
+        # streams + gate * block_output, the end of the hyper connection in front of it
+        streams, block_output, post_gate = x, "", ""
+        reshape = p.index.producer.get(x)
+        if reshape is not None and reshape.op_type == "Reshape" and p.index.producer[reshape.input[0]].op_type == "Add":
+            product, base = p.operands(p.index.producer[reshape.input[0]], "Mul")
+            gate, block = p.producer(product, "Mul").input
+            gate, block = p.producer(gate, "Unsqueeze"), p.producer(block, "Unsqueeze")
+            p.check(p.value(gate.input[1]).tolist() == [-1] and p.value(block.input[1]).tolist() == [-2], gate.name)
+            streams, block_output = p.producer(base, "Reshape").input[0], block.input[0]
+            post_gate = gate.input[0]
+        nodes[id(total)] = helper.make_node(
+            "EngramInjection",
+            [
+                streams,
+                block_output,
+                post_gate,
+                split.input[0],
+                key_norm.input[1],
+                query_norm.input[1],
+                value_norm.input[1],
+                conv.input[1],
+                *conv.input[3:5],
+            ],
+            [total.output[0], *conv.output[1:]],
+            name=conv.name.replace("CausalConvWithState", "EngramInjection"),
+            domain=_MS,
+            score_divisor=float(p.value(score.input[1])),
+            score_epsilon=float(p.value(score_epsilon)),
+            **norm_attributes[0],
+            **{k: attributes[k] for k in ("dilation", "state_length", "state_update_capacity") if k in attributes},
+        )
+        nodes[id(conv)] = None
+    if nodes:
+        kept = [nodes.get(id(n), n) for n in graph.node]
+        _replace_nodes(graph, [n for n in kept if n is not None])
+        _remove_dead_nodes(graph)
+        del graph.value_info[:]
+    return len(nodes) // 2
+
+
+def fuse_draft_scores(model):
+    """Replaces everything between the LM head of a drafter and its candidates and scores by one DraftCandidateScores."""
+    graph = model.graph
+    outputs = [o.name for o in graph.output if o.name in ("draft_candidate_ids", "draft_scores")]
+    if len(outputs) != 2 or any(n.op_type == "DraftCandidateScores" for n in graph.node):
+        return 0
+    p = _Pattern(graph, "draft selector")
+    ids = p.producer("draft_candidate_ids", "Cast", "Reshape")
+    source = p.index.producer.get(ids.input[0])
+    token_ids = ""
+    if source is not None and source.op_type == "Gather":
+        token_ids, rows = source.input
+        source = p.producer(rows, "TopK")
+    p.check(source is not None and source.op_type == "TopK", ids.name)
+    top_k = int(p.value(source.input[1])[0])
+    logits = p.producer(source.input[0], "Cast").input[0]
+
+    scaled, other = p.producer("draft_scores", "Add").input
+    pair, unary = (p.producer(name, "Mul") for name in (scaled, other))
+    if p.index.producer.get(pair.input[0]) is None or p.index.producer[pair.input[0]].op_type != "Cast":
+        pair, unary = unary, pair
+    p.check(p.producer(unary.input[0], "Reshape", "Reshape").input[0] == source.output[0], unary.name)
+    product = p.producer(pair.input[0], "Cast", "MatMul")
+    successor = p.producer(product.input[1], "Transpose", "Gather")
+    left = p.producer(product.input[0], "Mul")
+    predecessor = p.producer(left.input[0], "Gather")
+    hidden = p.producer(left.input[1], "Reshape", "MatMul")
+    previous = p.producer(predecessor.input[1], "Concat")
+    anchor = p.producer(previous.input[0], "Tile", "Reshape", "Slice", "Reshape")
+    p.check(
+        successor.input[1] == ids.output[0] and p.producer(previous.input[1], "Slice").input[0] == ids.output[0],
+        previous.name,
+    )
+    fused = helper.make_node(
+        "DraftCandidateScores",
+        [
+            logits,
+            hidden.output[0],
+            anchor.input[0],
+            predecessor.input[0],
+            successor.input[0],
+            unary.input[1],
+            pair.input[1],
+            token_ids,
+        ],
+        ["draft_candidate_ids", "draft_scores"],
+        name="draft_candidate_scores",
+        domain=_MS,
+        top_k=top_k,
+    )
+    kept = [n for n in graph.node if not set(n.output) & {"draft_candidate_ids", "draft_scores"} and n is not hidden]
+    # ONNX Runtime runs the producers of a node beginning with the last one: the projection overlaps the kernels in front
+    # of the LM head that way, and nothing has to wait for it behind the LM head.
+    kept.append(hidden)
+    kept.append(fused)
+    del graph.node[:]
+    graph.node.extend(kept)
+    _remove_dead_nodes(graph)
+    del graph.value_info[:]
+    return 1
+
+
 def shrink_draft_head(model, weights, tokens=DRAFT_HEAD_TOKENS, special_tokens=DRAFT_HEAD_SPECIAL_TOKENS):
     """Keeps the LM head rows of the first `tokens` and the last `special_tokens` token IDs of a drafter.
 
@@ -767,6 +963,7 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
     counts["deferred mixers"] = defer_state_updates(model, rows)
     order_gate_projections(model)
     order_attention_projections(model)
+    counts["n-gram embeddings"] = fuse_engram_injection(model)
     if any(node.op_type == "QMoE" for node in model.graph.node):
         counts["shared experts"] = fuse_shared_experts(model)
     if quantize is not None:
@@ -778,6 +975,7 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
     draft_model = onnx.load(drafter, load_external_data=False)
     counts["draft heads"] = shrink_draft_head(draft_model, draft_weights)
     counts["draft transitions"] = fuse_draft_transitions(draft_model, rows)
+    counts["draft scores"] = fuse_draft_scores(draft_model)
     if missing := [name for name, count in counts.items() if count == 0]:
         raise ValueError(f"the package has no {', '.join(missing)}; is it a Qwen4 package without fused kernels?")
 
