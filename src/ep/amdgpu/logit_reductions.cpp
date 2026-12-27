@@ -4,13 +4,13 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 
 #include "ep/amdgpu/logit_reductions.h"
 #include "generator/generators.h"
 #include "ep/amdgpu/interface.h"
+#include "models/env_utils.h"
 #include "models/session_options.h"
 #include "models/utils.h"
 
@@ -135,8 +135,7 @@ bool MatchesMemory(const OrtEpDevice& device, const OrtMemoryInfo& memory) {
 }
 
 void LogReductionError(const char* action, const Ort::Exception& error) {
-  const char* diagnostics = std::getenv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS");
-  if (diagnostics && std::string_view(diagnostics) == "1")
+  if (GetEnv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS", 1) == "1")
     std::fprintf(stderr, "AMDGPU logit reduction %s: %s\n", action, error.what());
 }
 
