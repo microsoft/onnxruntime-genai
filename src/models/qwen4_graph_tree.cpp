@@ -302,6 +302,7 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
   std::vector<std::vector<int32_t>> drafts;
   std::vector<Dflash2Lattice> lattices;
   const auto propose_start = std::chrono::steady_clock::now();
+  ResetDraftKvRows();
   if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts, nullptr, &lattices, /*device_selection=*/false))
     throw std::runtime_error("UBTree decode could not ingest the committed target features");
   if (tree_profile_verbose_) {
@@ -542,6 +543,7 @@ void Qwen4GraphEngine::DraftTreeAhead() {
     plane_.Check(plane_.walk_tree(stream_, from_host ? &host_rows : nullptr, from_host ? nullptr : next_rows,
                                   step_tokens_, &draft, pending),
                  "follow the accepted path of a tree");
+    draft_kv_rows_in_order_ = false;
   };
   Dflash2Drafter::Feed feed{};
   feed.request = const_cast<Request*>(SlotRequestKey(0));

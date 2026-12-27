@@ -1973,6 +1973,7 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
         Dflash2Drafter::PoolBlocks(*model_.config_, page_size, static_cast<size_t>(max_batch_)),
         static_cast<size_t>(max_batch_), dflash_pads_decode_steps);
     dflash_->SetPinnedBlockTableWidth(true);
+    BindTargetCacheReaders();
     if (dflash_pads_multi_slot_decode) {
       dflash_->SetPaddedDecodeSteps(true);
     }
@@ -2043,7 +2044,9 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
               : 2048;
       const size_t warm_dflash_chunk = std::min<size_t>(static_cast<size_t>(fast_->chunk), dflash_win_cap);
       if (warm_dflash_chunk > 512) {
-        Draft(d_dflash_prompt_.data(), warm_dflash_chunk, static_cast<size_t>(capacity_), 1000, false);
+        // A drafter that reads the target's KV cache cannot stand behind its end.
+        const size_t position = draft_kv_rows_.data() ? 0 : static_cast<size_t>(capacity_);
+        Draft(d_dflash_prompt_.data(), warm_dflash_chunk, position, 1000, false);
         dflash_->ReleaseAll();
       }
       const int warm_len = std::min<int>({fast_->chunk, 512, capacity_ - 3});
@@ -2144,6 +2147,51 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
                                                : "pinned")
                        << "), warmup " << warmup_seconds
                        << " s, mtp=" << mtp_enabled_ << " fold=" << fold_ << " fast_prefill=" << (fast_ != nullptr) << std::endl;
+}
+
+// Layers of a UBTree drafter can read the target's INT8 sparse-attention KV cache: the graph then has the inputs
+// target_key.<layer> and target_value.<layer>, and target_kv_rows [verify rows], which tells where that cache holds the rows
+// of the step before (see Qwen4DraftStart::kv_rows).
+void Qwen4GraphEngine::BindTargetCacheReaders() {
+  const auto& info = dflash_model_->session_info_;
+  if (!info.HasInput("target_kv_rows")) return;
+  if (max_batch_ != 1 || !tree_mode_ || model_.dual_gpu_ || kv_streaming_) {
+    throw std::runtime_error(
+        "qwen4_graph: a drafter that reads the target's KV cache needs a tree target with one slot on one GPU and its "
+        "whole KV cache in device memory");
+  }
+  std::vector<std::pair<std::string, OrtValue*>> inputs;
+  for (int layer = 0; layer < model_.config_->model.decoder.num_hidden_layers; ++layer) {
+    for (const char* tail : {"key", "value"}) {
+      const std::string input = std::string{"target_"} + tail + "." + std::to_string(layer);
+      if (!info.HasInput(input)) continue;
+      const auto found = store_.find("past_key_values." + std::to_string(layer) + "." + tail);
+      if (found == store_.end() || !found->second->value) {
+        throw std::runtime_error("qwen4_graph: the target has no KV cache for the drafter input " + input);
+      }
+      inputs.emplace_back(input, found->second->value.get());
+    }
+  }
+  const int64_t shape[1] = {verify_rows_};
+  const size_t bytes = static_cast<size_t>(verify_rows_) * sizeof(int32_t);
+  draft_kv_rows_ = PlaneBuffer(plane_, bytes, stream_);
+  draft_kv_rows_host_ = PlaneHostBuffer(plane_, bytes);
+  auto* const rows = reinterpret_cast<int32_t*>(draft_kv_rows_host_.data());
+  for (int row = 0; row < verify_rows_; ++row) rows[row] = row;
+  draft_kv_rows_value_ = OrtValue::CreateTensor(*memory_info_, draft_kv_rows_.data(), bytes,
+                                                std::span<const int64_t>(shape, 1), ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+  inputs.emplace_back("target_kv_rows", draft_kv_rows_value_.get());
+  dflash_->SetExternalInputs(std::move(inputs));
+  ResetDraftKvRows();
+}
+
+// The cache of the target is in order: after a prompt, a linear step, or a path that the engine has compacted already.
+void Qwen4GraphEngine::ResetDraftKvRows() {
+  if (!draft_kv_rows_.data() || draft_kv_rows_in_order_) return;
+  plane_.Check(plane_.memcpy_h2d(draft_kv_rows_.data(), draft_kv_rows_host_.data(),
+                                 static_cast<size_t>(verify_rows_) * sizeof(int32_t), stream_),
+               "reset the KV rows of the drafter");
+  draft_kv_rows_in_order_ = true;
 }
 
 void Qwen4GraphEngine::CreateDspine2Drafter(bool is_session_recreation) {
@@ -5488,7 +5536,7 @@ void Qwen4GraphEngine::DraftSampledSlot(int slot, const uint8_t* features, size_
     DraftDspine2(features, rows, anchor, /*propose=*/true, /*sampled=*/true);
     const auto drafted = dspine2_->ReadProposal().tokens;
     drafts.emplace_back(drafted.begin(), drafted.end());
-  } else if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts,
+  } else if (ResetDraftKvRows(); !dflash_->Propose(auxiliary, {&feed, 1}, drafts,
                                feed.wants_independent_sampling ? &draft_distributions : nullptr,
                                feed.wants_lattice ? &lattices : nullptr,
                                /*device_selection=*/false)) {
@@ -5849,6 +5897,7 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
   };
   if (ahead) feed.select_inputs = &select_inputs;
   std::vector<std::vector<int32_t>> drafts;
+  ResetDraftKvRows();
   if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts, nullptr, nullptr, plane_.dflash_select != nullptr))
     throw std::runtime_error("DFlash experiment could not ingest the committed target features");
   if (propose) {
@@ -5921,6 +5970,7 @@ Qwen4DraftStart Qwen4GraphEngine::PrepareDraftStart(int32_t* destination, std::s
   draft.templates = buffer;
   draft.words = static_cast<int32_t>(templates.size() / rows);
   draft.rows = static_cast<int32_t>(rows);
+  draft.kv_rows = reinterpret_cast<int32_t*>(draft_kv_rows_.data());
   return draft;
 }
 

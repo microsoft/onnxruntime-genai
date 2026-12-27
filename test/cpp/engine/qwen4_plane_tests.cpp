@@ -9257,11 +9257,13 @@ TEST_F(Qwen4PlaneTreeCommitTest, ADraftStartsOnTheRowsThatTheTargetAccepted) {
           if (found) path.push_back(row);
         }
       }
-      const auto expect_draft = [&](const std::vector<int32_t>& rows, int64_t token, const auto& launch) {
+      const auto expect_draft = [&](const std::vector<int32_t>& rows, int64_t token, bool writes_kv_rows, const auto& launch) {
         const PlaneBuffer d_inputs = Upload(std::vector<int32_t>(kWords + 1, -9));
         const PlaneBuffer d_draft_features = Upload(std::vector<int32_t>(features.size(), -1));
+        const PlaneBuffer d_kv_rows = Upload(std::vector<int32_t>(kRows + 1, -9));
         const Qwen4DraftStart draft{d_features.data(), d_draft_features.data(), feature_words * sizeof(int32_t),
-                                    d_inputs.data(), d_templates.data(), kWords, kRows};
+                                    d_inputs.data(), d_templates.data(), kWords, kRows,
+                                    reinterpret_cast<int32_t*>(d_kv_rows.data())};
         ASSERT_EQ(launch(draft), 0);
         std::vector<int32_t> inputs(templates.begin() + static_cast<std::ptrdiff_t>((rows.size() - 1) * kWords),
                                     templates.begin() + static_cast<std::ptrdiff_t>(rows.size() * kWords));
@@ -9269,6 +9271,12 @@ TEST_F(Qwen4PlaneTreeCommitTest, ADraftStartsOnTheRowsThatTheTargetAccepted) {
         inputs[1] = static_cast<int32_t>(token >> 32);
         inputs.push_back(-9);
         EXPECT_EQ(Read<int32_t>(d_inputs), inputs);
+        std::vector<int32_t> kv_rows(kRows + 1, -9);
+        if (writes_kv_rows) {
+          std::iota(kv_rows.begin(), kv_rows.end() - 1, 0);
+          std::copy(rows.begin(), rows.end(), kv_rows.begin());
+        }
+        EXPECT_EQ(Read<int32_t>(d_kv_rows), kv_rows);
         const std::vector<int32_t> copied = Read<int32_t>(d_draft_features);
         for (size_t i = 0; i < rows.size(); ++i) {
           const auto at = [&](const std::vector<int32_t>& values, size_t row) {
@@ -9283,7 +9291,7 @@ TEST_F(Qwen4PlaneTreeCommitTest, ADraftStartsOnTheRowsThatTheTargetAccepted) {
       for (const bool from_device : {false, true}) {
         const PlaneBuffer d_pending = Upload(std::vector<int64_t>{-1, -2});
         const int64_t token = next[static_cast<size_t>(path.back())];
-        expect_draft(path, token, [&](const Qwen4DraftStart& draft) {
+        expect_draft(path, token, true, [&](const Qwen4DraftStart& draft) {
           return plane_->walk_tree(stream_->get(), from_device ? nullptr : &tree,
                                    from_device ? reinterpret_cast<const Qwen4TreeRows*>(d_tree.data()) : nullptr,
                                    d_next.data(), &draft, reinterpret_cast<int64_t*>(d_pending.data()));
@@ -9298,7 +9306,7 @@ TEST_F(Qwen4PlaneTreeCommitTest, ADraftStartsOnTheRowsThatTheTargetAccepted) {
       const PlaneBuffer d_control = Upload(control);
       std::vector<int32_t> prefix(static_cast<size_t>(std::clamp<int64_t>(accepted + 1, 1, kRows)));
       std::iota(prefix.begin(), prefix.end(), 0);
-      expect_draft(prefix, control[0], [&](const Qwen4DraftStart& draft) {
+      expect_draft(prefix, control[0], false, [&](const Qwen4DraftStart& draft) {
         return plane_->start_draft(stream_->get(), &draft, d_control.data());
       });
     }

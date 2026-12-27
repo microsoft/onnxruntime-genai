@@ -39,6 +39,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <cfloat>
 #include <cstring>
 #include <limits.h>
 #include <stdint.h>
@@ -5173,6 +5174,9 @@ __global__ void __launch_bounds__(1024) k_walk_tree(Qwen4TreeRows rows, const Qw
   }
   __syncthreads();
   const int committed = s_committed;
+  if (blockIdx.x == 0 && draft.kv_rows != nullptr && tid < draft.rows) {
+    draft.kv_rows[tid] = tid < committed ? s_path[tid] : tid;
+  }
   block.Finish(draft, committed, blockIdx.x < static_cast<unsigned>(committed) ? s_path[blockIdx.x] : 0, s_token);
 }
 
