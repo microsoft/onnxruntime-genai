@@ -6,6 +6,7 @@
 #include "logging.h"
 #include "search.h"
 #include "constrained_logits_processor.h"
+#include "ep/amdgpu/interface.h"
 #include "models/decoder_only.h"
 #include "models/multi_modal.h"
 #include "models/io/logits.h"
@@ -26,18 +27,17 @@ constexpr int kMaxCandidates = kMaxTopK + kMaxEosIds + 1;
 std::optional<int32_t> SelectTokenFromDevice(DeviceInterface& device, const OrtValue& row, int vocab_size,
                                              int k, int candidate_count, float top_p, float temperature,
                                              std::span<const int32_t> masked_eos, std::mt19937& rng) {
-  const auto type = row.GetTensorTypeAndShapeInfo()->GetElementType();
   const auto masked = [&](int32_t id) { return std::find(masked_eos.begin(), masked_eos.end(), id) != masked_eos.end(); };
   if (k == 0) {
     int32_t token = -1;
-    if (device.ArgMax(row.GetTensorRawData(), type, 1, vocab_size, &token) && !masked(token))
+    if (RunAMDGPUFullRowReduction(device, row, vocab_size, 0, &token, nullptr) && !masked(token))
       return token;
     return std::nullopt;
   }
 
   std::array<int32_t, kMaxCandidates> ids{};
   std::array<float, kMaxCandidates> scores{};
-  if (!device.TopKScores(row.GetTensorRawData(), type, 1, vocab_size, candidate_count, ids.data(), scores.data()))
+  if (!RunAMDGPUFullRowReduction(device, row, vocab_size, candidate_count, ids.data(), scores.data()))
     return std::nullopt;
   const size_t top_k = static_cast<size_t>(k);
   const auto count = static_cast<size_t>(candidate_count);

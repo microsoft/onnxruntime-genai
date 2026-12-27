@@ -33,7 +33,7 @@ struct Logits {
               std::span<const size_t> row_valid_lengths = {});
 
  private:
-  void BindDeviceSelectionRow();
+  void EnsureDeviceSelectionRow();
   State& state_;
   const Model& model_{state_.model_};
   size_t output_index_{~0U};

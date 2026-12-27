@@ -48,9 +48,13 @@ Logits::Logits(State& state)
 bool Logits::BeginDeviceSelection(int candidate_count) {
   retained_length_ = -1;
   if (shape_[0] != 1 || !state_.IsRunSynchronous() ||
-      !PrepareAMDGPUFullRowReduction(*model_.p_device_, type_, static_cast<int>(shape_[2]), candidate_count))
+      (type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 && type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT))
     return false;
-  BindDeviceSelectionRow();
+
+  EnsureDeviceSelectionRow();
+  if (!PrepareAMDGPUFullRowReduction(*model_.p_device_, DeviceSelectionRow(), static_cast<int>(shape_[2]), candidate_count))
+    return false;
+  state_.device_logits_selection_ = true;
   return true;
 }
 
@@ -67,7 +71,8 @@ bool Logits::BeginInGraphArgMax(bool mask_eos, int length, DeviceSpan<int32_t> n
     state_.outputs_[device_token_output_index_] = device_token_slots_[device_token_slot_].get();
   }
   retained_length_ = -1;
-  BindDeviceSelectionRow();
+  EnsureDeviceSelectionRow();
+  state_.device_logits_selection_ = true;
   return true;
 }
 
@@ -82,14 +87,13 @@ std::optional<int32_t> Logits::InGraphArgMaxToken() const {
   return std::nullopt;
 }
 
-void Logits::BindDeviceSelectionRow() {
+void Logits::EnsureDeviceSelectionRow() {
   if (!device_selection_row_) {
     auto row = std::make_unique<Tensor>(model_.p_device_, type_);
     row->CreateTensor(std::array<int64_t, 3>{1, 1, shape_[2]});
     device_selection_bytes_ = row->GetByteSpan();
     device_selection_row_ = std::move(row);
   }
-  state_.device_logits_selection_ = true;
 }
 
 void Logits::EndDeviceSelection() {
