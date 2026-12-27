@@ -56,7 +56,7 @@ void EngramState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens) {
   const int64_t sequence_length = static_cast<int64_t>(next_tokens.size()) / batch_size;
   auto* device_token = token_logits_ ? token_logits_->DeviceInputToken() : nullptr;
   const bool use_device_token = device_token && device_token_memory_ && batch_size == 1 && sequence_length == 1 &&
-                                device_token->GetTensorMemoryInfo().GetDeviceId() == device_token_memory_->GetDeviceId();
+                                IsRunSynchronous() && device_token->GetTensorMemoryInfo() == *device_token_memory_;
   const auto tokens_cpu = next_tokens.CpuSpan();
   if (use_device_token) {
     inputs_[input_ids_index_] = device_token;
@@ -106,7 +106,8 @@ void EngramState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens) {
 void EngramState::ConfigureDeviceTokenInput(Logits& logits) {
   if (std::exchange(device_token_input_configured_, true))
     return;
-  if (model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
+  if (!HasAsyncRunOption(model_.config_->model.engram.run_options) &&
+      model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
     device_token_memory_ = GetDeviceInputMemory(session_, input_names_[input_ids_index_]);
     if (device_token_memory_)
       token_logits_ = &logits;

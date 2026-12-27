@@ -41,6 +41,12 @@ DeviceInterface& DeviceForTensor(const OrtValue& value, DeviceInterface& device)
   return on_cpu ? *GetDeviceInterface(DeviceType::CPU) : device;
 }
 
+bool HasAsyncRunOption(const std::optional<Config::RunOptions>& options) {
+  return options && std::any_of(options->begin(), options->end(), [](const auto& option) {
+    return option.first == "disable_synchronize_execution_providers" && option.second == "1";
+  });
+}
+
 const OrtMemoryInfo* GetDeviceInputMemory(const OrtSession& session, const char* name) {
   const auto names = session.GetInputNames();
   const auto it = std::find(names.begin(), names.end(), name);

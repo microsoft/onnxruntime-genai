@@ -82,8 +82,8 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
 
   if (token_logits_) {
     if (auto* device_token = token_logits_->DeviceInputToken();
-        device_token && shape_[0] == 1 && sequence_length == 1 &&
-        device_token->GetTensorMemoryInfo().GetDeviceId() == device_token_memory_->GetDeviceId()) {
+        device_token && shape_[0] == 1 && sequence_length == 1 && state_.IsRunSynchronous() &&
+        device_token->GetTensorMemoryInfo() == *device_token_memory_) {
       shape_[1] = sequence_length;
       state_.inputs_[input_index_] = device_token;
       device_token_bound_ = true;
@@ -132,6 +132,11 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
 }
 
 void DefaultInputIDs::ConfigureDeviceTokenInput(const OrtSession& session, Logits& logits, TokenConsumer consumer) {
+  const auto& model_config = model_.config_->model;
+  const auto& run_options = consumer == TokenConsumer::Embedding ? model_config.embedding.run_options
+                                                                 : model_config.decoder.run_options;
+  if (HasAsyncRunOption(run_options))
+    return;
   if (type_ == Ort::TypeToTensorType<int64_t> && state_.p_session_device_ == model_.p_device_ &&
       model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
     device_token_memory_ = GetDeviceInputMemory(session, name_);
