@@ -35,6 +35,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <cfloat>
 #include <cstring>
 #include <limits.h>
 #include <stdint.h>

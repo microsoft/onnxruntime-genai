@@ -349,20 +349,43 @@ void Qwen4GraphEngine::EnqueueNextTreeStep(const uint8_t* features, size_t rows,
   EnqueueTreeStep();
 }
 
+// What WriteHostState(), MutedPrefillSlot(0, true) and two more writes would upload, each from its own pinned words. A
+// synchronization per upload leaves the GPU idle for 20 to 40 us, so none happens here: prep_tree_staged synchronizes the
+// stream before it returns, and the words are written again only for the next step.
+void Qwen4GraphEngine::QueueStagedTreeState(int active_rows, void* parents_out) {
+  const size_t parent_bytes = static_cast<size_t>(verify_rows_) * sizeof(int32_t);
+  constexpr size_t kWords = 6;
+  if (!staged_tree_state_.data()) staged_tree_state_ = PlaneHostBuffer(plane_, kWords * sizeof(int64_t) + parent_bytes);
+  auto* words = reinterpret_cast<int64_t*>(staged_tree_state_.data());
+  words[0] = pending_;
+  words[1] = static_cast<int64_t>(ledger_.Length());
+  words[2] = host_context_[0];
+  words[3] = host_context_[1];
+  words[4] = 1;  // ctl[3], see MutedPrefillSlot
+  words[5] = active_rows;
+  std::memcpy(words + kWords, tree_parents_.data(), parent_bytes);
+  const auto upload = [&](void* to, const void* from, size_t bytes, const char* what) {
+    plane_.Check(plane_.memcpy_h2d(to, from, bytes, stream_), what);
+  };
+  upload(ctl_slot(0), words, 2 * sizeof(int64_t), "write ctl");
+  upload(ctx_commit_slot(0), words + 2, 2 * sizeof(int64_t), "commit the context");
+  if (fold_) {
+    slot_muted_[0] = false;
+    upload(ctl_slot(0) + 3 * sizeof(int64_t), words + 4, sizeof(int64_t), "write ctl");
+  }
+  upload(ctl_slot(0) + QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD * sizeof(int64_t), words + 5, sizeof(int64_t), "write ctl");
+  upload(parents_out, words + kWords, parent_bytes, "tree parents");
+  if (deferral_active_) SetPendingStateUpdates(host_pending_updates_);
+  host_state_ahead_ = false;
+}
+
 void Qwen4GraphEngine::PrepTreeRows(int active_rows) {
   if (PrepHostRows({tree_tokens_, tree_parents_, tree_depths_, active_rows})) return;
   if (!plane_.prep_tree_staged) throw std::runtime_error("qwen4_graph: the plane library cannot stage the rows of a tree");
   // The host gathers the rows of a staged PLE table, which takes synchronizations anyway.
   const int rows = verify_rows_;
   const RowInputs& in = inputs_[rows - 1];
-  WriteHostState();
-  MutedPrefillSlot(0, true);
-  const int64_t active = active_rows;
-  WriteCtlSlot(0, QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD, {&active, 1});
-  std::memcpy(stage_host_, tree_parents_.data(), static_cast<size_t>(rows) * sizeof(int32_t));
-  plane_.Check(plane_.memcpy_h2d(in.tree_parents, stage_host_, static_cast<size_t>(rows) * sizeof(int32_t), stream_),
-               "tree parents");
-  SyncStream();
+  QueueStagedTreeState(active_rows, in.tree_parents);
   const std::vector<int64_t> tokens(tree_tokens_.begin(), tree_tokens_.end());
   plane_.Check(plane_.prep_tree_staged(stream_, params_dev_.data(), rows, tokens.data(), tree_parents_.data(),
                                        tree_depths_.data(), ctx_commit_.data(), ctx_a_.data(), 16, in.input_ids,
