@@ -267,7 +267,8 @@ bool DecoderOnly_State::SupportsExplicitPrefillLengths() const {
 }
 
 void DecoderOnly_State::SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {
-  extra_inputs_.Add(extra_inputs, model_.session_decoder_->GetInputNames());
+  const auto decoder_inputs = model_.session_decoder_->GetInputNames();
+  extra_inputs_.Add(extra_inputs, std::span<const std::string>{decoder_inputs});
 }
 
 void DecoderOnly_State::SetHiddenStates(OrtValue* hidden_states) {

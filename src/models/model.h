@@ -95,10 +95,6 @@ struct State {
   void ClearIO();  // Clear all inputs/outputs
 
   virtual void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name);
-  const std::shared_ptr<Adapters>& GetActiveAdaptersContainer() const noexcept { return adapters_; }
-  void CommitPreparedAdapter(std::shared_ptr<Adapters>&& adapters,
-                             std::unique_ptr<OrtRunOptions>&& run_options,
-                             std::string&& adapter_name) noexcept;
   virtual void SetRunOption(const char* key, const char* value);
   void SetRunOptions(const Config::RunOptions& config_run_options);
   virtual void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {}
@@ -143,6 +139,10 @@ struct State {
   std::vector<std::pair<std::string, std::string>> ep_dynamic_options_next_run_;
 
  protected:
+  const std::shared_ptr<Adapters>& GetActiveAdaptersContainer() const noexcept { return adapters_; }
+  void CommitPreparedAdapter(std::shared_ptr<Adapters>&& adapters,
+                             std::unique_ptr<OrtRunOptions>&& run_options,
+                             std::string&& adapter_name) noexcept;
   void Run(OrtSession& session, bool graph_capture_this_run = false, int graph_capture_length = 1,
            int graph_capture_variant = 0, OrtIoBinding* binding = nullptr);
   int GraphIdForLength(int graph_capture_length, int graph_capture_variant);

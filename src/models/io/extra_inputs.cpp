@@ -14,12 +14,19 @@ PresetExtraInputs::PresetExtraInputs(State& state)
              return num_logits_to_keep;
            }}} {}
 
-void PresetExtraInputs::Add() {
-  const auto input_names_vector = state_.model_.session_info_.GetInputNames();
+void PresetExtraInputs::Add(std::optional<std::span<const std::string>> allowed_input_names) {
+  std::vector<std::string> session_input_names;
+  std::span<const std::string> candidate_input_names;
+  if (allowed_input_names.has_value()) {
+    candidate_input_names = *allowed_input_names;
+  } else {
+    session_input_names = state_.model_.session_info_.GetInputNames();
+    candidate_input_names = session_input_names;
+  }
   const std::unordered_set<std::string> input_names(state_.input_names_.begin(), state_.input_names_.end());
   std::vector<std::string> unclaimed_input_names;
   // Add any model input for which we don't have a corresponding input in the state to the unclaimed_input_names
-  for (const auto& input_name : input_names_vector) {
+  for (const auto& input_name : candidate_input_names) {
     if (input_names.find(input_name) == input_names.end()) {
       unclaimed_input_names.push_back(input_name);
     }
@@ -47,17 +54,21 @@ void PresetExtraInputs::Add() {
 ExtraInputs::ExtraInputs(State& state)
     : state_{state} {}
 
-void ExtraInputs::Add(const std::vector<ExtraInput>& extra_inputs, const std::vector<std::string>& required_input_names) {
-  std::unordered_set<std::string> required_input_names_set(required_input_names.begin(), required_input_names.end());
+void ExtraInputs::Add(const std::vector<ExtraInput>& extra_inputs,
+                      std::optional<std::span<const std::string>> allowed_input_names) {
+  std::unordered_set<std::string> allowed_set;
+  if (allowed_input_names.has_value()) {
+    allowed_set.insert(allowed_input_names->begin(), allowed_input_names->end());
+  }
   // Add extra user inputs
-  for (int i = 0; i < extra_inputs.size(); i++) {
-    if (required_input_names_set.empty() || required_input_names_set.count(extra_inputs[i].name)) {
+  for (size_t i = 0; i < extra_inputs.size(); i++) {
+    if (!allowed_input_names.has_value() || allowed_set.count(extra_inputs[i].name)) {
       state_.input_names_.push_back(extra_inputs[i].name.c_str());
       state_.inputs_.push_back(extra_inputs[i].tensor->ort_tensor_.get());
     }
   }
 
-  registrar_.Add();
+  registrar_.Add(allowed_input_names);
 }
 
 }  // namespace Generators

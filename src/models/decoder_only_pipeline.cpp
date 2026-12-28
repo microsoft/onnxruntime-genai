@@ -80,6 +80,7 @@ void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(OrtSession& session) c
 DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)}, ort_env_{ort_env} {
   sessions_.reserve(config_->model.decoder.pipeline.size());
+  stage_input_names_.reserve(config_->model.decoder.pipeline.size());
   stage_unbound_inputs_.reserve(config_->model.decoder.pipeline.size());
   std::unordered_set<std::string> seen_decoder_inputs;
   for (const auto& model : config_->model.decoder.pipeline) {
@@ -87,11 +88,12 @@ DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> confi
     if (config_->model.decoder.kv_cache.has_value()) ValidateStageKvCacheLayout(*session);
     auto stage_inputs = session->GetInputNames();
     stage_unbound_inputs_.push_back(CollectStageUnboundInputs(model, *session, stage_inputs));
-    for (auto& input_name : stage_inputs) {
+    for (const auto& input_name : stage_inputs) {
       if (seen_decoder_inputs.insert(input_name).second) {
-        decoder_input_names_.push_back(std::move(input_name));
+        decoder_input_names_.push_back(input_name);
       }
     }
+    stage_input_names_.push_back(std::move(stage_inputs));
     sessions_.emplace_back(std::move(session));
   }
 
@@ -174,6 +176,13 @@ DeviceSpan<float> IntermediatePipelineState::Run(int total_length, DeviceSpan<in
         model->CreateSession(model_.ort_env_, stage.filename, model_.GetSessionOptions(stage.model_id),
                              /*is_session_recreation=*/true);
     if (model_.config_->model.decoder.kv_cache.has_value()) model->ValidateStageKvCacheLayout(*session);
+    const auto recreated_inputs = session->GetInputNames();
+    if (id_ >= model_.stage_input_names_.size() || id_ >= model_.stage_unbound_inputs_.size() ||
+        recreated_inputs != model_.stage_input_names_[id_] ||
+        CollectStageUnboundInputs(stage, *session, recreated_inputs) != model_.stage_unbound_inputs_[id_]) {
+      throw std::runtime_error("Recreated pipeline stage '" + stage.model_id +
+                               "' inputs do not match the loaded model contract.");
+    }
     model->sessions_[id_] = std::move(session);
   }
 
@@ -300,7 +309,24 @@ DecoderOnlyPipelineState::DecoderOnlyPipelineState(const DecoderOnlyPipelineMode
 }
 
 void DecoderOnlyPipelineState::SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {
-  extra_inputs_.Add(extra_inputs, model_.decoder_input_names_);
+  extra_inputs_.Add(extra_inputs, std::span<const std::string>{model_.decoder_input_names_});
+}
+
+void DecoderOnlyPipelineState::SetRunOption(const char* key, const char* value) {
+  if (key == nullptr || value == nullptr) {
+    throw std::runtime_error("Pipeline runtime option key and value must not be null.");
+  }
+  State::SetRunOption(key, value);
+  for (auto& pipeline_state : pipeline_states_) {
+    pipeline_state->SetRunOption(key, value);
+  }
+  const auto it = std::find_if(runtime_run_options_.begin(), runtime_run_options_.end(),
+                               [key](const auto& entry) { return entry.first == key; });
+  if (it != runtime_run_options_.end()) {
+    it->second = value;
+  } else {
+    runtime_run_options_.emplace_back(key, value);
+  }
 }
 
 bool DecoderOnlyPipelineState::SupportsExplicitPrefillLengths() const {
@@ -424,13 +450,13 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
     adapters->ValidateNoParameterOverlap(state->adapter_names_, adapter_name, adapter_params);
 
     auto staged_run_options = OrtRunOptions::Create();
+    for (const auto& [key, value] : runtime_run_options_) {
+      ApplyRunOption(*staged_run_options, key.c_str(), value.c_str());
+    }
     if (stage_cfg.run_options.has_value()) {
       for (const auto& [key, value] : *stage_cfg.run_options) {
         ApplyRunOption(*staged_run_options, key.c_str(), value.c_str());
       }
-    }
-    if (state->session_terminated_) {
-      staged_run_options->SetTerminate();
     }
     for (const auto& existing_name : state->adapter_names_) {
       staged_run_options->AddActiveLoraAdapter(*adapters->GetAdapter(existing_name));

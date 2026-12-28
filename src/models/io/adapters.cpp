@@ -217,14 +217,12 @@ class AdapterFlatBufferMetadataReader {
 
 }  // namespace
 
-Adapter::Adapter(const char* adapter_file_path, bool collect_parameter_names) {
+Adapter::Adapter(const char* adapter_file_path) {
   const fs::path parsed_path{adapter_file_path};
   // Keep adapter parameters CPU-backed so ORT copies them through the session's
   // data transfer manager, which supports both plugin and provider-bridge EPs.
   adapter_ = OrtLoraAdapter::Create(parsed_path.c_str());
-  if (collect_parameter_names) {
-    parameter_names_ = AdapterFlatBufferMetadataReader::ReadParameterNames(parsed_path);
-  }
+  parameter_names_ = AdapterFlatBufferMetadataReader::ReadParameterNames(parsed_path);
 }
 
 const OrtLoraAdapter* Adapter::AcquireRef() {
@@ -250,9 +248,7 @@ int32_t Adapter::RefCount() const {
   return ref_count_;
 }
 
-Adapters::Adapters(const Model* model)
-    : collect_parameter_names_{model != nullptr && model->config_ != nullptr &&
-                               !model->config_->model.decoder.pipeline.empty()} {}
+Adapters::Adapters(const Model* /*model*/) {}
 
 void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& adapter_name) {
   {
@@ -263,7 +259,7 @@ void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& ada
   }
 
   // Construct outside mutex_ so file mapping and FlatBuffer header reads do not block concurrent acquire/release.
-  auto loaded_adapter = std::make_unique<Adapter>(adapter_file_path, collect_parameter_names_);
+  auto loaded_adapter = std::make_unique<Adapter>(adapter_file_path);
 
   std::lock_guard<std::mutex> lock(mutex_);
   if (adapters_.find(adapter_name) != adapters_.end()) {
@@ -322,9 +318,6 @@ const OrtLoraAdapter* Adapters::GetAdapter(const std::string& adapter_name) cons
 
 std::pair<const OrtLoraAdapter*, std::unordered_set<std::string>> Adapters::AcquireAdapterWithParameterNames(
     const std::string& adapter_name) {
-  if (!collect_parameter_names_) {
-    throw std::runtime_error("Adapter parameter metadata was not collected for a non-pipeline model.");
-  }
   std::lock_guard<std::mutex> lock(mutex_);
   auto adapter = adapters_.find(adapter_name);
   if (adapter == adapters_.end()) {
@@ -338,9 +331,6 @@ std::pair<const OrtLoraAdapter*, std::unordered_set<std::string>> Adapters::Acqu
 void Adapters::ValidateNoParameterOverlap(const std::vector<std::string>& active_names,
                                           const std::string& candidate_name,
                                           const std::unordered_set<std::string>& candidate_params) const {
-  if (!collect_parameter_names_) {
-    throw std::runtime_error("Adapter parameter metadata was not collected for a non-pipeline model.");
-  }
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto& existing_name : active_names) {
     if (existing_name == candidate_name) {

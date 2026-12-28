@@ -2,11 +2,14 @@
 // Licensed under the MIT License.
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -470,6 +473,113 @@ TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptio
   auto valid_adapters = OgaAdapters::Create(*valid_model);
   valid_adapters->LoadAdapter(utf8_path.c_str(), "unicode_shift_to_3");
   EXPECT_EQ(RunTwoStepsAndGetLastToken(*valid_model, valid_adapters.get(), "unicode_shift_to_3"), 3);
+}
+
+TEST(PipelineLoraTests, PreservesRuntimeOptionsBeforeAndAfterSetActiveAdapter) {
+  std::random_device rd;
+  std::filesystem::path temp_dir;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const uint64_t nonce = (static_cast<uint64_t>(rd()) << 32) | static_cast<uint64_t>(rd());
+    auto candidate = std::filesystem::temp_directory_path() /
+                     ("ort_genai_lora_profile_" + std::to_string(nonce));
+    std::error_code ec;
+    if (std::filesystem::create_directory(candidate, ec)) {
+      temp_dir = std::move(candidate);
+      break;
+    }
+  }
+  ASSERT_FALSE(temp_dir.empty());
+  struct ScopedCleanup {
+    std::filesystem::path dir;
+    ~ScopedCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{temp_dir};
+
+  const auto prefix_u8 = (temp_dir / "stage_run_profile").u8string();
+  const std::string profile_prefix(reinterpret_cast<const char*>(prefix_u8.data()), prefix_u8.size());
+  const auto count_profile_files = [&]() {
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(temp_dir)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".json") {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  auto model = OgaModel::Create(*config);
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 6);
+  params->SetSearchOptionBool("do_sample", false);
+  auto generator = OgaGenerator::Create(*model, *params);
+
+  // Setting a runtime option before SetActiveAdapter must forward to stage run_options and survive
+  // staged OrtRunOptions replacement during adapter activation.
+  generator->SetRuntimeOption("enable_profiling", profile_prefix.c_str());
+  generator->SetActiveAdapter(*adapters, "shift_to_3");
+
+  const std::array<int32_t, 2> prompt{0, 2};
+  generator->AppendTokens(prompt.data(), prompt.size());
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(0), 3u);
+  EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
+  const size_t profiles_after_prefill = count_profile_files();
+  EXPECT_GT(profiles_after_prefill, 0u);
+
+  // Updating a runtime option after SetActiveAdapter must update stage run_options in place without
+  // dropping the active adapter on decode.
+  generator->SetRuntimeOption("enable_profiling", "0");
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(0), 4u);
+  EXPECT_EQ(generator->GetSequenceData(0)[3], 3);
+  EXPECT_EQ(count_profile_files(), profiles_after_prefill);
+}
+
+TEST(PipelineLoraTests, RejectsRecreatedStageWhoseInputsDriftFromLoadedModelContract) {
+  // Supply transformer_undefaulted.onnx (6 inputs) in memory under "transformer.onnx" while the
+  // on-disk "transformer.onnx" declares 9 inputs. After iterator resets context (reset_session_idx=1),
+  // recreating context from disk must fail closed rather than running with stale cached stage metadata.
+  std::ifstream file(MODEL_PATH "pipeline-lora/transformer_undefaulted.onnx", std::ios::binary | std::ios::ate);
+  ASSERT_TRUE(file.is_open());
+  const auto size = static_cast<size_t>(file.tellg());
+  std::vector<std::byte> undefaulted_bytes(size);
+  file.seekg(0, std::ios::beg);
+  file.read(reinterpret_cast<char*>(undefaulted_bytes.data()), static_cast<std::streamsize>(size));
+  ASSERT_TRUE(file.good());
+
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  config->AddModelData("transformer.onnx", undefaulted_bytes);
+  auto model = OgaModel::Create(*config);
+  config.reset();
+  std::fill(undefaulted_bytes.begin(), undefaulted_bytes.end(), std::byte{0});
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+  // First generator runs context from the initial session and unloads it during iterator decode.
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3"), 3);
+
+  // Second generator triggers context recreation from disk, whose input list differs from load time.
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 6);
+  params->SetSearchOptionBool("do_sample", false);
+  auto generator = OgaGenerator::Create(*model, *params);
+  generator->SetActiveAdapter(*adapters, "shift_to_3");
+  const std::array<int32_t, 2> prompt{0, 2};
+  EXPECT_THROW(
+      {
+        generator->AppendTokens(prompt.data(), prompt.size());
+        generator->GenerateNextToken();
+      },
+      std::runtime_error);
 }
 
 }  // namespace

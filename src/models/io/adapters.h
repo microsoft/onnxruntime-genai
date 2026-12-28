@@ -16,7 +16,7 @@ struct Adapter {
   Adapter(const Adapter&) = delete;
   Adapter& operator=(const Adapter&) = delete;
 
-  explicit Adapter(const char* adapter_file_path, bool collect_parameter_names);
+  explicit Adapter(const char* adapter_file_path);
 
  private:
   // AcquireRef/ReleaseRef/RefCount are intentionally private so that all
@@ -66,7 +66,6 @@ struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Ada
                                   const std::unordered_set<std::string>& candidate_params) const;
 
  private:
-  const bool collect_parameter_names_{false};
   // Serializes all access to adapters_ and to per-Adapter ref counts so that
   // load/unload/acquire/release cannot race. Without this, the check-then-erase
   // pattern in UnloadAdapter (and concurrent std::unordered_map mutation) is a

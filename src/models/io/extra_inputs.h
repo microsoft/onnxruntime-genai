@@ -1,12 +1,15 @@
 #pragma once
 
 #include <deque>
+#include <optional>
+
+#include "../../span.h"
 
 namespace Generators {
 
 struct PresetExtraInputs {
   PresetExtraInputs(State& state);
-  void Add();
+  void Add(std::optional<std::span<const std::string>> allowed_input_names = std::nullopt);
 
  private:
   using FuncType = std::function<std::unique_ptr<OrtValue>()>;
@@ -19,7 +22,8 @@ struct PresetExtraInputs {
 
 struct ExtraInputs {
   ExtraInputs(State& state);
-  void Add(const std::vector<ExtraInput>& extra_inputs, const std::vector<std::string>& required_input_names = {});
+  void Add(const std::vector<ExtraInput>& extra_inputs,
+           std::optional<std::span<const std::string>> allowed_input_names = std::nullopt);
 
  private:
   State& state_;
