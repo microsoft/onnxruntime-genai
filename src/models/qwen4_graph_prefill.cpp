@@ -898,7 +898,8 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         SyncStream();
       }
     }
-    SyncStream();
+    // The graph run is prepared while ple_rows is running.
+    if (plane_.submit) static_cast<void>(plane_.submit(stream_));
     // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
     if (plane_.prefetch_ple_rows) {
       bool prefill_ple_prefetch = true;
@@ -1899,8 +1900,11 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           }
         }
       }
-      if (stage0_ || model_.EmbeddingTable().data == nullptr) {
+      // Only an upload of host memory needs a wait. Without one the graph run is prepared while ple_rows is running.
+      if (stage0_ || (f.dense_info.HasInput("inputs_embeds") && model_.EmbeddingTable().data == nullptr)) {
         SyncStream();
+      } else if (plane_.submit) {
+        static_cast<void>(plane_.submit(stream_));
       }
       // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
       if (plane_.prefetch_ple_rows) {
