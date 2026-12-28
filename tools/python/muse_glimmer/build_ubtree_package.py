@@ -29,10 +29,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import onnx
 import torch
 from build_dflash2 import ADAPTIVE_TREE_BUDGET, UBTREE_CANDIDATE_K, build_dflash2
@@ -105,6 +107,26 @@ def add_tree_parent_ids(src: Path, dst: Path) -> int:
     return len(nodes)
 
 
+def replace_kv_scales(path: Path, scales_file: Path) -> int:
+    """Replaces the per-channel KV cache scales in the graph at `path` (kv_calibrate.py output, all layers)."""
+    calibration = json.loads(scales_file.read_text())
+    model = onnx.load(str(path), load_external_data=False)
+    replaced = 0
+    for tensor in model.graph.initializer:
+        match = re.search(r"layers\.(\d+)/.*?\b([kv])_scale$", tensor.name)
+        if match is None:
+            continue
+        values = calibration["scales"][f"{match[2]}_scales"][calibration["layer_ids"].index(int(match[1]))]
+        array = np.asarray(values, dtype=np.float32).reshape(list(tensor.dims))
+        tensor.CopyFrom(onnx.numpy_helper.from_array(array, tensor.name))
+        replaced += 1
+    if replaced != 2 * len(calibration["layer_ids"]):
+        raise ValueError(f"{path} has {replaced} KV scales, {scales_file} has {2 * len(calibration['layer_ids'])}")
+    path.unlink()  # may be a hard link to the source's graph
+    onnx.save_model(model, str(path))
+    return replaced
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--source", type=Path, required=True, help="package built with --dflash2 (e.g. int4_dflash2)")
@@ -140,6 +162,13 @@ def main():
     )
     ap.add_argument(
         "--fp8-prefill", action="store_true", help="Recipe.fp8_prefill: FP8 prompts in the large-GPU profile"
+    )
+    ap.add_argument("--kv-scales", type=Path, default=None, help="INT8 KV scales that replace those of the source")
+    ap.add_argument(
+        "--quantized-prompts", action="store_true", help="Recipe.quantized_prompts: INT8 prompts in the 32 GB profile"
+    )
+    ap.add_argument(
+        "--fused-drafter", action="store_true", help="Recipe.fused_drafter: the exported drafter uses fused operators"
     )
     ap.add_argument("--max-batch-size", type=int, default=8, help="as build_package.py")
     ap.add_argument("--kv-requests", type=int, default=None, help="as build_package.py")
@@ -177,8 +206,13 @@ def main():
         wired = add_tree_parent_ids(args.source / "model.onnx", args.out / "model.onnx")
         print(f"model.onnx: tree_parent_ids wired to {wired} PagedAttention nodes")
 
+    if args.kv_scales is not None:
+        replace_kv_scales(args.out / "model.onnx", args.kv_scales)
+        saved["recipe"]["kv_scales"] = str(args.kv_scales)
     saved["recipe"]["tree"] = True
     saved["recipe"]["fp8_prefill"] = saved["recipe"].get("fp8_prefill", False) or args.fp8_prefill
+    saved["recipe"]["quantized_prompts"] = saved["recipe"].get("quantized_prompts", False) or args.quantized_prompts
+    saved["recipe"]["fused_drafter"] = args.fused_drafter
     saved["block_size"] = block_size
     if args.drafter is not None:
         saved.pop("dflash2")
@@ -201,7 +235,8 @@ def main():
         max_scheduled_tokens=args.max_scheduled_tokens,
     )
     num_layers = saved.get("max_layers") or LAYERS
-    write_genai_config(args.out, Recipe(**saved["recipe"]), config_args, num_layers, saved["dflash2"])
+    recipe = Recipe(**saved["recipe"])
+    write_genai_config(args.out, recipe, config_args, num_layers, saved["dflash2"], saved.get("nvfp4", False))
     for name in ("build_package.py", "build_dflash2.py", "onnx_graph.py", "build_ubtree_package.py", "quant_utils.py"):
         copy_new(HERE / name, args.out / f"{name}.txt")
     print(f"wrote {args.out}")
