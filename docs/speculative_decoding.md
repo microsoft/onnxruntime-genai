@@ -536,6 +536,11 @@ The gain depends on the text: a source file repeated with an edit advances by up
 and a conversation does not change. On SPEED-Bench qualitative, 1K and 8K prompts (27 requests, greedy, 31
 nodes, RTX 5090) copies raised decoding from 449 to 474 tok/s.
 
+### Runtime profiles
+
+A runtime profile may overlay `adaptive_tree_budget` and ONNX Runtime entries of `session_options` in
+`model.dflash2`, for trees and prompt kernels that depend on the GPU.
+
 ### Concurrent requests and long contexts
 
 - `tree_budget_multibatch` caps the budget while more than one request decodes.

@@ -5242,6 +5242,34 @@ TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
                std::runtime_error);
 }
 
+TEST(Dflash2ConfigTest, RuntimeProfileOverlaysDrafterSettings) {
+  const auto make = [](const char* drafter, const char* overlay) {
+    Config config;
+    OverlayConfig(config, std::string{R"({"model": {"ubtree": {)"} + drafter +
+                              R"(}}, "runtime_profiles": [{"id": "32gb", "eligibility": {
+                                "minimum_total_device_memory_bytes": 30, "maximum_total_device_memory_bytes": 36},
+                                "overlay": {"model": {"dflash2": {)" +
+                              overlay + "}}}}]}");
+    return config;
+  };
+  constexpr auto kDrafter = R"("tree_budget": 15, "adaptive_tree_budget": 7, "adaptive_tree_cost_ratio": 1.2,
+                               "session_options": {"ep.cuda.a": "0", "ep.cuda.b": "1"})";
+  constexpr auto kOverlay = R"("adaptive_tree_budget": 0, "session_options": {"ep.cuda.a": "2", "ep.cuda.c": "3"})";
+  auto config = make(kDrafter, kOverlay);
+  ApplyRuntimeProfile(config, 40);  // not selected
+  EXPECT_EQ(config.model.dflash2.adaptive_tree_budget, 7);
+  ApplyRuntimeProfile(config, 32);
+  EXPECT_EQ(config.model.dflash2.adaptive_tree_budget, 0);
+  const auto& entries = config.model.dflash2.session_options->config_entries;
+  EXPECT_EQ((std::map<std::string, std::string>(entries.begin(), entries.end())),
+            (std::map<std::string, std::string>{{"ep.cuda.a", "2"}, {"ep.cuda.b", "1"}, {"ep.cuda.c", "3"}}));
+
+  auto no_options = make(R"("tree_budget": 15)", kOverlay);
+  EXPECT_THROW(ApplyRuntimeProfile(no_options, 32), std::runtime_error);
+  auto too_wide = make(kDrafter, R"("adaptive_tree_budget": 15)");
+  EXPECT_THROW(ApplyRuntimeProfile(too_wide, 32), std::runtime_error);
+}
+
 TEST(Dflash2ConfigTest, CopyDrafterContinuesRepeatedText) {
   Config config;
   OverlayConfig(config, R"({"model": {"ubtree": {"tree_budget": 15, "copy_min_match": 12}}})");

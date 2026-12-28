@@ -1140,6 +1140,8 @@ struct Config {
         std::optional<std::string> decoder_filename;
         std::optional<std::string> embedding_filename;
         std::optional<std::string> dflash2_filename;
+        std::optional<int> dflash2_adaptive_tree_budget;
+        std::map<std::string, std::string> dflash2_session_options;
         std::map<std::string, std::string> decoder_session_options;
         std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
         std::optional<bool> mtp_enabled;
