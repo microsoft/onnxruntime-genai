@@ -1797,6 +1797,11 @@ struct Dflash2_Element : JSON::Element {
       const double weight = JSON::Get<double>(value);
       if (!std::isfinite(weight) || weight <= 0.0) throw std::runtime_error("tree_noise_weight must be finite and > 0");
       v_.tree_noise_weight = static_cast<float>(weight);
+    } else if (name == "copy_min_match") {
+      v_.copy_min_match = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.copy_min_match != 0 && (v_.copy_min_match < 4 || v_.copy_min_match > 48)) {
+        throw std::runtime_error("copy_min_match must be 0 or in [4, 48]");
+      }
     } else if (name == "adaptive_tree_budget") {
       v_.adaptive_tree_budget = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.adaptive_tree_budget < 0 || v_.adaptive_tree_budget > 31) {

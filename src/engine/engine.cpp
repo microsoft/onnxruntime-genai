@@ -594,6 +594,27 @@ void Engine::PublishDflash2DraftResults() {
                                      Config::Model::Dflash2::SampledProposal::Lattice;
         const size_t supertree_width = static_cast<size_t>(dflash2_cfg.supertree_width);
         size_t budget = dflash2_draft_widths_[i];
+        if (dflash2_cfg.copy_min_match > 0) {
+          if (!request.copy_drafter_) {
+            request.copy_drafter_ = std::make_unique<CopyDrafter>(static_cast<size_t>(dflash2_cfg.copy_min_match));
+          }
+          const auto copy = request.copy_drafter_->Propose(request.TokensCpu(), budget);
+          // A sampled tree carries the distributions its tokens were drawn from, which copies do not have. Without
+          // them, the target samples and the tree is matched, so a sampled turn takes a copy only in place of the tree.
+          if (!copy.tokens.empty() && (copy.proven || !sample_tree)) {
+            drafts.clear();
+            const size_t tree_nodes = copy.proven ? budget - copy.tokens.size() : (budget + 1) / 2;
+            tree_parents.clear();
+            if (tree_nodes > 0) {
+              BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, tree_nodes, supertree_width,
+                                  dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
+                                  dflash2_cfg.tree_temperature);
+            }
+            AddDraftPath(copy.tokens, budget, drafts, tree_parents, tree_depths);
+            request.SetDraftTree(drafts, tree_parents, tree_depths);
+            continue;
+          }
+        }
         bool built = false;  // drafts / tree_parents / tree_depths hold the deterministic tree of `budget` nodes
         if (dflash2_feeds_[i].adaptive_draft_width) {
           // The deterministic tree decides, before a sampled tree draws anything: the full tree is verified only when

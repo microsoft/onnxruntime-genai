@@ -520,6 +520,22 @@ the lattice once.
 The ratio is configured rather than measured online. Step-time averages include eager and capturing
 steps of a new graph shape, which once priced the smaller tree out for good.
 
+### Copies of earlier text
+
+With `copy_min_match > 0`, trees also draft from the request itself. `CopyDrafter` indexes the committed
+tokens, prompt included. Where the last `copy_min_match` tokens occurred before, the tokens that followed
+them are drafted as a path from the root, which shares the nodes that the tree already has.
+
+- A first copy takes up to half of the nodes beside the best nodes of the drafter's tree. Once a copy
+  kept eight tokens, or when 48 tokens match, copies take the whole tree.
+- After two misses in a row, copies pause for 2, 4, ... 32 rounds. A match of 48 tokens ends a pause.
+- Sampled turns take only copies that replace the tree. The target samples each token and follows the
+  path while it agrees, so the output distribution stays that of the target.
+
+The gain depends on the text: a source file repeated with an edit advances by up to 32 tokens per round,
+and a conversation does not change. On SPEED-Bench qualitative, 1K and 8K prompts (27 requests, greedy, 31
+nodes, RTX 5090) copies raised decoding from 449 to 474 tok/s.
+
 ### Concurrent requests and long contexts
 
 - `tree_budget_multibatch` caps the budget while more than one request decodes.
@@ -582,6 +598,7 @@ steps of a new graph shape, which once priced the smaller tree out for good.
 | `tree_tail_temperature` | `1` | > 0 | Sampled trees: sharpens (< 1) the distribution of each node's last child |
 | `adaptive_tree_budget` | `0` | 0-31, < `tree_budget` | Smaller tree of the adaptive size choice; `0` is off |
 | `adaptive_tree_cost_ratio` | | > 0 | Round cost of the full tree over the smaller one; required with `adaptive_tree_budget` |
+| `copy_min_match` | `0` | 0, 4-48 | Matching tokens from which trees draft copies of earlier text; `0` is off |
 | `tree_budget_multibatch` | `0` | 0-31 | Budget cap while more than one request decodes |
 | `tree_budget_long_context` | `0` | 0-31 | Single-request cap from 16K tokens; `0` is automatic |
 

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "generator/generators.h"
+#include "copy_drafter.h"
 #include "request_status.h"
 #include "engine_invariants.h"
 #include "step_plan.h"
@@ -753,6 +754,7 @@ struct Request : std::enable_shared_from_this<Request>,
   // Drafts proposed for the next step, the ones the step in flight staged onto the sequence, and
   // the leading part of those the target model accepted.
   std::vector<int32_t> draft_tokens_;
+  std::unique_ptr<CopyDrafter> copy_drafter_;  // created by the Engine when model.dflash2.copy_min_match is set
   std::vector<TargetTokenSelection> draft_token_distributions_;
   std::vector<int32_t> draft_tree_parent_ids_;
   std::vector<int32_t> draft_tree_depths_;

@@ -970,6 +970,9 @@ struct Config {
       // adaptive_tree_cost_ratio (> 0), the round cost of the full tree relative to the smaller one, times a margin;
       // otherwise the smaller tree.
       int adaptive_tree_budget{0};
+      // Trees also draft copies of earlier text (0 = off): where the last copy_min_match tokens of a request occurred
+      // before, the tokens that followed them take a branch of the tree, or the whole tree once such copies held.
+      int copy_min_match{0};
       float adaptive_tree_cost_ratio{0.0f};
       // How a sampled (non-greedy) turn drafts. Greedy turns always walk the lattice greedily.
       enum class SampledProposal {

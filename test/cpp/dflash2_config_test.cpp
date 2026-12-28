@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -35,6 +36,7 @@
 #include "decoding/speculative_sampling.h"
 #include "dflash2_drafter.h"
 #include "engine/cache_manager.h"
+#include "engine/copy_drafter.h"
 #include "engine/engine.h"
 #include "engine/native-device-memory-budget.h"
 #include "engine/paged_key_value_cache.h"
@@ -5238,6 +5240,76 @@ TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
   EXPECT_THROW(OverlayConfig(too_wide, R"({"model": {"ubtree": {"tree_budget": 7, "adaptive_tree_budget": 7,
                                                                  "adaptive_tree_cost_ratio": 1.2}}})"),
                std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, CopyDrafterContinuesRepeatedText) {
+  Config config;
+  OverlayConfig(config, R"({"model": {"ubtree": {"tree_budget": 15, "copy_min_match": 12}}})");
+  EXPECT_EQ(config.model.dflash2.copy_min_match, 12);
+  Config invalid;
+  EXPECT_THROW(OverlayConfig(invalid, R"({"model": {"ubtree": {"tree_budget": 15, "copy_min_match": 3}}})"),
+               std::runtime_error);
+
+  const auto tokens = [](const CopyDrafter::Proposal& proposal) {
+    return std::vector<int32_t>(proposal.tokens.begin(), proposal.tokens.end());
+  };
+  // 100 .. 139, a separator, then the text again from 110 on.
+  std::vector<int32_t> history(40);
+  std::iota(history.begin(), history.end(), 100);
+  history.push_back(7);
+  for (int32_t token = 110; token < 113; ++token) history.push_back(token);
+  CopyDrafter drafter(4);
+  EXPECT_TRUE(drafter.Propose(history, 5).tokens.empty());  // three tokens match
+  history.push_back(113);
+  auto proposal = drafter.Propose(history, 5);
+  EXPECT_EQ(tokens(proposal), (std::vector<int32_t>{114, 115, 116, 117, 118}));
+  EXPECT_FALSE(proposal.proven);
+
+  // Five of five tokens held, and the copy goes on behind them.
+  for (int32_t token = 114; token < 120; ++token) history.push_back(token);
+  proposal = drafter.Propose(history, 3);
+  EXPECT_EQ(tokens(proposal), (std::vector<int32_t>{120, 121, 122}));
+  EXPECT_TRUE(proposal.proven);
+  // The text ends after 139, which the separator follows.
+  for (int32_t token = 120; token < 139; ++token) history.push_back(token);
+  EXPECT_EQ(tokens(drafter.Propose(history, 4)), (std::vector<int32_t>{139, 7, 110, 111}));
+
+  // A rewind drops the positions that no longer exist.
+  history.resize(45);
+  EXPECT_EQ(tokens(drafter.Propose(history, 2)), (std::vector<int32_t>{114, 115}));
+}
+
+TEST(Dflash2ConfigTest, CopyDrafterRestsAfterMisses) {
+  // Every record repeats the same six tokens and continues with a new one.
+  std::vector<int32_t> history;
+  CopyDrafter drafter(4);
+  std::vector<bool> proposed;
+  for (int32_t record = 0; record < 10; ++record) {
+    for (int32_t token = 1; token <= 6; ++token) history.push_back(token);
+    proposed.push_back(!drafter.Propose(history, 8).tokens.empty());
+    history.push_back(1000 + record);
+  }
+  // Two misses in a row stop the copies for two rounds, the next one for four.
+  EXPECT_EQ(proposed, (std::vector<bool>{false, true, true, false, false, true, false, false, false, false}));
+}
+
+TEST(Dflash2ConfigTest, AddDraftPathSharesTreeNodes) {
+  // The root has the children 10 and 20, and 10 has the child 11.
+  std::vector<int32_t> tokens{10, 20, 11};
+  std::vector<int32_t> parents{-1, 0, 0, 1};
+  std::vector<int32_t> depths{0, 1, 1, 2};
+  AddDraftPath(std::vector<int32_t>{10, 11, 12, 13, 14}, 5, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{10, 20, 11, 12, 13}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0, 1, 3, 4}));
+  EXPECT_EQ(depths, (std::vector<int32_t>{0, 1, 1, 2, 3, 4}));
+
+  tokens.clear();
+  parents.clear();
+  depths.clear();
+  AddDraftPath(std::vector<int32_t>{5, 6}, 5, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{5, 6}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 1}));
+  EXPECT_EQ(depths, (std::vector<int32_t>{0, 1, 2}));
 }
 
 TEST(Dflash2ConfigTest, VerifyTreeNodeChildrenPreservesTargetDistribution) {
