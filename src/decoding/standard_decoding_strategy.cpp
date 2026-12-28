@@ -43,11 +43,7 @@ std::optional<int32_t> SelectTokenFromDevice(DeviceInterface& device, const OrtV
   const auto count = static_cast<size_t>(candidate_count);
   if (!FilterTopKCandidatesForSampling({ids.data(), count}, {scores.data(), count}, top_k, masked_eos))
     return std::nullopt;
-  SampledCategorical distribution;
-  ComputeSampledCategoricalFromSortedTopK(
-      {ids.data(), top_k}, [&](size_t i) { return scores[i]; },
-      top_p, temperature, distribution);
-  return SampleCategoricalToken(distribution.indices, distribution.probs, rng);
+  return TrySampleRankedTopK({ids.data(), count}, {scores.data(), count}, top_k, top_p, temperature, rng);
 }
 
 }  // namespace

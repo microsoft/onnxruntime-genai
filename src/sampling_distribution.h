@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -234,9 +235,8 @@ inline int32_t SampleCategoricalToken(std::span<const int32_t> indices,
   return indices[static_cast<size_t>(distribution(rng))];
 }
 
-// Compact the unmasked candidates in place. Keep one candidate beyond k to
-// detect a cutoff tie. CPU partial_sort can order tied IDs differently, so
-// ties within top-k also require the full-row reference path for seeded draws.
+// Compact the unmasked candidates in place. Keep one candidate beyond k so
+// the last kept rank can be checked for a tie even at the top-k boundary.
 inline bool FilterTopKCandidatesForSampling(std::span<int32_t> ids, std::span<float> scores,
                                             size_t k, std::span<const int32_t> masked_ids) {
   if (k == 0 || ids.size() != scores.size() || ids.size() <= k)
@@ -245,7 +245,7 @@ inline bool FilterTopKCandidatesForSampling(std::span<int32_t> ids, std::span<fl
   for (size_t i = 0; i < ids.size() && kept <= k; ++i) {
     if (std::find(masked_ids.begin(), masked_ids.end(), ids[i]) != masked_ids.end())
       continue;
-    if (!std::isfinite(scores[i]) || (kept > 0 && !(scores[kept - 1] > scores[i])))
+    if (!std::isfinite(scores[i]) || (kept > 0 && scores[i] > scores[kept - 1]))
       return false;
     ids[kept] = ids[i];
     scores[kept++] = scores[i];
@@ -289,6 +289,31 @@ inline void ComputeSampledCategoricalFromSortedTopK(std::span<const int32_t> sor
   for (float probability : out.probs) keep_sum += probability;
   const float inv = keep_sum > 0.0f ? 1.0f / keep_sum : 0.0f;
   for (auto& probability : out.probs) probability *= inv;
+}
+
+// CPU partial_sort may permute tied IDs, but the ranked probabilities and
+// sampled rank are identical. Retry on the full row only if the draw lands
+// in a tie. In that case the reference path must see the original RNG state.
+inline std::optional<int32_t> TrySampleRankedTopK(std::span<const int32_t> ids, std::span<const float> scores,
+                                                size_t k, float top_p, float temperature, std::mt19937& rng) {
+  SampledCategorical distribution;
+  ComputeSampledCategoricalFromSortedTopK(
+      ids.first(k), [&](size_t rank) { return scores[rank]; }, top_p, temperature, distribution);
+  const auto draw = std::span{distribution.indices};
+  const auto with_witness = scores.first(draw.size() + 1);
+  if (std::adjacent_find(with_witness.begin(), with_witness.end()) == with_witness.end() &&
+      with_witness[draw.size() - 1] != std::numeric_limits<float>::lowest())
+    return SampleCategoricalToken(draw, distribution.probs, rng);
+
+  auto trial_rng = rng;
+  const auto token = SampleCategoricalToken(draw, distribution.probs, trial_rng);
+  const auto rank = static_cast<size_t>(std::find(draw.begin(), draw.end(), token) - draw.begin());
+  const float score = scores[rank];
+  if (score == std::numeric_limits<float>::lowest() || (rank > 0 && scores[rank - 1] == score) ||
+      scores[rank + 1] == score)
+    return std::nullopt;
+  rng = trial_rng;
+  return token;
 }
 
 // New function consolidating the top-k/top-p/top-k+top-p paths from search.cpp's SampleTop*;

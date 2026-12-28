@@ -76,15 +76,57 @@ TEST(SamplingDistributionTests, FiltersEveryMaskedEosBeforeCheckingTopKCutoff) {
   EXPECT_EQ(scores[3], 2.0f);
 }
 
-TEST(SamplingDistributionTests, CompactCandidatesWithTiesOrInvalidScoresRequireFullRow) {
+TEST(SamplingDistributionTests, RejectsMissingWitnessAndInvalidCompactScores) {
   std::array<int32_t, 4> ids{4, 6, 3, 1};
-  std::array<float, 4> tied_cutoff{7, 6, 6, 2};
-  std::array<float, 4> tied_rank{7, 7, 5, 2};
+  std::array<float, 4> unsorted{7, 5, 6, 2};
+  std::array<float, 4> sorted{7, 6, 6, 2};
   std::array<float, 4> nonfinite{std::numeric_limits<float>::infinity(), 6, 5, 2};
-  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, tied_cutoff, 2, {}));
-  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, tied_rank, 2, {}));
+  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, unsorted, 2, {}));
   EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, nonfinite, 2, {}));
-  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, tied_rank, 4, {}));
+  EXPECT_FALSE(FilterTopKCandidatesForSampling(ids, sorted, 4, {}));
+  EXPECT_TRUE(FilterTopKCandidatesForSampling(ids, sorted, 2, {}));
+}
+
+TEST(SamplingDistributionTests, RankedDrawCommitsOnlyUnambiguousTokensAndPreservesSeededReference) {
+  // Two interior scores tie, as do the last candidate and its witness.
+  // List tied IDs in an order that need not match CPU partial_sort.
+  const std::array<float, 7> logits{1.0f, 2.0f, 3.0f, 2.0f, 1.0f, 5.0f, 1.0f};
+  const std::array<int32_t, 6> ids{5, 2, 3, 1, 6, 4};
+  const std::array<float, 6> scores{5.0f, 3.0f, 2.0f, 2.0f, 1.0f, 1.0f};
+  constexpr int k = 5;
+  for (float top_p : {0.8f, 0.96f, 1.0f}) {
+    SampledCategorical reference;
+    ComputeSampledCategorical(logits, k, top_p, 2.0f, reference);
+    int committed = 0;
+    int fell_back = 0;
+    for (uint32_t seed = 0; seed < 400; ++seed) {
+      std::mt19937 rng(seed);
+      auto reference_rng = rng;
+      const auto token = SampleCategoricalToken(reference.indices, reference.probs, reference_rng);
+      const auto selected = TrySampleRankedTopK(ids, scores, k, top_p, 2.0f, rng);
+      if (logits[token] > 2.0f) {
+        ASSERT_EQ(selected, token);
+        EXPECT_EQ(rng, reference_rng);
+        ++committed;
+      } else {
+        ASSERT_EQ(selected, std::nullopt);
+        EXPECT_EQ(rng, std::mt19937(seed));
+        EXPECT_EQ(SampleCategoricalToken(reference.indices, reference.probs, rng), token);
+        EXPECT_EQ(rng, reference_rng);
+        ++fell_back;
+      }
+    }
+    EXPECT_GT(committed, 0);
+    EXPECT_GT(fell_back, 0);
+  }
+}
+
+TEST(SamplingDistributionTests, RankedDrawChecksTiesOutsideTheNucleus) {
+  const std::array<int32_t, 3> ids{0, 1, 2};
+  const std::array<float, 3> scores{1.0f, 1.0f, 0.0f};
+  std::mt19937 rng(12);
+  EXPECT_EQ(TrySampleRankedTopK(ids, scores, 2, 0.25f, 1.0f, rng), std::nullopt);
+  EXPECT_EQ(rng, std::mt19937(12));
 }
 
 }  // namespace
