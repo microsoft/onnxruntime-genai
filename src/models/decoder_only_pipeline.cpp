@@ -59,6 +59,18 @@ StageAdapterMatch ClassifyStageAdapterMatch(const std::unordered_set<std::string
   return StageAdapterMatch::kPartial;
 }
 
+std::string ResolveStageRuntimeOptionValue(const char* key, const char* value,
+                                           const Config::Model::Decoder::PipelineModel& stage_cfg,
+                                           size_t stage_idx) {
+  if (std::strcmp(key, "enable_profiling") == 0 && std::strcmp(value, "0") != 0) {
+    constexpr const char* kDefaultProfilePrefix = "onnxruntime_run_profile";
+    const std::string base = (std::strcmp(value, "1") == 0) ? kDefaultProfilePrefix : value;
+    const std::string suffix = stage_cfg.model_id.empty() ? std::to_string(stage_idx) : stage_cfg.model_id;
+    return base + "_" + suffix;
+  }
+  return value;
+}
+
 }  // namespace
 
 void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(OrtSession& session) const {
@@ -317,8 +329,12 @@ void DecoderOnlyPipelineState::SetRunOption(const char* key, const char* value) 
     throw std::runtime_error("Pipeline runtime option key and value must not be null.");
   }
   State::SetRunOption(key, value);
-  for (auto& pipeline_state : pipeline_states_) {
-    pipeline_state->SetRunOption(key, value);
+  const auto& pipeline_cfg = model_.config_->model.decoder.pipeline;
+  for (size_t i = 0; i < pipeline_states_.size(); ++i) {
+    const std::string stage_val = (i < pipeline_cfg.size())
+                                      ? ResolveStageRuntimeOptionValue(key, value, pipeline_cfg[i], i)
+                                      : std::string{value};
+    pipeline_states_[i]->SetRunOption(key, stage_val.c_str());
   }
   const auto it = std::find_if(runtime_run_options_.begin(), runtime_run_options_.end(),
                                [key](const auto& entry) { return entry.first == key; });
@@ -451,7 +467,9 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
 
     auto staged_run_options = OrtRunOptions::Create();
     for (const auto& [key, value] : runtime_run_options_) {
-      ApplyRunOption(*staged_run_options, key.c_str(), value.c_str());
+      const std::string stage_val =
+          ResolveStageRuntimeOptionValue(key.c_str(), value.c_str(), stage_cfg, stage_idx);
+      ApplyRunOption(*staged_run_options, key.c_str(), stage_val.c_str());
     }
     if (stage_cfg.run_options.has_value()) {
       for (const auto& [key, value] : *stage_cfg.run_options) {

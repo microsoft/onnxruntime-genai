@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <onnxruntime_c_api.h>
 #include <ort_genai.h>
 
 #ifndef MODEL_PATH
@@ -476,6 +477,9 @@ TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptio
 }
 
 TEST(PipelineLoraTests, PreservesRuntimeOptionsBeforeAndAfterSetActiveAdapter) {
+#if ORT_API_VERSION < 25
+  GTEST_SKIP() << "Run-level enable_profiling requires ONNX Runtime 1.25 or later.";
+#else
   std::random_device rd;
   std::filesystem::path temp_dir;
   for (int attempt = 0; attempt < 64; ++attempt) {
@@ -499,10 +503,13 @@ TEST(PipelineLoraTests, PreservesRuntimeOptionsBeforeAndAfterSetActiveAdapter) {
 
   const auto prefix_u8 = (temp_dir / "stage_run_profile").u8string();
   const std::string profile_prefix(reinterpret_cast<const char*>(prefix_u8.data()), prefix_u8.size());
-  const auto count_profile_files = [&]() {
+  const auto count_adapted_stage_profiles = [&]() {
     size_t count = 0;
     for (const auto& entry : std::filesystem::directory_iterator(temp_dir)) {
-      if (entry.is_regular_file() && entry.path().extension() == ".json") {
+      const auto fname = entry.path().filename().string();
+      if (entry.is_regular_file() && entry.path().extension() == ".json" &&
+          (fname.rfind("stage_run_profile_context_", 0) == 0 ||
+           fname.rfind("stage_run_profile_iterator_", 0) == 0)) {
         ++count;
       }
     }
@@ -511,6 +518,18 @@ TEST(PipelineLoraTests, PreservesRuntimeOptionsBeforeAndAfterSetActiveAdapter) {
 
   auto config = OgaConfig::Create(kPipelineLoraModelDir);
   config->ClearProviders();
+  // Explicitly disable profiling on non-LoRA stages so profile files can only come from the adapted
+  // context/iterator stages whose OrtRunOptions are rebuilt during SetActiveAdapter.
+  config->Overlay(R"({
+    "model": {
+      "decoder": {
+        "pipeline": [
+          { "embeddings": { "run_options": { "enable_profiling": "0" } } },
+          { "lm_head": { "run_options": { "enable_profiling": "0" } } }
+        ]
+      }
+    }
+  })");
   auto model = OgaModel::Create(*config);
   auto adapters = OgaAdapters::Create(*model);
   adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
@@ -530,7 +549,7 @@ TEST(PipelineLoraTests, PreservesRuntimeOptionsBeforeAndAfterSetActiveAdapter) {
   generator->GenerateNextToken();
   ASSERT_EQ(generator->GetSequenceCount(0), 3u);
   EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
-  const size_t profiles_after_prefill = count_profile_files();
+  const size_t profiles_after_prefill = count_adapted_stage_profiles();
   EXPECT_GT(profiles_after_prefill, 0u);
 
   // Updating a runtime option after SetActiveAdapter must update stage run_options in place without
@@ -539,7 +558,8 @@ TEST(PipelineLoraTests, PreservesRuntimeOptionsBeforeAndAfterSetActiveAdapter) {
   generator->GenerateNextToken();
   ASSERT_EQ(generator->GetSequenceCount(0), 4u);
   EXPECT_EQ(generator->GetSequenceData(0)[3], 3);
-  EXPECT_EQ(count_profile_files(), profiles_after_prefill);
+  EXPECT_EQ(count_adapted_stage_profiles(), profiles_after_prefill);
+#endif
 }
 
 TEST(PipelineLoraTests, RejectsRecreatedStageWhoseInputsDriftFromLoadedModelContract) {

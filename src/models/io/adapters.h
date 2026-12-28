@@ -2,10 +2,13 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "../../filesystem.h"
 
 namespace Generators {
 
@@ -34,11 +37,12 @@ struct Adapter {
   int32_t RefCount() const;
 
   const OrtLoraAdapter* Get() const noexcept { return adapter_.get(); }
-  const std::unordered_set<std::string>& ParameterNames() const noexcept { return parameter_names_; }
+  const std::unordered_set<std::string>& ParameterNames();
 
   int32_t ref_count_{};
+  fs::path adapter_file_path_;
   std::unique_ptr<OrtLoraAdapter> adapter_;
-  std::unordered_set<std::string> parameter_names_;
+  std::optional<std::unordered_set<std::string>> parameter_names_;
 };
 
 struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Adapters> {

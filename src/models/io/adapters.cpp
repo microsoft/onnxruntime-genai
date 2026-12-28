@@ -217,12 +217,18 @@ class AdapterFlatBufferMetadataReader {
 
 }  // namespace
 
-Adapter::Adapter(const char* adapter_file_path) {
-  const fs::path parsed_path{adapter_file_path};
+Adapter::Adapter(const char* adapter_file_path) : adapter_file_path_{adapter_file_path} {
   // Keep adapter parameters CPU-backed so ORT copies them through the session's
   // data transfer manager, which supports both plugin and provider-bridge EPs.
-  adapter_ = OrtLoraAdapter::Create(parsed_path.c_str());
-  parameter_names_ = AdapterFlatBufferMetadataReader::ReadParameterNames(parsed_path);
+  adapter_ = OrtLoraAdapter::Create(adapter_file_path_.c_str());
+}
+
+const std::unordered_set<std::string>& Adapter::ParameterNames() {
+  // Private; only callable by Adapters (friend), which holds Adapters::mutex_.
+  if (!parameter_names_.has_value()) {
+    parameter_names_ = AdapterFlatBufferMetadataReader::ReadParameterNames(adapter_file_path_);
+  }
+  return *parameter_names_;
 }
 
 const OrtLoraAdapter* Adapter::AcquireRef() {
@@ -258,7 +264,7 @@ void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& ada
     }
   }
 
-  // Construct outside mutex_ so file mapping and FlatBuffer header reads do not block concurrent acquire/release.
+  // Construct outside mutex_ so file mapping does not block concurrent acquire/release.
   auto loaded_adapter = std::make_unique<Adapter>(adapter_file_path);
 
   std::lock_guard<std::mutex> lock(mutex_);
