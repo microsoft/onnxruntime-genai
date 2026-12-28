@@ -311,14 +311,36 @@ bool LogitReductions::Prepare(const OrtValue& row, int vocab_size, int k) {
   auto [entry, inserted] = sessions_.try_emplace(Key{type, vocab_size, k});
   if (inserted) {
     try {
-      entry->second = CreateReductionSession(*device, type, vocab_size, k);
+      auto session = CreateReductionSession(*device, type, vocab_size, k);
+      if (!session)
+        return false;
+      // Host-accessible fetches let HIP write results to mapped memory and
+      // avoid the per-output staging for ordinary CPU memory.
+      Ort::Allocator* allocator = nullptr;
+      if (const auto* pinned = device->GetMemoryInfo(OrtDeviceMemoryType_HOST_ACCESSIBLE)) {
+        try {
+          allocator = GetOrtEnv().GetSharedAllocator(*pinned);
+        } catch (const Ort::Exception& error) {
+          LogReductionError("pinned allocator unavailable", error);
+        }
+      }
+      if (!allocator)
+        allocator = &Ort::Allocator::GetWithDefaultOptions();
+      const std::array<int64_t, 2> shape{1, k > 0 ? k : 1};
+      auto& outputs = entry->second.outputs;
+      outputs[0] = OrtValue::CreateTensor<int64_t>(*allocator, shape);
+      outputs[1] = OrtValue::CreateTensor(*allocator, shape, type);
+      if (k > 0)
+        outputs[2] = OrtValue::CreateTensor<int32_t>(*allocator, std::array<int64_t, 2>{1, 1});
+      entry->second.session = std::move(session);
     } catch (const Ort::Exception& error) {
       // Cache unsupported sessions and leave selection to GenAI.
+      entry->second = {};
       LogReductionError("session unavailable", error);
       return false;
     }
   }
-  return entry->second != nullptr;
+  return entry->second.session != nullptr;
 }
 
 bool LogitReductions::Run(const OrtValue& row, int vocab_size, int k, int32_t* ids, float* scores) {
@@ -332,40 +354,38 @@ bool LogitReductions::Run(const OrtValue& row, int vocab_size, int k, int32_t* i
   if (!device_ || !MatchesMemory(*device_, memory))
     return false;
   auto entry = sessions_.find(Key{type, vocab_size, k});
-  if (entry == sessions_.end() || !entry->second)
+  if (entry == sessions_.end() || !entry->second.session)
     return false;
 
   const size_t count = k > 0 ? static_cast<size_t>(k) : 1;
-  const std::array<int64_t, 2> shape{1, static_cast<int64_t>(count)};
   const bool half = type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-  std::array<int64_t, kMaxCandidates> indices{};
-  std::array<uint16_t, kMaxCandidates> scores16{};
-  std::array<float, kMaxCandidates> scores32{};
-  int32_t has_nan = 0;
-  auto cpu = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
   auto input = OrtValue::CreateTensor(memory, const_cast<void*>(row.GetTensorRawData()),
                                       static_cast<size_t>(vocab_size) * Ort::SizeOf(type), std::array<int64_t, 2>{1, vocab_size}, type);
-  auto output_ids = OrtValue::CreateTensor<int64_t>(*cpu, {indices.data(), count}, shape);
-  auto output_scores = OrtValue::CreateTensor(*cpu, half ? static_cast<void*>(scores16.data()) : static_cast<void*>(scores32.data()),
-                                              count * Ort::SizeOf(type), shape, type);
-  auto output_has_nan = OrtValue::CreateTensor<int32_t>(*cpu, {&has_nan, 1}, std::array<int64_t, 2>{1, 1});
   const char* input_names[]{"logits"};
   const OrtValue* inputs[]{input.get()};
   const char* output_names[]{"ids", "scores", "has_nan"};
-  OrtValue* outputs[]{output_ids.get(), output_scores.get(), output_has_nan.get()};
+  auto& reduction = entry->second;
+  OrtValue* outputs[]{reduction.outputs[0].get(), reduction.outputs[1].get(), reduction.outputs[2].get()};
   try {
-    entry->second->Run(nullptr, input_names, inputs, 1, output_names, outputs, k > 0 ? 3 : 2);
+    reduction.session->Run(nullptr, input_names, inputs, 1, output_names, outputs, k > 0 ? 3 : 2);
   } catch (const Ort::Exception& error) {
     // The decoder already produced this row. Let GenAI select from it on the
     // CPU and prevent this failing reduction session from running again.
-    entry->second.reset();
+    reduction = {};
     LogReductionError("execution failed", error);
     return false;
   }
-  if (has_nan)
+  if (k > 0 && *outputs[2]->GetTensorData<int32_t>())
     return false;
-  if (half)
-    ConvertFloat16ToFloat32(scores16.data(), scores32.data(), count);
+  const auto* indices = outputs[0]->GetTensorData<int64_t>();
+  std::array<float, kMaxCandidates> converted{};
+  const float* scores32;
+  if (half) {
+    ConvertFloat16ToFloat32(outputs[1]->GetTensorData<uint16_t>(), converted.data(), count);
+    scores32 = converted.data();
+  } else {
+    scores32 = outputs[1]->GetTensorData<float>();
+  }
   for (size_t i = 0; i < count; ++i) {
     if (!std::isfinite(scores32[i]) || indices[i] < 0 || indices[i] >= vocab_size)
       return false;
