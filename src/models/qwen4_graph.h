@@ -1452,6 +1452,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // `sampled`: the proposal goes to the host (the greedy path of a sampled step) rather than to the control words.
   void DraftDspine2(const uint8_t* features, size_t rows, int32_t anchor, bool propose, bool sampled);
   void CreateDspine2Drafter(bool is_session_recreation);
+  void BindTargetCacheReaders();
+  void ResetDraftKvRows();
   void WarmupDspine2();
   // `ahead`: the cycle in flight decides how many of the rows are committed and the anchor (see DraftAhead).
   void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose,
@@ -1709,6 +1711,10 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   static constexpr size_t kDraftInputBuffers = 4;  // more than the drafter steps that can be in flight
   PlaneHostBuffer draft_inputs_;                   // pinned: the input templates of DraftAhead, used in turn
   size_t draft_input_index_{};
+  PlaneBuffer draft_kv_rows_;  // Qwen4DraftStart::kv_rows, when the drafter reads the target's KV cache
+  PlaneHostBuffer draft_kv_rows_host_;
+  std::unique_ptr<OrtValue> draft_kv_rows_value_;
+  bool draft_kv_rows_in_order_{};
   bool drafted_ahead_{};
   std::unique_ptr<Qwen4PleTable> ple_;
   std::vector<int64_t> pending_prefill_ple_tokens_;

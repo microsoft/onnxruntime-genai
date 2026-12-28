@@ -181,6 +181,9 @@ typedef struct Qwen4DraftStart {
   const void* templates;
   int32_t words;
   int32_t rows;  // 1 .. QWEN4_PLANE_MAX_PREP_ROWS
+  // [rows], optional: where the KV cache of the target holds the accepted rows, relative to the length before the step.
+  // walk_tree fills it, since a drafter that reads that cache runs before tree_gather_rows compacts it.
+  int32_t* kv_rows;
 } Qwen4DraftStart;
 typedef int (*Qwen4PlaneStartDraftFn)(void* stream, const Qwen4DraftStart* draft, const void* control);
 // store_int32 (optional export) writes one int32 from a kernel. A copy of that size would make the GPU switch to its

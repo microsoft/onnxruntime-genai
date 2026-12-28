@@ -2649,6 +2649,10 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     input_names.push_back(config_.inputs.anchor_row_index.c_str());
     inputs.push_back(anchor_row_index->GetOrtTensor());
   }
+  for (const auto& [name, value] : external_inputs_) {
+    input_names.push_back(name.c_str());
+    inputs.push_back(value);
+  }
   std::vector<const char*> output_names;
   std::vector<OrtValue*> outputs;
   output_names.reserve(caches_.size() + 2);

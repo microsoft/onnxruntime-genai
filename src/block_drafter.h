@@ -228,6 +228,10 @@ struct BlockDrafter {
 
   void SetPinnedBlockTableWidth(bool pinned) noexcept { pin_block_table_width_ = pinned; }
 
+  // Inputs that every step binds as they are, such as the KV cache of the target for layers that read it. The values stay at
+  // their addresses and outlive the drafter. Call this before the first step.
+  void SetExternalInputs(std::vector<std::pair<std::string, OrtValue*>> inputs) { external_inputs_ = std::move(inputs); }
+
   static size_t BytesPerBlock(const Config& config, size_t paged_block_size,
                               ONNXTensorElementDataType cache_type);
   static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size,
@@ -409,6 +413,7 @@ struct BlockDrafter {
   bool last_run_was_graph_warmup_{};
   GraphAnnotationIds graph_ids_;
   size_t buffer_generation_{};
+  std::vector<std::pair<std::string, OrtValue*>> external_inputs_;
   std::vector<int32_t> free_blocks_;
   std::unordered_map<const Request*, RequestState> requests_;
   size_t admission_misses_{};
