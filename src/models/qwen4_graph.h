@@ -1361,6 +1361,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // Prepares the rows and the control words of a tree step; active_rows is 0 when all of them count. False when the
   // host had to help, because the PLE table is staged.
   bool PrepTreeRows(int active_rows);
+  // Queues the state words, the context and the parents of a tree step whose n-gram rows the host gathers.
+  void QueueStagedTreeState(int active_rows, void* parents_out);
   Qwen4CycleRecord WaitTreeStep();
   // Greedy steps: queues the walk of the step in flight, the drafter on the path that it accepts and the next tree, so
   // the device does not wait for the host at either end of the drafter. The host repeats the walk on its copy of the
@@ -1431,6 +1433,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::vector<TargetTokenSelection> tree_distributions_;
   PlaneBuffer tree_linear_parents_;
   PlaneHostBuffer tree_desc_host_;  // uploads of tree_rows_descs_
+  PlaneHostBuffer staged_tree_state_;  // uploads of QueueStagedTreeState
   // Per source bank: the captures of the target, the row sets that move with an accepted path (the captures, the KV rows
   // and the drafter features), as the device has them, and the QSA blocks to pool.
   std::vector<Qwen4TreeRowsDesc> tree_capture_descs_[2][kMaxBatch];
