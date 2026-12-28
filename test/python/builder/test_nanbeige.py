@@ -209,6 +209,45 @@ def test_nanbeige_init_reads_nested_text_config_and_restores_fields(monkeypatch)
     assert model.skip_loop_final_norm is True
 
 
+@pytest.mark.parametrize("use_mapping", [False, True])
+def test_nanbeige_init_prefers_text_config_over_outer_config(monkeypatch, use_mapping):
+    seen = {}
+
+    def fake_super_init(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
+        seen["num_hidden_layers"] = config.num_hidden_layers
+        seen["layer_types"] = list(config.layer_types)
+        self.num_layers = config.num_hidden_layers
+        self.model_type = "llama"
+
+    monkeypatch.setattr(Model, "__init__", fake_super_init)
+
+    text_layer_types = ["full_attention", "sliding_attention"]
+    outer_layer_types = ["full_attention"] * 9
+    text_cfg_dict = {
+        "num_hidden_layers": 2,
+        "num_loops": 3,
+        "skip_loop_final_norm": True,
+        "layer_types": text_layer_types,
+    }
+    text_cfg = text_cfg_dict if use_mapping else types.SimpleNamespace(**text_cfg_dict)
+    config = types.SimpleNamespace(
+        num_hidden_layers=9,
+        num_loops=1,
+        skip_loop_final_norm=False,
+        layer_types=outer_layer_types,
+        text_config=text_cfg,
+    )
+    model = NanbeigeModel(config, "fp16", "int4", "webgpu", "/tmp", {})
+
+    assert seen["num_hidden_layers"] == 6
+    assert seen["layer_types"] == text_layer_types * 3
+    assert config.num_hidden_layers == 9
+    assert config.layer_types is outer_layer_types
+    assert model.num_physical_layers == 2
+    assert model.num_loops == 3
+    assert model.skip_loop_final_norm is True
+
+
 def test_nanbeige_rejects_num_hidden_layers_extra_option_for_looped_models():
     config = types.SimpleNamespace(num_hidden_layers=22, num_loops=2, skip_loop_final_norm=False)
     with pytest.raises(ValueError, match="num_hidden_layers"):
@@ -248,7 +287,7 @@ def test_nanbeige_make_model_unrolls_loops_shares_weights_and_records_boundary_t
     model.num_physical_layers = 2
     model.num_loops = 2
     model.skip_loop_final_norm = skip_loop_final_norm
-    model._loop_state = None
+    model.loop_state = None
     model.vocab_size = 32
     model.exclude_embeds = False
     model.exclude_lm_head = False
@@ -319,7 +358,7 @@ def test_nanbeige_make_model_unrolls_loops_shares_weights_and_records_boundary_t
 
     model.make_model("/fake/path")
 
-    assert model._loop_state is None
+    assert model.loop_state is None
     assert [c[:2] for c in calls["layers"]] == [(0, "layer0"), (1, "layer1"), (2, "layer0"), (3, "layer1")]
     assert calls["lm_head"] == 1
 
