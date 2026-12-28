@@ -77,6 +77,19 @@ FetchContent_Declare(
 set(OCOS_BUILD_PRESET ort_genai)
 onnxruntime_fetchcontent_makeavailable(onnxruntime_extensions)
 
+if(APPLE)
+  # onnxruntime-extensions compiles with -fno-rtti while C++ exceptions remain
+  # enabled. On Apple Clang/libc++, that emits weak private external typeinfo
+  # definitions for standard exceptions (std::exception, std::invalid_argument,
+  # std::out_of_range, etc.) that shadow libc++.1.dylib when statically linked,
+  # breaking catch handlers for exceptions thrown by libc++ (e.g. std::stoll).
+  foreach(_ortx_target ortcustomops ocos_operators noexcep_operators extensions_shared)
+    if(TARGET ${_ortx_target})
+      target_compile_options(${_ortx_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-frtti>)
+    endif()
+  endforeach()
+endif()
+
 list(APPEND EXTERNAL_LIBRARIES
   onnxruntime_extensions
   ocos_operators
