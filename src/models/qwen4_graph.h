@@ -143,6 +143,9 @@ struct Qwen4PromptBuffers {
   uint64_t Bytes(int chunk) const noexcept { return fixed_bytes + static_cast<uint64_t>(chunk) * bytes_per_token; }
 };
 
+// The buffers of any chunk from those measured for two chunks. The result is exact for the larger chunk.
+Qwen4PromptBuffers FitQwen4PromptBuffers(int small_chunk, uint64_t small_bytes, int large_chunk, uint64_t large_bytes);
+
 // The device memory around a prompt chunk: what is free, what must be free besides the buffers (for the KV pages of the
 // prompt and as a reserve), and what the arena of the target session still holds of earlier buffers.
 struct Qwen4PromptMemory {

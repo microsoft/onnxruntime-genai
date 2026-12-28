@@ -20,6 +20,15 @@ constexpr size_t kReserveBytes = size_t{512} << 20;
 
 }  // namespace
 
+Qwen4PromptBuffers FitQwen4PromptBuffers(int small_chunk, uint64_t small_bytes, int large_chunk, uint64_t large_bytes) {
+  const uint64_t per_token = (large_bytes - std::min(small_bytes, large_bytes)) / std::max(large_chunk - small_chunk, 1);
+  if (per_token * small_chunk <= small_bytes) return {small_bytes - per_token * small_chunk, per_token};
+  // A small chunk can need less than its share, because some kernels only take their scratch from a number of rows on. A line
+  // through both chunks would start below zero. Dropping that offset would put the large chunk above what it takes, and the
+  // engine would give its buffers back before every chunk.
+  return {0, (large_bytes + large_chunk - 1) / large_chunk};
+}
+
 Qwen4PromptChunkChoice ChooseQwen4PromptChunk(int chunk, int min_chunk, const Qwen4PromptBuffers& buffers,
                                               const Qwen4PromptMemory& memory) {
   // The buffers that the arena holds count as free: a chunk uses them again, or the arena gives them back.
@@ -97,8 +106,7 @@ void Qwen4GraphEngine::MeasurePromptMemory() {
   uint64_t largest = smallest * chunk / min_chunk;
   if (FreeDeviceMemory() + smallest >= kReserveBytes + KvBytesToMap(0, static_cast<size_t>(chunk)) + largest)
     largest = std::max<uint64_t>(measure(chunk), smallest);
-  const uint64_t per_token = (largest - smallest) / std::max(chunk - min_chunk, 1);
-  prompt_memory_.buffers = {smallest - std::min(smallest, per_token * min_chunk), per_token};
+  prompt_memory_.buffers = FitQwen4PromptBuffers(min_chunk, smallest, chunk, largest);
   prompt_memory_.enabled = true;
   if (g_log.enabled) {
     Log("qwen4_graph") << "prompt chunks of " << fast_->min_chunk << " to " << fast_->chunk << " tokens: "

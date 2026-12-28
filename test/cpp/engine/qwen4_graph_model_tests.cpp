@@ -415,6 +415,22 @@ TEST(Qwen4GraphConfigTest, ParsesPrefillMinChunkAndRuntimeProfileOverlay) {
   EXPECT_EQ(config.model.qwen4_graph.prefill.min_chunk, 2048);
 }
 
+TEST(Qwen4PromptMemoryTest, EstimateMatchesTheLargeChunk) {
+  constexpr uint64_t kMiB = 1ULL << 20;
+  // Large chunks need less per token than small ones: a line with an offset.
+  const auto with_offset = FitQwen4PromptBuffers(2048, 678 * kMiB, 8192, 1857 * kMiB);
+  EXPECT_GT(with_offset.fixed_bytes, 0u);
+  EXPECT_NEAR(static_cast<double>(with_offset.Bytes(2048)), 678.0 * kMiB, 8192);
+  EXPECT_NEAR(static_cast<double>(with_offset.Bytes(8192)), 1857.0 * kMiB, 8192);
+  // The small chunk needs less than its share. The buffers of the large chunk must not look too small for it.
+  const auto without = FitQwen4PromptBuffers(512, 110 * kMiB, 2048, 680 * kMiB);
+  EXPECT_NEAR(static_cast<double>(without.Bytes(2048)), 680.0 * kMiB, 2048);
+  EXPECT_GE(without.Bytes(512), 110 * kMiB);
+  const auto choice = ChooseQwen4PromptChunk(2048, 512, without, {1088 * kMiB, 612 * kMiB, 667 * kMiB});
+  EXPECT_EQ(choice.chunk, 2048);
+  EXPECT_FALSE(choice.release);
+}
+
 TEST(Qwen4PromptMemoryTest, AChunkUsesTheMemoryBesidesTheKvCache) {
   // In MiB: 1878 for 8192 tokens, 1078 for 4096 and 678 for 2048
   constexpr Qwen4PromptBuffers buffers{278ULL << 20, 200ULL << 10};
