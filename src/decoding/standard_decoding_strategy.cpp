@@ -51,10 +51,11 @@ std::optional<int32_t> SelectTokenFromDevice(DeviceInterface& device, const OrtV
 
 StandardDecodingStrategy::~StandardDecodingStrategy() {
   if (amdgpu_selection_attempts_ > 0 && GetEnv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS", 1) == "1")
-    std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu in_graph=%zu decoder_handoffs=%zu embedding_handoffs=%zu engram_handoffs=%zu\n",
+    std::fprintf(stderr, "AMDGPU token selection: attempted=%zu committed=%zu fallback=%zu in_graph=%zu decoder_handoffs=%zu embedding_handoffs=%zu engram_handoffs=%zu native_attempts=%zu native_commits=%zu native_ordered=%zu\n",
                  amdgpu_selection_attempts_, amdgpu_selection_commits_,
                  amdgpu_selection_attempts_ - amdgpu_selection_commits_, amdgpu_in_graph_commits_,
-                 amdgpu_token_handoffs_[0], amdgpu_token_handoffs_[1], amdgpu_token_handoffs_[2]);
+                 amdgpu_token_handoffs_[0], amdgpu_token_handoffs_[1], amdgpu_token_handoffs_[2],
+                 amdgpu_native_attempts_, amdgpu_native_commits_, amdgpu_native_ordered_);
 }
 
 void RunStandardDecodingStep(Generator& g) {
@@ -149,14 +150,42 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
     return false;
   const bool in_graph = greedy && g.model_->HasInGraphArgMax();
   const bool mask_eos = length < search.min_length;
+  const auto masked_eos = mask_eos ? std::span<const int32_t>(eos) : std::span<const int32_t>{};
+  const float top_p = g.sampling_method_ == Generator::SamplingMethod::kTopK ? 0.0f : search.top_p;
   ++amdgpu_selection_attempts_;
   auto next_tokens = g.search_->GetNextTokens();
-  if (!(in_graph ? logits->BeginInGraphArgMax(mask_eos, length, next_tokens) : logits->BeginDeviceSelection(candidate_count)))
+  const auto exchange = !greedy && GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", 1) == ""
+                            ? AMDGPU::GetNativeSamplingExchange()
+                            : nullptr;
+  HipEpNativeSamplingV1 native_request{};
+  const bool native = exchange && logits->BeginNativeSampling(length, next_tokens, native_request);
+  if (!native && !(in_graph ? logits->BeginInGraphArgMax(mask_eos, length, next_tokens) : logits->BeginDeviceSelection(candidate_count)))
     return false;
   struct Reset {
     Logits& logits;
     ~Reset() { logits.EndDeviceSelection(); }
   } reset{*logits};
+
+  std::optional<std::mt19937> trial_rng;
+  if (native) {
+    ++amdgpu_native_attempts_;
+    trial_rng.emplace(g.rng_);
+    native_request.vocab = vocab_size;
+    native_request.top_k = k;
+    native_request.mask_count = static_cast<int32_t>(masked_eos.size());
+    std::copy(masked_eos.begin(), masked_eos.end(), native_request.masked);
+    native_request.top_p = top_p;
+    native_request.temperature = search.temperature;
+    native_request.draw = std::uniform_real_distribution<double>{}(*trial_rng);
+  }
+  struct RestoreSampler {
+    AMDGPU::ExchangeNativeSampling exchange{};
+    HipEpNativeSamplingV1* previous{};
+    ~RestoreSampler() {
+      if (exchange)
+        exchange(previous);
+    }
+  } restore{native ? exchange : nullptr, native ? exchange(&native_request) : nullptr};
 
   const auto bindings_before = logits->TokenHandoffs();
   const auto cpu_logits = g.RunWithRopeCache(next_tokens);
@@ -166,16 +195,29 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
     g.SetLogits(cpu_logits);
     return false;
   }
-  const auto masked_eos = mask_eos ? std::span<const int32_t>(eos) : std::span<const int32_t>{};
-  const float top_p = g.sampling_method_ == Generator::SamplingMethod::kTopK ? 0.0f : search.top_p;
-  const auto token = in_graph ? logits->InGraphArgMaxToken()
-                              : SelectTokenFromDevice(*g.model_->p_device_, logits->DeviceSelectionRow(), vocab_size,
-                                                      k, candidate_count, top_p, search.temperature, masked_eos, g.rng_);
+  std::optional<int32_t> token;
+  if (native) {
+    amdgpu_native_ordered_ += native_request.ordered_completion;
+    const auto selected = *native_request.host_token;
+    if (selected >= 0 && selected < vocab_size) {
+      token = selected;
+      g.rng_ = *trial_rng;
+    }
+  } else if (in_graph) {
+    token = logits->InGraphArgMaxToken();
+  } else {
+    token = SelectTokenFromDevice(*g.model_->p_device_, logits->DeviceSelectionRow(), vocab_size,
+                                  k, candidate_count, top_p, search.temperature, masked_eos, g.rng_);
+  }
   if (token) {
     g.last_action_ = Generator::Action::generated;
     g.search_->CommitToken(*token);
     if (in_graph)
       logits->RetainInGraphToken(g.search_->GetSequenceLength(), *token);
+    if (native) {
+      logits->RetainNativeToken(g.search_->GetSequenceLength(), *token);
+      ++amdgpu_native_commits_;
+    }
     ++amdgpu_selection_commits_;
     amdgpu_in_graph_commits_ += in_graph;
     return true;

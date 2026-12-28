@@ -146,6 +146,18 @@ bool IsTokenSelectionEnabled(bool sampled) {
   return option && (*option == "1" || (option->empty() && sampled));
 }
 
+ExchangeNativeSampling GetNativeSamplingExchange() {
+#if defined(_WIN32) && defined(_MSC_VER)
+  if (const auto module = GetModuleHandleW(L"hipgpu.dll")) {
+    using GetSamplingExchange = ExchangeNativeSampling (*)();
+    const auto get_exchange = reinterpret_cast<GetSamplingExchange>(
+        GetProcAddress(module, "HipEpGetNativeSamplingV1"));
+    return get_exchange ? get_exchange() : nullptr;
+  }
+#endif
+  return nullptr;
+}
+
 void PrepareDefaultSampling(DeviceInterface& device, const Config& config, const OrtSession& session) {
   const auto& search = config.search;
   const auto& model = config.model;
@@ -168,6 +180,9 @@ void PrepareDefaultSampling(DeviceInterface& device, const Config& config, const
       return;
     const auto info = session.GetOutputTypeInfo(static_cast<size_t>(logits - outputs.begin()));
     const auto type = info->GetTensorTypeAndShapeInfo().GetElementType();
+    if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 &&
+        GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", 1) == "" && GetNativeSamplingExchange())
+      return;
     const int candidates = search.top_k + static_cast<int>(model.eos_token_id.size()) + 1;
     if (!SupportsReduction(type, model.vocab_size, candidates))
       return;

@@ -24,6 +24,9 @@ struct StandardDecodingStrategy final : DecodingStrategy {
   size_t amdgpu_selection_attempts_{};
   size_t amdgpu_selection_commits_{};
   size_t amdgpu_in_graph_commits_{};
+  size_t amdgpu_native_commits_{};
+  size_t amdgpu_native_attempts_{};
+  size_t amdgpu_native_ordered_{};
   std::array<size_t, 3> amdgpu_token_handoffs_{};
 };
 

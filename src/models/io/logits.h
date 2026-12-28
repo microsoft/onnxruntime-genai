@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include "ep/amdgpu/native_sampling_abi.h"
+
 namespace Generators {
 
 void ValidateLogitsType(ONNXTensorElementDataType type);
@@ -15,6 +17,12 @@ struct Logits {
   DeviceSpan<float> Get(bool all_tokens_valid = false);
 
   bool BeginDeviceSelection(int candidate_count);
+  bool SupportsNativeSampling() const;
+  bool BeginNativeSampling(int length, DeviceSpan<int32_t> next_tokens, HipEpNativeSamplingV1& request);
+  void RetainNativeToken(int length, int32_t token) {
+    native_retained_length_ = length;
+    native_retained_token_ = token;
+  }
   bool BeginInGraphArgMax(bool mask_eos, int length, DeviceSpan<int32_t> next_tokens);
   std::optional<int32_t> InGraphArgMaxToken() const;
   void RetainInGraphToken(int length, int32_t token);
@@ -58,6 +66,12 @@ struct Logits {
   std::unique_ptr<OrtValue> argmax_token_output_;
   std::unique_ptr<OrtValue> argmax_score_output_;
   std::array<std::unique_ptr<OrtValue>, 2> device_token_slots_;
+  std::unique_ptr<OrtValue> native_sampling_scratch_;
+  std::unique_ptr<OrtValue> native_sampling_host_token_;
+  std::array<std::unique_ptr<OrtValue>, 2> native_sampling_tokens_;
+  size_t native_sampling_slot_{};
+  int native_retained_length_{-1};
+  int32_t native_retained_token_{};
   size_t device_token_output_index_{};
   size_t device_token_slot_{};
   OrtValue* device_input_token_{};

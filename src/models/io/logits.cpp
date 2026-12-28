@@ -47,6 +47,7 @@ Logits::Logits(State& state)
 
 bool Logits::BeginDeviceSelection(int candidate_count) {
   retained_length_ = -1;
+  native_retained_length_ = -1;
   if (shape_[0] != 1 || !state_.IsRunSynchronous() ||
       (type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 && type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT))
     return false;
@@ -54,6 +55,43 @@ bool Logits::BeginDeviceSelection(int candidate_count) {
   EnsureDeviceSelectionRow();
   if (!PrepareAMDGPUFullRowReduction(*model_.p_device_, DeviceSelectionRow(), static_cast<int>(shape_[2]), candidate_count))
     return false;
+  state_.device_logits_selection_ = true;
+  return true;
+}
+
+bool Logits::SupportsNativeSampling() const {
+  return shape_[0] == 1 && type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 &&
+         model_.p_device_->GetType() == DeviceType::AMDGPU &&
+         model_.p_device_->GetHostAccessibleAllocator() &&
+         AMDGPU::GetNativeSamplingExchange();
+}
+
+bool Logits::BeginNativeSampling(int length, DeviceSpan<int32_t> next_tokens, HipEpNativeSamplingV1& request) {
+  if (!state_.IsRunSynchronous() || !SupportsNativeSampling())
+    return false;
+
+  constexpr int64_t scratch_bytes = 192 * 1024;
+  EnsureDeviceSelectionRow();
+  if (!native_sampling_scratch_) {
+    auto& allocator = model_.p_device_->GetAllocator();
+    auto* pinned = model_.p_device_->GetHostAccessibleAllocator();
+    for (auto& slot : native_sampling_tokens_)
+      slot = OrtValue::CreateTensor<int64_t>(allocator, std::array<int64_t, 2>{1, 1});
+    native_sampling_host_token_ = OrtValue::CreateTensor<int32_t>(*pinned, std::array<int64_t, 1>{1});
+    native_sampling_scratch_ = OrtValue::CreateTensor<uint8_t>(allocator, std::array<int64_t, 1>{scratch_bytes});
+  }
+  device_input_token_ = nullptr;
+  if (native_retained_length_ == length && next_tokens.size() == 1 && next_tokens.CpuSpan()[0] == native_retained_token_)
+    device_input_token_ = native_sampling_tokens_[native_sampling_slot_].get();
+  native_retained_length_ = -1;
+  native_sampling_slot_ ^= 1;
+  request.logits = DeviceSelectionRow().GetTensorRawData();
+  request.logits_name = model_.config_->model.decoder.outputs.logits.c_str();
+  request.device_token = native_sampling_tokens_[native_sampling_slot_]->GetTensorMutableData<int64_t>();
+  request.host_token = native_sampling_host_token_->GetTensorMutableData<int32_t>();
+  request.scratch = native_sampling_scratch_->GetTensorMutableRawData();
+  request.scratch_bytes = scratch_bytes;
+  *request.host_token = -1;
   state_.device_logits_selection_ = true;
   return true;
 }
@@ -181,8 +219,10 @@ void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length
     new_kv_length = 1;
   }
 
-  if (!state_.device_logits_selection_)
+  if (!state_.device_logits_selection_) {
     retained_length_ = -1;
+    native_retained_length_ = -1;
+  }
   if (state_.device_logits_selection_ && new_kv_length == 1) {
     state_.outputs_[output_index_] = device_selection_row_->GetOrtTensor();
     return;

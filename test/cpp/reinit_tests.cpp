@@ -280,9 +280,16 @@ TEST(AmdGpuLogitReductionsTests, ContinuesFromTheProducedRowAfterReductionFailur
   params->SetSearchOption("random_seed", 1801);
   const auto sampled_cpu = generate("0");
   probe.decoder_runs = 0;
-  EXPECT_EQ(generate(std::nullopt), sampled_cpu);
+  EXPECT_EQ(generate("1"), sampled_cpu);
   EXPECT_EQ(probe.decoder_runs, decoder_runs);
   EXPECT_GT(probe.reductions, 0u);
+
+  probe.reductions = 0;
+  probe.decoder_runs = 0;
+  EXPECT_EQ(generate(std::nullopt), sampled_cpu);
+  EXPECT_EQ(probe.decoder_runs, decoder_runs);
+  if (!Generators::AMDGPU::GetNativeSamplingExchange())
+    EXPECT_GT(probe.reductions, 0u);
 }
 
 // Primary driver: after OgaShutdown() GenAI returns to a just-loaded state and the next

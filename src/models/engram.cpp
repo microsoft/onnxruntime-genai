@@ -107,7 +107,7 @@ void EngramState::ConfigureDeviceTokenInput(Logits& logits) {
   if (std::exchange(device_token_input_configured_, true))
     return;
   if (!HasAsyncRunOption(model_.config_->model.engram.run_options) &&
-      model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
+      (model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput) || logits.SupportsNativeSampling())) {
     device_token_memory_ = GetDeviceInputMemory(session_, input_names_[input_ids_index_]);
     if (device_token_memory_)
       token_logits_ = &logits;

@@ -10,6 +10,7 @@
 #include <tuple>
 
 #include "models/onnxruntime_api.h"
+#include "ep/amdgpu/native_sampling_abi.h"
 
 namespace Generators {
 struct Config;
@@ -25,6 +26,8 @@ inline constexpr char kArgMaxDeviceTokenOutput[] = "__oga_argmax_device_token";
 
 // Sampled selection is automatic for eligible HIP decoders and search options.
 bool IsTokenSelectionEnabled(bool sampled);
+using ExchangeNativeSampling = HipEpNativeSamplingV1* (*)(HipEpNativeSamplingV1*);
+ExchangeNativeSampling GetNativeSamplingExchange();
 
 // Prepare the model's configured sampler while loading the decoder so
 // compiling its small reduction session does not interrupt token streaming.

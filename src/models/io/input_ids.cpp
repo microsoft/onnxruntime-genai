@@ -138,7 +138,7 @@ void DefaultInputIDs::ConfigureDeviceTokenInput(const OrtSession& session, Logit
   if (HasAsyncRunOption(run_options))
     return;
   if (type_ == Ort::TypeToTensorType<int64_t> && state_.p_session_device_ == model_.p_device_ &&
-      model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput)) {
+      (model_.session_info_.HasOutput(AMDGPU::kArgMaxDeviceTokenOutput) || logits.SupportsNativeSampling())) {
     device_token_memory_ = GetDeviceInputMemory(session, name_);
     if (device_token_memory_) {
       token_logits_ = &logits;
