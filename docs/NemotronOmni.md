@@ -21,7 +21,10 @@ processor: the caller prepares the tensors and passes them to the generator by n
 created. The video encoder uses the session options of `model.vision` and is loaded on the first
 video request, or with the model when its bytes were given through `OgaConfigAddModelData`.
 
-For the published export, whose video encoder is `video.onnx`:
+The published export's `genai_config.json` has no `video_filename`. It comes with
+`video_overlay.json`, a config overlay that swaps its video encoder, `video.onnx`, in for
+`model.vision` (see the overlay route under Graph contracts). To have one model take both images
+and video, name the video encoder in the config instead:
 
 ```json
 "vision": {
