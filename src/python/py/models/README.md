@@ -89,6 +89,7 @@ The tool currently supports the following model architectures.
 - Phi
 - Qwen
 - SmolLM3
+- Spark X2.5/X2.6 (requires `hf_remote=true`)
 - Whisper
 
 It is intended for supporting the latest, popular state-of-the-art models.

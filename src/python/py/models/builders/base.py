@@ -4524,7 +4524,7 @@ class Model:
 
     def make_repeat_kv(self, layer_id, root_input, past_kv, present_kv, **kwargs):
         # Make subgraph that repeats tensor of shape (batch_size, sequence_length, num_kv_heads, head_size)
-        # to shape (batch_size, sequence_length, num_attn_heads, head_size) in an interleaved pattern
+        # to shape (batch_size, total_sequence_length, num_attn_heads, head_size) in an interleaved pattern
         # and updates the KV caches
         #
         #           root_input
@@ -4712,13 +4712,15 @@ class Model:
         # Where (from above)  Concat (from above)
         #                   \           \
         # Unsqueeze --> Expand --> Reshape --> Transpose --> Reshape
+        # These nodes read the concatenated KV cache, so their sequence dim is the
+        # total length (past + new), matching the present.key/value outputs.
         unsqueeze_5_name = f"{basename}/Unsqueeze_5"
         unsqueeze_5_inputs = [present_kv, "/model/constants/INT64/[2]"]
         self.make_unsqueeze(
             unsqueeze_5_name,
             unsqueeze_5_inputs,
             dtype=self.io_dtype,
-            shape=["batch_size", self.num_kv_heads, 1, "sequence_length", self.head_size],
+            shape=["batch_size", self.num_kv_heads, 1, "total_sequence_length", self.head_size],
         )
         expand_name = f"{basename}/Expand"
         expand_inputs = [f"{unsqueeze_5_name}/output_0", f"{where_name}/output_0"]
@@ -4730,7 +4732,7 @@ class Model:
                 "batch_size",
                 self.num_kv_heads,
                 self.num_attn_heads // self.num_kv_heads,
-                "sequence_length",
+                "total_sequence_length",
                 self.head_size,
             ],
         )
@@ -4740,7 +4742,7 @@ class Model:
             reshape_3_name,
             reshape_3_inputs,
             dtype=self.io_dtype,
-            shape=["batch_size", self.num_attn_heads, "sequence_length", self.head_size],
+            shape=["batch_size", self.num_attn_heads, "total_sequence_length", self.head_size],
         )
         transpose_2_name = f"{basename}/Transpose_2"
         transpose_2_input = f"{reshape_3_name}/output_0"
@@ -4748,7 +4750,7 @@ class Model:
             transpose_2_name,
             transpose_2_input,
             dtype=self.io_dtype,
-            shape=["batch_size", "sequence_length", self.num_attn_heads, self.head_size],
+            shape=["batch_size", "total_sequence_length", self.num_attn_heads, self.head_size],
             perm=[0, 2, 1, 3],
         )
         reshape_4_name = f"{basename}/Reshape_4"
@@ -4760,7 +4762,7 @@ class Model:
             reshape_4_name,
             reshape_4_inputs,
             dtype=self.io_dtype,
-            shape=["batch_size", "sequence_length", self.q_size],
+            shape=["batch_size", "total_sequence_length", self.q_size],
         )
 
         input_to_attention = f"{reshape_4_name}/output_0"

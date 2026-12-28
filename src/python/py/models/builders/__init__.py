@@ -58,6 +58,7 @@ from .qwen4 import (
     Qwen4ExpVisionModel,
 )
 from .smollm import SmolLM3Model
+from .spark2_5 import Spark2_5Model
 from .whisper import WhisperModel
 
 __all__ = [
@@ -113,6 +114,7 @@ __all__ = [
     "Qwen35TextModel",
     "QwenModel",
     "SmolLM3Model",
+    "Spark2_5Model",
     "VideoChatFlashQwenModel",
     "WhisperModel",
 ]

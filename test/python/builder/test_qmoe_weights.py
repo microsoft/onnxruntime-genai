@@ -194,6 +194,7 @@ def _load_builder_cli_module(monkeypatch):
         "Qwen4ExpTextModel",
         "QwenModel",
         "SmolLM3Model",
+        "Spark2_5Model",
         "VideoChatFlashQwenModel",
         "WhisperModel",
     ):

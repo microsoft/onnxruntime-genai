@@ -71,6 +71,7 @@ from builders import (
     Qwen25VLTextModel,
     QwenModel,
     SmolLM3Model,
+    Spark2_5Model,
     VideoChatFlashQwenModel,
     WhisperModel,
 )
@@ -911,6 +912,8 @@ def create_model(
         onnx_model = Qwen4ExpModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "SmolLM3ForCausalLM":
         onnx_model = SmolLM3Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
+    elif config.architectures[0] == "Spark2_5ForCausalLM":
+        onnx_model = Spark2_5Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "VideoChatFlashQwenForCausalLM":
         onnx_model = VideoChatFlashQwenModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
         onnx_model.model_type = "qwen2"
