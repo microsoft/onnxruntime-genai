@@ -23,6 +23,7 @@ from .lfm3_vl import LFM3VLModel
 from .llama import LlamaModel
 from .mistral import Mistral3TextModel, MistralModel
 from .mtp import MTPModel
+from .nanbeige import NanbeigeModel
 from .nemotron import NemotronModel
 from .nemotron_parse import NemotronParseModel
 from .olmo import OLMoModel
@@ -87,6 +88,7 @@ __all__ = [
     "Mistral3TextModel",
     "MistralModel",
     "Model",
+    "NanbeigeModel",
     "NemotronModel",
     "NemotronParseModel",
     "OLMoModel",
