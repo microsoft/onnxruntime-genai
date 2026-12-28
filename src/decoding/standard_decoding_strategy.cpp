@@ -7,6 +7,7 @@
 #include "search.h"
 #include "constrained_logits_processor.h"
 #include "ep/amdgpu/interface.h"
+#include "ep/amdgpu/logit_reductions.h"
 #include "models/decoder_only.h"
 #include "models/multi_modal.h"
 #include "models/io/logits.h"
@@ -115,7 +116,8 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
       g.guidance_logits_processor_ || g_log.enabled || search.repetition_penalty != 1.0f ||
       search.no_repeat_ngram_size != 0 || g.sampling_method_ == Generator::SamplingMethod::kTopP)
     return false;
-  if (GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", 1) != "1")
+  const bool greedy = g.sampling_method_ == Generator::SamplingMethod::kGreedy;
+  if (!AMDGPU::IsTokenSelectionEnabled(!greedy))
     return false;
   const bool hip_profile = std::any_of(decoder.session_options.provider_options.begin(),
                                        decoder.session_options.provider_options.end(), [](const auto& options) {
@@ -129,7 +131,6 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
     return false;
 
   const int vocab_size = g.model_->config_->model.vocab_size;
-  const bool greedy = g.sampling_method_ == Generator::SamplingMethod::kGreedy;
   const int k = greedy ? 0 : search.top_k;
   const auto& eos = g.model_->config_->model.eos_token_id;
   if (eos.size() > kMaxEosIds || (!greedy && (k < 2 || k > kMaxTopK || !std::isfinite(search.temperature) ||

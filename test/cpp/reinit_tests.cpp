@@ -140,6 +140,26 @@ void ExerciseDeviceInterface(const std::string& provider) {
 
 }  // namespace
 
+TEST(AmdGpuLogitReductionsTests, SampledSelectionIsAutomaticWithAnExplicitCpuOverride) {
+  using Generators::test::ScopedEnvironmentVariable;
+  using Generators::AMDGPU::IsTokenSelectionEnabled;
+  {
+    ScopedEnvironmentVariable control{"ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", std::nullopt};
+    EXPECT_TRUE(IsTokenSelectionEnabled(true));
+    EXPECT_FALSE(IsTokenSelectionEnabled(false));
+  }
+  {
+    ScopedEnvironmentVariable control{"ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", "0"};
+    EXPECT_FALSE(IsTokenSelectionEnabled(true));
+    EXPECT_FALSE(IsTokenSelectionEnabled(false));
+  }
+  {
+    ScopedEnvironmentVariable control{"ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", "1"};
+    EXPECT_TRUE(IsTokenSelectionEnabled(true));
+    EXPECT_TRUE(IsTokenSelectionEnabled(false));
+  }
+}
+
 TEST(AmdGpuLogitReductionsTests, RejectsCpuLogits) {
   Generators::GetOrtEnv();  // initialize the ORT API for the tensor below
   auto& allocator = Ort::Allocator::GetWithDefaultOptions();
@@ -176,7 +196,7 @@ struct AmdGpuRunProbe {
                                      size_t input_count, const char* const* output_names,
                                      size_t output_count, OrtValue** outputs) noexcept {
     auto& probe = *current;
-    if (output_count == 2 && std::strcmp(output_names[0], "ids") == 0 &&
+    if ((output_count == 2 || output_count == 3) && std::strcmp(output_names[0], "ids") == 0 &&
         std::strcmp(output_names[1], "scores") == 0) {
       ++probe.reductions;
       if (probe.fail_reduction)
@@ -218,8 +238,8 @@ TEST(AmdGpuLogitReductionsTests, ContinuesFromTheProducedRowAfterReductionFailur
   params->SetSearchOption("min_length", 8);
   params->SetSearchOptionBool("do_sample", false);
   params->SetSearchOption("top_k", 1);
-  auto generate = [&](bool device_selection) {
-    ScopedEnvironmentVariable selection{"ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", device_selection ? "1" : "0"};
+  auto generate = [&](std::optional<std::string> device_selection) {
+    ScopedEnvironmentVariable selection{"ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", std::move(device_selection)};
     auto generator = OgaGenerator::Create(*model, *params);
     generator->AppendTokens(input.data(), input.size());
     while (!generator->IsDone())
@@ -229,30 +249,40 @@ TEST(AmdGpuLogitReductionsTests, ContinuesFromTheProducedRowAfterReductionFailur
   };
 
   AmdGpuRunProbe probe;
-  const auto reference = generate(false);
+  const auto reference = generate("0");
   const auto decoder_runs = probe.decoder_runs;
   ASSERT_EQ(reference.size(), 8u);
   ASSERT_GT(decoder_runs, 1u);
   EXPECT_EQ(probe.reductions, 0u);
 
   probe.decoder_runs = 0;
-  EXPECT_EQ(generate(true), reference);
+  EXPECT_EQ(generate("1"), reference);
   EXPECT_EQ(probe.decoder_runs, decoder_runs);
   ASSERT_GT(probe.reductions, 0u);
 
   probe.decoder_runs = 0;
   probe.reductions = 0;
   probe.fail_reduction = true;
-  EXPECT_EQ(generate(true), reference);
+  EXPECT_EQ(generate("1"), reference);
   EXPECT_EQ(probe.decoder_runs, decoder_runs);
   EXPECT_EQ(probe.reductions, 1u);  // failed session is disabled for later steps
 
   probe.decoder_runs = 0;
   probe.reductions = 0;
   probe.fail_reduction = false;
-  EXPECT_EQ(generate(true), reference);
+  EXPECT_EQ(generate("1"), reference);
   EXPECT_EQ(probe.decoder_runs, decoder_runs);
   EXPECT_EQ(probe.reductions, 0u);
+
+  params->SetSearchOptionBool("do_sample", true);
+  params->SetSearchOption("top_k", 20);
+  params->SetSearchOption("top_p", 0.95);
+  params->SetSearchOption("random_seed", 1801);
+  const auto sampled_cpu = generate("0");
+  probe.decoder_runs = 0;
+  EXPECT_EQ(generate(std::nullopt), sampled_cpu);
+  EXPECT_EQ(probe.decoder_runs, decoder_runs);
+  EXPECT_GT(probe.reductions, 0u);
 }
 
 // Primary driver: after OgaShutdown() GenAI returns to a just-loaded state and the next

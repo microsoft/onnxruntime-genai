@@ -2062,6 +2062,13 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     if (!session) session = OrtSession::Create(ort_env, path.c_str(), session_options);
   }
 
+  if (!is_session_recreation && session_options == session_options_.get() &&
+      model_filename == config_->model.decoder.filename && config_->model.decoder.pipeline.empty() &&
+      !config_->model.decoder.state_groups && p_device_ && p_device_->GetType() == DeviceType::AMDGPU &&
+      (dynamic_cast<const DecoderOnly_Model*>(this) || dynamic_cast<const MultiModalLanguageModel*>(this))) {
+    AMDGPU::PrepareDefaultSampling(*p_device_, *config_, *session);
+  }
+
   if (config_->model.decoder.state_groups &&
       config_->model.decoder.pipeline.empty() &&
       model_filename == config_->model.decoder.filename) {

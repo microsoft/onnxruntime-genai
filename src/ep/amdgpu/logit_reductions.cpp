@@ -140,6 +140,44 @@ void LogReductionError(const char* action, const Ort::Exception& error) {
 }
 
 }  // namespace
+
+bool IsTokenSelectionEnabled(bool sampled) {
+  const auto option = GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", 1);
+  return option && (*option == "1" || (option->empty() && sampled));
+}
+
+void PrepareDefaultSampling(DeviceInterface& device, const Config& config, const OrtSession& session) {
+  const auto& search = config.search;
+  const auto& model = config.model;
+  if (!search.do_sample || !IsTokenSelectionEnabled(true) || search.top_k < 2 || search.top_k > 64 ||
+      model.eos_token_id.size() > 16 || search.batch_size != 1 || search.num_beams != 1 ||
+      search.repetition_penalty != 1.0f || search.no_repeat_ngram_size != 0)
+    return;
+  const auto& providers = model.decoder.session_options.provider_options;
+  const bool hip_profile = std::ranges::any_of(providers, [](const auto& provider) {
+    return provider.name == "AMDGPU" &&
+           std::ranges::find(provider.options, std::pair<std::string, std::string>{"profile", "hip"}) != provider.options.end();
+  });
+  if (!hip_profile)
+    return;
+
+  try {
+    const auto outputs = session.GetOutputNames();
+    const auto logits = std::ranges::find(outputs, model.decoder.outputs.logits);
+    if (logits == outputs.end())
+      return;
+    const auto info = session.GetOutputTypeInfo(static_cast<size_t>(logits - outputs.begin()));
+    const auto type = info->GetTensorTypeAndShapeInfo().GetElementType();
+    const int candidates = search.top_k + static_cast<int>(model.eos_token_id.size()) + 1;
+    if (!SupportsReduction(type, model.vocab_size, candidates))
+      return;
+    auto row = OrtValue::CreateTensor(device.GetAllocator(), std::array<int64_t, 3>{1, 1, model.vocab_size}, type);
+    PrepareAMDGPUFullRowReduction(device, *row, model.vocab_size, candidates);
+  } catch (const Ort::Exception& error) {
+    LogReductionError("preparation failed", error);
+  }
+}
+
 std::unique_ptr<OrtSession> CreateDecoderWithArgMax(OrtEnv& env, const ORTCHAR_T* path,
                                                     const OrtSessionOptions& options, const char* logits_name,
                                                     int vocab_size, std::span<const int32_t> eos_ids) {
