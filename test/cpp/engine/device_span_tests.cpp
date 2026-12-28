@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <numeric>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -9,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include "engine_test_helpers.h"
 #include "smartptrs.h"
 
 namespace Generators::test {
@@ -128,5 +132,54 @@ TEST(DeviceSpanTest, CopyCpuToDeviceStillUploadsTheWholeBufferForASubspan) {
   EXPECT_EQ(recorder->whole_uploads, 1u);
   EXPECT_FALSE(recorder->range.has_value());
 }
+
+#if USE_CUDA
+TEST(HostExchangeTest, DeviceWorkWaitsForWhatTheHostMakesOfItsResults) {
+  std::shared_ptr<Model> model;
+  try {
+    model = LoadSyntheticPagedCudaModel();
+  } catch (const std::exception& error) {
+    GTEST_SKIP() << "CUDA EP unavailable: " << error.what();
+  }
+  auto& device = *model->p_device_;
+  constexpr size_t kCount = 1000, kBytes = kCount * sizeof(int32_t);
+  auto exchange = device.CreateHostExchange(2 * kBytes);
+  ASSERT_NE(exchange, nullptr);
+  ASSERT_EQ(exchange->Host().size(), 2 * kBytes);
+  auto source = device.Allocate<int32_t>(kCount);
+  auto target = device.Allocate<int32_t>(kCount);
+  std::iota(source.CpuSpan().begin(), source.CpuSpan().end(), 1);
+  source.CopyCpuToDevice();
+  std::fill(target.CpuSpan().begin(), target.CpuSpan().end(), -1);
+  target.CopyCpuToDevice();
+  const std::array publish{HostExchange::Copy{source.Span().data(), 0, kBytes}};
+  const std::array gate{HostExchange::Copy{target.Span().data(), kBytes, kBytes}};
+
+  for (uint32_t ticket = 1; ticket <= 3; ++ticket) {
+    exchange->QueuePublish(publish, ticket);
+    exchange->QueueGate(gate, ticket);
+    exchange->AwaitPublish(ticket);
+    const auto* received = reinterpret_cast<const int32_t*>(exchange->Host().data());
+    auto* reply = reinterpret_cast<int32_t*>(exchange->Host().data() + kBytes);
+    for (size_t i = 0; i < kCount; ++i) reply[i] = received[i] * static_cast<int32_t>(ticket);
+    exchange->OpenGate(ticket);
+    const auto result = target.CopyDeviceToCpu();
+    EXPECT_FALSE(exchange->GateTimedOut(ticket));
+    for (size_t i = 0; i < kCount; ++i) ASSERT_EQ(result[i], static_cast<int32_t>((i + 1) * ticket)) << i;
+  }
+
+  // Nobody opens this gate. The device gives up, says so and leaves the target alone.
+  exchange->QueueGate(gate, 4);
+  device.Synchronize();
+  EXPECT_TRUE(exchange->GateTimedOut(4));
+  EXPECT_EQ(target.CopyDeviceToCpu()[0], 3);
+
+  const std::array unaligned{HostExchange::Copy{target.Span().data(), 2, 4}};
+  const std::array outside{HostExchange::Copy{target.Span().data(), 2 * kBytes, 4}};
+  EXPECT_THROW(exchange->QueueGate(unaligned, 5), std::invalid_argument);
+  EXPECT_THROW(exchange->QueueGate(outside, 5), std::invalid_argument);
+  EXPECT_THROW(exchange->QueueGate(gate, 0), std::invalid_argument);
+}
+#endif
 
 }  // namespace Generators::test

@@ -331,6 +331,10 @@ struct Request : std::enable_shared_from_this<Request>,
    */
   std::span<const int32_t> UnprocessedTokensCpu() const;
   std::span<const int32_t> TokensCpu() const { return tokens_host_; }
+  // Without the drafts of a step in flight.
+  std::span<const int32_t> CommittedTokensCpu() const {
+    return std::span<const int32_t>{tokens_host_}.first(tokens_host_.size() - staged_draft_count_);
+  }
   std::span<const int32_t> PrefixTokensCpu() const;
   std::span<const MediaSpan> Media() const { return media_; }
   std::array<int64_t, 3> Position(size_t row) const;
@@ -384,6 +388,10 @@ struct Request : std::enable_shared_from_this<Request>,
                     std::span<const int32_t> parent_ids,
                     std::span<const int32_t> depths,
                     std::span<const TargetTokenSelection> distributions = {});
+  // Replaces the tree of a step in flight, whose size stays the same (DeferredDraftTree).
+  void ReplaceStagedDraftTree(std::span<const int32_t> tokens, std::span<const int32_t> parent_ids,
+                              std::span<const int32_t> depths,
+                              std::span<const TargetTokenSelection> distributions = {});
   bool HasDraftTree() const noexcept { return !draft_tree_parent_ids_.empty(); }
   std::span<const int32_t> DraftTreeParentIds() const noexcept { return draft_tree_parent_ids_; }
   std::span<const int32_t> DraftTreeDepths() const noexcept { return draft_tree_depths_; }
@@ -839,6 +847,8 @@ struct Request : std::enable_shared_from_this<Request>,
   bool needs_replay_after_rewind_{};
 
   void SetDraftTokensImpl(std::span<const int32_t> tokens, bool allow_unbounded_top_k);
+  void ValidateDraftTree(std::span<const int32_t> tokens, std::span<const int32_t> parent_ids,
+                         std::span<const int32_t> depths, std::span<const TargetTokenSelection> distributions) const;
   void ApplyLogitsProcessors(DeviceSpan<float> logits, bool guidance_applied);
   void SelectNextToken();
   void StageVisibleTokens(RequestStepResult& result,

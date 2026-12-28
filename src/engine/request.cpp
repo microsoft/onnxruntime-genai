@@ -717,6 +717,37 @@ void Request::SetDraftTree(std::span<const int32_t> tokens,
     SetDraftTokens({});
     return;
   }
+  ValidateDraftTree(tokens, parent_ids, depths, distributions);
+  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/true);
+  const size_t kept = draft_tokens_.size();
+  if (kept > 0) {
+    draft_tree_parent_ids_.assign(parent_ids.begin(), parent_ids.begin() + kept + 1);
+    draft_tree_depths_.assign(depths.begin(), depths.begin() + kept + 1);
+    if (!distributions.empty()) {
+      draft_token_distributions_.assign(distributions.begin(), distributions.begin() + kept);
+    }
+  }
+}
+
+void Request::ReplaceStagedDraftTree(std::span<const int32_t> tokens,
+                                     std::span<const int32_t> parent_ids,
+                                     std::span<const int32_t> depths,
+                                     std::span<const TargetTokenSelection> distributions) {
+  if (tokens.empty() || tokens.size() != staged_draft_count_ || tokens.size() != draft_tokens_.size()) {
+    throw std::logic_error("A draft tree in flight can only be replaced by one of the same size.");
+  }
+  ValidateDraftTree(tokens, parent_ids, depths, distributions);
+  std::copy(tokens.begin(), tokens.end(), draft_tokens_.begin());
+  std::copy(tokens.begin(), tokens.end(), tokens_host_.end() - staged_draft_count_);
+  draft_tree_parent_ids_.assign(parent_ids.begin(), parent_ids.end());
+  draft_tree_depths_.assign(depths.begin(), depths.end());
+  draft_token_distributions_.assign(distributions.begin(), distributions.end());
+}
+
+void Request::ValidateDraftTree(std::span<const int32_t> tokens,
+                                std::span<const int32_t> parent_ids,
+                                std::span<const int32_t> depths,
+                                std::span<const TargetTokenSelection> distributions) const {
   if (auto engine = engine_.lock()) {
     const size_t max_tree_drafts = engine->MaxDraftTreeTokensPerStep();
     if (max_tree_drafts == 0) {
@@ -766,15 +797,6 @@ void Request::SetDraftTree(std::span<const int32_t> tokens,
         depths[i] != depths[static_cast<size_t>(parent_ids[i])] + 1) {
       throw std::runtime_error(
           "SetDraftTree requires topological parent_ids and each child depth equal to its parent depth + 1.");
-    }
-  }
-  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/true);
-  const size_t kept = draft_tokens_.size();
-  if (kept > 0) {
-    draft_tree_parent_ids_.assign(parent_ids.begin(), parent_ids.begin() + kept + 1);
-    draft_tree_depths_.assign(depths.begin(), depths.begin() + kept + 1);
-    if (!distributions.empty()) {
-      draft_token_distributions_.assign(distributions.begin(), distributions.begin() + kept);
     }
   }
 }

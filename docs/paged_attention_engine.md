@@ -1189,6 +1189,16 @@ Tree settings in `model.dflash2` (or `model.ubtree`) besides `tree_budget`:
   smaller tree's steps replay a captured graph like the full ones. `ORTGENAI_UBTREE_ADAPTIVE=0`
   disables the choice.
 
+The tree of a single request does not hold up the device (CUDA). After the drafter is launched, `Run()` returns the
+step's tokens, and the next step is planned and launched on a placeholder tree of the same size while the drafter
+still runs. A small kernel copies the drafter's candidates to pinned memory; the host builds the tree from them and
+writes the token ids and parents next to it, where a second kernel, a gate in front of the target, waits for them
+(`HostExchange`). On Windows, where a launch takes about 0.1 ms to reach the device, this saves about 0.1 ms of a
+14 ms step. It needs a captured target graph, `tree_parent_ids`, a fixed tree size (no `adaptive_tree_budget`), no
+guidance and no rotary position inputs or fixed decoder states; other steps wait for the drafter as before. A gate that
+the host does not open within half a second gives up, and the step is rolled back and repeated.
+`ORTGENAI_DEFER_DRAFT_TREE=0` turns this off.
+
 On H200, Muse Glimmer 1.5 30B with `tree_budget` 15 verifies 16 rows per round. Its DFlash 2
 drafter with `tree_temperature` 1.5, `adaptive_tree_budget` 7 and `adaptive_tree_cost_ratio` 1.22
 raises the SPEED-Bench c1 (greedy) output throughput to 314.1 tok/s from 297.4 for adaptive-width

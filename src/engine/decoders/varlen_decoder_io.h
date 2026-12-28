@@ -197,6 +197,9 @@ struct VarlenDecoderIO : DecoderIO {
                   CpuEmbedding::Workspace* embedding_workspace = nullptr,
                   VarlenDecodeWorkspace* decode_workspace = nullptr);
 
+  // Writes the inputs that depend on the draft tree to the exchange of a gated step (DeferredDraftTree).
+  static void WriteDeferredInputs(const Request& request, const DeferredDraftTree& deferred);
+
   std::vector<DeviceSpan<float>> ProcessLogits() override;
   bool TryGetCpuFp16LogitsRows(std::vector<std::span<const uint16_t>>& rows) const override;
 
@@ -211,6 +214,8 @@ struct VarlenDecoderIO : DecoderIO {
 
  private:
   void PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
+  // Queues the gate of a gated step, which writes the token ids to `device_ids` and the tree to its graph buffer.
+  void QueueGate(const ScheduledRequests& scheduled_requests, void* device_ids, size_t num_tokens);
   void PreparePositionIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
   void PrepareTreeParentIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
   void PrepareRotaryPositionIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
@@ -229,6 +234,8 @@ struct VarlenDecoderIO : DecoderIO {
   // borrowed from the holder instead of being allocated fresh.
   VarlenGraphBuffers* graph_buffers_{};
   const StepPlan* plan_{};
+  // Set when the token ids and the tree reach the device through a gate, instead of an upload.
+  const DeferredDraftTree* gate_{};
   size_t block_table_columns_{};
   // Borrowed spans/pointers whose backing storage is owned through synchronous model execution.
   DeviceSpan<int32_t> input_ids_;

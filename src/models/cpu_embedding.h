@@ -3,6 +3,7 @@
 #pragma once
 
 #include "model.h"
+#include <functional>
 #include <mutex>
 
 namespace Generators {
@@ -24,7 +25,7 @@ struct CpuEmbedding {
     int64_t cached_mask_id{};
     bool has_cached_mask{false};
     std::vector<uint8_t> cached_mask_row;
-    DeviceBuffer* PrepareGpuIds(std::span<const int64_t> ids, DeviceInterface* gpu_device);
+    DeviceBuffer* PrepareGpuIds(std::span<const int64_t> ids, DeviceInterface* gpu_device, bool upload = true);
 
    private:
     void Wait();
@@ -40,7 +41,14 @@ struct CpuEmbedding {
   CpuEmbedding(Model& model, OrtEnv& env);
   void InitializeGpuPlacement(Model& model, OrtEnv& env);
   void ValidateConsumer(const SessionInfo& info, const std::string& name) const;
-  void Run(std::span<const int64_t> ids, Tensor& output, Workspace& workspace) const;
+  // write_ids: queues device work that writes the token ids to the given address, instead of the upload of `ids`. Needs
+  // TakesDeviceIds().
+  void Run(std::span<const int64_t> ids, Tensor& output, Workspace& workspace,
+           const std::function<void(void*)>& write_ids = {}) const;
+  // Whether a lookup for `device` only queues device work, which may follow work that computes the ids.
+  bool TakesDeviceIds(const DeviceInterface& device) const noexcept {
+    return gpu_device_ != nullptr && device.GetType() == DeviceType::CUDA;
+  }
   void RunBlockWithCachedMask(int64_t anchor_id, int64_t mask_id, size_t block_size,
                               Tensor& output, Workspace& workspace) const;
 

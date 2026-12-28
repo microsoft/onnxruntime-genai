@@ -313,7 +313,8 @@ struct TableRowCompactionDesc {
 //             gained mtp_enabled, changing Config's layout.
 // Version 38: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
 // Version 39: Config::Model::Qwen4Graph::Prefill and the runtime profile overlay gained min_chunk, changing Config's layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 39;
+// Version 40: DeviceInterface gained CreateHostExchange.
+inline constexpr uint32_t kDeviceInterfaceVersion = 40;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
@@ -329,6 +330,31 @@ inline void CheckDeviceInterfaceVersion(uint32_t addon_version) {
                              std::to_string(kDeviceInterfaceVersion) + ", got " + std::to_string(addon_version) +
                              "; install a matching onnxruntime-genai-cuda package");
 }
+
+// Lets the host queue device work before it knows the work's input. The device passes data to the host in the middle of the
+// queue (publish), and waits further back until the host has written what follows from it (gate). What the host does in
+// between then runs next to the device, and a launch costs no idle time. One ticket, never zero, names one such exchange;
+// tickets must differ from one exchange to the next. All offsets are into Host().
+struct HostExchange {
+  struct Copy {
+    void* device;
+    size_t host_offset;
+    size_t bytes;  // a multiple of 4, as are the addresses
+  };
+  static constexpr size_t kMaxCopies = 4;
+
+  virtual ~HostExchange() = default;
+  virtual std::span<uint8_t> Host() = 0;
+  // Queues copies to the host. AwaitPublish() returns when they are there, whatever is queued behind them.
+  virtual void QueuePublish(std::span<const Copy> copies, uint32_t ticket) = 0;
+  virtual void AwaitPublish(uint32_t ticket) = 0;
+  // Queues a wait for OpenGate() and then copies to the device. Until the gate is open, the host must not synchronize with
+  // the device. A gate that waits for half a second gives up and copies nothing, see GateTimedOut().
+  virtual void QueueGate(std::span<const Copy> copies, uint32_t ticket) = 0;
+  virtual void OpenGate(uint32_t ticket) noexcept = 0;
+  // Once the device has passed the gate: whether what is queued behind it ran without the host's input.
+  virtual bool GateTimedOut(uint32_t ticket) const noexcept = 0;
+};
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
@@ -533,6 +559,8 @@ struct DeviceInterface {
       }
     }
   }
+  // An exchange over `bytes` of host memory, or null where the device has none. Keep last for vtable ABI stability.
+  virtual std::unique_ptr<HostExchange> CreateHostExchange(size_t /*bytes*/) { return nullptr; }
 };
 
 // A shared_ptr based type that we expose through our C API should inherit from this type.

@@ -270,11 +270,22 @@ struct BlockDrafter {
       const Request* request, size_t token_count,
       std::shared_ptr<const PagedWindowPrefixCheckpoint> target_window = {});
 
+  // Where Propose() may leave the lattice of a single request instead of waiting for the device.
+  struct DeferredLattice {
+    HostExchange* exchange;
+    size_t host_offset;
+    uint32_t ticket;
+    bool published{};  // set when it did; `lattices` then stay empty
+  };
   bool Propose(Tensor& aux_hidden_states, std::span<const Feed> feeds,
                std::vector<std::vector<int32_t>>& drafts,
                std::vector<std::vector<TargetTokenSelection>>* draft_distributions = nullptr,
                std::vector<BlockDrafterLattice>* lattices = nullptr,
-               bool device_selection = false);
+               bool device_selection = false,
+               DeferredLattice* deferred = nullptr);
+  // Bytes of a deferred lattice in the exchange, and its reader once it has been published.
+  size_t LatticeBytes() const;
+  void ReadLattice(std::span<const uint8_t> host, BlockDrafterLattice& lattice) const;
   // Whether a step with select_inputs can be launched before its inputs are known, which needs captured graphs.
   bool CanProposeAhead() const noexcept;
   // Records that `position` is the end of the context that the last select_inputs step committed. Without this call the

@@ -119,6 +119,20 @@ void LaunchCompactTableRowsBatch(const TableRowCompactionBatchGpu& batch, cudaSt
 // Writes `count` bytes read from host memory `source` at launch time to device memory
 // `destination`. `source` may be reused as soon as the call returns.
 void LaunchStoreBytes(void* destination, const void* source, size_t count, cudaStream_t stream);
+
+// The two kernels of a HostExchange. Copies of whole 4-byte words between device memory and pinned host memory.
+struct HostExchangeArgs {
+  static constexpr int kMaxCopies = 4;
+  const uint32_t* source[kMaxCopies];
+  uint32_t* target[kMaxCopies];
+  uint32_t words[kMaxCopies];
+  uint32_t ticket;
+  uint32_t* published;     // pinned: the ticket whose copies have arrived
+  const uint32_t* opened;  // pinned: the ticket the host has opened
+  uint32_t* timed_out;     // pinned: the ticket whose gate gave up
+};
+void LaunchHostPublish(const HostExchangeArgs& args, cudaStream_t stream);
+void LaunchHostGate(const HostExchangeArgs& args, cudaStream_t stream);
 // Copies `count` bytes between any two addresses the device can access, including pinned host
 // memory mapped through unified addressing.
 void LaunchCopyBytes(void* destination, const void* source, size_t count, cudaStream_t stream);

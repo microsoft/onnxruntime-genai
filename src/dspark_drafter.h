@@ -163,6 +163,8 @@ struct DsparkPackedDecodeViews {
 
   // Copies packed `[candidate_ids, scores]` from device to host in a single synchronizing transfer.
   std::pair<std::span<const int32_t>, std::span<const float>> CopyOutputsToCpu(size_t num_spec, size_t top_k);
+  static std::pair<std::span<const int32_t>, std::span<const float>> SplitOutputs(std::span<const uint32_t> combined,
+                                                                                  size_t num_spec, size_t top_k);
 };
 
 }  // namespace Generators

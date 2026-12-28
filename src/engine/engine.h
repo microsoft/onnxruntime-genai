@@ -293,7 +293,19 @@ struct Engine : std::enable_shared_from_this<Engine>,
   void RunDflash2Proposal(ScheduledRequests& scheduled_requests);
   void PublishDflash2PrefixCheckpoints();
   void ReleaseConsumedDflash2Checkpoints() noexcept;
-  void PublishDflash2DraftResults();
+  // Where the drafts of the last proposal go: to the request as they are, or grown to the size of the placeholder tree
+  // that a plan may already count on, before or after the step staged it.
+  enum class DraftTarget { kRequest,
+                           kPlaceholder,
+                           kStagedPlaceholder };
+  void PublishDflash2DraftResults(DraftTarget target = DraftTarget::kRequest);
+  // A single request's tree is not awaited when it is proposed. The request gets a placeholder of the same size, the caller
+  // gets the step's events, and the next step is planned and launched while the drafter runs (DeferredDraftTree).
+  bool CanDeferDraftTree() const;
+  void DeferDraftTree();
+  CopyDrafter::Proposal ProposeCopy(Request& request, size_t budget) const;
+  // Waits for the drafter and builds the tree. Does nothing if the request no longer has the placeholder.
+  void ResolveDraftTree(bool staged) noexcept;
   // Accounts for a recoverable DFlash 2 failure and decides whether the drafter stays enabled.
   void RecordDflash2Failure(std::exception_ptr error, bool contract_error);
   void RecordSpeculativeCommit(const StepPlan& plan) noexcept;
@@ -405,6 +417,13 @@ struct Engine : std::enable_shared_from_this<Engine>,
     std::vector<int32_t> tokens, parent_ids, depths;
   } dflash2_tree_trimmed_;
   std::vector<std::pair<Request*, std::mt19937>> dflash2_rng_checkpoints_;
+  std::unique_ptr<HostExchange> host_exchange_;
+  uint32_t exchange_ticket_{};
+  // The request with a placeholder tree, null for none.
+  std::shared_ptr<Request> deferred_tree_request_;
+  size_t deferred_tree_size_{};
+  // Its copy of earlier text, looked up while the drafter runs.
+  std::optional<CopyDrafter::Proposal> deferred_copy_;
   size_t dflash2_consecutive_failures_{};
   bool dflash2_disabled_{};
   DeviceSpan<int32_t> mtp_device_drafts_;
