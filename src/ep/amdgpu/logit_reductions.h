@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include <array>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,10 +22,14 @@ class LogitReductions {
 
  private:
   using Key = std::tuple<ONNXTensorElementDataType, int, int>;
+  struct Reduction {
+    std::unique_ptr<OrtSession> session;
+    std::array<std::unique_ptr<OrtValue>, 3> outputs;
+  };
   const OrtEpDevice* GetDevice(const OrtMemoryInfo& memory);
   const OrtEpDevice* device_{};
   std::mutex mutex_;
-  std::map<Key, std::unique_ptr<OrtSession>> sessions_;
+  std::map<Key, Reduction> sessions_;
 };
 
 }  // namespace Generators::AMDGPU
