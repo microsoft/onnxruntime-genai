@@ -8,6 +8,8 @@
 #include "../../block_drafter.h"
 #include "../../models/model_state_manifest.h"
 
+#include <algorithm>
+
 namespace Generators {
 
 SimpleDecoder::SimpleDecoder(std::shared_ptr<DecoderOnly_Model> model,
@@ -274,6 +276,19 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
     if (capture && model_->p_device_->GetType() == DeviceType::CUDA) {
       context.run_options->AddConfigEntry("disable_synchronize_execution_providers", "1");
     }
+  }
+
+  if (model_->p_device_->GetType() == DeviceType::AMDGPU) {
+    // hipEP shares one expert cache across the packed batch. Keep decode
+    // eviction for any batch that includes generation or verification.
+    const bool prefill = context.plan
+                             ? !context.plan->requests.empty() &&
+                                   std::ranges::all_of(context.plan->requests, &RequestStepPlan::is_prefill)
+                             : scheduled_requests &&
+                                   std::ranges::all_of(scheduled_requests, [](const auto& request) {
+                                     return request->IsPrefill();
+                                   });
+    context.run_options->AddConfigEntry("hipdnn_ep.qmoe_expert_phase", prefill ? "prefill" : "decode");
   }
 
   if (context.extra_input_names.size() != context.extra_inputs.size() ||
