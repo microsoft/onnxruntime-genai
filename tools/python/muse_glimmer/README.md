@@ -121,27 +121,36 @@ libraries bundled with those clash with the plugin's otherwise. Environment vari
 
 - **Weights:** Meta's NVFP4 codes, block scales and tensor scales, unchanged; q/k/v and the output gate share one
   projection, as do the MLP gate and up projections (rows interleaved for the fused SwiGLU).
-- **Activations:** steps of up to 16 rows keep BF16 activations (the LM head FP16). On SM 12.0, steps of 17 to 64 rows
-  hold each activation in three NVFP4 terms, as exact as BF16, and run on the FP4 tensor cores.
+- **Graph:** each MLP is one `GatedMlpBlockQuantizedFp4Weight`, whose two products run as a pipeline. `SandwichNorm` and
+  `PagedAttention` also return their result in NVFP4 values, in the encoding that the product behind them multiplies with
+  (`encoded_Y`, `encoded_output`), so that no kernel has to encode it.
+- **Activations:** on SM 12.0, steps of 2 to 64 rows hold each activation in `"decode_terms"` NVFP4 values (default 2) and
+  run on the FP4 tensor cores. KLD is 0.0495 with two and 0.0492 with three; two save 0.5 ms of a 14 ms step on RTX 5090.
+  Single rows, the LM head up to 16 rows and other devices keep BF16 or FP16 activations.
 - **Prompts** (`"quantized_prompts": true`, `ep.cuda.matmul_fp4_w4a4_prefill`): activations rounded to NVFP4, one term in
   the MLP, for which the release has calibrated input scales, and two in the attention. `fp4_input_calibrate.py` measures
   the attention's input scales on a package built without them. With one term in the attention, the time to the first
   token drops by another 8% and the KLD of replies does not change, but that of positions inside prompts rises from 0.082
-  to 0.100.
+  to 0.100. Their attention runs on the INT8 tensor cores (`ep.cuda.paged_attention_int8_prefill`, SM 12.0), which takes a
+  quarter off a 100K-token prompt at the same KLD.
 - **Tree:** 31 nodes, 15 from 16K tokens on. A 32-row step takes 1.06x the time of 16 rows.
 - **KV scales:** `kv_calibrate.py` takes the largest value of every channel times 1.35. Scales at the 99.99th percentile,
   as before, clip: KLD 0.0549 against 0.0491, where a BF16 cache gives 0.0479 (a quarter of the reference suite below).
 
 For an INT4 package, `"quantized_prompts": true` (`--quantized-prompts` of `build_ubtree_package.py`) puts INT8 activations
-for prompts and the full 15-node tree into the `consumer-gpu-32gb` runtime profile, which GenAI selects on GPUs with 30 to
+and INT8 attention for prompts and the full 15-node tree into the `consumer-gpu-32gb` runtime profile, which GenAI selects on GPUs with 30 to
 36 GB. `--kv-scales` replaces the KV scales of the source package.
 
-Both kinds need the ONNX Runtime and GenAI builds that these tools come with: `MatMulBlockQuantizedFp4Weight` with
-`activation` and `input_terms`, the option above, and `copy_min_match` in the Engine.
+Both kinds need the ONNX Runtime and GenAI builds that these tools come with: `GatedMlpBlockQuantizedFp4Weight`,
+`MatMulBlockQuantizedFp4Weight` with `activation`, `input_terms` and `terms`, the options above, and `copy_min_match` in
+the Engine.
 
 KLD against the BF16 model on `jesdga/basalt-quality-v2` (Muse Glimmer part, 315,754 scored rows; prompts in chunks, replies in
-16-row steps): NVFP4 0.0492 with 93.05% top-1 agreement, INT4 0.0494 with 93.16%. Scored through the prompt path instead, the
-NVFP4 package gives 0.0764 and 91.38%.
+16-row steps): NVFP4 0.0497 with 93.03% top-1 agreement, INT4 0.0494 with 93.16%. Scored through the prompt path instead, the
+NVFP4 package gives 0.0768 and 91.36%.
+
+SPEED-Bench on RTX 5090 (one request at a time, greedy, geometric mean over seven splits from chat to 100K-token prompts):
+NVFP4 with the UBTree drafter 313.6 tok/s decode, 234.8 tok/s output, 495 ms to the first token.
 
 ## Results (H200; INT4 GPTQ decoder and LM head, fused SwiGLU, INT8 KV)
 

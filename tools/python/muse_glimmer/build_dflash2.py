@@ -74,7 +74,7 @@ ADAPTIVE_TREE_BUDGET = 7
 ADAPTIVE_TREE_COST_RATIO = 1.18
 # Copies of earlier text join the draft tree where the last 12 tokens occurred before (Engine copy_min_match).
 COPY_MIN_MATCH = 12
-# On SM 12.0, NVFP4 targets verify 32 rows in 1.06x the time of 16 (three NVFP4 terms per activation), so the tree has 31
+# On SM 12.0, NVFP4 targets verify 32 rows in 1.06x the time of 16 (NVFP4 terms as activations), so the tree has 31
 # nodes. From 16K tokens on, the attention of the global layers costs more than the wider half of the tree earns.
 NVFP4_TREE = {"tree_budget": 31, "tree_budget_long_context": 15, "adaptive_tree_budget": 0}
 # For INT4 targets on SM 12.0 the smaller tree of ADAPTIVE_TREE_BUDGET does not pay: 8 rows cost as much as 16.
