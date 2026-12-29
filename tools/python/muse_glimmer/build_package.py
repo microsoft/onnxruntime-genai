@@ -51,7 +51,15 @@ from onnx_graph import (
     save_model,
     write_new_text,
 )
-from quant_utils import prepack_sm80, quantize_blockwise, short_scales, sm80_prepack_supported, swiglu_block4_order
+from quant_utils import (
+    fp4_prepack_supported,
+    prepack_fp4,
+    prepack_sm80,
+    quantize_blockwise,
+    short_scales,
+    sm80_prepack_supported,
+    swiglu_block4_order,
+)
 from safetensors.torch import load_file
 
 # GenAI's "int4" shorthand means per-(token, head) scales; the static calibrated scales are per channel.
@@ -324,11 +332,13 @@ class GlimmerBuilder:
             if codes.codes.shape != (n, k // 2) or codes.scales.shape != (n, k // 16):
                 raise ValueError(f"{name}: NVFP4 weight {tuple(codes.codes.shape)} does not fit [{n}, {k}]")
             self.count(group, codes.codes.numel() + codes.scales.numel())
+            # The decode kernel reads the prepacked order about 20% faster on SM 9.0; it has none for FP16 activations.
+            prepack = self.recipe.prepack and not fp16 and fp4_prepack_supported(n, k)
             return g.op(
                 "MatMulBlockQuantizedFp4Weight",
                 [
                     x,
-                    g.init(f"{name}.fp4", codes.codes),
+                    g.init(f"{name}.fp4", prepack_fp4(codes.codes) if prepack else codes.codes),
                     g.init(f"{name}.block_scales", codes.scales),
                     g.init(f"{name}.global_scale", torch.tensor(codes.global_scale, dtype=torch.float32)),
                 ],
@@ -336,6 +346,7 @@ class GlimmerBuilder:
                 domain=MS,
                 block_size=16,
                 **({"activation": activation} if activation else {}),
+                **({"weight_prepacked": 1} if prepack else {}),
             )
         if bits == 16:
             dtype = torch.float16 if fp16 else torch.bfloat16
