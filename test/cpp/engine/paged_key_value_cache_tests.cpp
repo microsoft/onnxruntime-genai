@@ -488,6 +488,9 @@ TEST(CpuEmbeddingTest, ActualFreeMemoryMustHaveThreeGiBHeadroom) {
   EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib));
   EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib + 1));
   EXPECT_FALSE(HasGpuEmbeddingHeadroom(8 * gib, /*device_budgeted=*/true));
+  EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib, false, /*table_bytes=*/3 * gib / 4));
+  EXPECT_FALSE(HasGpuEmbeddingHeadroom(4 * gib, false, /*table_bytes=*/5 * gib / 2));  // the later workspaces would not fit
+  EXPECT_TRUE(HasGpuEmbeddingHeadroom(5 * gib, false, /*table_bytes=*/5 * gib / 2));
 }
 
 #if USE_CUDA
