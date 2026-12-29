@@ -1175,9 +1175,13 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void BuildFastPrefill();
   void ShutdownFastPrefillPipeline() noexcept;
   void EnsureKvPhysicalCapacity(size_t required_positions);
+  // Maps the KV pages of the slot that the next run needs. If they do not fit, all slots give back the pages that they
+  // were given ahead of their need.
   void EnsureSlotKvPhysicalCapacity(int slot, size_t required_positions);
   // The same for positions that are not needed yet. Returns false and maps nothing if they do not fit.
   bool TryEnsureSlotKvPhysicalCapacity(int slot, size_t positions);
+  void GrowSlotKvPhysicalCapacity(int slot, size_t positions);  // maps nothing if it throws
+  size_t KvWatermarkFor(size_t positions) const;                // the positions to map for a slot that uses `positions`
   // Maps the KV pages for the prompt chunk that ends at token `end` before it is launched. Every growth stalls the GPU
   // unless GrowKvForNextPromptChunk() hides it (grows_ahead). Without that, the whole announced prompt is mapped if it fits.
   void MapKvForPromptChunk(int slot, size_t end, size_t total_expected, bool grows_ahead);
@@ -1185,6 +1189,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // which would otherwise have to finish first. Pages that do not fit are left to the next chunk.
   void GrowKvForNextPromptChunk(int slot, size_t ingested, size_t total_expected);
   void ShrinkKvPhysicalCapacityToFloor();
+  void ShrinkSlotKvToWatermarks(std::vector<size_t> target_wms);  // none above the mapped watermark of its slot
   void ClearTensorData(DevTensor& tensor, void* stream);
   void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream);
   bool CanUseDevicePrefillEmbedding() const noexcept;
@@ -1604,6 +1609,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   size_t vmm_initial_kv_tokens_{8456};
   size_t mapped_kv_watermark_{0};
   std::vector<size_t> slot_mapped_kv_watermarks_;
+  // What the runs of a slot have needed since its reset. The pages beyond that were mapped ahead.
+  std::vector<size_t> slot_needed_kv_positions_;
   bool grow_kv_ahead_{false};  // unified prompt runs map the pages of the next chunk
   size_t baseline_stage1_vmm_bytes_{0};
   size_t baseline_stage0_vmm_bytes_{0};
