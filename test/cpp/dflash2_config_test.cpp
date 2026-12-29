@@ -174,6 +174,10 @@ class SnapshotCountingBuffer final : public DeviceBuffer {
     ++uploads_;
     inner_->CopyCpuToDevice();
   }
+  void CopyCpuRangeToDevice(size_t begin_bytes, size_t bytes) override {
+    if (bytes == 0) throw std::logic_error("Uploaded an empty range.");
+    DeviceBuffer::CopyCpuRangeToDevice(begin_bytes, bytes);
+  }
   void CopyFrom(size_t destination, DeviceBuffer& source, size_t offset, size_t bytes) override {
     auto* wrapped = dynamic_cast<SnapshotCountingBuffer*>(&source);
     inner_->CopyFrom(destination, wrapped ? *wrapped->inner_ : source, offset, bytes);
@@ -2079,6 +2083,120 @@ TEST(Dflash2ConfigTest, PadsMultiSlotDecodeAndReusesGraphIds) {
     EXPECT_NE(padded.graph_ids[2], padded.graph_ids[4]);
   }
 }
+
+namespace {
+
+Config MakeContextOnlyDrafterConfig() {
+  auto config = MakeDflash2Config();
+  config.model.context_length = 256;
+  config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_context_only.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.sliding_window = 8;
+  draft.context_only_steps = true;
+  return config;
+}
+
+struct ContextOnlyRun {
+  std::vector<int> graph_ids;
+  std::vector<bool> graph_warmups;
+};
+
+// Runs two requests through `steps` with two new context rows per request and step: in a 'd' step both draft, in a 'c'
+// step neither does. The model drafts [anchor, sum of the context so far, K/V length] (see
+// synthetic-dspark/generate_context_only.py), so a 'd' step also checks that every step before it ingested its rows.
+ContextOnlyRun RunContextOnlySteps(const std::shared_ptr<Dflash2Model>& model, const Config& config,
+                                   DeviceInterface& device, std::string_view steps) {
+  constexpr size_t kPagedBlockSize = 4, kRequests = 2, kRows = 2;
+  Dflash2Drafter drafter{model, kPagedBlockSize, Dflash2Drafter::PoolBlocks(config, kPagedBlockSize, kRequests),
+                         kRequests};
+  drafter.SetPinnedBlockTableWidth(true);  // one captured graph per kind of step while the context grows
+  std::array<int, kRequests> request_ids{};
+  std::array<int32_t, kRequests> sums{};
+  ContextOnlyRun run;
+  for (size_t step = 0; step < steps.size(); ++step) {
+    const bool wants_drafts = steps[step] == 'd';
+    std::vector<float> values;
+    std::array<Dflash2Drafter::Feed, kRequests> feeds;
+    std::vector<std::vector<int32_t>> expected(kRequests);
+    for (size_t request = 0; request < kRequests; ++request) {
+      feeds[request] = {.request = reinterpret_cast<Request*>(&request_ids[request]),
+                        .aux_row_begin = values.size(),
+                        .aux_row_count = kRows,
+                        .first_position = step * kRows,
+                        .anchor_token = static_cast<int32_t>(20 + kRequests * step + request),
+                        .draft_eligible = true,
+                        .wants_drafts = wants_drafts};
+      for (size_t row = 0; row < kRows; ++row) {
+        const auto value = static_cast<int32_t>(1 + row + 10 * step + 1000 * request);
+        values.push_back(static_cast<float>(value));
+        sums[request] += value;
+      }
+      const auto kv_length = static_cast<int32_t>((step + 1) * kRows + config.model.dflash2.block_size);
+      if (wants_drafts) expected[request] = {feeds[request].anchor_token, sums[request], kv_length};
+    }
+    Tensor aux{&device, Ort::TypeToTensorType<float>};
+    aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(values.size()), 1});
+    aux.GetDeviceSpan<float>().CopyFromCpu(values);
+    std::vector<std::vector<int32_t>> drafts;
+    EXPECT_TRUE(drafter.Propose(aux, feeds, drafts));
+    EXPECT_EQ(drafts, expected) << "step " << step << " of " << steps;
+    run.graph_ids.push_back(drafter.LastGraphAnnotationId());
+    run.graph_warmups.push_back(drafter.LastRunWasGraphWarmup());
+  }
+  return run;
+}
+
+}  // namespace
+
+// A step in which no request drafts has no query block (context_only_steps): it binds empty block inputs, for which there
+// is nothing to copy or to upload.
+TEST(Dflash2ConfigTest, ContextOnlyStepsUploadNothingForTheirEmptyQueryBlock) {
+  const auto config = MakeContextOnlyDrafterConfig();
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  // Its buffers reject an empty upload.
+  CheckpointAllocationDevice device{*GetDeviceInterface(DeviceType::CPU), DeviceType::WEBGPU};
+  model->p_device_inputs_ = &device;
+  RunContextOnlySteps(model, config, device, "dccdcd");
+  EXPECT_GT(device.buffer_uploads, 0u);
+}
+
+#if USE_CUDA
+TEST(Dflash2ConfigTest, DraftingResumesAfterCudaContextOnlySteps) {
+  for (const bool capture : {false, true}) {
+    SCOPED_TRACE(capture ? "captured" : "eager");
+    auto config = MakeContextOnlyDrafterConfig();
+    SetProviderOption(config, "cuda", "enable_cuda_graph", capture ? "1" : "0");
+    std::shared_ptr<Dflash2Model> model;
+    try {
+      model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+    } catch (const std::exception& error) {
+      ASSERT_FALSE(capture) << "The eager session loaded: " << error.what();
+      GTEST_SKIP() << "CUDA EP unavailable: " << error.what();
+    }
+    // Both kinds of step warm up, are captured and replayed, and are then replayed in turns.
+    constexpr std::string_view kSteps = "dddcccccdcd";
+    const auto run = RunContextOnlySteps(model, config, *model->p_device_inputs_, kSteps);
+    const int drafting = run.graph_ids[kSteps.find('d')];
+    const int context_only = run.graph_ids[kSteps.find('c')];
+    for (size_t step = 0; step < kSteps.size(); ++step) {
+      EXPECT_EQ(run.graph_ids[step], kSteps[step] == 'd' ? drafting : context_only) << "step " << step;
+    }
+    if (!capture) {
+      EXPECT_EQ(drafting, -1);
+      EXPECT_EQ(context_only, -1);
+      continue;
+    }
+    EXPECT_GT(drafting, 0);
+    EXPECT_GT(context_only, 0);
+    EXPECT_NE(drafting, context_only);
+    EXPECT_TRUE(run.graph_warmups[kSteps.find('c')]);
+    EXPECT_FALSE(run.graph_warmups[kSteps.rfind('c')]);
+    EXPECT_FALSE(run.graph_warmups[kSteps.rfind('d')]);
+  }
+}
+#endif
 
 // SetPaddedDecodeSteps (the Qwen3.8 continuous-batching drafter): every decode step whose served requests each ingest
 // 1..block_size rows packs to served * block_size context rows, with or without CUDA graph capture and with a pinned

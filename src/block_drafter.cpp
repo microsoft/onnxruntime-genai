@@ -2235,6 +2235,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
           : (graph_eligible ? GetGraphBlockTableColumns(max_blocks, max_block_table_columns_)
                             : max_blocks);
   auto fill_int32 = [this](Tensor& tensor, const std::vector<int32_t>& values) {
+    if (values.empty()) return;  // a context-only step's block rows: the zero-shaped tensor is bound as it is
     auto span = Staging(tensor);
     std::memcpy(span.CpuSpan().data(), values.data(), values.size() * sizeof(int32_t));
     span.CopyCpuRangeToDevice();
@@ -2307,7 +2308,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       embeddings = &StepTensor(step_tensors_.embeddings, device, model_->cpu_embedding_->type_,
                                {static_cast<int64_t>(num_block_rows), model_->cpu_embedding_->hidden_size_});
     }
-    {
+    if (num_block_rows > 0) {
       auto span = Staging(input_ids);
       auto cpu = std::span<int64_t>{reinterpret_cast<int64_t*>(span.CpuSpan().data()), input_ids.GetElementCount()};
       for (size_t slot = 0; slot < block_feed_indices.size(); ++slot) {
@@ -2318,7 +2319,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
         }
       }
       span.CopyCpuRangeToDevice();
-      if (embeddings && num_block_rows > 0) {
+      if (embeddings) {
         model_->cpu_embedding_->Run(cpu, *embeddings, step_tensors_.embedding_workspace);
       }
     }
