@@ -602,4 +602,41 @@ TEST(PipelineLoraTests, RejectsRecreatedStageWhoseInputsDriftFromLoadedModelCont
       std::runtime_error);
 }
 
+TEST(PipelineLoraTests, ActivatesLoadedAdapterAfterSourceFileRemoved) {
+  // Simulate post-load pathname unavailability (directory change, unlinked temp file, or sandbox
+  // lockdown after OgaLoadAdapter): once LoadAdapter succeeds on a pipeline model, SetActiveAdapter
+  // must not reopen the pathname on disk.
+  const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path dir_a = std::filesystem::temp_directory_path() / ("ort_genai_lora_a_" + stamp);
+  const std::filesystem::path original_cwd = std::filesystem::current_path();
+  struct ScopedCleanup {
+    std::filesystem::path cwd;
+    std::filesystem::path a;
+    ~ScopedCleanup() {
+      std::error_code ec;
+      std::filesystem::current_path(cwd, ec);
+      std::filesystem::remove_all(a, ec);
+    }
+  } cleanup{original_cwd, dir_a};
+
+  std::filesystem::create_directories(dir_a);
+  const std::filesystem::path copied_adapter = dir_a / "rel_adapter.onnx_adapter";
+  std::filesystem::copy_file(kAdapterToken3Path, copied_adapter, std::filesystem::copy_options::overwrite_existing);
+
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  auto model = OgaModel::Create(*config);
+  auto adapters = OgaAdapters::Create(*model);
+
+  std::filesystem::current_path(dir_a);
+  adapters->LoadAdapter("rel_adapter.onnx_adapter", "shift_to_3");
+  std::filesystem::current_path(original_cwd);
+#ifndef _WIN32
+  ASSERT_TRUE(std::filesystem::remove(copied_adapter));
+#endif
+  ASSERT_FALSE(std::filesystem::exists("rel_adapter.onnx_adapter"));
+
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3"), 3);
+}
+
 }  // namespace

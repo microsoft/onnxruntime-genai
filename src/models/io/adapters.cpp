@@ -217,18 +217,14 @@ class AdapterFlatBufferMetadataReader {
 
 }  // namespace
 
-Adapter::Adapter(const char* adapter_file_path) : adapter_file_path_{adapter_file_path} {
+Adapter::Adapter(const char* adapter_file_path, bool read_parameter_names) {
+  const fs::path file_path{adapter_file_path};
   // Keep adapter parameters CPU-backed so ORT copies them through the session's
   // data transfer manager, which supports both plugin and provider-bridge EPs.
-  adapter_ = OrtLoraAdapter::Create(adapter_file_path_.c_str());
-}
-
-const std::unordered_set<std::string>& Adapter::ParameterNames() {
-  // Private; only callable by Adapters (friend), which holds Adapters::mutex_.
-  if (!parameter_names_.has_value()) {
-    parameter_names_ = AdapterFlatBufferMetadataReader::ReadParameterNames(adapter_file_path_);
+  adapter_ = OrtLoraAdapter::Create(file_path.c_str());
+  if (read_parameter_names) {
+    parameter_names_ = AdapterFlatBufferMetadataReader::ReadParameterNames(file_path);
   }
-  return *parameter_names_;
 }
 
 const OrtLoraAdapter* Adapter::AcquireRef() {
@@ -254,7 +250,9 @@ int32_t Adapter::RefCount() const {
   return ref_count_;
 }
 
-Adapters::Adapters(const Model* /*model*/) {}
+Adapters::Adapters(const Model* model)
+    : read_parameter_names_{model != nullptr && model->config_ != nullptr &&
+                            !model->config_->model.decoder.pipeline.empty()} {}
 
 void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& adapter_name) {
   {
@@ -264,8 +262,8 @@ void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& ada
     }
   }
 
-  // Construct outside mutex_ so file mapping does not block concurrent acquire/release.
-  auto loaded_adapter = std::make_unique<Adapter>(adapter_file_path);
+  // Construct outside mutex_ so ORT mapping and pipeline metadata reads do not block acquire/release.
+  auto loaded_adapter = std::make_unique<Adapter>(adapter_file_path, read_parameter_names_);
 
   std::lock_guard<std::mutex> lock(mutex_);
   if (adapters_.find(adapter_name) != adapters_.end()) {

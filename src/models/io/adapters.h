@@ -2,13 +2,10 @@
 // Licensed under the MIT License.
 #pragma once
 
-#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-#include "../../filesystem.h"
 
 namespace Generators {
 
@@ -19,7 +16,7 @@ struct Adapter {
   Adapter(const Adapter&) = delete;
   Adapter& operator=(const Adapter&) = delete;
 
-  explicit Adapter(const char* adapter_file_path);
+  explicit Adapter(const char* adapter_file_path, bool read_parameter_names = false);
 
  private:
   // AcquireRef/ReleaseRef/RefCount are intentionally private so that all
@@ -37,12 +34,11 @@ struct Adapter {
   int32_t RefCount() const;
 
   const OrtLoraAdapter* Get() const noexcept { return adapter_.get(); }
-  const std::unordered_set<std::string>& ParameterNames();
+  const std::unordered_set<std::string>& ParameterNames() const noexcept { return parameter_names_; }
 
   int32_t ref_count_{};
-  fs::path adapter_file_path_;
   std::unique_ptr<OrtLoraAdapter> adapter_;
-  std::optional<std::unordered_set<std::string>> parameter_names_;
+  std::unordered_set<std::string> parameter_names_;
 };
 
 struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Adapters> {
@@ -70,6 +66,7 @@ struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Ada
                                   const std::unordered_set<std::string>& candidate_params) const;
 
  private:
+  const bool read_parameter_names_{false};
   // Serializes all access to adapters_ and to per-Adapter ref counts so that
   // load/unload/acquire/release cannot race. Without this, the check-then-erase
   // pattern in UnloadAdapter (and concurrent std::unordered_map mutation) is a
