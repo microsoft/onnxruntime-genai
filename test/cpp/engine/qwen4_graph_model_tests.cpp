@@ -397,6 +397,32 @@ TEST(Qwen4GraphConfigTest, ARuntimeProfileCanSetTheTreeBatchRows) {
   }
 }
 
+TEST(Qwen4GraphConfigTest, ARuntimeProfileCanKeepTheEmbeddingInHostMemory) {
+  // The overlay of a profile may consist of the setting alone, and `false` is a setting too.
+  const auto config_for = [](const char* model, const char* overlay) {
+    return std::string(R"({"model":{"type":"qwen4_graph","qwen4_graph":{)") + model + R"(}},"runtime_profiles":[{
+      "id":"consumer-gpu-24gb",
+      "eligibility":{"minimum_total_device_memory_bytes":1,"maximum_total_device_memory_bytes":25769803776},
+      "overlay":{"model":{"qwen4_graph":{"host_embedding":)" +
+           overlay + "}}}}]}";
+  };
+  constexpr uint64_t kGiB = 1ULL << 30;
+  Config small_gpu;
+  OverlayConfig(small_gpu, config_for("", "true"));
+  EXPECT_FALSE(small_gpu.model.qwen4_graph.host_embedding.has_value());
+  ApplyRuntimeProfile(small_gpu, 24 * kGiB);
+  EXPECT_EQ(small_gpu.model.qwen4_graph.host_embedding, true);
+  Config large_gpu;
+  OverlayConfig(large_gpu, config_for("", "true"));
+  ApplyRuntimeProfile(large_gpu, 32 * kGiB);
+  EXPECT_FALSE(large_gpu.model.qwen4_graph.host_embedding.has_value());
+  Config turned_off;
+  OverlayConfig(turned_off, config_for(R"("host_embedding":true)", "false"));
+  EXPECT_EQ(turned_off.model.qwen4_graph.host_embedding, true);
+  ApplyRuntimeProfile(turned_off, 24 * kGiB);
+  EXPECT_EQ(turned_off.model.qwen4_graph.host_embedding, false);
+}
+
 TEST(Qwen4GraphConfigTest, ParsesPrefillMinChunkAndRuntimeProfileOverlay) {
   Config config;
   EXPECT_FALSE(config.model.qwen4_graph.prefill.min_chunk.has_value());

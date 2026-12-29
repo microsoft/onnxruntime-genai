@@ -314,7 +314,8 @@ struct TableRowCompactionDesc {
 // Version 38: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
 // Version 39: Config::Model::Qwen4Graph::Prefill and the runtime profile overlay gained min_chunk, changing Config's layout.
 // Version 40: DeviceInterface gained CreateHostExchange.
-inline constexpr uint32_t kDeviceInterfaceVersion = 40;
+// Version 41: Config::Model::Qwen4Graph and the runtime profile overlay gained host_embedding, changing Config's layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 41;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

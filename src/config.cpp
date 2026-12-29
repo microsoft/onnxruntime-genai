@@ -3117,6 +3117,8 @@ struct Qwen4Graph_Element : JSON::Element {
       v_.verify_row_cost = GetVerifyRowCost(value);
     } else if (name == "tree_batch_rows") {
       v_.tree_batch_rows = GetTreeBatchRows(value);
+    } else if (name == "host_embedding") {
+      v_.host_embedding = JSON::Get<bool>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -3941,6 +3943,8 @@ struct RuntimeProfileQwen4Graph_Element : JSON::Element {
       v_.qwen4_graph_verify_row_cost = GetVerifyRowCost(value);
     } else if (name == "tree_batch_rows") {
       v_.qwen4_graph_tree_batch_rows = GetTreeBatchRows(value);
+    } else if (name == "host_embedding") {
+      v_.qwen4_graph_host_embedding = JSON::Get<bool>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -4277,7 +4281,8 @@ void ValidateRuntimeProfiles(const Config& config) {
     const bool has_graph_overlay = prefill.chunk || prefill.max_chunk || prefill.min_chunk ||
                                    profile.overlay.model.qwen4_graph_warmup ||
                                    profile.overlay.model.qwen4_graph_verify_row_cost ||
-                                   profile.overlay.model.qwen4_graph_tree_batch_rows;
+                                   profile.overlay.model.qwen4_graph_tree_batch_rows ||
+                                   profile.overlay.model.qwen4_graph_host_embedding;
     if (has_graph_overlay && !ModelType::IsQwen4Graph(config.model.type)) {
       throw std::runtime_error("runtime profile '" + profile.id +
                                "' model.qwen4_graph applies only to model.type qwen4_graph, not '" +
@@ -4973,6 +4978,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.qwen4_graph_tree_batch_rows) {
     candidate.model.qwen4_graph.tree_batch_rows = *selected->overlay.model.qwen4_graph_tree_batch_rows;
+  }
+  if (selected->overlay.model.qwen4_graph_host_embedding) {
+    candidate.model.qwen4_graph.host_embedding = *selected->overlay.model.qwen4_graph_host_embedding;
   }
   const auto set_config_entries = [](const std::map<std::string, std::string>& overlay, auto& entries) {
     for (const auto& [k, v] : overlay) {
