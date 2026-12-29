@@ -3469,9 +3469,13 @@ QWEN4_PLANE_EXPORT int qwen4_plane_vmm_free(void* ptr, size_t bytes) {
              : (int)cudaErrorInvalidValue;
 }
 
-QWEN4_PLANE_EXPORT int qwen4_plane_vmm_map_page(void* page_va, size_t page_bytes, int device, uint64_t* out_handle) {
-  if (!page_va || page_bytes == 0 || device < 0 || !out_handle) return (int)cudaErrorInvalidValue;
-  *out_handle = 0;
+QWEN4_PLANE_EXPORT int qwen4_plane_vmm_map_pages(void* const* page_vas, int count, size_t page_bytes, int device,
+                                                 uint64_t* out_handles) {
+  if (!page_vas || count < 0 || page_bytes == 0 || device < 0 || !out_handles) return (int)cudaErrorInvalidValue;
+  for (int i = 0; i < count; ++i) {
+    out_handles[i] = 0;
+    if (!page_vas[i]) return (int)cudaErrorInvalidValue;
+  }
   const auto& vmm = PlaneDriverVmmTable::Get();
   if (!vmm.ok) return (int)cudaErrorNotSupported;
 
@@ -3490,41 +3494,54 @@ QWEN4_PLANE_EXPORT int qwen4_plane_vmm_map_page(void* page_va, size_t page_bytes
   prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE;
   prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
   prop.location.id = device;
+  CUmemAccessDesc acc{};
+  acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  acc.location.id = device;
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
-  CUmemGenericAllocationHandle h = 0;
-  const CUdeviceptr va = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_va));
-  int rc = 0;
-  if (vmm.mem_create(&h, page_bytes, &prop, 0) != CUDA_SUCCESS || h == 0) {
-    rc = (int)cudaErrorMemoryAllocation;
-  } else if (vmm.mem_map(va, page_bytes, 0, h, 0) != CUDA_SUCCESS) {
-    (void)vmm.mem_release(h);
-    rc = (int)cudaErrorMemoryAllocation;
-  } else {
-    CUmemAccessDesc acc{};
-    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    acc.location.id = device;
-    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (vmm.mem_set_access(va, page_bytes, &acc, 1) != CUDA_SUCCESS) {
-      (void)vmm.mem_unmap(va, page_bytes);
+  auto page = [&](int i) { return static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_vas[i])); };
+  // The zero fills need not wait for the work that the engine has in flight.
+  cudaStream_t fill_stream = nullptr;
+  cudaError_t err = count > 0 ? cudaStreamCreateWithFlags(&fill_stream, cudaStreamNonBlocking) : cudaSuccess;
+  int mapped = 0;
+  while (mapped < count && err == cudaSuccess) {
+    CUmemGenericAllocationHandle h = 0;
+    if (vmm.mem_create(&h, page_bytes, &prop, 0) != CUDA_SUCCESS || h == 0) {
+      err = cudaErrorMemoryAllocation;
+      break;
+    }
+    if (vmm.mem_map(page(mapped), page_bytes, 0, h, 0) != CUDA_SUCCESS) {
       (void)vmm.mem_release(h);
-      rc = (int)cudaErrorMemoryAllocation;
-    } else {
-      // The legacy default stream does not order against the engine's non-blocking streams: finish the zero fill
-      // before any of them can touch the page.
-      cudaError_t zerr = cudaMemset(page_va, 0, page_bytes);
-      if (zerr == cudaSuccess) zerr = cudaStreamSynchronize(nullptr);
-      if (zerr != cudaSuccess) {
-        cudaGetLastError();
-        (void)vmm.mem_unmap(va, page_bytes);
-        (void)vmm.mem_release(h);
-        rc = (int)zerr;
-      } else {
-        *out_handle = static_cast<uint64_t>(h);
-      }
+      err = cudaErrorMemoryAllocation;
+      break;
+    }
+    out_handles[mapped] = static_cast<uint64_t>(h);
+    err = vmm.mem_set_access(page(mapped), page_bytes, &acc, 1) == CUDA_SUCCESS
+              ? cudaMemsetAsync(page_vas[mapped], 0, page_bytes, fill_stream)
+              : cudaErrorMemoryAllocation;
+    ++mapped;
+  }
+  if (fill_stream) {
+    // The engine's streams do not order against this one: finish the fills before any of them can touch the pages.
+    const cudaError_t sync = cudaStreamSynchronize(fill_stream);
+    if (err == cudaSuccess) err = sync;
+    (void)cudaStreamDestroy(fill_stream);
+  }
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    while (mapped > 0) {
+      --mapped;
+      (void)vmm.mem_unmap(page(mapped), page_bytes);
+      (void)vmm.mem_release(static_cast<CUmemGenericAllocationHandle>(out_handles[mapped]));
+      out_handles[mapped] = 0;
     }
   }
   if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
-  return rc;
+  return (int)err;
+}
+
+QWEN4_PLANE_EXPORT int qwen4_plane_vmm_map_page(void* page_va, size_t page_bytes, int device, uint64_t* out_handle) {
+  return qwen4_plane_vmm_map_pages(&page_va, 1, page_bytes, device, out_handle);
 }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_vmm_unmap_page(void* page_va, size_t page_bytes, uint64_t handle) {

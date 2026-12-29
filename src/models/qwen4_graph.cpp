@@ -1853,6 +1853,7 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
       model_.vmm_kv_enabled_ && plane_.SupportsVmm() && static_cast<size_t>(capacity_) >= vmm_initial_kv_tokens_;
   mapped_kv_watermark_ = vmm_kv_enabled_ ? vmm_initial_kv_tokens_ : static_cast<size_t>(capacity_);
   slot_mapped_kv_watermarks_.assign(static_cast<size_t>(max_batch_), mapped_kv_watermark_);
+  slot_needed_kv_positions_.assign(static_cast<size_t>(max_batch_), 0);
   stream_ = model_.p_device_->GetCudaStream();
   plane_.Check(plane_.set_device(stage1_device_id_), "cudaSetDevice");
   memory_info_ = model_.p_device_->GetMemoryInfo();
@@ -2218,11 +2219,13 @@ void Qwen4GraphEngine::ClearSlotTensorData(DevTensor& tensor, size_t slot, size_
   plane_.Check(plane_.device_memset(tensor.ptr + slot * slot_bytes, 0, slot_bytes, stream), "clear slot tensor");
 }
 
-void Qwen4GraphEngine::EnsureSlotKvPhysicalCapacity(int slot, size_t required_positions) {
-  if (!vmm_kv_enabled_ || slot < 0 || static_cast<size_t>(slot) >= slot_mapped_kv_watermarks_.size()) return;
-  if (required_positions <= slot_mapped_kv_watermarks_[slot]) return;
-  const size_t new_slot_wm =
-      std::min<size_t>(static_cast<size_t>(capacity_), AlignUp(required_positions + 256, 8192));
+size_t Qwen4GraphEngine::KvWatermarkFor(size_t positions) const {
+  return std::min<size_t>(static_cast<size_t>(capacity_), AlignUp(positions + 256, 8192));
+}
+
+void Qwen4GraphEngine::GrowSlotKvPhysicalCapacity(int slot, size_t positions) {
+  if (positions <= slot_mapped_kv_watermarks_[slot]) return;
+  const size_t new_slot_wm = KvWatermarkFor(positions);
   if (new_slot_wm <= slot_mapped_kv_watermarks_[slot]) return;
 
   std::vector<size_t> next_wms = slot_mapped_kv_watermarks_;
@@ -2267,20 +2270,53 @@ void Qwen4GraphEngine::EnsureSlotKvPhysicalCapacity(int slot, size_t required_po
     }
   }
 
+  std::vector<PlaneVmmPageRequest> missing_pages;
   for (auto* map_ptr : {&store_, &shared_}) {
     for (auto& [_, t] : *map_ptr) {
-      if (t->vmm.valid()) t->vmm.EnsureSlotTokenWatermarks(next_wms);
+      if (t->vmm.valid()) t->vmm.CollectMissingPages(next_wms, missing_pages);
     }
   }
   if (stage0_) {
     for (auto* map_ptr : {&stage0_->store, &stage0_->shared}) {
       for (auto& [_, t] : *map_ptr) {
-        if (t->vmm.valid()) t->vmm.EnsureSlotTokenWatermarks(next_wms);
+        if (t->vmm.valid()) t->vmm.CollectMissingPages(next_wms, missing_pages);
       }
     }
   }
+  try {
+    PlaneVmmTensor::MapPages(plane_, missing_pages);
+  } catch (...) {
+    // Some of the tensors can have got their pages.
+    for (auto* map_ptr : {&store_, &shared_}) {
+      for (auto& [_, t] : *map_ptr) {
+        if (t->vmm.valid()) t->vmm.ShrinkToSlotTokenWatermarks(slot_mapped_kv_watermarks_);
+      }
+    }
+    if (stage0_) {
+      for (auto* map_ptr : {&stage0_->store, &stage0_->shared}) {
+        for (auto& [_, t] : *map_ptr) {
+          if (t->vmm.valid()) t->vmm.ShrinkToSlotTokenWatermarks(slot_mapped_kv_watermarks_);
+        }
+      }
+    }
+    throw;
+  }
   slot_mapped_kv_watermarks_ = std::move(next_wms);
   mapped_kv_watermark_ = new_max_wm;
+}
+
+void Qwen4GraphEngine::EnsureSlotKvPhysicalCapacity(int slot, size_t required_positions) {
+  if (!vmm_kv_enabled_ || slot < 0 || static_cast<size_t>(slot) >= slot_mapped_kv_watermarks_.size()) return;
+  slot_needed_kv_positions_[slot] = std::max(slot_needed_kv_positions_[slot], required_positions);
+  if (TryEnsureSlotKvPhysicalCapacity(slot, required_positions)) return;
+  // The memory can be in pages that a slot got for the rest of its announced prompt.
+  std::vector<size_t> needed_wms = slot_mapped_kv_watermarks_;
+  for (size_t s = 0; s < needed_wms.size(); ++s) {
+    const size_t needed = std::max(vmm_initial_kv_tokens_, KvWatermarkFor(slot_needed_kv_positions_[s]));
+    needed_wms[s] = std::min(needed_wms[s], needed);
+  }
+  ShrinkSlotKvToWatermarks(std::move(needed_wms));
+  GrowSlotKvPhysicalCapacity(slot, required_positions);
 }
 
 void Qwen4GraphEngine::EnsureKvPhysicalCapacity(size_t required_positions) {
@@ -2290,20 +2326,42 @@ void Qwen4GraphEngine::EnsureKvPhysicalCapacity(size_t required_positions) {
   }
 }
 
+bool Qwen4GraphEngine::TryEnsureSlotKvPhysicalCapacity(int slot, size_t positions) {
+  if (!vmm_kv_enabled_) return true;
+  try {
+    GrowSlotKvPhysicalCapacity(slot, positions);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+void Qwen4GraphEngine::MapKvForPromptChunk(int slot, size_t end, size_t total_expected, bool grows_ahead) {
+  const size_t tail = static_cast<size_t>(verify_rows_ + 8);
+  if (!grows_ahead && total_expected > end) (void)TryEnsureSlotKvPhysicalCapacity(slot, total_expected + tail);
+  EnsureSlotKvPhysicalCapacity(slot, end + tail);
+}
+
+void Qwen4GraphEngine::GrowKvForNextPromptChunk(int slot, size_t ingested, size_t total_expected) {
+  if (!grow_kv_ahead_ || total_expected <= ingested) return;
+  const size_t next = std::min(total_expected, ingested + static_cast<size_t>(fast_->chunk));
+  (void)TryEnsureSlotKvPhysicalCapacity(slot, next + static_cast<size_t>(verify_rows_ + 8));
+}
+
 void Qwen4GraphEngine::ShrinkKvPhysicalCapacityToFloor() {
-  if (!vmm_kv_enabled_ || mapped_kv_watermark_ <= vmm_initial_kv_tokens_) return;
+  if (!vmm_kv_enabled_) return;
   std::vector<size_t> target_wms(static_cast<size_t>(max_batch_), vmm_initial_kv_tokens_);
-  bool any_shrink = false;
   for (int s = 0; s < max_batch_; ++s) {
     const size_t active_len = (max_batch_ == 1) ? ledger_.Length() : slot_ledgers_[s].Length();
-    target_wms[s] = (active_len == 0)
-                        ? vmm_initial_kv_tokens_
-                        : std::max<size_t>(vmm_initial_kv_tokens_, AlignUp(active_len + 256, 8192));
+    slot_needed_kv_positions_[s] = active_len;
+    if (active_len != 0) target_wms[s] = std::max(vmm_initial_kv_tokens_, KvWatermarkFor(active_len));
     target_wms[s] = std::min<size_t>(target_wms[s], slot_mapped_kv_watermarks_[s]);
-    if (target_wms[s] < slot_mapped_kv_watermarks_[s]) any_shrink = true;
   }
-  if (!any_shrink) return;
+  ShrinkSlotKvToWatermarks(std::move(target_wms));
+}
 
+void Qwen4GraphEngine::ShrinkSlotKvToWatermarks(std::vector<size_t> target_wms) {
+  if (target_wms == slot_mapped_kv_watermarks_) return;
   if (stage0_ && stage0_->stream) {
     ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(shrink stage0 KV)"};
     plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 before KV shrink");
@@ -2651,6 +2709,9 @@ void Qwen4GraphEngine::BuildTarget() {
   const int dev_id = model_.p_device_->GetDeviceId(nullptr);
   const bool moe_offload_enabled =
       ParseQwen4MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
+  // With expert offload, also to a peer GPU, the pages come out of the expert cache, which the chunk on the GPU may still be
+  // reading.
+  grow_kv_ahead_ = vmm_kv_enabled_ && model_.expert_placement_ == Qwen4ExpertPlacement::kFullGpu;
   // The model enables at most one of the elastic KV store and the VMM KV tensors; a Stage 0 pipeline uses the latter.
   const bool use_elastic_kv =
       !model_.dual_gpu_ && !model_.vmm_kv_enabled_ &&

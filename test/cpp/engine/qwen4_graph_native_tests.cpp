@@ -71,6 +71,8 @@ struct Qwen4GraphEngineTestPeer {
     return result;
   }
 
+  static Qwen4Plane& Plane(Qwen4GraphEngine& engine) { return engine.plane_; }
+  static bool MapsKvOnDemand(const Qwen4GraphEngine& engine) { return engine.vmm_kv_enabled_; }
   static auto ActiveRowsStats(const Qwen4GraphEngine& engine) { return engine.active_rows_stats_; }
   static int VerifyRows(const Qwen4GraphEngine& engine) { return engine.verify_rows_; }
   static int ActiveVerifyRows(const Qwen4GraphEngine& engine) { return engine.active_verify_rows_; }
@@ -931,6 +933,110 @@ TEST_F(Qwen4GraphNativeTest, GuidedTokensAndEosMatchAfterMixedBatchBankRotation)
   EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_proposed, control_drafts);
 }
 #endif
+
+// The page mappings of a plane with a limit on the pages that can be mapped, as on a GPU with less memory.
+struct LimitedKvPages {
+  static inline Qwen4PlaneVmmMapPagesFn map{};
+  static inline Qwen4PlaneVmmUnmapPageFn unmap{};
+  static inline int limit{};
+  static inline int mapped{};
+  static inline int peak{};
+  static inline int refused{};
+
+  explicit LimitedKvPages(Qwen4Plane& plane) : plane_{plane} {
+    map = std::exchange(plane.vmm_map_pages, &Map);
+    unmap = std::exchange(plane.vmm_unmap_page, &Unmap);
+    limit = std::numeric_limits<int>::max();
+    mapped = peak = refused = 0;
+  }
+  ~LimitedKvPages() {
+    plane_.vmm_map_pages = map;
+    plane_.vmm_unmap_page = unmap;
+  }
+
+ private:
+  static int Map(void* const* pages, int count, size_t page_bytes, int device, uint64_t* handles) {
+    constexpr int kCudaErrorMemoryAllocation = 2;
+    if (count > limit - mapped) {
+      ++refused;
+      return kCudaErrorMemoryAllocation;
+    }
+    const int error = map(pages, count, page_bytes, device, handles);
+    if (error == 0) peak = std::max(peak, mapped += count);
+    return error;
+  }
+  static int Unmap(void* page, size_t page_bytes, uint64_t handle) {
+    --mapped;
+    return unmap(page, page_bytes, handle);
+  }
+  Qwen4Plane& plane_;
+};
+
+// A long prompt maps the KV pages of all its chunks ahead when they fit. A prompt in another slot that needs some of them
+// gets them back: here both prompts fit only because the slot of the short one is reused before the long one is complete.
+TEST_F(Qwen4GraphNativeTest, KvPagesMappedAheadGiveWayToTheOnesAnotherSlotNeeds) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_DFLASH2_MODEL");
+  if (!package) GTEST_SKIP() << "Set ORT_QWEN4_TEST_DFLASH2_MODEL to a Qwen4 DFlash2 package that fits on the GPU";
+  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  auto config = CreateConfig(GetOrtEnv(), package);
+  OverlayConfig(*config, R"({
+    "model": {"qwen4_graph": {"max_batch_size": 2, "prefill": {"chunk": 4096}}},
+    "engine": {"dynamic_batching": {"max_batch_size": 2, "prefix_caching": false, "num_blocks": 400}}
+  })");
+  const auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& device = *dynamic_cast<Qwen4GraphModel&>(*model).engine_;
+  auto& plane = Qwen4GraphEngineTestPeer::Plane(device);
+  if (!Qwen4GraphEngineTestPeer::MapsKvOnDemand(device) || !plane.vmm_map_pages) {
+    GTEST_SKIP() << "The KV pages of this package are not mapped on demand";
+  }
+  const auto engine = std::make_shared<Engine>(model);
+  const auto text = model->CreateTokenizer()->Encode("Count upwards from 1, each on a new line. Start now: 1\n2\n3\n");
+  const auto prompt = [&](size_t length) {
+    std::vector<int32_t> tokens;
+    while (tokens.size() < length) tokens.insert(tokens.end(), text.begin(), text.end());
+    tokens.resize(length);
+    return tokens;
+  };
+  const auto begin = [&](size_t length) {
+    TurnOptions options;
+    options.max_generated_tokens = 2;
+    options.do_sample = false;
+    return CreateRequestWithPrompt(engine, prompt(length), options);
+  };
+  // The tokens of a long prompt, and of a short one next to it whose slot a third request takes over.
+  const auto run = [&](bool with_others) {
+    std::vector<int32_t> tokens;
+    const auto long_request = begin(40000);
+    auto other = with_others ? begin(9000) : nullptr;
+    std::shared_ptr<Request> third;
+    std::array<EngineEvent, 16> events;
+    while (engine->HasPendingRequests()) {
+      for (const auto& event : std::span{events}.first(engine->Run(events))) {
+        EXPECT_EQ(event.error_code, EngineErrorCode::None);
+        if (event.flags & EngineEventFlagToken) tokens.push_back(event.token);
+        if (other && event.request == other && (event.flags & EngineEventFlagTurnFinished)) {
+          other->Close();
+          other = nullptr;
+          third = begin(100);
+        }
+      }
+    }
+    long_request->Close();
+    if (third) third->Close();
+    return tokens;
+  };
+
+  LimitedKvPages pages{plane};
+  EXPECT_EQ(run(false).size(), 2u);
+  const int long_prompt_pages = LimitedKvPages::peak;
+  ASSERT_GT(long_prompt_pages, 0);
+  const auto expected = run(true);
+  EXPECT_EQ(expected.size(), 6u);
+  EXPECT_EQ(LimitedKvPages::refused, 0);
+  LimitedKvPages::limit = long_prompt_pages;
+  EXPECT_EQ(run(true), expected);
+  EXPECT_GT(LimitedKvPages::refused, 0);
+}
 
 // The device selector only trims the verify window: the target still verifies every committed token, so greedy output
 // and the committed length must match a run with every verify row, whichever rule chooses the window. Needs a real
