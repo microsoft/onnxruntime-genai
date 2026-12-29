@@ -155,10 +155,15 @@ def build_drafter(out: Path, base: Path, drafter: Path, head_rows: np.ndarray, *
                axis=-1, epsilon=eps, stash_type=1)
     x = linear("inputs_embeds", w["embed_proj.weight"], "embed_proj") if hidden != TARGET_HIDDEN else "inputs_embeds"
 
-    if d.get("anchor_feature"):  # the last committed token's features and a row embedding, added to every row of a block
+    if d.get("anchor_feature"):
+        # The last committed token's features and a row embedding are added to the rows of a block, with one projection for all
+        # rows or one for each.
+        projected = w["anchor_proj.weight"].shape[0] // hidden
         g.input("anchor_row_index", I32, ["num_drafting"])
         last = g.op("Gather", [ctx, "anchor_row_index"], "/ubtree/anchor/context_row", axis=0)
-        last = g.op("Reshape", [linear(last, w["anchor_proj.weight"], "anchor_proj"), g.const([-1, 1, hidden])], "/ubtree/anchor/block")
+        last = g.op("Reshape", [linear(last, w["anchor_proj.weight"], "anchor_proj"), g.const([-1, projected, hidden])], "/ubtree/anchor/block")
+        if projected > 1:
+            last = g.op("Slice", [last, g.const([0]), rows_per_block, g.const([1])], "/ubtree/anchor/block_rows")
         position = g.op("Slice", [init("row_embedding", w["row_embedding"]), g.const([0]), rows_per_block, g.const([1])], "/ubtree/anchor/position")
         added = g.op("Add", [last, position], "/ubtree/anchor/added")
         x = g.op("Reshape", [x, g.op("Concat", [blocks, g.const([hidden])], "/ubtree/anchor/blocks_shape", axis=0)], "/ubtree/anchor/blocks")
