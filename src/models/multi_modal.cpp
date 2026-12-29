@@ -12,6 +12,7 @@
 #include "pixtral_vision_state.h"
 #include "qwen_vl_state.h"
 #include <algorithm>
+#include <atomic>
 #include <future>
 #include <numeric>
 #include <utility>
@@ -72,6 +73,20 @@ int64_t GetImageFeatureBatchSize(const std::vector<ExtraInput>& extra_inputs, co
 
 }  // namespace
 
+bool ConfigureHipEpVisionPair(const std::string& model_type, DeviceType decoder_device, DeviceType vision_device,
+                              OrtSessionOptions& decoder_options, OrtSessionOptions& vision_options) {
+  if (decoder_device != DeviceType::AMDGPU || vision_device != DeviceType::AMDGPU ||
+      (model_type != "qwen3_5" && model_type != "qwen3_5_moe" && model_type != "qwen4_exp"))
+    return false;
+
+  // Two copies of the same model may have different budgets on the same GPU.
+  static std::atomic<uint64_t> next_id{1};
+  const auto id = std::to_string(next_id.fetch_add(1, std::memory_order_relaxed));
+  decoder_options.AddConfigEntry("hip_ep.decoder_id", id.c_str());
+  vision_options.AddConfigEntry("hip_ep.vision_for", id.c_str());
+  return true;
+}
+
 std::shared_ptr<Model> MultiModalLanguageModel::Create(std::unique_ptr<Config> config, OrtEnv& ort_env, bool vision, bool speech) {
   if (config->model.type == "nemotron_parse")
     return std::make_shared<NemotronParseModel>(std::move(config), ort_env);
@@ -81,10 +96,16 @@ std::shared_ptr<Model> MultiModalLanguageModel::Create(std::unique_ptr<Config> c
 MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config, OrtEnv& ort_env, bool vision, bool speech)
     : Model(std::move(config)) {
   // The non-decoder models don't support graph capture because of control flow nodes, so disable graph capture for them
+  bool decoder_first = false;
   if (vision) {
     vision_session_options_ = OrtSessionOptions::Create();
     vision_device_ = CreateSessionOptionsFromConfig(config_->model.vision.session_options.has_value() ? config_->model.vision.session_options.value() : config_->model.decoder.session_options, *vision_session_options_, true, /*disable_graph_capture=*/true);
-    vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+    // The decoder publishes its expert residency before HIP-EP loads vision.
+    decoder_first = ConfigureHipEpVisionPair(config_->model.type, p_device_->GetType(), vision_device_->GetType(),
+                                             *session_options_, *vision_session_options_);
+    if (!decoder_first) {
+      vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+    }
   }
 
   if (speech) {
@@ -111,6 +132,9 @@ MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config,
         ort_env, config_->model.engram.filename, engram_session_options_.get());
   }
   decoder_session_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
+  if (decoder_first) {
+    vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+  }
 
   const auto& audio_output = config_->model.audio_output;
   if (!audio_output.depthformer.filename.empty() || !audio_output.embedding.filename.empty()) {
