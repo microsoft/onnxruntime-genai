@@ -192,6 +192,9 @@ struct PagedKeyValueCache {
     prefix_snapshot_cache_ = std::move(cache);
   }
   std::span<const std::shared_ptr<Block>> RequestBlocks(const void* request_id) const;
+  // See CacheManager.
+  std::pair<OrtValue*, OrtValue*> LayerKeyValueTensors(int layer) const;
+  std::vector<int32_t> ReserveScratchBlocks(size_t count);
   std::shared_ptr<const PagedWindowPrefixCheckpoint> CaptureWindowPrefix(
       const void* request_id, size_t token_count, bool preserve_existing = false);
   void RestoreWindowPrefix(const void* request_id, const PrefixCacheMatch& match,

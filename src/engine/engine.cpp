@@ -490,6 +490,7 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
                    : BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(),
                                                           greedy, width));
     feed.anchor_token = results[i].token;
+    if (tree_mode) feed.max_drafts = width;
     dflash2_feeds_.push_back(feed);
     dflash2_draft_widths_.push_back(width);
   }
@@ -504,7 +505,7 @@ void Engine::RunDflash2Proposal(ScheduledRequests& scheduled_requests) {
     throw std::logic_error("The main decoder did not expose auxiliary hidden states for DFlash 2.");
   }
 
-  if (dflash2_drafter_->UsesTargetBlockTables()) {
+  if (dflash2_drafter_->UsesTargetBlockTables() || dflash2_drafter_->ReadsTargetCache()) {
     for (auto& feed : dflash2_feeds_) {
       feed.target_blocks = cache_manager_->RequestBlocks(feed.request);
     }

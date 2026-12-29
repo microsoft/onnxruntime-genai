@@ -2906,6 +2906,16 @@ TEST(Dflash2ConfigTest, CapsDraftWidthBySessionAndTurnLimits) {
   EXPECT_EQ(Dflash2DraftWidth(7, 5, 9, 10, 9), 0u);
 }
 
+TEST(Dflash2ConfigTest, ShortBlocksHoldTheAnchorAndEveryDraft) {
+  EXPECT_EQ(BlockDrafterBlockRows(/*block_size=*/16, /*max_drafts=*/0), 4u);
+  EXPECT_EQ(BlockDrafterBlockRows(16, 3), 4u);
+  EXPECT_EQ(BlockDrafterBlockRows(16, 4), 8u);
+  EXPECT_EQ(BlockDrafterBlockRows(16, 7), 8u);
+  EXPECT_EQ(BlockDrafterBlockRows(16, 8), 16u);
+  EXPECT_EQ(BlockDrafterBlockRows(8, 7), 8u);
+  EXPECT_EQ(BlockDrafterBlockRows(4, 1), 4u);
+}
+
 TEST(Dflash2ConfigTest, GraphBlockTableLimitIncludesWorstCaseQuerySpill) {
   EXPECT_EQ(Dflash2GraphBlockTableColumnLimit(/*context_length=*/1024,
                                               /*paged_block_size=*/128,

@@ -44,6 +44,12 @@ namespace {
 // (H200, 32 heads at 560-960 keys: 15 us per layer split, 29 us unsplit).
 constexpr int64_t kDflash2LongKvLength = 512;
 
+// Optional inputs of a drafter graph; see BlockDrafter::UseTargetCache.
+constexpr const char* kTargetCumulativeLengthsInput = "target_cumulative_sequence_lengths";
+constexpr const char* kTargetPastLengthsInput = "target_past_sequence_lengths";
+constexpr const char* kTargetBlockTableInput = "target_block_table";
+constexpr const char* kTargetAttentionMetadataInput = "target_attention_metadata";
+
 // Empty when ORTGENAI_DFLASH2_ADAPTIVE_GAMMA could not be read; zero when it is unset or out of range.
 const std::optional<float>& Dflash2GammaOverride() {
   static const auto gamma = []() -> std::optional<float> {
@@ -208,6 +214,11 @@ void RequireTensor(const ModelStateMetadata& metadata, const std::string& name,
         "model.dflash2 " + std::string{input ? "input '" : "output '"} + name +
         "' has an incompatible type or rank.");
   }
+}
+
+// Whether the graph computes draft blocks of any length: its input_ids are [blocks, rows per block], not one row of ids.
+bool HasAnyBlockRows(const ModelStateMetadata& metadata, const std::string& input_ids) {
+  return metadata.HasInput(input_ids) && metadata.GetInputShape(input_ids).size() == 2;
 }
 
 }  // namespace
@@ -986,6 +997,13 @@ size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
   return std::min({capability_limit, configured_limit, sequence_capacity, turn_capacity});
 }
 
+size_t BlockDrafterBlockRows(size_t block_size, size_t max_drafts) noexcept {
+  for (const size_t rows : {size_t{4}, size_t{8}}) {
+    if (max_drafts < rows && rows < block_size) return rows;
+  }
+  return block_size;
+}
+
 size_t BlockDrafterGraphBlockTableColumnLimit(size_t context_length, size_t paged_block_size,
                                               size_t query_block_size) {
   if (context_length == 0 || paged_block_size == 0 || query_block_size == 0) {
@@ -1148,12 +1166,17 @@ ONNXTensorElementDataType ValidateBlockDrafterModelCompatibility(
           "model.dflash2 anchor_row_index must have a dynamic length and a unique name.");
     }
   }
+  const bool any_block_rows = HasAnyBlockRows(drafter_metadata, inputs.input_ids);
   RequireTensor(drafter_metadata, inputs.input_ids, true,
-                Ort::TypeToTensorType<int64_t>, 1);
-  if (drafter_metadata.GetInputShape(inputs.input_ids)[0] >= 0 ||
+                Ort::TypeToTensorType<int64_t>, any_block_rows ? 2 : 1);
+  const auto input_ids_shape = drafter_metadata.GetInputShape(inputs.input_ids);
+  if (std::any_of(input_ids_shape.begin(), input_ids_shape.end(), [](int64_t dimension) { return dimension >= 0; }) ||
       !input_names.insert(inputs.input_ids).second) {
     throw std::runtime_error(
         "model.dflash2 input_ids must have a dynamic length and a unique name.");
+  }
+  if (any_block_rows && dflash2.is_dspark) {
+    throw std::runtime_error("A DSpark drafter computes whole blocks: its input_ids must have rank 1.");
   }
   RequireTensor(drafter_metadata, inputs.block_table, true,
                 Ort::TypeToTensorType<int32_t>, 2);
@@ -1234,14 +1257,15 @@ ONNXTensorElementDataType ValidateBlockDrafterModelCompatibility(
   }
   const auto candidate_shape = drafter_metadata.GetOutputShape(candidate_ids);
   const auto score_shape = drafter_metadata.GetOutputShape(scores);
+  const auto valid_drafts = [&](int64_t drafts) {
+    return any_block_rows ? drafts < 0 : drafts == dflash2.num_draft_tokens;
+  };
   if (drafter_metadata.GetOutputDataType(candidate_ids) != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
-      candidate_shape.size() != 3 || candidate_shape[0] >= 0 ||
-      candidate_shape[1] != dflash2.num_draft_tokens ||
+      candidate_shape.size() != 3 || candidate_shape[0] >= 0 || !valid_drafts(candidate_shape[1]) ||
       candidate_shape[2] != dflash2.selector_top_k ||
       drafter_metadata.GetOutputDataType(scores) != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
       score_shape.size() != 4 || score_shape[0] >= 0 ||
-      candidate_shape[0] != score_shape[0] ||
-      score_shape[1] != dflash2.num_draft_tokens ||
+      candidate_shape[0] != score_shape[0] || !valid_drafts(score_shape[1]) ||
       score_shape[2] != dflash2.selector_top_k || score_shape[3] != dflash2.selector_top_k) {
     throw std::runtime_error(
         "DFlash 2 candidate and score outputs do not match the configured lattice geometry.");
@@ -1436,6 +1460,10 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
 
   const auto& inputs = config_.inputs;
   has_q_row_map_ = model_->session_info_.HasInput(inputs.q_row_map);
+  any_block_rows_ = HasAnyBlockRows(model_->session_info_, inputs.input_ids);
+  if (any_block_rows_ && fixed_single_request_) {
+    throw std::runtime_error("Fixed DFlash2 requests require a drafter with input_ids of rank 1.");
+  }
   // Context rows read their query from the first block row through q_row_map, and anchor_row_index has one row per
   // block, so graphs with either input keep a borrowed block.
   const auto context_only_env = GetEnv("ORTGENAI_DFLASH2_CONTEXT_ONLY_STEPS");
@@ -1551,7 +1579,7 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
                {static_cast<int64_t>(max_requests_), static_cast<int64_t>(num_spec),
                 static_cast<int64_t>(top_k), static_cast<int64_t>(top_k)});
 
-    step_tensors_.packed_views.InitializeDynamicSingleDecode(device, block_size, num_spec, top_k);
+    step_tensors_.packed_views.InitializeDynamicSingleDecode(device, block_size, num_spec, top_k, any_block_rows_);
     buffer_generation_ = 0;
   }
   // The annotation id is chosen per step: proposal tensors keep stable addresses between growth
@@ -1730,6 +1758,64 @@ void BlockDrafter::AllocateCache() {
   vmm_pool_.Allocate(model_->p_device_kvcache_, *model_->config_, config_, num_blocks_,
                      paged_block_size_, ring_blocks_, cache_type_,
                      cache_input_names_, cache_output_names_, caches_);
+}
+
+std::vector<int> BlockDrafter::TargetCacheLayers() const {
+  std::vector<int> layers;
+  if (!model_->session_info_.HasInput(kTargetBlockTableInput)) return layers;
+  constexpr std::string_view prefix = "target_key.";
+  for (const auto& name : model_->session_->GetInputNames()) {
+    if (name.compare(0, prefix.size(), prefix) == 0) layers.push_back(std::stoi(name.substr(prefix.size())));
+  }
+  return layers;
+}
+
+void BlockDrafter::UseTargetCache(std::vector<std::pair<std::string, OrtValue*>> tensors,
+                                  std::vector<int32_t> scratch_blocks, size_t max_block_table_columns) {
+  if (scratch_blocks.size() < max_requests_ || max_block_table_columns == 0) {
+    throw std::invalid_argument("A drafter that reads the target's cache needs one scratch block per request.");
+  }
+  if (static_cast<size_t>(config_.block_size) > paged_block_size_) {
+    throw std::runtime_error("A drafter that reads the target's cache needs draft blocks within one cache block.");
+  }
+  for (const auto& [name, value] : tensors) {
+    const auto info = value->GetTensorTypeAndShapeInfo();
+    const auto shape = info->GetShape();
+    const auto declared = model_->session_info_.GetInputShape(name);
+    if (declared.size() != shape.size() || !std::equal(declared.begin() + 1, declared.end(), shape.begin() + 1) ||
+        model_->session_info_.GetInputDataType(name) != info->GetElementType()) {
+      throw std::runtime_error("The drafter's input " + name + " does not match the target's KV cache.");
+    }
+  }
+  for (auto& tensor : tensors) external_inputs_.push_back(std::move(tensor));
+  target_scratch_blocks_ = std::move(scratch_blocks);
+  max_target_block_table_columns_ = max_block_table_columns;
+}
+
+void BlockDrafter::FillTargetBlockTable(std::span<const Feed> feeds, std::span<const size_t> block_feed_indices,
+                                        size_t block_rows, size_t columns, std::vector<int32_t>& table) const {
+  table.assign(block_feed_indices.size() * columns, 0);
+  for (size_t slot = 0; slot < block_feed_indices.size(); ++slot) {
+    const auto& feed = feeds[block_feed_indices[slot]];
+    const size_t committed = CheckedAdd(feed.first_position, feed.aux_row_count, "Drafter target KV length");
+    const size_t used = (committed + paged_block_size_ - 1) / paged_block_size_;
+    const size_t needed = (committed + block_rows - 1) / paged_block_size_ + 1;
+    if (used > feed.target_blocks.size() || needed > columns) {
+      throw std::logic_error("The target's cache blocks do not cover the committed tokens of a drafting request.");
+    }
+    int32_t* row = table.data() + slot * columns;
+    for (size_t i = 0; i < used; ++i) row[i] = CheckedMetadataValue(feed.target_blocks[i]->Id(), "Target cache block");
+    std::fill(row + used, row + needed, target_scratch_blocks_[slot]);
+  }
+}
+
+void BlockDrafter::Upload(std::unique_ptr<Tensor>& slot, const std::vector<int64_t>& shape,
+                          std::span<const int32_t> values) {
+  auto& tensor = StepTensor(slot, model_->p_device_inputs_, Ort::TypeToTensorType<int32_t>, shape);
+  if (values.empty()) return;
+  auto span = Staging(tensor);
+  std::memcpy(span.CpuSpan().data(), values.data(), values.size_bytes());
+  span.CopyCpuRangeToDevice();
 }
 
 void BlockDrafter::EnsureVmmBlocksMapped(size_t end_block) {
@@ -2065,8 +2151,16 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     throw std::runtime_error("The block drafter cache could not be reset after a failure and cannot be reused.");
   }
 
-  const size_t block_size = static_cast<size_t>(config_.block_size);
-  const size_t num_spec = static_cast<size_t>(config_.num_draft_tokens);
+  const size_t full_block_size = static_cast<size_t>(config_.block_size);
+  size_t block_size = full_block_size;
+  if (any_block_rows_) {
+    size_t max_drafts = 0;
+    for (const auto& feed : feeds) {
+      if (feed.wants_drafts) max_drafts = std::max(max_drafts, feed.max_drafts != 0 ? feed.max_drafts : full_block_size);
+    }
+    block_size = BlockDrafterBlockRows(full_block_size, max_drafts);
+  }
+  const size_t num_spec = static_cast<size_t>(config_.num_draft_tokens) - (full_block_size - block_size);
   const size_t top_k = static_cast<size_t>(config_.selector_top_k);
 
   // Only requests the ring pool can hold take part; the rest keep decoding without drafts.
@@ -2329,9 +2423,11 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   Tensor* cumulative_ptr = nullptr;
   Tensor* past_lengths_ptr = nullptr;
 
-  const bool packed_single_decode = step_tensors_.packed_views.CanPackSingleDecode(
-      served.size(), block_feed_indices.size(), num_block_rows, block_size,
-      num_tokens, fixed_graph_step, staging_.FreshMirrorPerUpload());
+  // The packed views hold full blocks.
+  const bool packed_single_decode =
+      block_size == full_block_size &&
+      step_tensors_.packed_views.CanPackSingleDecode(served.size(), block_feed_indices.size(), num_block_rows, block_size,
+                                                     num_tokens, fixed_graph_step, staging_.FreshMirrorPerUpload());
 
   if ((fixed_graph_step && !model_->cpu_embedding_) || packed_single_decode) {
     const auto& feed = feeds[block_feed_indices[0]];
@@ -2358,8 +2454,10 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
           anchor_id, config_.mask_token_id, block_size, *embeddings, step_tensors_.embedding_workspace);
     }
   } else {
-    auto& input_ids = StepTensor(step_tensors_.input_ids, device, Ort::TypeToTensorType<int64_t>,
-                                 {static_cast<int64_t>(num_block_rows)});
+    auto& input_ids = StepTensor(
+        step_tensors_.input_ids, device, Ort::TypeToTensorType<int64_t>,
+        any_block_rows_ ? std::vector<int64_t>{static_cast<int64_t>(block_feed_indices.size()), static_cast<int64_t>(block_size)}
+                        : std::vector<int64_t>{static_cast<int64_t>(num_block_rows)});
     if (model_->cpu_embedding_) {
       embeddings = &StepTensor(step_tensors_.embeddings, device, model_->cpu_embedding_->type_,
                                {static_cast<int64_t>(num_block_rows), model_->cpu_embedding_->hidden_size_});
@@ -2469,7 +2567,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   const size_t batch = block_feed_indices.size();
   const bool use_packed_outputs =
       fixed_single_request_ ||
-      (step_tensors_.packed_views.fixed_candidate_ids != nullptr && batch == 1);
+      (step_tensors_.packed_views.fixed_candidate_ids != nullptr && batch == 1 && block_size == full_block_size);
   Tensor& candidate_ids = fixed_single_request_
                               ? *step_tensors_.candidate_ids
                               : (use_packed_outputs
@@ -2488,6 +2586,43 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   // generation of the buffers those launches recorded addresses for, and whether every sequence's
   // KV length is past kDflash2LongKvLength (see the attention metadata below).
   const bool long_kv = static_cast<int64_t>(layout.min_kv_len) > kDflash2LongKvLength;
+  // The layers that read the target's cache see one sequence per draft block: its committed rows and the block's own.
+  AttentionMetadataValues target_metadata{};
+  size_t target_columns = 0;
+  if (ReadsTargetCache()) {
+    std::vector<int32_t> past(batch), cumulative(batch + 1, 0);
+    size_t longest = 1, shortest = batch == 0 ? 1 : std::numeric_limits<size_t>::max();
+    for (size_t slot = 0; slot < batch; ++slot) {
+      const auto& feed = feeds[block_feed_indices[slot]];
+      const size_t committed = CheckedAdd(feed.first_position, feed.aux_row_count, "Drafter target KV length");
+      past[slot] = CheckedMetadataValue(committed, "Drafter target KV length");
+      cumulative[slot + 1] = CheckedMetadataValue((slot + 1) * block_size, "Drafter target query rows");
+      longest = std::max(longest, committed + block_size);
+      shortest = std::min(shortest, committed + block_size);
+    }
+    target_columns = (longest - 1) / paged_block_size_ + 1;
+    if (graph_eligible) target_columns = GetGraphBlockTableColumns(target_columns, max_target_block_table_columns_);
+    std::vector<int32_t> table;
+    FillTargetBlockTable(feeds, block_feed_indices, block_size, target_columns, table);
+    Upload(step_tensors_.target_past_sequence_lengths, {static_cast<int64_t>(batch)}, past);
+    Upload(step_tensors_.target_cumulative_sequence_lengths, {static_cast<int64_t>(batch + 1)}, cumulative);
+    const std::vector<int64_t> table_shape{static_cast<int64_t>(batch), static_cast<int64_t>(target_columns)};
+    if (table == step_tensors_.last_target_block_table && step_tensors_.target_block_table &&
+        step_tensors_.last_target_block_table_columns == target_columns &&
+        step_tensors_.last_target_block_table_generation == buffer_generation_) {
+      StepTensor(step_tensors_.target_block_table, device, int32_type, table_shape);
+    } else {
+      Upload(step_tensors_.target_block_table, table_shape, table);
+      step_tensors_.last_target_block_table = std::move(table);
+      step_tensors_.last_target_block_table_columns = target_columns;
+      step_tensors_.last_target_block_table_generation = buffer_generation_;
+    }
+    target_metadata = {static_cast<int32_t>(block_size), CheckedMetadataValue(longest, "Drafter target KV length"),
+                       CheckedMetadataValue(shortest, "Drafter target KV length")};
+    if (graph_eligible) {
+      target_metadata = GetAttentionMetadataForGraphStep(target_metadata, target_columns, paged_block_size_);
+    }
+  }
   const size_t known_graph_shapes = graph_ids_.size();
   auto* annotation =
       graph_eligible
@@ -2496,7 +2631,8 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
                 (fixed_graph_step || padded_multislot_decode || padded_batch_decode_step)
                     ? 2 * block_size
                     : static_cast<size_t>(layout.max_query_len),
-                buffer_generation_, long_kv ? size_t{1} : size_t{0}})
+                buffer_generation_, long_kv ? size_t{1} : size_t{0}, block_size, target_columns,
+                static_cast<size_t>(target_metadata.max_kv_len_lower_bound)})
           : nullptr;
   const bool capture = annotation != nullptr;
   const int annotation_id = capture ? annotation->id : -1;
@@ -2589,6 +2725,24 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   if (anchor_row_index) {
     input_names.push_back(config_.inputs.anchor_row_index.c_str());
     inputs.push_back(anchor_row_index->GetOrtTensor());
+  }
+  if (ReadsTargetCache()) {
+    auto& target_bounds = StepTensor(step_tensors_.target_attention_metadata, GetDeviceInterface(DeviceType::CPU),
+                                     int32_type, {3});
+    const auto packed = PackAttentionMetadata(target_metadata);
+    std::copy(packed.begin(), packed.end(), target_bounds.GetDeviceSpan<int32_t>().CpuSpan().begin());
+    for (const auto& [name, tensor] :
+         {std::pair{kTargetPastLengthsInput, &step_tensors_.target_past_sequence_lengths},
+          std::pair{kTargetCumulativeLengthsInput, &step_tensors_.target_cumulative_sequence_lengths},
+          std::pair{kTargetBlockTableInput, &step_tensors_.target_block_table},
+          std::pair{kTargetAttentionMetadataInput, &step_tensors_.target_attention_metadata}}) {
+      input_names.push_back(name);
+      inputs.push_back((*tensor)->GetOrtTensor());
+    }
+  }
+  for (const auto& [name, value] : external_inputs_) {
+    input_names.push_back(name.c_str());
+    inputs.push_back(value);
   }
   std::vector<const char*> output_names;
   std::vector<OrtValue*> outputs;

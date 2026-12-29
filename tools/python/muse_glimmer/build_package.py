@@ -29,6 +29,7 @@ import math
 import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from onnx import TensorProto
@@ -71,7 +72,42 @@ SOFTCAP = 20.0
 BOS, EOS, PAD = 200000, [200001, 200008], 200018
 GLOBAL_LAYERS = [i for i in range(LAYERS) if (LAYERS - 1 - i) % 4 == 0]
 LOCAL_LAYERS = [i for i in range(LAYERS) if i not in GLOBAL_LAYERS]
-GROUPS = ("attn_qkv", "attn_gate", "attn_o", "mlp_up", "mlp_down")
+GROUP_MODULES = {
+    "attn_qkv": ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+    "attn_gate": ("self_attn.gate_proj",),
+    "attn_o": ("self_attn.o_proj",),
+    "mlp_up": ("mlp.gate_proj", "mlp.up_proj"),
+    "mlp_down": ("mlp.down_proj",),
+}
+GROUPS = tuple(GROUP_MODULES)
+
+
+class Int4Weight(NamedTuple):
+    """Rows of an INT4 weight: codes [N, K / 32, 16], two per byte, and scales [N, K / 32]."""
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+
+
+class Fp4Weight(NamedTuple):
+    """Rows of an NVFP4 weight: E2M1 codes [N, K / 2], two per byte, E4M3 scales [N, K / 16] and one global scale."""
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+    global_scale: float
+
+
+def take_rows(weight: Int4Weight | Fp4Weight | None, order) -> Int4Weight | Fp4Weight | None:
+    return weight and weight._replace(codes=weight.codes[order], scales=weight.scales[order])
+
+
+def cat_rows(parts: list) -> Int4Weight | Fp4Weight | None:
+    """The rows of a fused projection; NVFP4 parts must have been quantized with the same global scale."""
+    if any(p is None for p in parts):
+        return None
+    if isinstance(parts[0], Fp4Weight) and len({p.global_scale for p in parts}) != 1:
+        raise ValueError("the parts of a fused NVFP4 projection have different global scales")
+    return parts[0]._replace(codes=torch.cat([p.codes for p in parts]), scales=torch.cat([p.scales for p in parts]))
 
 
 @dataclass
@@ -96,6 +132,10 @@ class Recipe:
     lm_head_codes: str = ""
     # Directory of gptq.py output: INT4 groups take their codes and BF16 scales from layer_<i>.safetensors.
     int4_weights: str = ""
+    # Directory with layer_<i>.safetensors and lm_head.safetensors of NVFP4 weights under the tensor names of an NVFP4
+    # checkpoint (<module>.weight, .weight_scale, .weight_scale_2). The 4-bit groups and a 4-bit LM head then are
+    # MatMulBlockQuantizedFp4Weight nodes, which need ORT with that operator's activation attribute.
+    nvfp4_weights: str = ""
     kv_cache: str = "bf16"  # "bf16" or "int8" (symmetric per-channel, calibrated kv_scales JSON)
     kv_scales: str = ""
     # "int4": the 13 NoPE global layers keep a packed per-channel INT4 cache (uint8 [.., HEAD / 2], scales from
@@ -139,6 +179,8 @@ class Recipe:
             raise ValueError(f"kv_cache_global must be '' or 'int4', got {self.kv_cache_global!r}")
         if self.kv_cache == "int8" and not self.kv_scales:
             raise ValueError("kv_cache 'int8' needs kv_scales (kv_calibrate.py output)")
+        if self.nvfp4_weights and (self.int4_weights or self.lm_head_codes):
+            raise ValueError("nvfp4_weights excludes int4_weights and lm_head_codes")
         if self.kv_cache_global == "int4" and not self.kv_scales_global:
             raise ValueError("kv_cache_global 'int4' needs kv_scales_global (kv_calibrate.py --qmax 7 --layers global)")
 
@@ -246,7 +288,20 @@ class GlimmerBuilder:
         if f"{group}.qweight" not in self._codes:
             raise ValueError(f"{self.recipe.int4_weights} has no INT4 codes for layer {layer} {group}")
         packed, scales = self._codes[f"{group}.qweight"], self._codes[f"{group}.scales"]
-        return packed.reshape(packed.shape[0], -1, 16), scales
+        return Int4Weight(packed.reshape(packed.shape[0], -1, 16), scales)
+
+    def fp4_weight(self, file: str, modules: list[str]) -> Fp4Weight:
+        """The rows of `modules` of an NVFP4 weight file, one after the other."""
+        if getattr(self, "_fp4_file", None) != file:
+            self._fp4 = load_file(str(Path(self.recipe.nvfp4_weights) / file))
+            self._fp4_file = file
+        t = self._fp4
+        return cat_rows(
+            [
+                Fp4Weight(t[f"{m}.weight"], t[f"{m}.weight_scale"].view(torch.uint8), float(t[f"{m}.weight_scale_2"]))
+                for m in modules
+            ]
+        )
 
     def linear(
         self,
@@ -259,12 +314,29 @@ class GlimmerBuilder:
         codes=None,
         activation: str = "",
     ) -> str:
-        """y = x @ weight^T for a checkpoint weight [N, K]; x is BF16 (FP16 if fp16). codes: precomputed INT4.
+        """y = x @ weight^T for a checkpoint weight [N, K]; x is BF16 (FP16 if fp16). codes: precomputed 4-bit weights.
 
-        activation="swiglu" fuses the SwiGLU of rows already in swiglu_block4_order (INT4 MatMulNBits only).
+        activation="swiglu" fuses the SwiGLU of rows already in swiglu_block4_order (4-bit weights only).
         """
         g = self.g
         n, k = weight.shape
+        if isinstance(codes, Fp4Weight):
+            if codes.codes.shape != (n, k // 2) or codes.scales.shape != (n, k // 16):
+                raise ValueError(f"{name}: NVFP4 weight {tuple(codes.codes.shape)} does not fit [{n}, {k}]")
+            self.count(group, codes.codes.numel() + codes.scales.numel())
+            return g.op(
+                "MatMulBlockQuantizedFp4Weight",
+                [
+                    x,
+                    g.init(f"{name}.fp4", codes.codes),
+                    g.init(f"{name}.block_scales", codes.scales),
+                    g.init(f"{name}.global_scale", torch.tensor(codes.global_scale, dtype=torch.float32)),
+                ],
+                f"{name}/MatMulFp4",
+                domain=MS,
+                block_size=16,
+                **({"activation": activation} if activation else {}),
+            )
         if bits == 16:
             dtype = torch.float16 if fp16 else torch.bfloat16
             wt = g.init(f"{name}.weight_t", weight.t().contiguous().to(dtype))
@@ -273,12 +345,12 @@ class GlimmerBuilder:
         block = self.recipe.block_size
         scale_dtype = torch.float16 if fp16 else torch.bfloat16
         if codes is not None:
-            if bits != 4 or block != 32 or codes[0].shape != (n, k // 32, 16) or codes[1].dtype != scale_dtype:
+            if bits != 4 or block != 32 or codes.codes.shape != (n, k // 32, 16) or codes.scales.dtype != scale_dtype:
                 raise ValueError(
-                    f"{name}: GPTQ codes {tuple(codes[0].shape)} / {codes[1].dtype} scales do not fit {bits}-bit "
-                    f"[{n}, {k}] with {scale_dtype} activations"
+                    f"{name}: GPTQ codes {tuple(codes.codes.shape)} / {codes.scales.dtype} scales do not fit "
+                    f"{bits}-bit [{n}, {k}] with {scale_dtype} activations"
                 )
-            packed, scales = codes[0], short_scales(codes[1])
+            packed, scales = codes.codes, short_scales(codes.scales)
         else:
             packed, scales = quantize_blockwise(weight, bits, block, scale_dtype)
         attrs = {}
@@ -402,8 +474,7 @@ class GlimmerBuilder:
         wgate = c.layer(i, "self_attn.gate_proj.weight")
         packed_gate = r.fused and r.packed_gate and r.bits(i, "attn_qkv") == r.bits(i, "attn_gate")
         if packed_gate:
-            cq, cg = self.codes_for(i, "attn_qkv"), self.codes_for(i, "attn_gate")
-            codes = None if cq is None else (torch.cat([cq[0], cg[0]]), torch.cat([cq[1], cg[1]]))
+            codes = cat_rows([self.codes_for(i, "attn_qkv"), self.codes_for(i, "attn_gate")])
             qkv = self.linear(
                 x, torch.cat([wqkv, wgate]), r.bits(i, "attn_qkv"), f"{name}.qkvg_proj", "attn_qkv", codes=codes
             )
@@ -489,9 +560,9 @@ class GlimmerBuilder:
         bits, codes = r.bits(i, "mlp_up"), self.codes_for(i, "mlp_up")
         if r.fused_swiglu and bits == 4:
             order = swiglu_block4_order(wgu.shape[0])
-            if codes is not None:
-                codes = (codes[0][order], codes[1][order])
-            act = self.linear(x, wgu[order], bits, f"{name}.gate_up_proj", "mlp_up", codes=codes, activation="swiglu")
+            act = self.linear(
+                x, wgu[order], bits, f"{name}.gate_up_proj", "mlp_up", codes=take_rows(codes, order), activation="swiglu"
+            )
         else:
             gu = self.linear(x, wgu, bits, f"{name}.gate_up_proj", "mlp_up", codes=codes)
             act = g.op("SwiGLU", [gu], f"{name}/SwiGLU", domain=MS)
@@ -504,8 +575,13 @@ class GlimmerBuilder:
             codes=self.codes_for(i, "mlp_down"),
         )
 
-    def codes_for(self, i: int, group: str):
-        return self.int4_codes(i, group) if self.recipe.bits(i, group) == 4 else None
+    def codes_for(self, i: int, group: str) -> Int4Weight | Fp4Weight | None:
+        if self.recipe.bits(i, group) != 4:
+            return None
+        if self.recipe.nvfp4_weights:
+            layer = f"model.language_model.layers.{i}"
+            return self.fp4_weight(f"layer_{i}.safetensors", [f"{layer}.{m}" for m in GROUP_MODULES[group]])
+        return self.int4_codes(i, group)
 
     # ---- whole model --------------------------------------------------------------------------
 
@@ -572,7 +648,9 @@ class GlimmerBuilder:
         if r.lm_head == 4 and r.lm_head_codes:
             # GPTQ head (lm_head_gptq.py): [N, K / 2] codes and FP16 scales, the head's activation type.
             head = load_file(r.lm_head_codes)
-            codes = (head["qweight"].reshape(head["qweight"].shape[0], -1, 16), head["scales"])
+            codes = Int4Weight(head["qweight"].reshape(head["qweight"].shape[0], -1, 16), head["scales"])
+        elif r.lm_head == 4 and r.nvfp4_weights:
+            codes = self.fp4_weight("lm_head.safetensors", ["lm_head"])
         raw = self.linear(
             rows, self.ckpt.get("lm_head.weight"), r.lm_head, "lm_head", "lm_head", fp16=fp16, codes=codes
         )

@@ -1415,6 +1415,25 @@ std::span<const std::shared_ptr<Block>> PagedKeyValueCache::RequestBlocks(
   return block_tables_[*index].Blocks();
 }
 
+std::pair<OrtValue*, OrtValue*> PagedKeyValueCache::LayerKeyValueTensors(int layer) const {
+  const auto name = ComposeKeyValueName(model_->config_->model.decoder.inputs.past_key_names, layer);
+  for (size_t i = 0; i < cache_.size(); ++i) {
+    if (cache_[i].key_cache_name != name) continue;
+    if (std::find(window_cache_indices_.begin(), window_cache_indices_.end(), i) != window_cache_indices_.end()) break;
+    return {cache_[i].key_cache.get(), cache_[i].value_cache.get()};
+  }
+  throw std::runtime_error("The target has no paged cache of the whole sequence for layer " + std::to_string(layer) + ".");
+}
+
+std::vector<int32_t> PagedKeyValueCache::ReserveScratchBlocks(size_t count) {
+  if (vmm_enabled_) {
+    throw std::runtime_error("A demand-paged cache has no scratch blocks for a drafter that reads it.");
+  }
+  std::vector<int32_t> blocks(count);
+  std::iota(blocks.begin(), blocks.end(), static_cast<int32_t>(block_pool_->Withdraw(count)));
+  return blocks;
+}
+
 std::vector<std::unique_ptr<Tensor>> PagedKeyValueCache::WindowCacheViews() const {
   std::vector<std::unique_ptr<Tensor>> views;
   views.reserve(window_cache_indices_.size() * 2 + window_scale_indices_.size());

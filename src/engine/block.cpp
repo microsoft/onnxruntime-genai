@@ -136,6 +136,17 @@ std::vector<std::shared_ptr<Block>> BlockPool::ReserveBlocks(size_t num_slots) {
   return AllocateBlocks(num_slots, /*mark_slots_used=*/false);
 }
 
+size_t BlockPool::Withdraw(size_t count) {
+  if (allocated_block_count_ != 0 || count >= capacity_) {
+    throw std::logic_error("Blocks can only be withdrawn from an unused pool that keeps at least one block.");
+  }
+  capacity_ -= count;
+  blocks_.resize(capacity_);
+  validation_marks_.resize(capacity_);
+  validation_counts_.resize(capacity_);
+  return capacity_;
+}
+
 void BlockPool::Free(const std::vector<std::shared_ptr<Block>>& blocks) {
   ValidateFree(blocks);
   FreeValidated(blocks);
