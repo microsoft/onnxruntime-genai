@@ -12,6 +12,7 @@
 #include "pixtral_vision_state.h"
 #include "qwen_vl_state.h"
 #include <algorithm>
+#include <atomic>
 #include <future>
 #include <numeric>
 #include <utility>
@@ -84,7 +85,19 @@ MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config,
   if (vision) {
     vision_session_options_ = OrtSessionOptions::Create();
     vision_device_ = CreateSessionOptionsFromConfig(config_->model.vision.session_options.has_value() ? config_->model.vision.session_options.value() : config_->model.decoder.session_options, *vision_session_options_, true, /*disable_graph_capture=*/true);
-    vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+    // HIP-EP can defer the vision weights when the decoder's expert tables
+    // exceed the device budget. Match sessions per model instance, even when
+    // two copies of the same model use different budgets on the same GPU.
+    const auto& type = config_->model.type;
+    if ((type == "qwen3_5" || type == "qwen3_5_moe" || type == "qwen4_exp") &&
+        p_device_->GetType() == DeviceType::AMDGPU && vision_device_->GetType() == DeviceType::AMDGPU) {
+      static std::atomic<uint64_t> next_id{1};
+      const auto id = std::to_string(next_id.fetch_add(1, std::memory_order_relaxed));
+      session_options_->AddConfigEntry("hip_ep.decoder_id", id.c_str());
+      vision_session_options_->AddConfigEntry("hip_ep.vision_for", id.c_str());
+    } else {
+      vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+    }
   }
 
   if (speech) {
@@ -111,6 +124,9 @@ MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config,
         ort_env, config_->model.engram.filename, engram_session_options_.get());
   }
   decoder_session_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
+  if (vision && !vision_session_) {
+    vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+  }
 
   const auto& audio_output = config_->model.audio_output;
   if (!audio_output.depthformer.filename.empty() || !audio_output.embedding.filename.empty()) {
