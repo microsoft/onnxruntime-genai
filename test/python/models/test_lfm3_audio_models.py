@@ -26,7 +26,7 @@ import onnxruntime_genai as og
 import pytest
 from _test_utils import is_webgpu_ep_available
 from test_lfm2_audio_models import _reference_resample, _synthetic_signal, _write_wav
-from test_lfm3_vl_models import _png
+from test_lfm3_vl_models import _builder_tests, _png, _with_graph_capture
 
 AUDIO_MARKER = "<|audio|>"
 AUDIO_TOKEN_ID = 260
@@ -365,10 +365,13 @@ def test_lfm3_audio_refuses_an_embedding_input_of_another_type(test_data_path, t
         og.Model(os.fspath(model_dir)).create_multimodal_processor()
 
 
-def _generator(model, inputs, chunk_size=None, max_length=4096):
+def _generator(model, inputs, chunk_size=None, max_length=4096, min_length=0):
     params = og.GeneratorParams(model)
     params.set_search_options(
-        do_sample=False, max_length=max_length, **({"chunk_size": chunk_size} if chunk_size else {})
+        do_sample=False,
+        max_length=max_length,
+        min_length=min_length,
+        **({"chunk_size": chunk_size} if chunk_size else {}),
     )
     generator = og.Generator(model, params)
     generator.set_inputs(inputs)
@@ -668,3 +671,98 @@ def test_lfm3_audio_decoder_on_another_provider_matches_cpu(test_data_path, tmp_
     tokens, features = _generate_on(model_dir, clips, provider, num_tokens=8)
     np.testing.assert_array_equal(tokens, expected_tokens)
     np.testing.assert_allclose(features, expected_features, rtol=0, atol=1e-4)
+
+
+def _build_stand_in_pipeline(test_data_path, tmp_path, ep, io_dtype, extra_options):
+    """The builder's lfm3_audio pipeline for the stand-in checkpoint of the builder tests, with this model's tokenizer."""
+    builder_tests = _builder_tests("test_lfm3_audio")
+    config = builder_tests.stand_in_config(tmp_path)
+    config.audio_token_id = AUDIO_TOKEN_ID
+    builder_tests.write_extractor(tmp_path)
+    hf_model = builder_tests.stand_in_model()
+    model = builder_tests.LFM3AudioModel(
+        config, io_dtype, io_dtype, ep, os.fspath(tmp_path / "cache"), {"exclude_embeds": True, **extra_options}
+    )
+    model.embedding.load_weights = lambda input_path: hf_model
+    model.make_model("")
+    output = tmp_path / "model"
+    output.mkdir()
+    model.save_model(os.fspath(output))
+    model.make_genai_config(config, {}, os.fspath(output))
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        shutil.copy(Path(_model_path(test_data_path)) / name, output / name)
+    return output, config
+
+
+def _generate_stand_in(model, clips, chunk_size, follow=None):
+    """The generator after 24 greedy steps over the clips, and each step's logits. The search never takes <|audio|>,
+    which the embedding model fails on without features. Given follow, it reads those logits instead of the model's, so
+    a run takes another run's tokens even at an fp16 near tie."""
+    inputs = model.create_multimodal_processor()("Hi" + AUDIO_MARKER * len(clips), audios=og.Audios.open(*clips))
+    max_length = inputs["input_ids"].as_numpy().shape[1] + 24
+    # No EOS before max_length, so every run takes all 24 steps
+    generator = _generator(model, inputs, chunk_size, max_length, min_length=max_length)
+    logits = []
+    while not generator.is_done():
+        logits.append(generator.get_logits())
+        search_logits = (logits[-1] if follow is None else follow[len(logits) - 1]).copy()
+        search_logits[..., AUDIO_TOKEN_ID] = np.finfo(np.float32).min
+        generator.set_logits(search_logits)
+        generator.generate_next_token()
+    return generator, np.stack(logits)
+
+
+# The clips give 32 tokens against the stand-in's 4-token window, so the prompt, its chunks and every step evict from
+# the window.
+@pytest.mark.parametrize("chunk_size", [None, 8])
+@pytest.mark.parametrize("ep", ["cpu", "cuda"])
+def test_lfm3_audio_window_sized_kv_caches_match_full_caches(test_data_path, tmp_path, ep, chunk_size):
+    if ep == "cuda" and not og.is_cuda_available():
+        pytest.skip("needs the CUDA build of onnxruntime_genai")
+    builder_tests = _builder_tests("test_lfm3_audio")
+    import test_lfm3  # noqa: PLC0415
+
+    io_dtype = builder_tests.FP16 if ep == "cuda" else builder_tests.FP32
+    sliding_layer = builder_tests.LAYER_TYPES.index("sliding_attention")
+    clips = _clips(tmp_path, 16000, 24000)
+
+    def generate(name, extra_options, follow=None):
+        (tmp_path / name).mkdir()
+        output, config = _build_stand_in_pipeline(test_data_path, tmp_path / name, ep, io_dtype, extra_options)
+        generator, logits = _generate_stand_in(og.Model(os.fspath(output)), clips, chunk_size, follow)
+        sliding_length = generator.get_input(f"past_key_values.{sliding_layer}.key").shape[2]
+        return generator.get_sequence(0).copy(), logits, sliding_length, config.text_config.sliding_window
+
+    expected_sequence, expected_logits, full_length, _ = generate("full", {"windowed_kv_cache": False})
+    # On CUDA a one-ulp fp16 difference between the caches can flip a near tie.
+    sequence, logits, sliding_length, window = generate("windowed", {}, follow=None if ep == "cpu" else expected_logits)
+
+    assert sliding_length == window + test_lfm3.CACHE_SLACK[ep]
+    assert full_length == len(expected_sequence)
+    np.testing.assert_array_equal(sequence, expected_sequence)
+    np.testing.assert_allclose(logits, expected_logits, rtol=0, atol=test_lfm3.ATOL[ep])
+
+
+def _cuda_export(test_data_path, tmp_path, extra_options):
+    if not og.is_cuda_available():
+        pytest.skip("needs the CUDA build of onnxruntime_genai")
+    fp16 = _builder_tests("test_lfm3_audio").FP16
+    return _build_stand_in_pipeline(test_data_path, tmp_path, "cuda", fp16, extra_options)[0]
+
+
+def test_lfm3_audio_window_sized_kv_caches_refuse_cuda_graph_capture(test_data_path, tmp_path):
+    model = _with_graph_capture(_cuda_export(test_data_path, tmp_path, {}), "1")
+    with pytest.raises(RuntimeError, match="window-sized KV caches"):
+        og.Generator(model, og.GeneratorParams(model))
+
+
+# The prompt, whole or in chunks, runs without capture; the steps after it replay the captured decoder.
+@pytest.mark.parametrize("chunk_size", [None, 8])
+def test_lfm3_audio_cuda_graph_capture_matches_no_capture(test_data_path, tmp_path, chunk_size):
+    output = _cuda_export(test_data_path, tmp_path, {"enable_cuda_graph": True})
+    import test_lfm3  # noqa: PLC0415
+
+    clips = _clips(tmp_path, 16000, 24000)
+    _, expected_logits = _generate_stand_in(_with_graph_capture(output, "0"), clips, chunk_size)
+    _, logits = _generate_stand_in(_with_graph_capture(output, "1"), clips, chunk_size, follow=expected_logits)
+    np.testing.assert_allclose(logits, expected_logits, rtol=0, atol=test_lfm3.ATOL["cuda"])
