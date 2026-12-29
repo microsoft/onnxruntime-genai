@@ -1269,6 +1269,34 @@ compaction descriptors per decoder layer plus one for `aux_hidden_states`, and o
 per fixed-state tensor per active request. Each allocation is rounded up separately to 2 MiB.
 An explicit `num_blocks` pins the pool and must leave that headroom itself.
 
+### Short draft blocks and drafters that read the target's cache
+
+Two optional parts of a block drafter's graph lower its cost. The Engine detects both from the graph's inputs; there is nothing to
+configure.
+
+**Short blocks.** With `input_ids` of rank 2, `[drafting requests, rows per block]`, the graph computes draft blocks of any length.
+That needs a causal block, whose first rows do not depend on the later ones. The Engine then runs 4 or 8 rows when no request of
+the step verifies more than 3 or 7 drafts, as with `max_verify_rows` and four or two requests, and `block_size` rows otherwise.
+`draft_candidate_ids` and `draft_scores` have one draft per row behind the first. Four requests with three drafts each compute 16
+rows instead of 64.
+
+**Layers that read the target's cache.** Such a layer has no cache of its own. Its block rows attend to the target's keys and values
+of one full-attention layer, so it sees the whole context without any work per context token. For every target layer `<i>` that it
+reads, the graph has the inputs `target_key.<i>` and `target_value.<i>` with the shape and type of the target's cache tensors, and
+once for all layers, with one sequence per drafting request:
+
+| Input | Shape | Contents |
+|---|---|---|
+| `target_past_sequence_lengths` | `[requests]` | committed rows of the request |
+| `target_cumulative_sequence_lengths` | `[requests + 1]` | block rows, cumulative |
+| `target_block_table` | `[requests, columns]` | the request's cache blocks, then a scratch block |
+| `target_attention_metadata` | `[3]`, CPU | bounds as for the target's `attention_metadata` |
+
+`PagedAttention` appends the keys and values of the block's rows behind the committed ones. They go into free rows of the request's
+last cache block, which the next verify step overwrites, and from there into a scratch block. The Engine takes one scratch block per
+request of a step out of the target's pool when it starts. A step that only ingests context cannot skip the block rows of such a
+drafter (`context_only_steps` has no effect), because its attention takes no empty batch.
+
 ### Engine-hosted MTP head: operational contract
 
 `model.mtp` turns the head on automatically for every request the dynamic Engine decodes when
