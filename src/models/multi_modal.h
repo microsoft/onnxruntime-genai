@@ -29,6 +29,10 @@
 
 namespace Generators {
 
+// Returns true when vision must wait for the paired decoder session.
+bool ConfigureHipEpVisionPair(const std::string& model_type, DeviceType decoder_device, DeviceType vision_device,
+                              OrtSessionOptions& decoder_options, OrtSessionOptions& vision_options);
+
 struct MultiModalLanguageModel : Model {
   static std::shared_ptr<Model> Create(std::unique_ptr<Config> config, OrtEnv& ort_env, bool vision, bool speech);
 

@@ -175,6 +175,8 @@ TEST(SharedInitializerTests, MultiModalEmbeddingSessionViewsTheDecodersCopy) {
   ScopedModelDir model_dir;
   Generators::MultiModalLanguageModel model{MultiModalConfigFor(nullptr, model_dir), Generators::GetOrtEnv(),
                                             /*vision=*/false, /*speech=*/false};
+  EXPECT_EQ(model.vision_session_, nullptr);
+  EXPECT_FALSE(model.session_options_->HasConfigEntry("hip_ep.decoder_id"));
   ASSERT_EQ(model.shared_initializer_entries_.size(), 2u);
   EXPECT_EQ(model.shared_initializer_entries_[0], model.shared_initializer_entries_[1]);
   const std::vector<float> expected{2, 3, 4, 5, 6, 7};

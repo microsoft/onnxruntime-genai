@@ -10,10 +10,55 @@
 #include <gtest/gtest.h>
 
 #include "models/model.h"
+#include "models/multi_modal.h"
 #include "models/io/embeddings.h"
 #include "models/io/hidden_states.h"
 
 namespace {
+
+TEST(MultiModalDevicePlacementTests, HipEpPairsEachQwenInstanceBeforeCreatingVision) {
+  Ort::InitApi();
+  using Generators::DeviceType;
+  auto read = [](OrtSessionOptions& options, const char* key) {
+    size_t size{};
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, nullptr, &size));
+    std::string value(size, '\0');
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, value.data(), &size));
+    return std::string(value.c_str());
+  };
+  for (const auto* type : {"qwen3_5", "qwen3_5_moe", "qwen4_exp"}) {
+    auto pair = [&] {
+      auto decoder = OrtSessionOptions::Create();
+      auto vision = OrtSessionOptions::Create();
+      EXPECT_TRUE(Generators::ConfigureHipEpVisionPair(type, DeviceType::AMDGPU, DeviceType::AMDGPU,
+                                                       *decoder, *vision));
+      const auto id = read(*decoder, "hip_ep.decoder_id");
+      EXPECT_FALSE(id.empty());
+      EXPECT_EQ(id, read(*vision, "hip_ep.vision_for"));
+      EXPECT_FALSE(vision->HasConfigEntry("hip_ep.decoder_id"));
+      EXPECT_FALSE(decoder->HasConfigEntry("hip_ep.vision_for"));
+      return id;
+    };
+    const auto first = pair();
+    EXPECT_NE(first, pair()) << type;
+  }
+}
+
+TEST(MultiModalDevicePlacementTests, UnpairedSessionsKeepVisionFirst) {
+  Ort::InitApi();
+  using Generators::DeviceType;
+  auto check = [](const char* type, DeviceType text, DeviceType image) {
+    auto decoder = OrtSessionOptions::Create();
+    auto vision = OrtSessionOptions::Create();
+    EXPECT_FALSE(Generators::ConfigureHipEpVisionPair(type, text, image, *decoder, *vision));
+    EXPECT_FALSE(decoder->HasConfigEntry("hip_ep.decoder_id"));
+    EXPECT_FALSE(vision->HasConfigEntry("hip_ep.vision_for"));
+  };
+  check("qwen4_exp", DeviceType::CPU, DeviceType::CPU);
+  check("qwen3_5_moe", DeviceType::CPU, DeviceType::AMDGPU);
+  check("qwen3_5", DeviceType::AMDGPU, DeviceType::CPU);
+  check("gemma4", DeviceType::AMDGPU, DeviceType::AMDGPU);
+}
 
 struct PlacementTestModel : Generators::Model {
   PlacementTestModel() : Model{std::make_unique<Generators::Config>()} {}
