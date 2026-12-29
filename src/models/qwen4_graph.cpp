@@ -40,35 +40,10 @@
 #include <immintrin.h>
 #endif
 #include <iostream>
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif !defined(QWEN4_GRAPH_NO_POSIX)
-#include <dlfcn.h>
-#endif
 
 namespace Generators {
 
 namespace {
-
-Qwen4OrtSetElasticReclaimFn ResolveOrtCudaElasticReclaimSymbol() noexcept {
-#if defined(_WIN32)
-  HMODULE mod = GetModuleHandleW(L"onnxruntime_providers_cuda.dll");
-  if (!mod) return nullptr;
-  return reinterpret_cast<Qwen4OrtSetElasticReclaimFn>(
-      GetProcAddress(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
-#elif !defined(QWEN4_GRAPH_NO_POSIX)
-  return reinterpret_cast<Qwen4OrtSetElasticReclaimFn>(
-      dlsym(RTLD_DEFAULT, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
-#else
-  return nullptr;
-#endif
-}
 
 using Clock = std::chrono::steady_clock;
 
@@ -4720,6 +4695,13 @@ void Qwen4GraphEngine::RunTarget(int rows, int phase, const Qwen4PromptRunHints*
 
 void Qwen4GraphEngine::RunTarget(Direction& direction, const Qwen4PromptRunHints* prompt,
                                  Qwen4SlotMask participants) {
+  std::unique_ptr<OrtRunOptions> handoff_options;
+  if (prompt && prompt->handoff_done) {
+    // The step-prefill path uses decode bindings, but CUDA graph replay skips ORT's run-config processing.
+    handoff_options = OrtRunOptions::Create();
+    handoff_options->AddConfigEntry("gpu_graph_id", "-1");
+    handoff_options->AddConfigEntry("disable_synchronize_execution_providers", "1");
+  }
   if (stage0_) {
     const int r_idx = std::clamp(active_target_rows_ > 0 ? active_target_rows_ - 1 : verify_rows_ - 1,
                                  0, kMaxVerifyRows - 1);
@@ -4739,7 +4721,7 @@ void Qwen4GraphEngine::RunTarget(Direction& direction, const Qwen4PromptRunHints
       // Host fence: the Stage 0 Run must not start before its inputs have landed. Device-side ordering alone was
       // observed to race on split pipelines (nondeterministic Stage 0 output on a non-P2P pair).
       plane_.Check(plane_.stream_sync(stage0_->stream), "stage0 inputs landed");
-      OrtRunOptions* s0_options = SelectQwen4TargetRunOptions(
+      OrtRunOptions* s0_options = handoff_options ? handoff_options.get() : SelectQwen4TargetRunOptions(
           run_hints_, s0_dir.run_options.get(), offload_warmup_run_options_.get(), s0_dir.warmup_captured);
       RunSession(*model_.session_target_stage0_, s0_options, *s0_dir.binding, prompt, participants);
       plane_.Check(plane_.memcpy_peer(stage0_->bridge_in_arena[r_idx].data(), stage1_device_id_,
@@ -4754,15 +4736,15 @@ void Qwen4GraphEngine::RunTarget(Direction& direction, const Qwen4PromptRunHints
   }
   OrtRunOptions* options = TakeReleaseRunOptions();
   if (!options) {
-    options = SelectQwen4TargetRunOptions(run_hints_, direction.run_options.get(), offload_warmup_run_options_.get(),
-                                          direction.warmup_captured);
+    options = handoff_options ? handoff_options.get() : SelectQwen4TargetRunOptions(
+        run_hints_, direction.run_options.get(), offload_warmup_run_options_.get(), direction.warmup_captured);
   }
   RunSession(*model_.session_target_, options, *direction.binding, prompt, participants);
 }
 
 void Qwen4GraphEngine::RunSession(OrtSession& session, OrtRunOptions* run_options, const OrtIoBinding& binding,
                                   const Qwen4PromptRunHints* prompt, Qwen4SlotMask participants) {
-  if (run_options != nullptr) run_hints_.ApplyRunConfigEntries(*run_options);
+  if (run_options != nullptr) run_hints_.ApplyRunConfigEntries(*run_options, prompt);
   RunWithQwen4OrtHints(run_hints_, prompt, [&] { session.Run(run_options, binding); }, participants);
 }
 
@@ -5185,7 +5167,6 @@ void Qwen4GraphEngine::StepPrefill(std::span<const int32_t> tokens) {
   EnsureKvPhysicalCapacity(ledger_.Length() + n + static_cast<size_t>(R + 8));
   MutedPrefill(true);
   const size_t base = ledger_.Length();
-  const Qwen4PromptRunHints prompt_run{run_hints_.ExpectedPrefillTokens(), 0};
   {
     std::vector<int64_t> chunk(n + R, 0);  // trailing 0 = dummy rows of a partial tail
     for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
@@ -5207,6 +5188,7 @@ void Qwen4GraphEngine::StepPrefill(std::span<const int32_t> tokens) {
       void* cout = (step == static_cast<size_t>(R) && r == R - 1) ? ctx_commit_.data() : (ctx_a_.data() + 16 * r);
       PrepRow(R, r, tp + 8 * (gi + r), pp + 8 * (gi + r), 0, cin, cout);
     }
+    const Qwen4PromptRunHints prompt_run{run_hints_.ExpectedPrefillTokens(), 0, run_hints_.CompletesPrompt(gi + step)};
     RunTarget(R, ledger_.Bank(), &prompt_run);
     Direction& d = dirs_[R - 1][ledger_.Bank()];
     plane_.or_status(stream_, d.status, static_cast<int>(d.status_count), ctl_.data());
@@ -6212,6 +6194,7 @@ void Qwen4GraphEngine::BeginDecodeSlot(size_t slot_idx, bool want_more) {
   if (slot_decode_started_[s]) throw std::logic_error("qwen4_graph: slot decoding already started");
   if (slot_ledgers_[s].Length() == 0) throw std::logic_error("qwen4_graph: BeginDecodeSlot before prompt was ingested");
   slot_decode_started_[s] = true;
+  run_hints_.ExpectPrefillTokens(slot_idx, 0);
   if (s == 0) decode_started_ = true;
   if (!want_more) {
     MuteSlot(s);
@@ -8216,12 +8199,13 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     const int parsed = std::atoi(vmm_init_env.c_str());
     if (parsed >= 1024) vmm_initial_kv_tokens_ = static_cast<size_t>(parsed);
   }
-  ort_set_elastic_reclaim_fn_ = ResolveOrtCudaElasticReclaimSymbol();
   if (vmm_kv_requested && !elastic_kv && plane_->SupportsVmm() &&
       static_cast<size_t>(budget_kv_capacity) >= 1024) {
     size_t gran_probe = 0;
     if (plane_->vmm_granularity(p_device_->GetDeviceId(nullptr), &gran_probe) == 0 && gran_probe > 0) {
       vmm_kv_enabled_ = true;
+      ort_set_elastic_reclaim_fn_ = reinterpret_cast<Qwen4OrtSetElasticReclaimFn>(
+          Qwen4FindCudaEpSymbol("OrtCudaMoeSetDeviceElasticReclaimBytes"));
     }
   }
   int kv_elem_bytes = 0;

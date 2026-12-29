@@ -958,7 +958,7 @@ void* Qwen4FindCudaEpSymbol(const char* symbol) {
       if (fn != nullptr) return fn;
     }
   }
-  return nullptr;
+  return dlsym(RTLD_DEFAULT, symbol);
 #else
   (void)symbol;
   return nullptr;

@@ -873,7 +873,8 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
     const size_t run = release ? kReleaseRunTokens : NextQwen4PromptRun(n - lo, chunk_tokens);
     const size_t m = std::min({run, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
     last_m = m;
-    const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
+    const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m),
+                                         run_hints_.CompletesPrompt(pos + m, Qwen4SlotBit(static_cast<size_t>(slot)))};
     plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_slot(slot) + 8 * pos, static_cast<int>(m),
                                  ctx_commit_slot(slot), ctx_b_slot(slot), f.ples.data()),
                  "slot ple_rows");
@@ -1066,6 +1067,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
   if (ReadCtlSlot(slot, 5) != 0) CheckDeviceStatus("unified prefill", nullptr);
   slot_pending_[slot] = static_cast<int32_t>(stage_host_[4]);
   MutedPrefillSlot(slot, false);
+  run_hints_.EndPromptChunk(static_cast<size_t>(slot), slot_ledgers_[slot].Length());
   if (slot == 0) {
     ledger_ = slot_ledgers_[0];
     pending_ = slot_pending_[0];
@@ -1200,7 +1202,8 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
     const size_t m = std::min(max_m, n - lo);
     const size_t total_m = static_cast<size_t>(B_p) * m;
     last_m = m;
-    const Qwen4PromptRunHints prompt_run{max_expected, PromptChunkCompactExperts(pos, total_m)};
+    const Qwen4PromptRunHints prompt_run{max_expected, PromptChunkCompactExperts(pos, total_m),
+                                         run_hints_.CompletesPrompt(pos + m, participants)};
 
     for (int b = 0; b < B_p; ++b) {
       const int s = first_slot + b;
@@ -1420,6 +1423,7 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
     if (ReadCtlSlot(s, 5) != 0) CheckDeviceStatus("unified prefill", nullptr);
     slot_pending_[s] = static_cast<int32_t>(next_tok_host[static_cast<size_t>(b) * tok_rows + last_tok_idx]);
     MutedPrefillSlot(s, false);
+    run_hints_.EndPromptChunk(static_cast<size_t>(s), slot_ledgers_[s].Length());
     if (s == 0) {
       ledger_ = slot_ledgers_[0];
       pending_ = slot_pending_[0];
@@ -1577,7 +1581,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         const int b = static_cast<int>(c_idx & 1);
         const auto [lo_c, m_c] = chunks[c_idx];
         const size_t pos_c = base + lo_c;
-        f.stage0_run_options->AddConfigEntry("ep.cuda.qmoe_in_warmup", run_hints_.InWarmup() ? "1" : "0");
+        const Qwen4PromptRunHints prompt_run{total_expected, 0, run_hints_.CompletesPrompt(pos_c + m_c)};
+        run_hints_.ApplyRunConfigEntries(*f.stage0_run_options, &prompt_run);
         f.stage0_run_options->AddConfigEntry("ep.cuda.qmoe_prefill_new_turn",
                                              (c_idx == 0 && base == 0 && !run_hints_.InWarmup()) ? "1" : "0");
         f.stage0_run_options->AddConfigEntry("ep.cuda.qmoe_prefill_total_tokens",
@@ -1819,7 +1824,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
             binding->BindOutput(name.c_str(), *memory_info_);
           }
         }
-        run_hints_.ApplyRunConfigEntries(*f.run_options);
+        const Qwen4PromptRunHints prompt_run{total_expected, 0, run_hints_.CompletesPrompt(pos + m)};
+        run_hints_.ApplyRunConfigEntries(*f.run_options, &prompt_run);
         f.dense->Run(f.run_options.get(), *binding);
         if (lo_c + m == n) SaveSamplingLogits(*binding, 0,
                                               std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
@@ -1863,7 +1869,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       const size_t run = release ? kReleaseRunTokens : NextQwen4PromptRun(n - lo, chunk_tokens);
       const size_t m = std::min({run, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
       last_m = m;
-      const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
+      const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m),
+                                           run_hints_.CompletesPrompt(pos + m)};
       plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_.data() + 8 * pos, static_cast<int>(m),
                                    ctx_commit_.data(), ctx_b_.data(), f.ples.data()),
                    "ple_rows");
@@ -2206,7 +2213,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       max_m = std::min<size_t>(max_m, 2048);
     }
     const size_t m = std::min(max_m, n - lo);
-    const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
+    const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m),
+                                         run_hints_.CompletesPrompt(pos + m)};
     plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_.data() + 8 * pos, static_cast<int>(m),
                                  ctx_commit_.data(), ctx_b_.data(), f.ples.data()),
                  "ple_rows");
@@ -2305,10 +2313,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
 // (+ pending rows and lengths). Mirrors handoff.py (HandoffWriter.write).
 void Qwen4GraphEngine::FastHandoff(size_t slot_idx) {
   FastPrefillState& f = *fast_;
-  if (f.unified) {
-    run_hints_.MarkHandoff(slot_idx);
-    return;
-  }
+  if (f.unified) return;
   if (slot_idx != 0) throw std::logic_error("qwen4_graph: the non-unified dense hand-off serves slot 0 only");
   const size_t P = ledger_.Length();
   if (ledger_.Bank() != 0) throw std::logic_error("qwen4_graph: the dense hand-off writes bank 0");
@@ -2379,7 +2384,6 @@ void Qwen4GraphEngine::FastHandoff(size_t slot_idx) {
   SyncStream();  // `lengths` lives on the stack
   f.states.clear();
   f.logits.reset();
-  run_hints_.MarkHandoff();
 }
 
 // Batched head prompt prefill: KV-only head model over rows p = 1..P-1 = (token p, target hidden p-1) in chunks, written to

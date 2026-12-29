@@ -2237,7 +2237,7 @@ void PrefillDflashSlotCall(Qwen4OrtRunHints& hints, size_t hint_slot, DflashSlot
   slot.prefilled += n;
   if (slot.prefilled == slot.prompt) {
     slot.run.last = slot.features.TakeSavedChunk();
-    hints.MarkHandoff(hint_slot);
+    hints.ExpectPrefillTokens(hint_slot, 0);
   }
 }
 

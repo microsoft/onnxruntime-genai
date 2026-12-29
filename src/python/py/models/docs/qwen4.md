@@ -222,6 +222,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
 - MoE offload requires an explicit `session.moe.offload.mode` of `required`, `auto`, `1` or `on` (case-insensitive).
   A budget alone does not enable offload, matching ORT's disabled default; `disabled`, `0` and `off` preserve that behavior.
   Only enabled offload changes target-graph selection, synthetic warmup options or session budgets.
+  When the prompt length is known, GenAI signals the final prefill run using `ep.cuda.qmoe_prefill_handoff_done`.
+  VMM-paged KV can reclaim GPU expert memory through the loaded CUDA provider when growing the cache, including
+  with `ORT_QWEN4_ELASTIC_KV=0`.
   By default, offload uses a fixed-layout estimate for the Flash-Next NVFP4 package. `ORT_QWEN4_ADAPTIVE_CTX_BUDGET`
   keeps it on when unset, empty, `1` or `true`, turns it off when `0` or `false`, and makes model creation fail on any
   other value. The estimate assumes 12 attention layers,

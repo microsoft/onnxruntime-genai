@@ -69,29 +69,40 @@ void Qwen4OrtEnvScope::Restore() noexcept {
   saved_.clear();
 }
 
-bool Qwen4OrtRunHints::ApplyRunConfigEntries(OrtRunOptions& options) const {
-  const char* value = warmup_ ? "1" : "0";
-  const char* current = Ort::api->GetRunConfigEntry(&options, Qwen4OrtRunEntry::kInWarmup);
-  if (current == nullptr || std::strcmp(current, value) != 0) {
-    options.AddConfigEntry(Qwen4OrtRunEntry::kInWarmup, value);
-    return true;
+bool Qwen4OrtRunHints::CompletesPrompt(size_t end, Qwen4SlotMask participants) const {
+  CheckParticipants(participants);
+  if (warmup_ || end == 0) return false;
+  for (size_t slot = 0; slot < slots_.size(); ++slot) {
+    const size_t expected = slots_[slot].expected_prompt_tokens;
+    if ((participants & Qwen4SlotBit(slot)) != 0 ? expected != end : expected != 0) return false;
   }
-  return false;
+  return true;
+}
+
+bool Qwen4OrtRunHints::ApplyRunConfigEntries(OrtRunOptions& options, const Qwen4PromptRunHints* prompt) const {
+  auto set_flag = [&](const char* key, bool enabled, bool write_default) {
+    const char* value = enabled ? "1" : "0";
+    const char* current = Ort::api->GetRunConfigEntry(&options, key);
+    if (current ? std::strcmp(current, value) == 0 : !enabled && !write_default) return false;
+    options.AddConfigEntry(key, value);
+    return true;
+  };
+  const bool warmup_changed = set_flag(Qwen4OrtRunEntry::kInWarmup, warmup_, true);
+  const bool handoff_changed = set_flag(Qwen4OrtRunEntry::kHandoffDone,
+                                        !warmup_ && prompt && prompt->handoff_done, false);
+  return warmup_changed || handoff_changed;
 }
 
 std::vector<Qwen4OrtEnvVariable> Qwen4OrtRunHints::Collect(const Qwen4PromptRunHints* prompt,
                                                            Qwen4SlotMask participants) const {
   CheckParticipants(participants);
   bool new_turn = false;
-  bool handoff_done = false;
   for (size_t slot = 0; slot < slots_.size(); ++slot) {
     if ((participants & Qwen4SlotBit(slot)) == 0) continue;
     new_turn = new_turn || slots_[slot].new_turn;
-    handoff_done = handoff_done || slots_[slot].handoff_done;
   }
   std::vector<Qwen4OrtEnvVariable> variables;
   if (new_turn) variables.push_back({Qwen4OrtEnv::kNewTurn, "1", false});
-  if (handoff_done) variables.push_back({Qwen4OrtEnv::kHandoffDone, "1", false});
   if (prompt != nullptr) {
     if (prompt->total_tokens > 0)
       variables.push_back({Qwen4OrtEnv::kPrefillTotalTokens, std::to_string(prompt->total_tokens), false});
@@ -108,11 +119,9 @@ std::vector<Qwen4OrtEnvVariable> Qwen4OrtRunHints::Collect(const Qwen4PromptRunH
 void Qwen4OrtRunHints::RunReturned(const Qwen4OrtEnvScope& scope, Qwen4SlotMask participants) {
   CheckParticipants(participants);
   const bool new_turn_consumed = !scope.StillPublished(Qwen4OrtEnv::kNewTurn);
-  const bool handoff_consumed = !scope.StillPublished(Qwen4OrtEnv::kHandoffDone);
   for (size_t slot = 0; slot < slots_.size(); ++slot) {
     if ((participants & Qwen4SlotBit(slot)) == 0) continue;
     if (slots_[slot].new_turn && new_turn_consumed) slots_[slot].new_turn = false;
-    if (slots_[slot].handoff_done && handoff_consumed) slots_[slot].handoff_done = false;
   }
 }
 
