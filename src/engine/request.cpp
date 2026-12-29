@@ -1832,6 +1832,15 @@ float Request::SampleExternalUniform() {
   return uniform(rng_);
 }
 
+uint64_t Request::SharedNoiseKey() {
+  if (shared_noise_turn_id_ != current_turn_id_) {
+    const uint64_t high = draft_rng_();
+    shared_noise_key_ = high << 32 | draft_rng_();
+    shared_noise_turn_id_ = current_turn_id_;
+  }
+  return shared_noise_key_;
+}
+
 std::mt19937& Request::ExternalDraftRng() {
   if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
     throw std::logic_error("The external draft generator requires an active sampled turn.");

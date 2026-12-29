@@ -9,6 +9,7 @@
 #include "engine/paged_key_value_cache.h"
 #include "models/env_utils.h"
 #include "models/io/kv_cache.h"
+#include "shared_noise.h"
 
 #include <algorithm>
 #include <array>
@@ -614,6 +615,24 @@ void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector
   depths.resize(budget + 1);
   log_probs.resize(budget);
   scores.resize(budget);
+}
+
+void ApplySharedNoise(BlockDrafterLattice& lattice, uint64_t key, int64_t first_position, float edge_scale, float noise_scale) {
+  const size_t k = lattice.top_k;
+  thread_local std::vector<float> noise;
+  noise.resize(k);
+  for (size_t step = 0; step < lattice.Steps(); ++step) {
+    const uint64_t position_key = PositionNoiseKey(key, first_position + static_cast<int64_t>(step));
+    for (size_t j = 0; j < k; ++j) {
+      noise[j] = noise_scale * GumbelNoise(position_key, lattice.candidate_ids[step * k + j]);
+    }
+    for (size_t i = 0; i < k; ++i) {
+      float* row = lattice.scores.data() + (step * k + i) * k;
+      for (size_t j = 0; j < k; ++j) {
+        if (row[j] > -0.5f * std::numeric_limits<float>::max()) row[j] = row[j] * edge_scale + noise[j];
+      }
+    }
+  }
 }
 
 bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,

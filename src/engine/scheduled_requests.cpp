@@ -9,6 +9,7 @@
 #include "../decoding/speculative_sampling.h"
 #include "../models/env_utils.h"
 #include "../search.h"
+#include "../shared_noise.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -817,11 +818,20 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
             break;
           }
         } else {
+          const bool shared_noise = model_->config_->model.dflash2.sampled_proposal ==
+                                    Config::Model::Dflash2::SampledProposal::SharedNoise;
+          const uint64_t noise_key = shared_noise ? requests_[i]->SharedNoiseKey() : 0;
+          const int64_t committed_length = requests_[i]->CommittedSequenceLength();
           while (selected_tokens[i].size() < token_budget) {
             const auto selection = BuildTargetSelection(
                 row + static_cast<size_t>(cur), verify_rows[row + static_cast<size_t>(cur)],
                 requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
-            const int32_t token = SampleTargetToken(selection, requests_[i]->rng_);
+            int32_t token = -1;
+            if (shared_noise) {
+              token = SampleWithSharedNoise(selection.indices, selection.probs, noise_key,
+                                            committed_length + static_cast<int64_t>(selected_tokens[i].size()));
+            }
+            if (token < 0) token = SampleTargetToken(selection, requests_[i]->rng_);
             const int32_t matched_child = match_child(cur, token);
             evaluated_per_token.push_back(evaluated);
             selected_tokens[i].push_back(token);

@@ -44,6 +44,7 @@
 #include "models/preprocessing/processor.h"
 #include "models/preprocessing/qwen2_5_vl_image_processor.h"
 #include "models/utils.h"
+#include "shared_noise.h"
 #include "../windowed_kv_test_graphs.h"
 
 namespace Generators {
@@ -7268,6 +7269,40 @@ TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {
   const auto stats = engine.engine->GetSpeculativeStats();
   EXPECT_EQ(stats.draft_tokens_accepted, 2u);
   EXPECT_EQ(stats.draft_tokens_evaluated, 4u);
+}
+
+TEST_F(EngineRunTest, DraftTreeWithSharedNoiseAcceptsForeseenTokens) {
+  model_->config_->model.dflash2.sampled_proposal = Config::Model::Dflash2::SampledProposal::SharedNoise;
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+  engine.cache->SetMaxDraftTokensPerStep(3);
+  auto options = SampledTurnOptions(/*seed=*/4242);
+  options.temperature = 1.0f;
+  options.top_k = 4;
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), options);
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const std::vector<int32_t> ids{11, 12, 13, 14};
+  const std::vector<float> probs{0.4f, 0.3f, 0.2f, 0.1f};
+  std::vector<float> logits(static_cast<size_t>(model_->config_->model.vocab_size), -1000.0f);
+  for (size_t i = 0; i < ids.size(); ++i) logits.at(static_cast<size_t>(ids[i])) = std::log(probs[i]);
+  // The next tokens follow from the turn's key and their positions.
+  const int64_t length = request->CommittedSequenceLength();
+  std::array<int32_t, 3> tokens{};
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = SampleWithSharedNoise(ids, probs, request->SharedNoiseKey(), length + static_cast<int64_t>(i));
+  }
+  const int32_t sibling = tokens[0] == 11 ? 12 : 11;
+  request->SetDraftTree(std::array<int32_t, 3>{sibling, tokens[0], tokens[1]}, std::array<int32_t, 4>{-1, 0, 0, 2},
+                        std::array<int32_t, 4>{0, 1, 1, 2});
+  engine.executor->SetVerifyRowLogits({logits, logits, logits, logits});
+
+  std::array<EngineEvent, 4> events;
+  ASSERT_EQ(engine.engine->Run(events), 3u);
+  for (size_t i = 0; i < tokens.size(); ++i) EXPECT_EQ(events[i].token, tokens[i]);
+  ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 2, 3}));
 }
 
 TEST_F(EngineRunTest, DraftTreeFullVocabularyRejectionSamplesResidual) {

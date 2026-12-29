@@ -293,6 +293,8 @@ struct Engine : std::enable_shared_from_this<Engine>,
   void RunDflash2Proposal(ScheduledRequests& scheduled_requests);
   void PublishDflash2PrefixCheckpoints();
   void ReleaseConsumedDflash2Checkpoints() noexcept;
+  // With sampled_proposal shared_noise: whether the request's turn samples with it.
+  bool DraftsWithSharedNoise(const Request& request) const;
   void PublishDflash2DraftResults();
   // Accounts for a recoverable DFlash 2 failure and decides whether the drafter stays enabled.
   void RecordDflash2Failure(std::exception_ptr error, bool contract_error);

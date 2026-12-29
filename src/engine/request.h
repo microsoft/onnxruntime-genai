@@ -648,6 +648,13 @@ struct Request : std::enable_shared_from_this<Request>,
   uint64_t SamplerSeedBasis() const noexcept { return current_seed_basis_; }
 
   /**
+   * @brief Key of the noise that the running turn samples with (model.dflash2.sampled_proposal "shared_noise").
+   *
+   * Drawn from the draft stream when the turn first needs it, so a seeded turn is reproducible and no two turns share noise.
+   */
+  uint64_t SharedNoiseKey();
+
+  /**
    * @brief True while an admitted turn's reseed is still waiting to be applied or committed.
    */
   bool HasPendingTurnSeed() const noexcept { return pending_reseed_.has_value(); }
@@ -814,6 +821,8 @@ struct Request : std::enable_shared_from_this<Request>,
   bool pending_reseed_applied_{};
   std::mt19937 rng_;
   std::mt19937 draft_rng_;
+  uint64_t shared_noise_key_{};
+  uint64_t shared_noise_turn_id_{};  // the turn that drew the key, 0: none
   std::mt19937 transaction_rng_;
   int64_t transaction_processed_sequence_length_{};
   size_t transaction_tokens_host_size_{};

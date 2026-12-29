@@ -108,6 +108,11 @@ float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept;
 void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
                         std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores);
 
+// sampled_proposal shared_noise: adds the noise (src/shared_noise.h) that the target will sample with to the lattice's edge scores.
+// The candidates of step s take the noise of position `first_position` + s. The scores become score * edge_scale + noise_scale *
+// noise: BuildUbTreeProposal normalizes them, at tree temperature 1.
+void ApplySharedNoise(BlockDrafterLattice& lattice, uint64_t key, int64_t first_position, float edge_scale, float noise_scale);
+
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
 
 // Whether a step of `tokens_per_request` rows is the smaller tree of an adaptive UBTree (adaptive_tree_budget) whose

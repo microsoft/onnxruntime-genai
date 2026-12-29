@@ -564,8 +564,24 @@ void Engine::ReleaseConsumedDflash2Checkpoints() noexcept {
   }
 }
 
+bool Engine::DraftsWithSharedNoise(const Request& request) const {
+  const auto& config = model_->config_->model.dflash2;
+  return config.tree_budget > 0 && config.sampled_proposal == Config::Model::Dflash2::SampledProposal::SharedNoise &&
+         !request.TurnPolicy().IsGreedy();
+}
+
 void Engine::PublishDflash2DraftResults() {
   dflash2_rng_checkpoints_.clear();
+  for (size_t i = 0; i < std::min(dflash2_feeds_.size(), dflash2_lattices_.size()); ++i) {
+    const auto& feed = dflash2_feeds_[i];
+    if (dflash2_lattices_[i].top_k == 0 || !DraftsWithSharedNoise(*feed.request)) continue;
+    // The anchor stands right behind the context rows, the first draft at the position after it.
+    const auto& config = model_->config_->model.dflash2;
+    ApplySharedNoise(dflash2_lattices_[i], feed.request->SharedNoiseKey(),
+                     static_cast<int64_t>(feed.first_position + feed.aux_row_count) + 1,
+                     1.0f / (feed.request->TurnPolicy().temperature * config.tree_noise_temperature),
+                     config.tree_noise_weight / config.tree_noise_temperature);
+  }
   try {
     for (size_t i = 0; i < dflash2_feeds_.size(); ++i) {
       auto& drafts = dflash2_drafts_[i];
@@ -587,12 +603,13 @@ void Engine::PublishDflash2DraftResults() {
           GetEnv("ORTGENAI_UBTREE_SAMPLED_DRAFT", enabled);
           return enabled;
         }();
-        // greedy_path verifies a deterministic tree by sampling the target and matching, so only the
+        // greedy_path and shared_noise verify a deterministic tree by sampling the target and matching, so only the
         // lattice proposal samples the tree from the drafter distribution.
         const bool sample_tree = !policy.IsGreedy() && sampled_ubtree_enabled &&
                                  dflash2_cfg.sampled_proposal ==
                                      Config::Model::Dflash2::SampledProposal::Lattice;
         const size_t supertree_width = static_cast<size_t>(dflash2_cfg.supertree_width);
+        const float tree_temperature = DraftsWithSharedNoise(request) ? 1.0f : dflash2_cfg.tree_temperature;
         size_t budget = dflash2_draft_widths_[i];
         bool built = false;  // drafts / tree_parents / tree_depths hold the deterministic tree of `budget` nodes
         if (dflash2_feeds_[i].adaptive_draft_width) {
@@ -602,7 +619,7 @@ void Engine::PublishDflash2DraftResults() {
           const size_t narrow = static_cast<size_t>(dflash2_cfg.adaptive_tree_budget);
           BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
                               dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
-                              dflash2_cfg.tree_temperature, &dflash2_tree_log_probs_, &dflash2_tree_scores_);
+                              tree_temperature, &dflash2_tree_log_probs_, &dflash2_tree_scores_);
           built = true;
           if (drafts.size() > narrow) {
             const float wide_tokens = UbTreeExpectedTokens(dflash2_tree_log_probs_);
@@ -638,8 +655,7 @@ void Engine::PublishDflash2DraftResults() {
         }
         if (!built) {
           BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
-                              dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
-                              dflash2_cfg.tree_temperature);
+                              dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths, tree_temperature);
         }
         request.SetDraftTree(drafts, tree_parents, tree_depths);
         continue;
