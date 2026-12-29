@@ -2618,7 +2618,15 @@ Concurrent requests can bound their speculation with `model.dflash2.max_drafting
 step with more decoding requests than `max_drafting_requests` drafts nothing, and otherwise each
 request drafts at most `max_verify_rows / requests - 1` tokens. That keeps a step's target
 projections in the short-row GEMV range rather than a full GEMM. The capped verification width is
-the steady width of its batch size, so it is graph-captured. Both limits also bound draft trees
+the steady width of its batch size, so it is graph-captured. The Engine applies the limits when it
+drafts, for the requests of the step that just finished, and the scheduler applies them again to the
+batch it selects for the next step, before it assigns the token budget and reserves cache blocks.
+Those batches can differ: a request deferred for capacity keeps its proposal while another one
+drafts alone. The scheduler then cuts each proposal to the cap of the new batch (a chain to its first
+tokens, a tree to its shallowest nodes) and offers the freed tokens to prompt chunks. The limits only
+remove drafts and never defer a request. Every decoding request verifies its anchor row, so a step
+with more than `max_verify_rows` decoding requests runs one row per request and exceeds
+`max_verify_rows` by those rows alone. Both limits also bound draft trees
 (`tree_budget > 0`): a tree request verifies at most `max_verify_rows / requests - 1` nodes, where
 it would otherwise verify its full tree. Muse Glimmer DFlash 2 trees on H200 at 2 / 4 / 8 / 16
 requests: 590 / 762 / 1,049 / 1,573 tok/s with the limits, 553 / 723 / 859 / 895 without. The drafter still ingests every

@@ -38,20 +38,22 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
   Muse-Glimmer-1.5-30B-UBTree) keeps the DFlash 2 backbone with its own candidate selector, trained for trees, and is
   exported as `ubtree.onnx` with its trained tree settings. `build_ubtree_package.py` derives either tree package from
   a `--dflash2` package: only `model.onnx`'s graph and `genai_config.json` change (and the INT4 scales of a source
-  without short ones), plus `ubtree.onnx` for the UBTree drafter.
+  without short ones), plus `ubtree.onnx` for the UBTree drafter. A tree of N nodes needs N + 1 verify rows, so both
+  builders reject one that does not fit in `--max-verify-rows` (default 16).
 
 The operators require an ONNX Runtime build with `SandwichNorm`, the `PagedAttention` output gate
 (`output_gate` without relative attention and `output_gate_packed`), `MatMulNBits` `activation="swiglu"` (for
 `fused_swiglu`) and, for fast decode and 16-row speculative verification on SM90, the split-KV GQA decode kernel and
-the INT4 tensor-core GEMV. The Engine verifies up to 15 drafts per step (16 rows through the target).
+the INT4 tensor-core GEMV. By default the Engine verifies up to 15 drafts per step (16 rows through the target, over all
+requests).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `build_package.py` | Builds a package from the checkpoint: decoder, embedding, tokenizer files and `genai_config.json` (`--config-only` rewrites the config from `build_recipe.json`, keeping the package's paged block size; `--dflash2` adds the drafter) |
+| `build_package.py` | Builds a package from the checkpoint: decoder, embedding, tokenizer files and `genai_config.json` (`--config-only` rewrites only the config, see below; `--dflash2` adds the drafter) |
 | `build_dflash2.py` | Exports the DFlash 2 drafter (`dflash2.onnx`), or a UBTree drafter (`ubtree.onnx`), into a package built with its `aux_layers` |
-| `build_ubtree_package.py` | Derives a draft-tree package from a `--dflash2` package: `tree_parent_ids` in `model.onnx`, the tree settings in `genai_config.json` and, with `--drafter`, a UBTree drafter; the other files are hard-linked, unless the INT4 scales need rounding |
+| `build_ubtree_package.py` | Derives a draft-tree package from a `--dflash2` package: `tree_parent_ids` in `model.onnx`, the tree settings in `genai_config.json` and, with `--drafter`, a UBTree drafter (otherwise it keeps the source's drafter); the other files are hard-linked, unless the INT4 scales need rounding |
 | `onnx_graph.py` | ONNX graph, external-data and checkpoint helpers shared by the builders |
 | `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, short INT4 scales, MSE scale search and SM80 prepacking |
 | `gptq.py` | Sequential GPTQ INT4 codes per layer group, calibrated on prose, code and model-written replies |
@@ -88,12 +90,22 @@ python build_package.py --out <package> --recipe '{"int4_weights": "'$W'/gptq_in
 python build_ubtree_package.py --source <dflash2 package> --out <tree package>
 python build_ubtree_package.py --source <dflash2 package> --out <ubtree package> \
     --drafter /data/models/Muse-Glimmer-1.5-30B-UBTree
+# 31 nodes in 32 verify rows, always the full tree
+python build_ubtree_package.py --source <dflash2 package> --out <32-row package> \
+    --tree-budget 31 --max-verify-rows 32 --adaptive-tree-budget 0
+# Other Engine settings for an existing package; every setting that is not named keeps its value
+python build_package.py --out <package> --config-only --max-batch-size 4 --kv-requests 2
 # Validation
 python kld.py eval --onnx <package> --ref <kld reference dir>
 python parity.py --onnx <package built with --max-layers 4>
 python dflash2_parity.py --package <package with dflash2>
 python genai_tools.py bench --model <package> [--prompt-tokens 32768]
 ```
+
+The builders record the Engine settings (`--max-batch-size`, `--kv-requests`, `--max-scheduled-tokens` and
+`--max-verify-rows`) in `build_recipe.json`. `build_package.py --config-only` and `build_ubtree_package.py` start from the
+settings of the package they are given, and from its paged block size; for a package whose recipe does not record them yet,
+they read them from its `genai_config.json`.
 
 `genai_tools.py` and the Engine helpers must import ONNX Runtime GenAI before `torch` / `transformers`; the CUDA
 libraries bundled with those clash with the plugin's otherwise. Environment variables:

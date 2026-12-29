@@ -27,6 +27,7 @@
 #include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #if defined(__GLIBCXX__)
@@ -910,6 +911,64 @@ void BlockDrafterLatticeGreedyConfidence(const BlockDrafterLattice& lattice, siz
     confidence.push_back(denom > 0.0f && std::isfinite(denom) ? 1.0f / denom : 0.0f);
     previous = best;
   }
+}
+
+int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<const float> target_probs,
+                               std::span<const int32_t> child_tokens,
+                               std::span<const TargetTokenSelection* const> children_q,
+                               const std::function<float()>& uniform, int& accepted_child) {
+  if (target_ids.empty() || target_ids.size() != target_probs.size() || child_tokens.size() != children_q.size()) {
+    throw std::invalid_argument("Tree node verification needs a target distribution and one proposal per child.");
+  }
+  RequireSampleableProbabilities(target_probs);
+  std::vector<int32_t> ids(target_ids.begin(), target_ids.end());
+  std::vector<float> p(target_probs.begin(), target_probs.end());
+  std::vector<float> residual(p.size());
+  std::unordered_map<int32_t, float> q_mass;
+  accepted_child = -1;
+  for (size_t c = 0; c < child_tokens.size(); ++c) {
+    const TargetTokenSelection& q = *children_q[c];
+    const int32_t x = child_tokens[c];
+    q_mass.clear();
+    for (size_t i = 0; i < q.indices.size(); ++i) q_mass[q.indices[i]] += q.probs[i];
+    const auto drafted = q_mass.find(x);
+    const float q_x = drafted == q_mass.end() ? 0.0f : drafted->second;
+    float p_x = 0.0f;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (ids[i] == x) p_x += p[i];
+    }
+    if (q_x > 0.0f && uniform() < std::min(1.0f, p_x / q_x)) {
+      accepted_child = static_cast<int>(c);
+      return x;
+    }
+    float total = 0.0f;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      // Most children are point masses on x, and the target's support can be the whole vocabulary: skip the hashing.
+      float mass = 0.0f;
+      if (q_mass.size() == 1) {
+        if (ids[i] == q_mass.begin()->first) mass = q_mass.begin()->second;
+      } else if (const auto found = q_mass.find(ids[i]); found != q_mass.end()) {
+        mass = found->second;
+      }
+      residual[i] = std::max(0.0f, p[i] - mass);
+      total += residual[i];
+    }
+    // p == q (up to rounding) leaves no residual: a rejection then has probability zero, so keep p.
+    if (!(total > 0.0f)) continue;
+    for (size_t i = 0; i < ids.size(); ++i) p[i] = residual[i] / total;
+  }
+  float total = 0.0f;
+  for (const float mass : p) total += mass;
+  const float u = uniform() * total;
+  float cumulative = 0.0f;
+  size_t last = 0;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (!(p[i] > 0.0f)) continue;
+    last = i;
+    cumulative += p[i];
+    if (u < cumulative) return ids[i];
+  }
+  return ids[last];  // rounding left u at the end of the distribution
 }
 
 size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
@@ -2230,6 +2289,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
           : (graph_eligible ? GetGraphBlockTableColumns(max_blocks, max_block_table_columns_)
                             : max_blocks);
   auto fill_int32 = [this](Tensor& tensor, const std::vector<int32_t>& values) {
+    if (values.empty()) return;  // a context-only step's block rows: the zero-shaped tensor is bound as it is
     auto span = Staging(tensor);
     std::memcpy(span.CpuSpan().data(), values.data(), values.size() * sizeof(int32_t));
     span.CopyCpuRangeToDevice();
@@ -2302,7 +2362,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       embeddings = &StepTensor(step_tensors_.embeddings, device, model_->cpu_embedding_->type_,
                                {static_cast<int64_t>(num_block_rows), model_->cpu_embedding_->hidden_size_});
     }
-    {
+    if (num_block_rows > 0) {
       auto span = Staging(input_ids);
       auto cpu = std::span<int64_t>{reinterpret_cast<int64_t*>(span.CpuSpan().data()), input_ids.GetElementCount()};
       for (size_t slot = 0; slot < block_feed_indices.size(); ++slot) {
@@ -2313,7 +2373,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
         }
       }
       span.CopyCpuRangeToDevice();
-      if (embeddings && num_block_rows > 0) {
+      if (embeddings) {
         model_->cpu_embedding_->Run(cpu, *embeddings, step_tensors_.embedding_workspace);
       }
     }

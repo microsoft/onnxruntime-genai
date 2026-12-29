@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+#include <tuple>
+
 #include "engine.h"
 #include "admission.h"
 #include "decode_first_scheduler_policy.h"
@@ -142,7 +145,11 @@ bool StaticBatchScheduler::HasPendingRequests() const {
 }
 
 DynamicBatchScheduler::DynamicBatchScheduler(std::shared_ptr<Model> model, std::shared_ptr<CacheManager> cache_manager)
-    : Scheduler{model}, model_{model}, cache_manager_{cache_manager} {}
+    : Scheduler{model}, model_{model}, cache_manager_{cache_manager} {
+  std::tie(max_drafting_requests_, max_verify_rows_) =
+      Dflash2ConcurrencyLimits(model_->config_->model.dflash2.max_drafting_requests,
+                               model_->config_->model.dflash2.max_verify_rows);
+}
 
 void DynamicBatchScheduler::AddRequest(std::shared_ptr<Request> request) {
   // A rewound request, or one restarted after a cancellation, is still in the pool (it leaves only through RemoveRequest);
@@ -421,6 +428,18 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
         selected_candidates[index].decode_extra_token_count = 0;
       }
     }
+  }
+  // The requests that verify together need not be the ones that drafted together: one that was deferred while another
+  // drafted alone still holds its own proposal. So the draft limits bound this batch too, and before budgeting: chunk
+  // work gets the freed tokens, and the cache reserves only the rows that run. A decode row always keeps its anchor
+  // token (a single row while any peer verifies drafts), so a batch of more than max_verify_rows decode rows runs all of
+  // them without drafts.
+  const size_t decoding_requests =
+      static_cast<size_t>(std::count_if(selected_candidates.begin(), selected_candidates.end(),
+                                        [](const auto& candidate) { return !candidate.is_prefill; }));
+  const size_t draft_cap = Dflash2ConcurrencyDraftCap(decoding_requests, max_drafting_requests_, max_verify_rows_);
+  for (auto& candidate : selected_candidates) {
+    candidate.decode_extra_token_count = std::min(candidate.decode_extra_token_count, draft_cap);
   }
   std::vector<size_t> token_counts;
   std::vector<bool> chunk_service;

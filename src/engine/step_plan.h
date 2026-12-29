@@ -50,7 +50,10 @@ inline constexpr size_t MaxDraftTokensPerStepCeiling(bool tree_verification) {
 
 // The most drafts a request may verify in a step that `decoding_requests` requests decode: none above
 // `max_drafting_requests` (when positive), else max_verify_rows / decoding_requests - 1 (when max_verify_rows is
-// positive), so the step's rows over all requests stay within max_verify_rows; otherwise unlimited.
+// positive), so the step's rows over all requests stay within max_verify_rows; otherwise unlimited. The limits only
+// remove drafts: with more than max_verify_rows requests every one still decodes its anchor row, and the step exceeds
+// max_verify_rows by those rows alone. The Engine applies the cap when it drafts and the scheduler again to the batch it
+// selects, which can hold other requests.
 inline size_t Dflash2ConcurrencyDraftCap(size_t decoding_requests, int max_drafting_requests, int max_verify_rows) {
   if (decoding_requests == 0) return std::numeric_limits<size_t>::max();
   if (max_drafting_requests > 0 && decoding_requests > static_cast<size_t>(max_drafting_requests)) return 0;
