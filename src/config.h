@@ -976,6 +976,10 @@ struct Config {
       // probable nodes over all of them are verified. A request that copies text then gets more rows than one that is hard
       // to predict. UBTree only.
       bool shared_tree_budget{};
+      // Row counts (2 to 32, ascending, at most 4) between which the Engine chooses for every step of a tree drafter, by the
+      // tokens that it expects and the time that such steps take on the device. One request verifies up to tree_budget + 1
+      // rows, several (with shared_tree_budget) up to max_verify_rows for all of them. Replaces adaptive_tree_budget.
+      std::vector<int> verify_row_choices;
       // A step in which no request drafts runs the drafter on the context rows alone, without a query block: the
       // drafter cache still ingests every accepted token, but the block rows' attention output, MLP, head and selector
       // run on zero rows. Needs a drafter graph whose ops accept zero block rows (ONNX Runtime's

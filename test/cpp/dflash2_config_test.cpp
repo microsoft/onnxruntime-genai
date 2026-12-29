@@ -642,7 +642,7 @@ TEST(Dflash2ConfigTest, ParsesMultiRequestOptions) {
          R"("num_hidden_layers":1,"num_key_value_heads":2,"head_size":8,"block_size":4,)"
          R"("num_draft_tokens":3,"selector_top_k":4,"mask_token_id":31,"sliding_window":17,)"
          R"("max_drafting_requests":5,"max_verify_rows":16,"context_only_steps":true,)"
-         R"("tree_budget":3,"shared_tree_budget":true}},"search":{}})";
+         R"("tree_budget":3,"shared_tree_budget":true,"verify_row_choices":[2,4,8]}},"search":{}})";
   out.close();
 
   Config config(fs::path{root.string()}, "");
@@ -650,6 +650,10 @@ TEST(Dflash2ConfigTest, ParsesMultiRequestOptions) {
   EXPECT_EQ(config.model.dflash2.max_verify_rows, 16);
   EXPECT_TRUE(config.model.dflash2.context_only_steps);
   EXPECT_TRUE(config.model.dflash2.shared_tree_budget);
+  EXPECT_EQ(config.model.dflash2.verify_row_choices, (std::vector<int>{2, 4, 8}));
+  OverlayConfig(config, R"({"model":{"dflash2":{"verify_row_choices":[4,8]}}})");  // replaces the list
+  EXPECT_EQ(config.model.dflash2.verify_row_choices, (std::vector<int>{4, 8}));
+  EXPECT_THROW(OverlayConfig(config, R"({"model":{"dflash2":{"verify_row_choices":[8,4]}}})"), std::runtime_error);
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"dflash2":{"max_verify_rows":0}}})"), std::runtime_error);
 }
 
@@ -4335,15 +4339,11 @@ TEST(Dflash2ConfigTest, SharedTreeBudgetGoesToTheMostProbableNodes) {
       {},  // drafts nothing
       {-5.0f, -6.0f},
   };
-  std::vector<size_t> counts;
-  ShareUbTreeNodes(scores, 6, counts);
-  EXPECT_EQ(counts, (std::vector<size_t>{4, 1, 0, 1}));
-  ShareUbTreeNodes(scores, 5, counts);
-  EXPECT_EQ(counts, (std::vector<size_t>{3, 1, 0, 1}));  // every tree keeps its best node
-  ShareUbTreeNodes(scores, 100, counts);
-  EXPECT_EQ(counts, (std::vector<size_t>{4, 3, 0, 2}));
-  ShareUbTreeNodes(scores, 0, counts);
-  EXPECT_EQ(counts, (std::vector<size_t>{0, 0, 0, 0}));
+  std::vector<std::pair<size_t, size_t>> ranking;
+  RankUbTreeNodes(scores, ranking);
+  // Every tree's best node comes first, even if it is less probable than others.
+  EXPECT_EQ(ranking, (std::vector<std::pair<size_t, size_t>>{
+                         {0, 0}, {1, 0}, {3, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 1}, {1, 2}, {3, 1}}));
 }
 
 TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {

@@ -7,6 +7,7 @@
 #include "model_executor.h"
 #include "scheduler.h"
 #include "backend_capabilities.h"
+#include "verify_row_selector.h"
 #include "../decoding/speculative_stats.h"
 #include "../block_drafter.h"
 #include "../dflash2_drafter.h"
@@ -409,6 +410,12 @@ struct Engine : std::enable_shared_from_this<Engine>,
   } dflash2_tree_trimmed_;
   // Draft nodes that the requests of the current step share (Config::Model::Dflash2::shared_tree_budget), 0: each has its own.
   size_t dflash2_shared_nodes_{};
+  // With Config::Model::Dflash2::verify_row_choices: picks the rows of a step, among those up to dflash2_max_rows_ (0: not now).
+  std::unique_ptr<VerifyRowSelector> verify_row_selector_;
+  size_t dflash2_max_rows_{};
+  size_t dflash2_context_length_{};  // the longest context of the step
+  std::vector<std::pair<size_t, size_t>> dflash2_node_ranking_;
+  std::vector<float> dflash2_node_gains_;
   struct Dflash2SharedTree {
     std::vector<int32_t> tokens, parent_ids, depths;
     std::vector<float> log_probs;

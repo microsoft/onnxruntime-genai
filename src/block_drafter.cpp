@@ -627,29 +627,34 @@ void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector
   scores.resize(budget);
 }
 
-void ShareUbTreeNodes(std::span<const std::vector<float>> scores, size_t nodes, std::vector<size_t>& counts) {
-  thread_local std::vector<std::pair<float, size_t>> ranking;
+void RankUbTreeNodes(std::span<const std::vector<float>> scores, std::vector<std::pair<size_t, size_t>>& ranking) {
   ranking.clear();
-  counts.assign(scores.size(), 0);
-  for (size_t i = 0; i < scores.size(); ++i) {
-    if (scores[i].empty() || nodes == 0) continue;
-    // The best node of every tree costs no throughput, and a request that is hard to predict falls less far behind.
-    counts[i] = 1;
-    --nodes;
-    const auto best = std::max_element(scores[i].begin(), scores[i].end());
-    for (auto score = scores[i].begin(); score != scores[i].end(); ++score) {
-      if (score != best) ranking.emplace_back(*score, i);
+  // The best node of every tree costs no throughput, and a request that is hard to predict falls less far behind.
+  for (size_t tree = 0; tree < scores.size(); ++tree) {
+    if (scores[tree].empty()) continue;
+    const auto best = std::max_element(scores[tree].begin(), scores[tree].end());
+    ranking.emplace_back(tree, static_cast<size_t>(best - scores[tree].begin()));
+  }
+  const auto first = static_cast<std::ptrdiff_t>(ranking.size());
+  for (size_t i = 0; i < static_cast<size_t>(first); ++i) {
+    const auto [tree, best] = ranking[i];
+    for (size_t node = 0; node < scores[tree].size(); ++node) {
+      if (node != best) ranking.emplace_back(tree, node);
     }
   }
-  std::stable_sort(ranking.begin(), ranking.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-  ranking.resize(std::min(ranking.size(), nodes));
-  for (const auto& [score, i] : ranking) ++counts[i];
+  std::stable_sort(ranking.begin() + first, ranking.end(), [&](const auto& a, const auto& b) {
+    return scores[a.first][a.second] > scores[b.first][b.second];
+  });
 }
 
 bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
                           size_t tokens_per_request) noexcept {
-  return config.tree_budget > 0 && config.adaptive_tree_budget > 0 && request_count == 1 &&
-         steady_verify_tokens == static_cast<size_t>(config.tree_budget) + 1 &&
+  if (config.tree_budget <= 0 || request_count != 1) return false;
+  const auto& choices = config.verify_row_choices;
+  if (!choices.empty()) {
+    return std::find(choices.begin(), choices.end(), static_cast<int>(tokens_per_request)) != choices.end();
+  }
+  return config.adaptive_tree_budget > 0 && steady_verify_tokens == static_cast<size_t>(config.tree_budget) + 1 &&
          tokens_per_request == static_cast<size_t>(config.adaptive_tree_budget) + 1;
 }
 

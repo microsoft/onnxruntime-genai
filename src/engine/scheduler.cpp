@@ -146,10 +146,15 @@ bool StaticBatchScheduler::HasPendingRequests() const {
 
 DynamicBatchScheduler::DynamicBatchScheduler(std::shared_ptr<Model> model, std::shared_ptr<CacheManager> cache_manager)
     : Scheduler{model}, model_{model}, cache_manager_{cache_manager} {
+  const auto& dflash2 = model_->config_->model.dflash2;
   std::tie(max_drafting_requests_, max_verify_rows_) =
-      Dflash2ConcurrencyLimits(model_->config_->model.dflash2.max_drafting_requests,
-                               model_->config_->model.dflash2.max_verify_rows);
-  if (model_->config_->model.dflash2.shared_tree_budget) shared_tree_rows_ = static_cast<size_t>(max_verify_rows_);
+      Dflash2ConcurrencyLimits(dflash2.max_drafting_requests, dflash2.max_verify_rows);
+  if (dflash2.shared_tree_budget) {
+    shared_tree_rows_.push_back(static_cast<size_t>(max_verify_rows_));
+    for (const int rows : dflash2.verify_row_choices) {
+      if (rows < max_verify_rows_) shared_tree_rows_.push_back(static_cast<size_t>(rows));
+    }
+  }
 }
 
 void DynamicBatchScheduler::AddRequest(std::shared_ptr<Request> request) {
@@ -441,11 +446,11 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
       static_cast<size_t>(std::count_if(selected_candidates.begin(), selected_candidates.end(),
                                         [](const auto& candidate) { return !candidate.is_prefill; }));
   const size_t draft_cap = Dflash2ConcurrencyDraftCap(decoding_requests, max_drafting_requests_, max_verify_rows_);
-  if (shared_tree_rows_ != 0 && decoding_requests > 1 && draft_cap != 0) {
+  if (!shared_tree_rows_.empty() && decoding_requests > 1 && draft_cap != 0) {
     // Requests that share the rows hold trees of different sizes, so their sum is bounded. The largest ones give up nodes.
     size_t rows = decoding_requests;
     for (const auto& candidate : selected_candidates) rows += candidate.decode_extra_token_count;
-    for (; rows > shared_tree_rows_; --rows) {
+    for (; rows > static_cast<size_t>(max_verify_rows_); --rows) {
       --std::max_element(selected_candidates.begin(), selected_candidates.end(), [](const auto& a, const auto& b) {
           return a.decode_extra_token_count < b.decode_extra_token_count;
         })->decode_extra_token_count;
@@ -602,7 +607,8 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
   }
   // Requests that share one tree budget contribute differing numbers of tokens, always with the same total. The operators read
   // each request's share from the sequence length inputs, so one graph serves every distribution of these rows.
-  if (shared_tree_rows_ != 0 && plan.token_count == shared_tree_rows_ && plan.requests.size() > 1 &&
+  if (std::find(shared_tree_rows_.begin(), shared_tree_rows_.end(), plan.token_count) != shared_tree_rows_.end() &&
+      plan.requests.size() > 1 &&
       plan.token_count > plan.requests.size() &&
       std::none_of(plan.requests.begin(), plan.requests.end(), [](const RequestStepPlan& entry) {
         return entry.is_prefill || entry.ReadsSeveralCommittedTokens();

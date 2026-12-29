@@ -112,9 +112,10 @@ float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept;
 void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
                         std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores);
 
-// Divides `nodes` over the trees of several requests, given BuildUbTreeProposal's scores of each: every tree keeps its best node,
-// and the others are the best ones over all trees. Sets counts[i] to the size that TrimUbTreeProposal cuts tree i to.
-void ShareUbTreeNodes(std::span<const std::vector<float>> scores, size_t nodes, std::vector<size_t>& counts);
+// The order in which the nodes of several requests' trees go into a common budget, as pairs of tree and node, given
+// BuildUbTreeProposal's scores of each: first the best node of every tree, then all others by score. The nodes that a tree has
+// among the first ones of this order are those that TrimUbTreeProposal keeps.
+void RankUbTreeNodes(std::span<const std::vector<float>> scores, std::vector<std::pair<size_t, size_t>>& ranking);
 
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
 

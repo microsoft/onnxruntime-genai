@@ -1705,6 +1705,19 @@ struct Dflash2Outputs_Element : JSON::Element {
   Config::Model::Dflash2::Outputs& v_;
 };
 
+// Empty when model.dflash2's row settings fit together, else what is wrong with them.
+std::string VerifyRowsError(const Config::Model::Dflash2& v) {
+  if (v.shared_tree_budget && (v.tree_budget <= 0 || v.max_verify_rows <= 0)) {
+    return "shared_tree_budget needs tree verification (tree_budget > 0) and max_verify_rows > 0";
+  }
+  const auto& rows = v.verify_row_choices;
+  if (!rows.empty() && (v.tree_budget <= 0 || rows.size() > 4 || rows.front() < 2 || rows.back() > 32 ||
+                        std::adjacent_find(rows.begin(), rows.end(), std::greater_equal<>{}) != rows.end())) {
+    return "verify_row_choices needs tree verification (tree_budget > 0) and at most 4 ascending values from 2 to 32";
+  }
+  return {};
+}
+
 struct Dflash2_Element : JSON::Element {
   explicit Dflash2_Element(Config::Model::Dflash2& v) : v_{v} {}
 
@@ -1864,6 +1877,10 @@ struct Dflash2_Element : JSON::Element {
     if (name == "aux_hidden_state_layers") {
       return aux_hidden_state_layers_;
     }
+    if (name == "verify_row_choices") {
+      v_.verify_row_choices.clear();
+      return verify_row_choices_;
+    }
     throw JSON::unknown_value_error{};
   }
 
@@ -1905,8 +1922,8 @@ struct Dflash2_Element : JSON::Element {
       throw std::runtime_error(
           "adaptive_tree_budget must be smaller than tree_budget and needs adaptive_tree_cost_ratio > 0");
     }
-    if (v_.shared_tree_budget && (v_.tree_budget <= 0 || v_.max_verify_rows <= 0)) {
-      throw std::runtime_error("shared_tree_budget needs tree verification (tree_budget > 0) and max_verify_rows > 0");
+    if (const auto error = VerifyRowsError(v_); !error.empty()) {
+      throw std::runtime_error(error);
     }
   }
 
@@ -1922,6 +1939,7 @@ struct Dflash2_Element : JSON::Element {
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
   GgufInitializers_Element gguf_initializers_{v_.gguf_initializers};
   IntArray_Element aux_hidden_state_layers_{v_.aux_hidden_state_layers};
+  IntArray_Element verify_row_choices_{v_.verify_row_choices};
 };
 
 struct VisionInputs_Element : JSON::Element {

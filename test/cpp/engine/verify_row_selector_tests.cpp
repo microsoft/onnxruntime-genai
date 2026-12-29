@@ -1,0 +1,93 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "engine/verify_row_selector.h"
+
+namespace Generators::test {
+namespace {
+
+constexpr std::array<int, 3> kChoices{8, 16, 32};
+
+// Serves steps until every size is measured; step_ms(rows) is the time of a step.
+template <typename Time>
+void Measure(VerifyRowSelector& selector, size_t requests, size_t context, size_t max_rows, Time step_ms) {
+  const std::vector<float> gains(max_rows, 0.5f);
+  for (size_t step = 0; step < kChoices.size() * VerifyRowSelector::kSamples; ++step) {
+    const size_t rows = selector.Choose(requests, context, max_rows, gains);
+    selector.Record(requests, context, rows, step_ms(rows));
+  }
+}
+
+}  // namespace
+
+TEST(VerifyRowSelectorTest, MeasuresEverySizeBeforeItChooses) {
+  VerifyRowSelector selector{kChoices};
+  const std::vector<float> gains(31, 0.0f);  // hopeless drafts
+  std::vector<size_t> rows;
+  for (size_t step = 0; step < 3 * VerifyRowSelector::kSamples; ++step) {
+    rows.push_back(selector.Choose(1, 100, 32, gains));
+    EXPECT_EQ(selector.PreferredRows(1, 100, 32), rows.back());
+    selector.Record(1, 100, rows.back(), 10.0f + static_cast<float>(rows.back()));
+  }
+  for (const int choice : kChoices) {
+    EXPECT_EQ(std::count(rows.begin(), rows.end(), static_cast<size_t>(choice)), static_cast<std::ptrdiff_t>(VerifyRowSelector::kSamples));
+    EXPECT_FLOAT_EQ(selector.StepTime(1, 100, static_cast<size_t>(choice)), 10.0f + static_cast<float>(choice));
+  }
+  EXPECT_EQ(selector.Choose(1, 100, 32, gains), 8u);
+}
+
+TEST(VerifyRowSelectorTest, WeighsExpectedTokensAgainstMeasuredTime) {
+  std::vector<float> gains(31);
+  for (size_t i = 0; i < gains.size(); ++i) gains[i] = 0.9f / static_cast<float>(1 + i);
+
+  VerifyRowSelector memory_bound{kChoices};  // rows are almost free
+  Measure(memory_bound, 1, 100, 32, [](size_t rows) { return 20.0f + 0.01f * static_cast<float>(rows); });
+  EXPECT_EQ(memory_bound.Choose(1, 100, 32, gains), 32u);
+
+  VerifyRowSelector compute_bound{kChoices};  // 7, 9 and 13 ms
+  Measure(compute_bound, 1, 100, 32, [](size_t rows) { return 5.0f + 0.25f * static_cast<float>(rows); });
+  EXPECT_EQ(compute_bound.Choose(1, 100, 32, gains), 8u);
+  EXPECT_EQ(compute_bound.Choose(1, 100, 32, std::vector<float>(31, 0.9f)), 32u);  // predictable text
+  EXPECT_EQ(compute_bound.Choose(1, 100, 16, std::vector<float>(31, 0.9f)), 16u);
+}
+
+TEST(VerifyRowSelectorTest, KeepsLoadsAndContextsApart) {
+  VerifyRowSelector selector{kChoices};
+  Measure(selector, 4, 100, 32, [](size_t) { return 10.0f; });
+  EXPECT_EQ(selector.StepTime(4, 100, 32), 10.0f);
+  EXPECT_EQ(selector.StepTime(4, 20000, 32), 0.0f);
+  EXPECT_EQ(selector.StepTime(3, 100, 32), 0.0f);
+  EXPECT_EQ(selector.PreferredRows(3, 100, 32), 8u);
+}
+
+TEST(VerifyRowSelectorTest, LeavesEveryRequestADraft) {
+  const VerifyRowSelector selector{kChoices};
+  EXPECT_EQ(selector.MaxRows(1, 32), 32u);
+  EXPECT_EQ(selector.MaxRows(4, 16), 16u);
+  EXPECT_EQ(selector.MaxRows(9, 16), 0u);
+  EXPECT_EQ(selector.MaxRows(9, 32), 32u);
+  EXPECT_EQ(selector.PreferredRows(5, 100, 32), 16u);
+}
+
+TEST(VerifyRowSelectorTest, SurvivesOutliersAndStepsWithoutATime) {
+  VerifyRowSelector selector{kChoices};
+  Measure(selector, 1, 100, 32, [](size_t) { return 10.0f; });
+  selector.Record(1, 100, 32, 5000.0f);
+  EXPECT_LT(selector.StepTime(1, 100, 32), 10.6f);
+
+  VerifyRowSelector untimed{kChoices};
+  const std::vector<float> gains(31, 0.5f);
+  for (size_t step = 0; step < 3 * VerifyRowSelector::kMaxAttempts; ++step) untimed.Choose(1, 100, 32, gains);
+  EXPECT_NE(untimed.Choose(1, 100, 32, gains), 0u);
+
+  EXPECT_THROW(VerifyRowSelector(std::array<int, 2>{16, 8}), std::invalid_argument);
+}
+
+}  // namespace Generators::test

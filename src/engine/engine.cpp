@@ -278,6 +278,9 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
       const float parsed = std::strtof(margin.c_str(), nullptr);
       if (parsed > 0.0f && std::isfinite(parsed)) dflash2_adaptive_tree_margin_ = parsed;
     }
+    if (const auto& choices = model_->config_->model.dflash2.verify_row_choices; !choices.empty()) {
+      verify_row_selector_ = std::make_unique<VerifyRowSelector>(choices);
+    }
     dflash2_drafts_.reserve(max_batch_size);
     dflash2_draft_distributions_.reserve(max_batch_size);
     dflash2_lattices_.reserve(max_batch_size);
@@ -371,13 +374,26 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
   const bool tree_mode = dflash2_cfg.tree_budget > 0;
   // Requests that decode this step (a prefill chunk that has not produced its first token does not draft).
   size_t decoding_requests = 0;
+  dflash2_context_length_ = 0;
   for (size_t i = 0; i < plan.requests.size(); ++i) {
-    if (results[i].token_appended && !results[i].done) ++decoding_requests;
+    if (!results[i].token_appended || results[i].done) continue;
+    ++decoding_requests;
+    dflash2_context_length_ =
+        std::max(dflash2_context_length_, static_cast<size_t>(plan.requests[i].request->ProcessedSequenceLength()));
   }
   dflash2_shared_nodes_ =
       tree_mode && dflash2_cfg.shared_tree_budget
           ? SharedTreeNodes(decoding_requests, dflash2_max_drafting_requests_, dflash2_max_verify_rows_)
           : 0;
+  dflash2_max_rows_ = 0;
+  if (tree_mode && verify_row_selector_ && decoding_requests == plan.requests.size()) {
+    // max_verify_rows bounds the steps of several requests only.
+    const size_t limit = decoding_requests == 1      ? static_cast<size_t>(dflash2_cfg.tree_budget) + 1
+                         : dflash2_shared_nodes_ > 0 ? static_cast<size_t>(dflash2_max_verify_rows_)
+                                                     : 0;
+    dflash2_max_rows_ = verify_row_selector_->MaxRows(decoding_requests, limit);
+    if (dflash2_max_rows_ > 0) dflash2_shared_nodes_ = dflash2_max_rows_ - decoding_requests;
+  }
   const size_t concurrency_cap =
       dflash2_shared_nodes_ > 0
           ? dflash2_shared_nodes_
@@ -491,15 +507,18 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     // A single request's tree adapts its node budget (PublishDflash2DraftResults) where a path would adapt its width.
     feed.adaptive_draft_width =
         feed.wants_drafts &&
-        (tree_mode ? dflash2_adaptive_tree_enabled_ && dflash2_cfg.adaptive_tree_budget > 0 &&
+        (tree_mode ? dflash2_adaptive_tree_enabled_ && dflash2_cfg.adaptive_tree_budget > 0 && dflash2_max_rows_ == 0 &&
                          plan.requests.size() == 1 && width == static_cast<size_t>(dflash2_cfg.tree_budget)
                    : BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(),
                                                           greedy, width));
     feed.anchor_token = results[i].token;
     if (tree_mode) {
-      feed.max_drafts = dflash2_shared_nodes_ > 0
-                            ? std::min(width, SharedTreeDepth(decoding_requests, dflash2_max_verify_rows_))
-                            : width;
+      const size_t shared_rows =
+          dflash2_max_rows_ > 0
+              ? verify_row_selector_->PreferredRows(decoding_requests, dflash2_context_length_, dflash2_max_rows_)
+              : static_cast<size_t>(dflash2_max_verify_rows_);
+      feed.max_drafts =
+          dflash2_shared_nodes_ > 0 ? std::min(width, SharedTreeDepth(decoding_requests, shared_rows)) : width;
     }
     dflash2_feeds_.push_back(feed);
     dflash2_draft_widths_.push_back(width);
@@ -591,7 +610,17 @@ void Engine::ShareDflash2TreeBudget() {
       scores.clear();
     }
   }
-  ShareUbTreeNodes(dflash2_shared_scores_, dflash2_shared_nodes_, dflash2_draft_widths_);
+  auto& ranking = dflash2_node_ranking_;
+  RankUbTreeNodes(dflash2_shared_scores_, ranking);
+  if (dflash2_max_rows_ > 0 && !ranking.empty()) {
+    dflash2_node_gains_.clear();
+    for (const auto& [i, node] : ranking) dflash2_node_gains_.push_back(std::exp(dflash2_shared_trees_[i].log_probs[node]));
+    dflash2_shared_nodes_ =
+        verify_row_selector_->Choose(count, dflash2_context_length_, dflash2_max_rows_, dflash2_node_gains_) - count;
+  }
+  ranking.resize(std::min(ranking.size(), dflash2_shared_nodes_));
+  dflash2_draft_widths_.assign(count, 0);
+  for (const auto& [i, node] : ranking) ++dflash2_draft_widths_[i];
   for (size_t i = 0; i < count; ++i) {
     if (dflash2_shared_scores_[i].empty()) continue;
     auto& tree = dflash2_shared_trees_[i];
@@ -3014,6 +3043,15 @@ void Engine::RunDynamic() {
           try {
             PublishDflash2PrefixCheckpoints();
             dflash2_consecutive_failures_ = 0;
+            if (dflash2_max_rows_ > 0 && verify_row_selector_->IsChoice(step_plan_.token_count) &&
+                !context.target_graph_warmup && !dflash2_drafter_->LastRunWasGraphWarmup() &&
+                std::all_of(step_plan_.requests.begin(), step_plan_.requests.end(),
+                            [](const RequestStepPlan& entry) { return !entry.is_prefill && entry.draft_token_count > 0; })) {
+              // Every request verified drafts and has new ones: the time of a steady round.
+              const std::chrono::duration<float, std::milli> step_ms = std::chrono::steady_clock::now() - step_wall_t0;
+              verify_row_selector_->Record(step_plan_.requests.size(), dflash2_context_length_, step_plan_.token_count,
+                                           step_ms.count());
+            }
             if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width) {
               const auto& entry = step_plan_.requests.front();
               const auto step_ms = [&] {

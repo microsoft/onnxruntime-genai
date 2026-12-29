@@ -2671,6 +2671,14 @@ request drafts a tree that is 1.5 times as deep as its equal share, every tree k
 most probable nodes over all trees. A request that copies text then verifies more drafts than one that is hard to predict. The
 total stays `max_verify_rows`, and one captured graph serves every distribution of the rows.
 
+How many rows a step should verify depends on the GPU: a row is almost free while the GPU waits for its memory, and costs its
+arithmetic otherwise. With `model.dflash2.verify_row_choices`, for example `[8, 16, 32]`, the Engine finds out by itself. It
+measures the time of steps with each of these row counts, separately for every number of requests and for contexts below and
+above 16K tokens (5 steps each, when they first occur), and then takes for every step the count with the best ratio of expected
+tokens to time. A larger step has to win by 1.2 times its extra cost, because drafters are slightly too confident. One request
+verifies up to `tree_budget + 1` rows; several requests need `shared_tree_budget` for this and stay within `max_verify_rows`.
+The setting replaces `adaptive_tree_budget`. Every row count gets its own captured graphs.
+
 A drafting request costs a whole query block however few of its drafts the step verifies. So a
 draft limit of one token per request loses to no drafting once context-only steps are available.
 On H200 with Muse Glimmer (conversation, structured-output and prose prompts, `max_verify_rows` 16):
