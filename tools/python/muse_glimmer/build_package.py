@@ -572,7 +572,13 @@ class GlimmerBuilder:
         if r.fused_swiglu and bits == 4:
             order = swiglu_block4_order(wgu.shape[0])
             act = self.linear(
-                x, wgu[order], bits, f"{name}.gate_up_proj", "mlp_up", codes=take_rows(codes, order), activation="swiglu"
+                x,
+                wgu[order],
+                bits,
+                f"{name}.gate_up_proj",
+                "mlp_up",
+                codes=take_rows(codes, order),
+                activation="swiglu",
             )
         else:
             gu = self.linear(x, wgu, bits, f"{name}.gate_up_proj", "mlp_up", codes=codes)
