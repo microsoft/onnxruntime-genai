@@ -1116,6 +1116,19 @@ struct Config {
         std::optional<std::string> decoder_filename;
         std::optional<std::string> embedding_filename;
         std::optional<std::string> dflash2_filename;
+        // Drafter settings whose best values depend on how much a verified row costs on the GPU.
+        struct Dflash2 {
+          std::optional<int> max_verify_rows;
+          std::optional<int> max_drafting_requests;
+          std::optional<int> tree_budget;
+          std::optional<int> supertree_width;
+          std::optional<int> adaptive_tree_budget;
+          std::optional<float> adaptive_tree_cost_ratio;
+          bool HasAny() const {
+            return max_verify_rows || max_drafting_requests || tree_budget || supertree_width || adaptive_tree_budget ||
+                   adaptive_tree_cost_ratio;
+          }
+        } dflash2;
         std::map<std::string, std::string> decoder_session_options;
         std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
         struct Qwen4GraphPrefill {
