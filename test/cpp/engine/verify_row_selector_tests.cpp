@@ -67,6 +67,27 @@ TEST(VerifyRowSelectorTest, KeepsLoadsAndContextsApart) {
   EXPECT_EQ(selector.PreferredRows(3, 100, 32), 8u);
 }
 
+TEST(VerifyRowSelectorTest, NeedsEnoughNodes) {
+  VerifyRowSelector selector{kChoices};
+  Measure(selector, 1, 100, 32, [](size_t) { return 10.0f; });
+  EXPECT_EQ(selector.Choose(1, 100, 32, std::vector<float>(31, 0.5f)), 32u);
+  EXPECT_EQ(selector.Choose(1, 100, 32, std::vector<float>(20, 0.5f)), 16u);
+  EXPECT_EQ(selector.Choose(1, 100, 32, std::vector<float>(3, 0.5f)), 0u);
+}
+
+TEST(VerifyRowSelectorTest, UnusedSizesFollowTheDriftOfTheOthers) {
+  VerifyRowSelector selector{kChoices};
+  Measure(selector, 1, 100, 32, [](size_t rows) { return static_cast<float>(rows); });
+  const std::vector<float> gains(31, 0.0f);
+  for (size_t step = 0; step < 400; ++step) {  // the clock drops to half
+    ASSERT_EQ(selector.Choose(1, 100, 32, gains), 8u);
+    selector.Record(1, 100, 8, 16.0f);
+  }
+  EXPECT_NEAR(selector.StepTime(1, 100, 8), 16.0f, 0.1f);
+  // They start to follow after kStaleAfter steps, when most of the change is already in the average of the used size.
+  EXPECT_GT(selector.StepTime(1, 100, 32), 32.0f);
+}
+
 TEST(VerifyRowSelectorTest, LeavesEveryRequestADraft) {
   const VerifyRowSelector selector{kChoices};
   EXPECT_EQ(selector.MaxRows(1, 32), 32u);
@@ -82,10 +103,16 @@ TEST(VerifyRowSelectorTest, SurvivesOutliersAndStepsWithoutATime) {
   selector.Record(1, 100, 32, 5000.0f);
   EXPECT_LT(selector.StepTime(1, 100, 32), 10.6f);
 
+  // Sizes whose steps are never timed get their next attempts later.
   VerifyRowSelector untimed{kChoices};
   const std::vector<float> gains(31, 0.5f);
   for (size_t step = 0; step < 3 * VerifyRowSelector::kMaxAttempts; ++step) untimed.Choose(1, 100, 32, gains);
-  EXPECT_NE(untimed.Choose(1, 100, 32, gains), 0u);
+  EXPECT_EQ(untimed.Choose(1, 100, 32, gains), 8u);
+  Measure(untimed, 1, 100, 32, [](size_t) { return 10.0f; });
+  EXPECT_EQ(untimed.StepTime(1, 100, 32), 0.0f);
+  for (size_t step = 0; step < VerifyRowSelector::kRetryAfter; ++step) untimed.Choose(1, 100, 32, gains);
+  Measure(untimed, 1, 100, 32, [](size_t) { return 10.0f; });
+  EXPECT_EQ(untimed.StepTime(1, 100, 32), 10.0f);
 
   EXPECT_THROW(VerifyRowSelector(std::array<int, 2>{16, 8}), std::invalid_argument);
 }

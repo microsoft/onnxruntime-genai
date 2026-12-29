@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -35,6 +36,7 @@ namespace Generators {
 class GraphAnnotationIds {
  public:
   static constexpr size_t kMaxCapturedShapes = 64;
+  static constexpr uint64_t kMinIdleUses = 1000;
   static constexpr size_t kMaxKeyComponents = 10;
   // Unused trailing components are zero, so keys of different widths never collide.
   using Key = std::array<size_t, kMaxKeyComponents>;
@@ -42,6 +44,7 @@ class GraphAnnotationIds {
   struct Annotation {
     int id;
     size_t warmup_runs_remaining;
+    uint64_t last_use{};  // the value of uses_ when it was last asked for
 
     // Count warmup and capture by id, not by verify width: a width can have many layouts and shapes.
     bool NoteSuccessfulRun() noexcept {
@@ -56,15 +59,33 @@ class GraphAnnotationIds {
 
   // Returns a stable annotation, or nullptr once the budget is exhausted.
   Annotation* GetOrAssign(const Key& key) {
+    ++uses_;
     const auto existing = ids_.find(key);
     if (existing != ids_.end()) {
+      existing->second.last_use = uses_;
       return &existing->second;
     }
     if (ids_.size() >= kMaxCapturedShapes) {
       return nullptr;
     }
     const int id = NextProcessWideId();
-    return id < 0 ? nullptr : &ids_.emplace(key, Annotation{id, timing_warmup_runs_}).first->second;
+    return id < 0 ? nullptr : &ids_.emplace(key, Annotation{id, timing_warmup_runs_, uses_}).first->second;
+  }
+
+  // As above. With an exhausted budget, `release(id)` drops the graph that has not been used for the longest time, unless it was
+  // used within the last kMinIdleUses calls: a session that needs more shapes than the budget at the same time would only
+  // capture without end. Shapes of shorter contexts, which a growing conversation leaves behind, make room this way.
+  // `release` returns false if the session keeps the graph (ONNX Runtime before 1.27); nothing is replaced then.
+  template <typename Release>
+  Annotation* GetOrReplace(const Key& key, Release&& release) {
+    if (auto* annotation = GetOrAssign(key)) return annotation;
+    const auto oldest = std::min_element(ids_.begin(), ids_.end(), [](const auto& a, const auto& b) {
+      return a.second.last_use < b.second.last_use;
+    });
+    if (ids_.size() < kMaxCapturedShapes || oldest->second.last_use + kMinIdleUses > uses_) return nullptr;
+    if (!release(oldest->second.id)) return nullptr;
+    ids_.erase(oldest);
+    return GetOrAssign(key);
   }
 
   // ORT reserves -1 for "do not capture or replay".
@@ -103,6 +124,7 @@ class GraphAnnotationIds {
 
   std::map<Key, Annotation> ids_;
   size_t timing_warmup_runs_{};
+  uint64_t uses_{};
 };
 
 }  // namespace Generators

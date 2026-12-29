@@ -2652,13 +2652,24 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   const size_t known_graph_shapes = graph_ids_.size();
   auto* annotation =
       graph_eligible
-          ? graph_ids_.GetOrAssign(GraphAnnotationIds::Key{
-                served.size(), batch, num_ctx_rows, block_table_columns,
-                (fixed_graph_step || padded_multislot_decode || padded_batch_decode_step)
-                    ? 2 * block_size
-                    : static_cast<size_t>(layout.max_query_len),
-                buffer_generation_, long_kv ? size_t{1} : size_t{0}, block_size, target_columns,
-                static_cast<size_t>(target_metadata.max_kv_len_lower_bound)})
+          ? graph_ids_.GetOrReplace(
+                GraphAnnotationIds::Key{
+                    served.size(), batch, num_ctx_rows, block_table_columns,
+                    (fixed_graph_step || padded_multislot_decode || padded_batch_decode_step)
+                        ? 2 * block_size
+                        : static_cast<size_t>(layout.max_query_len),
+                    buffer_generation_, long_kv ? size_t{1} : size_t{0}, block_size, target_columns,
+                    static_cast<size_t>(target_metadata.max_kv_len_lower_bound)},
+                [this](int stale_id) {
+#if ORT_API_VERSION >= 27
+                  try {
+                    model_->session_->ReleaseCapturedGraph(stale_id);
+                    return true;
+                  } catch (const std::exception&) {
+                  }
+#endif
+                  return false;
+                })
           : nullptr;
   const bool capture = annotation != nullptr;
   const int annotation_id = capture ? annotation->id : -1;

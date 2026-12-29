@@ -615,8 +615,9 @@ void Engine::ShareDflash2TreeBudget() {
   if (dflash2_max_rows_ > 0 && !ranking.empty()) {
     dflash2_node_gains_.clear();
     for (const auto& [i, node] : ranking) dflash2_node_gains_.push_back(std::exp(dflash2_shared_trees_[i].log_probs[node]));
-    dflash2_shared_nodes_ =
-        verify_row_selector_->Choose(count, dflash2_context_length_, dflash2_max_rows_, dflash2_node_gains_) - count;
+    const size_t rows =
+        verify_row_selector_->Choose(count, dflash2_context_length_, dflash2_max_rows_, dflash2_node_gains_);
+    if (rows != 0) dflash2_shared_nodes_ = rows - count;
   }
   ranking.resize(std::min(ranking.size(), dflash2_shared_nodes_));
   dflash2_draft_widths_.assign(count, 0);
@@ -3045,9 +3046,10 @@ void Engine::RunDynamic() {
             dflash2_consecutive_failures_ = 0;
             if (dflash2_max_rows_ > 0 && verify_row_selector_->IsChoice(step_plan_.token_count) &&
                 !context.target_graph_warmup && !dflash2_drafter_->LastRunWasGraphWarmup() &&
-                std::all_of(step_plan_.requests.begin(), step_plan_.requests.end(),
-                            [](const RequestStepPlan& entry) { return !entry.is_prefill && entry.draft_token_count > 0; })) {
-              // Every request verified drafts and has new ones: the time of a steady round.
+                std::none_of(step_plan_.requests.begin(), step_plan_.requests.end(), [](const RequestStepPlan& entry) {
+                  return entry.is_prefill || entry.ReadsSeveralCommittedTokens();
+                })) {
+              // The same requests decoded before and go on: the time of a steady round.
               const std::chrono::duration<float, std::milli> step_ms = std::chrono::steady_clock::now() - step_wall_t0;
               verify_row_selector_->Record(step_plan_.requests.size(), dflash2_context_length_, step_plan_.token_count,
                                            step_ms.count());

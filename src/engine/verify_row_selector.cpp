@@ -55,20 +55,26 @@ size_t VerifyRowSelector::Choose(size_t requests, size_t context_length, size_t 
   // trees of 7, 15 and 31 drafts, 1.2 is within 0.2% of the best factor for any cost of a row.
   constexpr float kCostFactor = 1.2f;
   auto& load = At(requests, context_length);
+  ++load.steps;
   size_t best = 0;
+  size_t smallest = 0;
   float best_tokens = 0.0f;
   float best_ms = 0.0f;
   float tokens = static_cast<float>(requests);
   size_t counted = 0;
   for (size_t i = 0; i < choices_.size(); ++i) {
-    if (!Allowed(i, requests, max_rows)) continue;
+    if (!Allowed(i, requests, max_rows) || choices_[i] - requests > gains.size()) continue;
+    if (smallest == 0) smallest = choices_[i];
     auto& cost = load.costs[i];
-    if (cost.sample_count < kSamples && cost.attempts < kMaxAttempts) {
-      ++cost.attempts;
+    if (cost.sample_count < kSamples && load.steps >= cost.next_attempt) {
+      if (++cost.attempts == kMaxAttempts) {  // steps with prompts in them cannot be timed, for example
+        cost.attempts = 0;
+        cost.next_attempt = load.steps + kRetryAfter;
+      }
       load.last_choice = choices_[i];
       return choices_[i];
     }
-    for (const size_t nodes = std::min(choices_[i] - requests, gains.size()); counted < nodes; ++counted) tokens += gains[counted];
+    for (; counted < choices_[i] - requests; ++counted) tokens += gains[counted];
     if (cost.average_ms <= 0.0f) continue;
     if (best == 0 || tokens > best_tokens * (1.0f + kCostFactor * (cost.average_ms / best_ms - 1.0f))) {
       best = choices_[i];
@@ -76,15 +82,17 @@ size_t VerifyRowSelector::Choose(size_t requests, size_t context_length, size_t 
       best_ms = cost.average_ms;
     }
   }
-  if (best == 0) best = PreferredRows(requests, context_length, max_rows);  // no step could be timed
-  load.last_choice = best;
+  if (best == 0) best = smallest;  // no step could be timed so far
+  if (best != 0) load.last_choice = best;
   return best;
 }
 
 void VerifyRowSelector::Record(size_t requests, size_t context_length, size_t rows, float step_ms) noexcept {
   const auto it = std::find(choices_.begin(), choices_.end(), rows);
   if (it == choices_.end() || requests >= loads_.size() || !(step_ms > 0.0f && std::isfinite(step_ms))) return;
-  auto& cost = loads_[requests][ContextClass(context_length)].costs[static_cast<size_t>(it - choices_.begin())];
+  auto& load = loads_[requests][ContextClass(context_length)];
+  auto& cost = load.costs[static_cast<size_t>(it - choices_.begin())];
+  cost.last_record = load.steps;
   if (cost.sample_count < kSamples) {
     cost.samples[cost.sample_count++] = step_ms;
     auto sorted = cost.samples;
@@ -94,7 +102,12 @@ void VerifyRowSelector::Record(size_t requests, size_t context_length, size_t ro
   }
   // A step that waited for something else must not move the average far.
   const float bounded = std::clamp(step_ms, cost.average_ms * 0.5f, cost.average_ms * 2.0f);
-  cost.average_ms += 0.05f * (bounded - cost.average_ms);
+  const float change = 1.0f + 0.05f * (bounded / cost.average_ms - 1.0f);
+  cost.average_ms *= change;
+  // The clock, the temperature and the context change the times of all sizes. Those that did not run lately follow.
+  for (auto& other : load.costs) {
+    if (&other != &cost && other.last_record + kStaleAfter < load.steps) other.average_ms *= change;
+  }
 }
 
 float VerifyRowSelector::StepTime(size_t requests, size_t context_length, size_t rows) const noexcept {

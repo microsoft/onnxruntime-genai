@@ -254,7 +254,17 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
     const auto key = GraphKeyForContext(scheduled_requests.size(), tokens_per_request,
                                         context, model_->session_decoder_.get());
     if (key) {
-      annotation = graph_buffers_->graph_ids.GetOrAssign(*key);
+      annotation = graph_buffers_->graph_ids.GetOrReplace(*key, [&](int stale_id) {
+#if ORT_API_VERSION >= 27
+        auto* session = context.decoder_session ? context.decoder_session : model_->session_decoder_.get();
+        try {
+          session->ReleaseCapturedGraph(stale_id);
+          return true;
+        } catch (const std::exception&) {
+        }
+#endif
+        return false;
+      });
     } else if ((!context.extra_inputs.empty() || !context.extra_outputs.empty() ||
                 !context.fixed_state_bindings.empty())) {
       fallback = GraphFallback::kUnknownBindingLayout;
