@@ -109,12 +109,17 @@ size_t UniformDecodeTokenCount(ScheduledRequests& scheduled_requests) {
   return tokens_per_request;
 }
 
-// The scheduler already proved a capture-eligible plan is uniform, so any row carries the count.
+// The scheduler already proved a capture-eligible plan is uniform, so any row carries the count. The requests of a step with a
+// shared tree budget differ; the most that one can have stands for the shape.
 size_t PlanDecodeTokenCount(const StepPlan& plan) {
   if (!plan.graph_capture_eligible || plan.requests.empty()) {
     return 0;
   }
-  return plan.requests.front().unprocessed_token_count;
+  return plan.shared_rows != 0 ? plan.max_shared_rows_per_request : plan.requests.front().unprocessed_token_count;
+}
+
+size_t SharedRows(const ExecutionContext& context) {
+  return context.plan ? context.plan->shared_rows : 0;
 }
 
 }  // namespace
@@ -131,6 +136,7 @@ void SimpleDecoder::LogGraphDecision(size_t batch_size, size_t tokens_per_reques
   }
   auto& stream = Log("graph_capture");
   stream << "decode batch=" << batch_size << " tokens_per_request=" << tokens_per_request
+         << " shared_rows=" << SharedRows(context)
          << " block_table_columns=" << context.block_table_columns
          << " state_binding=" << context.fixed_state_binding_key
          << " state_domain=" << context.fixed_state_binding_domain << " -> ";
@@ -180,7 +186,7 @@ std::optional<GraphAnnotationIds::Key> SimpleDecoder::GraphKeyForContext(
   return DecodeGraphKey(batch_size, tokens_per_request, context.block_table_columns,
                         context.fixed_state_binding_key, context.fixed_state_binding_domain,
                         context.decoder_session ? context.decoder_session : default_session,
-                        context.indexshare_decode, context.extra_binding_layout_key);
+                        context.indexshare_decode, context.extra_binding_layout_key, SharedRows(context));
 }
 
 void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
@@ -233,9 +239,9 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
     fallback = GraphFallback::kDisabled;
   } else if (tokens_per_request == 0) {
     fallback = GraphFallback::kNonUniformStep;
-  } else if (!graph_buffers_->Fits(scheduled_requests.size(), tokens_per_request)) {
+  } else if (!graph_buffers_->Fits(scheduled_requests.size(), tokens_per_request, SharedRows(context))) {
     fallback = GraphFallback::kStepTooWide;
-  } else if (steady_verify_tokens > 1 && tokens_per_request > 1 &&
+  } else if (SharedRows(context) == 0 && steady_verify_tokens > 1 && tokens_per_request > 1 &&
              tokens_per_request < steady_verify_tokens && !adaptive_verify_width &&
              !IsAdaptiveUbTreeStep(model_->config_->model.dflash2, scheduled_requests.size(), steady_verify_tokens,
                                    tokens_per_request)) {

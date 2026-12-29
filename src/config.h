@@ -972,6 +972,10 @@ struct Config {
       // row each.
       int max_drafting_requests{};
       int max_verify_rows{};
+      // The requests of a step share its max_verify_rows: each drafts a deeper tree than its equal share, and the most
+      // probable nodes over all of them are verified. A request that copies text then gets more rows than one that is hard
+      // to predict. UBTree only.
+      bool shared_tree_budget{};
       // A step in which no request drafts runs the drafter on the context rows alone, without a query block: the
       // drafter cache still ingests every accepted token, but the block rows' attention output, MLP, head and selector
       // run on zero rows. Needs a drafter graph whose ops accept zero block rows (ONNX Runtime's

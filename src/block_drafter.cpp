@@ -627,6 +627,25 @@ void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector
   scores.resize(budget);
 }
 
+void ShareUbTreeNodes(std::span<const std::vector<float>> scores, size_t nodes, std::vector<size_t>& counts) {
+  thread_local std::vector<std::pair<float, size_t>> ranking;
+  ranking.clear();
+  counts.assign(scores.size(), 0);
+  for (size_t i = 0; i < scores.size(); ++i) {
+    if (scores[i].empty() || nodes == 0) continue;
+    // The best node of every tree costs no throughput, and a request that is hard to predict falls less far behind.
+    counts[i] = 1;
+    --nodes;
+    const auto best = std::max_element(scores[i].begin(), scores[i].end());
+    for (auto score = scores[i].begin(); score != scores[i].end(); ++score) {
+      if (score != best) ranking.emplace_back(*score, i);
+    }
+  }
+  std::stable_sort(ranking.begin(), ranking.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  ranking.resize(std::min(ranking.size(), nodes));
+  for (const auto& [score, i] : ranking) ++counts[i];
+}
+
 bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
                           size_t tokens_per_request) noexcept {
   return config.tree_budget > 0 && config.adaptive_tree_budget > 0 && request_count == 1 &&

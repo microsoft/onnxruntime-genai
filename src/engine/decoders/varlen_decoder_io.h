@@ -73,13 +73,16 @@ size_t VarlenGraphBufferBytes(const Model& model, size_t position_planes,
 // the device addresses of the fixed decoder state from its binding layout. `state_binding_key` is
 // zero for models without fixed decoder state. Session, IndexShare mode, and the owner's persistent
 // extra-binding layout each occupy their own exact component, never a combined pointer hash.
+// `shared_rows` (StepPlan::shared_rows) is the row count of a step whose requests have differing token
+// counts; `tokens_per_request` is then the most that one request can have.
 std::optional<GraphAnnotationIds::Key> DecodeGraphKey(size_t batch_size, size_t tokens_per_request,
                                                       size_t block_table_columns,
                                                       size_t state_binding_key,
                                                       size_t state_binding_domain = 0,
                                                       const OrtSession* decoder_session = nullptr,
                                                       bool indexshare_decode = false,
-                                                      size_t extra_binding_layout_key = 0);
+                                                      size_t extra_binding_layout_key = 0,
+                                                      size_t shared_rows = 0);
 
 /**
  * @struct VarlenGraphBuffers
@@ -112,9 +115,9 @@ struct VarlenGraphBuffers {
     return key ? graph_ids.Id(*key) : -1;
   }
 
-  bool Fits(size_t batch_size, size_t tokens_per_request) const {
+  bool Fits(size_t batch_size, size_t tokens_per_request, size_t shared_rows = 0) const {
     return batch_size <= max_batch_size && tokens_per_request <= max_query_tokens &&
-           batch_size * tokens_per_request <= max_token_rows;
+           (shared_rows != 0 ? shared_rows : batch_size * tokens_per_request) <= max_token_rows;
   }
 
   std::unique_ptr<Tensor> input_ids;

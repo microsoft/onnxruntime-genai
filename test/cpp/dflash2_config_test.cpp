@@ -641,13 +641,16 @@ TEST(Dflash2ConfigTest, ParsesMultiRequestOptions) {
          R"("decoder":{"filename":"model.onnx"},"dflash2":{"filename":"dflash2.onnx",)"
          R"("num_hidden_layers":1,"num_key_value_heads":2,"head_size":8,"block_size":4,)"
          R"("num_draft_tokens":3,"selector_top_k":4,"mask_token_id":31,"sliding_window":17,)"
-         R"("max_drafting_requests":5,"max_verify_rows":16,"context_only_steps":true}},"search":{}})";
+         R"("max_drafting_requests":5,"max_verify_rows":16,"context_only_steps":true,)"
+         R"("tree_budget":3,"shared_tree_budget":true}},"search":{}})";
   out.close();
 
   Config config(fs::path{root.string()}, "");
   EXPECT_EQ(config.model.dflash2.max_drafting_requests, 5);
   EXPECT_EQ(config.model.dflash2.max_verify_rows, 16);
   EXPECT_TRUE(config.model.dflash2.context_only_steps);
+  EXPECT_TRUE(config.model.dflash2.shared_tree_budget);
+  EXPECT_THROW(OverlayConfig(config, R"({"model":{"dflash2":{"max_verify_rows":0}}})"), std::runtime_error);
 }
 
 TEST(Dflash2ConfigTest, ParsesSampledProposal) {
@@ -4309,6 +4312,37 @@ TEST(Dflash2ConfigTest, ConcurrencyCapBoundsTheRowsAMultiRequestStepVerifies) {
   EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 0), kUnlimited);
   EXPECT_EQ(Dflash2ConcurrencyDraftCap(3, 2, 0), 0u);
   EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 16), 7u);
+}
+
+TEST(Dflash2ConfigTest, SharedTreeBudgetCoversTheRowsOfAStep) {
+  // Four requests of a 16-row step verify one committed token each and share 12 drafts; each drafts 1.5 times its share.
+  EXPECT_EQ(SharedTreeNodes(4, 5, 16), 12u);
+  EXPECT_EQ(SharedTreeDepth(4, 16), 5u);
+  EXPECT_EQ(SharedTreeNodes(3, 5, 16), 13u);
+  EXPECT_EQ(SharedTreeDepth(3, 16), 7u);
+  EXPECT_EQ(SharedTreeDepth(2, 16), 11u);
+  EXPECT_EQ(SharedTreeNodes(1, 5, 16), 0u);   // nothing to share
+  EXPECT_EQ(SharedTreeNodes(6, 5, 16), 0u);   // too many requests draft
+  EXPECT_EQ(SharedTreeNodes(12, 0, 16), 0u);  // not even one draft for each
+  EXPECT_EQ(SharedTreeNodes(4, 5, 0), 0u);
+}
+
+TEST(Dflash2ConfigTest, SharedTreeBudgetGoesToTheMostProbableNodes) {
+  const std::vector<std::vector<float>> scores = {
+      {-0.1f, -0.2f, -0.3f, -2.0f},  // easy to predict
+      {-1.5f, -3.0f, -4.0f},
+      {},  // drafts nothing
+      {-5.0f, -6.0f},
+  };
+  std::vector<size_t> counts;
+  ShareUbTreeNodes(scores, 6, counts);
+  EXPECT_EQ(counts, (std::vector<size_t>{4, 1, 0, 1}));
+  ShareUbTreeNodes(scores, 5, counts);
+  EXPECT_EQ(counts, (std::vector<size_t>{3, 1, 0, 1}));  // every tree keeps its best node
+  ShareUbTreeNodes(scores, 100, counts);
+  EXPECT_EQ(counts, (std::vector<size_t>{4, 3, 0, 2}));
+  ShareUbTreeNodes(scores, 0, counts);
+  EXPECT_EQ(counts, (std::vector<size_t>{0, 0, 0, 0}));
 }
 
 TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {
