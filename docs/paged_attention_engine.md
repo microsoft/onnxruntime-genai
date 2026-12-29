@@ -2721,8 +2721,10 @@ With `shared_noise` the target picks the token with the largest $\log p + g$, wh
 top-k and top-p, and $g$ is a standard Gumbel value that is a function of the turn, the position and the token
 (`src/shared_noise.h`). That is an exact sample of $p$. The noise does not depend on the drafts, so the drafter may use it: it
 ranks its candidates by $(\log q + w g) / \tau$ with `tree_noise_weight` $w$ (default 0.5) and `tree_noise_temperature` $\tau$
-(default 1.1), and foresees part of the draw. A weight below 1 allows for the differences between $q$ and $p$. With Muse
-Glimmer 1.5 30B at temperature 1, trees of 15 drafts accept 4% more tokens per step than with `lattice`.
+(default 1.1), and foresees part of the draw. A weight below 1 allows for the differences between $q$ and $p$. Once a turn has
+drafted this way, the target also uses the noise in steps without drafts: the drafter's ranking decides which steps those are,
+so another draw there would change the distribution. With Muse Glimmer 1.5 30B at temperature 1, trees of 15 drafts accept 4%
+more tokens per step than with `lattice`.
 
 `independent_sampling: true` is the older spelling of `sampled_proposal: "independent"`. A
 section that sets both keys must agree (`independent_sampling` is true exactly when

@@ -579,6 +579,12 @@ Tensor* ScheduledRequests::AuxHiddenStates() const {
   return decoder_state_ ? decoder_state_->AuxHiddenStates() : nullptr;
 }
 
+bool ScheduledRequests::SamplesDraftFreeWithNoise(size_t request_index) const {
+  const auto& request = requests_[request_index];
+  return (request_index >= draft_token_counts_.size() || draft_token_counts_[request_index] == 0) &&
+         request->SamplesWithSharedNoise() && request->IsChunkComplete() && !request->PublishesForcedTokens();
+}
+
 std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
     std::vector<DeviceSpan<float>>& verify_rows,
     std::vector<std::vector<int32_t>>& selected_tokens,
@@ -602,13 +608,15 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
   // is comparable to the step itself, so ask the device for the token ids in one launch instead.
   const bool step_has_drafts = std::any_of(draft_token_counts_.begin(), draft_token_counts_.end(),
                                            [](size_t count) { return count != 0; });
+  bool step_samples_with_noise = false;
+  for (size_t i = 0; i < requests_.size(); ++i) step_samples_with_noise |= SamplesDraftFreeWithNoise(i);
   bool step_has_greedy_drafts = false;
-  if (step_has_drafts) {
+  if (step_has_drafts || step_samples_with_noise) {
     size_t first_row = 0;
     for (size_t i = 0; i < requests_.size(); ++i) {
-      const size_t draft_count = draft_token_counts_[i];
+      const size_t draft_count = i < draft_token_counts_.size() ? draft_token_counts_[i] : 0;
       auto& request = requests_[i];
-      if (draft_count != 0) {
+      if (draft_count != 0 || SamplesDraftFreeWithNoise(i)) {
         step_has_greedy_drafts |= request->TurnPolicy().IsGreedy();
         const int eos_floor = request->TurnEosFloor();
         const int64_t committed_length = request->CommittedSequenceLength();
@@ -660,6 +668,8 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
     if (draft_token_counts_[i] != 0 && !requests_[i]->TurnPolicy().IsGreedy()) {
       max_sampling_top_k = std::max(max_sampling_top_k, requests_[i]->TurnPolicy().top_k);
       any_checkpoint_needed = any_checkpoint_needed || requests_[i]->stop_controller_ != nullptr;
+    } else if (SamplesDraftFreeWithNoise(i)) {
+      max_sampling_top_k = std::max(max_sampling_top_k, requests_[i]->TurnPolicy().top_k);
     }
   }
   if (any_checkpoint_needed) {
@@ -680,6 +690,16 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
   for (size_t i = 0; i < requests_.size(); ++i) {
     const size_t draft_count =
         i < draft_token_counts_.size() ? draft_token_counts_[i] : 0;
+    if (SamplesDraftFreeWithNoise(i)) {
+      const auto selection = BuildTargetSelection(row, verify_rows[row], requests_[i]->TurnPolicy(), topk,
+                                                  sampling_scratch, downloaded_logits);
+      const int32_t token = SampleWithSharedNoise(selection.indices, selection.probs, requests_[i]->SharedNoiseKey(),
+                                                  requests_[i]->CommittedSequenceLength());
+      selected_tokens[i].push_back(token >= 0 ? token : SampleTargetToken(selection, requests_[i]->rng_));
+      sampled_rows.push_back({});
+      ++row;
+      continue;
+    }
     if (draft_count == 0) {
       if (trace_tree_rows && !verify_rows[row].empty() && requests_[i]->IsChunkComplete() &&
           requests_[i]->TurnPolicy().IsGreedy()) {
@@ -1251,7 +1271,8 @@ bool ScheduledRequests::PrepareBatchedSamplingPlan(
       continue;
     // Drafted requests select every committed token during verification: a sampled request draws
     // on its host stream, and a greedy request takes the verification argmax.
-    if (require_transaction_support && draft_token_counts_[request_index] != 0) {
+    if (require_transaction_support &&
+        (draft_token_counts_[request_index] != 0 || SamplesDraftFreeWithNoise(request_index))) {
       continue;
     }
 

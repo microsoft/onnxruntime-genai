@@ -7303,6 +7303,12 @@ TEST_F(EngineRunTest, DraftTreeWithSharedNoiseAcceptsForeseenTokens) {
   for (size_t i = 0; i < tokens.size(); ++i) EXPECT_EQ(events[i].token, tokens[i]);
   ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
   EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 2, 3}));
+
+  // Steps without drafts draw with the same noise: the drafter has already used it to decide which steps have drafts.
+  for (int64_t position = length + 3; position < length + 9; ++position) {
+    engine.executor->SetVerifyRowLogits({logits});
+    EXPECT_EQ(RunOne(*engine.engine).token, SampleWithSharedNoise(ids, probs, request->SharedNoiseKey(), position));
+  }
 }
 
 TEST_F(EngineRunTest, DraftTreeFullVocabularyRejectionSamplesResidual) {

@@ -655,6 +655,18 @@ struct Request : std::enable_shared_from_this<Request>,
   uint64_t SharedNoiseKey();
 
   /**
+   * @brief Whether the next token of the running turn has to be sampled with that noise, even in a step without drafts.
+   *
+   * Once the drafter has ranked candidates with the noise, it decides which steps have drafts (a tree is cut at a guidance
+   * marker, for example). Another draw in the steps without drafts would then redraw the tokens that the noise disfavours.
+   * Inside a guided region the drafter does not run, and the sampler applies the grammar's mask.
+   */
+  bool SamplesWithSharedNoise() const noexcept {
+    return shared_noise_turn_id_ != 0 && shared_noise_turn_id_ == current_turn_id_ && !turn_policy_.IsGreedy() &&
+           !HasGuidance();
+  }
+
+  /**
    * @brief True while an admitted turn's reseed is still waiting to be applied or committed.
    */
   bool HasPendingTurnSeed() const noexcept { return pending_reseed_.has_value(); }

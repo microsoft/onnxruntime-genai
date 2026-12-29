@@ -137,6 +137,9 @@ struct ScheduledRequests {
  private:
   friend struct test::EngineRunTestAccess;
 
+  // Whether a request without drafts samples on the host with the noise that its drafter has seen (Request::SamplesWithSharedNoise).
+  bool SamplesDraftFreeWithNoise(size_t request_index) const;
+
   bool PrepareBatchedSamplingPlan(bool require_transaction_support);
   void ValidateBackendRows() const;
   bool TryGenerateNextTokensBatched(std::vector<DeviceSpan<float>>& logits,
