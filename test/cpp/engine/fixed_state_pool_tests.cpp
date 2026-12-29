@@ -4383,10 +4383,16 @@ TEST(CudaFixedStatePoolTest, TreeIndexedReplayAndTableCompactionMatchHostReferen
   auto model = CreateModel(GetOrtEnv(), std::move(config));
   auto& device = *model->p_device_kvcache_;
 
-  // 1. Verify both fast (key_width=128) and generic (key_width=6) GDN replay with non-contiguous tree indices {0, 3, 7, 11}.
-  const std::array<uint8_t, kMaxStateUpdateReplayIndices> tree_indices{0, 3, 7, 11};
-  constexpr size_t kKept = 4;
-  constexpr size_t kCapacity = 14;
+  // 1. Verify both fast (key_width=128) and generic (key_width=6) GDN replay with non-contiguous tree indices: a short
+  // path, and one longer than 16 nodes whose tail must still be mapped by the fast kernel.
+  struct TreePath {
+    size_t capacity, kept;
+    std::array<uint8_t, kMaxStateUpdateReplayIndices> indices;
+  };
+  const std::array<TreePath, 2> tree_paths{{
+      {14, 4, {0, 3, 7, 11}},
+      {24, 20, {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23}},
+  }};
   struct Geometry {
     size_t heads, key_heads, value_width, key_width;
   };
@@ -4399,7 +4405,12 @@ TEST(CudaFixedStatePoolTest, TreeIndexedReplayAndTableCompactionMatchHostReferen
     seed = seed * 1664525u + 1013904223u;
     return static_cast<float>(seed >> 8) / static_cast<float>(1u << 24) - 0.5f;
   };
-  for (const auto& g : geometries) {
+  for (size_t test_case = 0; test_case < tree_paths.size() * geometries.size(); ++test_case) {
+    const auto& path = tree_paths[test_case / geometries.size()];
+    const auto& g = geometries[test_case % geometries.size()];
+    const size_t kCapacity = path.capacity;
+    const size_t kKept = path.kept;
+    const auto& tree_indices = path.indices;
     const size_t state_count = g.heads * g.value_width * g.key_width;
     const size_t capsule_count =
         kCapacity * (g.heads + g.key_heads * g.key_width + g.heads * g.value_width);
@@ -4463,7 +4474,7 @@ TEST(CudaFixedStatePoolTest, TreeIndexedReplayAndTableCompactionMatchHostReferen
     device.Synchronize();
     const auto actual = dst_dev.CopyDeviceToCpu();
     for (size_t i = 0; i < state_count; ++i) {
-      ASSERT_EQ(actual[i], expected[i]) << "key_width=" << g.key_width << " i=" << i;
+      ASSERT_EQ(actual[i], expected[i]) << "kept=" << kKept << " key_width=" << g.key_width << " i=" << i;
     }
   }
 

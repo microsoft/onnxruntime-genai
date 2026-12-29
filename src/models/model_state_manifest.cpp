@@ -357,6 +357,7 @@ void ValidateStateUpdateSession(std::string_view group_label,
             "' has batch dimension incompatible with state output '" + state.name + "'");
       }
       const int64_t expected_width = static_cast<int64_t>(update.capacity) *
+                                     static_cast<int64_t>(update.transitions_per_token) *
                                      (state.shape[1] +
                                       static_cast<int64_t>(update.key_head_count) * state.shape[3] +
                                       state.shape[1] * state.shape[2]);
@@ -564,6 +565,9 @@ void ModelStateManifest::ValidateConfig(const Decoder& decoder) {
       }
       if (group.kind != StateGroupKind::FixedRecurrent && update.key_head_count != 0) {
         throw std::runtime_error(group_label + " state_update does not use key_head_count");
+      }
+      if (group.kind != StateGroupKind::FixedRecurrent && update.transitions_per_token != 1) {
+        throw std::runtime_error(group_label + " state_update does not use transitions_per_token");
       }
       if (group.kind == StateGroupKind::FixedIndexer && update.compress_ratio <= 0) {
         throw std::runtime_error(group_label + " state_update requires compress_ratio");
