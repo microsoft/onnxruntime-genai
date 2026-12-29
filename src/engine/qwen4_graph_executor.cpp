@@ -442,7 +442,7 @@ Qwen4GraphSession::PendingStep Qwen4GraphSession::ProcessCycleRecord(const Qwen4
   }
   const size_t committed = std::min(count, limit);
   // A stop token beyond the limit is never committed, so it does not end the loop by itself.
-  ended = (stop_in_cycle && committed == count) || committed == limit;
+  ended = (stop_in_cycle && committed == count) || committed == limit || (record.tree && record.tree->ends_turn);
   // Deliver every target-validated candidate. Request decides the exact consumed/appended prefix;
   // the limit and EOS scan above only decide whether useful device lookahead may continue.
   for (size_t i = 0; i < produced; ++i) result.tokens[i] = predictions[i];
@@ -451,10 +451,11 @@ Qwen4GraphSession::PendingStep Qwen4GraphSession::ProcessCycleRecord(const Qwen4
   const size_t n_acc =
       record.accepted_count > 0 ? static_cast<size_t>(record.accepted_count) : (record.accepted ? 1 : 0);
   result.speculation = SpeculativeRowMetrics{n_prop, n_acc};
-  const size_t draft_forwards = static_cast<size_t>(record.draft_forward_count);
+  // A drafter that ran counts even if it proposed nothing. Without one the record holds the default count.
+  const size_t draft_forwards = device_->MtpEnabled() ? static_cast<size_t>(record.draft_forward_count) : 0;
   return PendingStep{/*active=*/true, /*is_decode_cycle=*/true, /*mtp=*/record.proposed_count > 0 && device_->MtpEnabled(),
                      /*proposed=*/n_prop, /*draft_forwards=*/draft_forwards, /*accepted=*/n_acc,
-                     /*produced=*/produced, /*count_forward_pass=*/true};
+                     /*produced=*/produced, /*count_forward_pass=*/true, /*tree=*/record.tree};
 }
 
 Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
@@ -506,7 +507,9 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
       result.guidance_dead_end = true;
       return result;
     }
-    const bool run_cycle = !request.guided && !IsStopToken(first) && limit > 1;
+    const auto& ends_turn = request.sampled_draft_callbacks.ends_turn;
+    const bool first_ends_turn = ends_turn ? ends_turn(first) : IsStopToken(first);
+    const bool run_cycle = !request.guided && !first_ends_turn && limit > 1;
     device_->BeginDecode(run_cycle);
     if (run_cycle) {
       cycle_in_flight_ = true;
@@ -525,13 +528,15 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
     device_->EnqueueBatchDecode({&slot, 1});
   }
   cycle_in_flight_ = false;
+  device_->SetTokenBudget(0, limit);
   const Qwen4CycleRecord record = device_->WaitCycle();
   ++work_metrics_.work_records;
   ++work_metrics_.target_forward_passes;
   bool ended = false;
   const PendingStep pending = ProcessCycleRecord(record, limit, request.guided, result, ended);
-  // Enqueue the next cycle before returning: the GPU runs it while the Engine delivers these tokens. A stop string can
-  // only be known after delivery, so one cycle may be wasted; Reset/Release wait for it.
+  // Enqueue the next cycle before returning: the GPU runs it while the Engine delivers these tokens. Unless the walk of a
+  // sampled tree has found it, a stop string is only known after delivery, so one cycle may be wasted; Reset/Release wait
+  // for it.
   device_->Advance(record, /*want_more=*/!ended && !request.guided);
   if (ended || request.guided) {
     status_checked_ = true;
@@ -576,17 +581,23 @@ void Qwen4GraphSession::ApplyCommitted(const PendingStep& step, const RequestSte
   if (step.count_forward_pass) {
     ++stats_.target_forward_passes;
   }
+  stats_.draft_forward_passes += step.draft_forwards;
   if (step.mtp) {
     const size_t n_prop = step.proposed > 0 ? step.proposed : 1;
-    const size_t effective_accepted = std::min(step.accepted, emitted);
-    // Count examined draft positions, including a terminal EOS which Request consumes without appending.
+    // Every produced token but the correction or bonus is a confirmed draft. A tree walk can also end on one.
+    const size_t confirmed = step.accepted + (step.tree && step.tree->ends_on_draft ? 1 : 0);
+    const size_t effective_accepted = std::min(confirmed, emitted);
+    // Count examined draft positions, including a terminal EOS which Request consumes without appending. A chain examines
+    // one draft per position; a tree walk may compare several siblings.
     const size_t consumed = result.candidates_consumed;
-    const size_t n_eval =
+    size_t n_eval =
         std::min(consumed, step.accepted) + ((consumed > step.accepted && step.accepted < n_prop) ? 1 : 0);
+    if (step.tree) {
+      n_eval = consumed == 0 ? 0 : static_cast<size_t>(step.tree->examined.at(std::min(consumed, step.produced) - 1));
+    }
     if (step.count_forward_pass) {
       ++stats_.target_verify_forward_passes;
     }
-    stats_.draft_forward_passes += step.draft_forwards;
     stats_.draft_tokens_proposed += n_prop;
     stats_.draft_tokens_evaluated += n_eval;
     if (effective_accepted < stats_.acceptance_length_histogram.size()) {
@@ -602,12 +613,10 @@ void Qwen4GraphSession::ApplyCommitted(const PendingStep& step, const RequestSte
     } else {
       ++stats_.partial_accept_rounds;
     }
-    if (effective_accepted == n_prop) {
-      if (emitted > n_prop) {
-        ++stats_.bonus_tokens;
-      }
-    } else if (emitted > effective_accepted) {
-      ++stats_.correction_tokens;
+    // The token after the last confirmed draft is a bonus when nothing was proposed for its position.
+    const bool past_last_draft = step.tree ? step.tree->ends_past_leaf : effective_accepted == n_prop;
+    if (emitted > effective_accepted) {
+      ++(past_last_draft ? stats_.bonus_tokens : stats_.correction_tokens);
     }
   }
   if (step.produced >= emitted) {
@@ -981,6 +990,17 @@ void Qwen4GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Execution
             const auto v = owner->VerifyExternalSampledDraftRow(logits, draft_token, draft_indices, draft_probs);
             return Qwen4DecodeDevice::SampledDraftVerification{v.token, v.accepted, v.is_stop};
           };
+      step.sampled_draft_callbacks.target_distribution =
+          [owner](std::span<const float> logits, std::vector<int32_t>& indices, std::vector<float>& probs) {
+            owner->ExternalTargetDistribution(logits, indices, probs);
+          };
+      step.sampled_draft_callbacks.uniform = [owner]() { return owner->SampleExternalUniform(); };
+      step.sampled_draft_callbacks.draft_rng = [owner]() -> std::mt19937& { return owner->ExternalDraftRng(); };
+      step.sampled_draft_callbacks.ends_turn = [owner](int32_t token) { return owner->ExternalTokenEndsTurn(token); };
+      const auto& policy = request->TurnPolicy();
+      step.sampled_draft_callbacks.temperature = policy.temperature;
+      step.sampled_draft_callbacks.top_k = policy.top_k;
+      step.sampled_draft_callbacks.top_p = policy.top_p;
     }
     steps.push_back(step);
     active_rows.push_back(row);
