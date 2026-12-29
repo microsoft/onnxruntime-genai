@@ -6,8 +6,8 @@ The target keeps its weights: `model.onnx` only emits the feature layers that th
 `ubtree.onnx`, differs from the one of build_dflash2.py:
 
   - Its width is its own. The block embeddings are the target's normalized rows, as the embedding model emits them, behind
-    an INT4 projection; the LM head is the drafter's, folded from its up-projection and the target's head for the vocabulary
-    rows that it proposes (`draft_head.token_ids`).
+    an INT4 projection; the LM head is the drafter's, folded from its up-projection, the target's head and the drafter's own
+    share for the vocabulary rows that it proposes (`draft_head.token_ids`).
   - Everything between two projections of a sublayer is one ShiftMixTransition, and everything behind the LM head one
     DraftCandidateScores.
   - The block is causal, which PagedAttention serves with its block attention kernel. Its first rows then do not depend on
@@ -237,6 +237,8 @@ def build_drafter(out: Path, base: Path, drafter: Path, head_rows: np.ndarray, *
     if hidden != TARGET_HIDDEN:
         device = "cuda" if torch.cuda.is_available() else "cpu"
         lm_head = (lm_head.to(device) @ w["head_up.weight"].to(device)).cpu()
+    if "own_head" in w:
+        lm_head = lm_head + w["own_head"]
     logits = linear(y, lm_head, "draft_head", scale_type=torch.float16)
 
     predecessors, successors = selector_tables(w, model_dir)
