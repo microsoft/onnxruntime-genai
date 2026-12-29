@@ -305,16 +305,18 @@ def _live_batch_runs(log):
     return [tuple(int(value) for value in match.groups()) for match in re.finditer(pattern, log)]
 
 
-@pytest.mark.parametrize("slots", [2, 3])
-def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plugin, monkeypatch, capfd, slots):
-    package = os.environ.get("ORT_QWEN4_TEST_BATCH_MODEL")
+@pytest.mark.parametrize(("slots", "tree"), [(2, False), (3, False), (4, True), (8, True)])
+def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plugin, monkeypatch, capfd, slots, tree):
+    env = "ORT_QWEN4_TEST_UBTREE_MODEL" if tree else "ORT_QWEN4_TEST_BATCH_MODEL"
+    package = os.environ.get(env)
     if not package or not cuda_plugin:
-        _skip("set ORT_QWEN4_TEST_BATCH_MODEL to a 40-layer compact-state export and configure the CUDA Plugin")
+        _skip(f"set {env} to a 40-layer compact-state export and configure the CUDA Plugin")
     onnx = _import_onnx()
     package = Path(package)
     decoder = json.loads((package / "genai_config.json").read_text())["model"]["decoder"]
     assert decoder["num_hidden_layers"] == 40
     graph = onnx.load(package / decoder["filename"], load_external_data=False)
+    assert any(tensor.name == "tree_parent_ids" for tensor in graph.graph.input) == tree
     qsa_layers = sum(node.op_type == "DynamicSparseAttention" for node in graph.graph.node)
     assert qsa_layers == 10
     monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
@@ -344,13 +346,21 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
     engine = og.Engine(model)
     assert engine.get_capabilities().configured_max_batch_size == slots
     tokenizer = og.Tokenizer(model)
-    prompts = [
-        tokenizer.encode("Write the integers from one to fifty separated by commas."),
-        tokenizer.encode("Write the letters of the alphabet separated by commas."),
-        tokenizer.encode("Write the days of the week separated by commas."),
-    ][:slots]
-    # With three slots the middle request stops early, so slots 0 and 2 keep decoding around an inactive slot 1.
-    lengths = [16, 4, 16] if slots == 3 else [16] * slots
+    if tree:
+        prompts = [
+            tokenizer.encode(f"Write the integers from {100 * (i + 1)} to {100 * (i + 1) + 99} separated by commas.")
+            for i in range(slots)
+        ]
+    else:
+        prompts = [
+            tokenizer.encode("Write the integers from one to fifty separated by commas."),
+            tokenizer.encode("Write the letters of the alphabet separated by commas."),
+            tokenizer.encode("Write the days of the week separated by commas."),
+        ][:slots]
+    # Slot 1 stops early so later runs must keep the other slots' state intact.
+    lengths = [16] * slots
+    if slots >= 3:
+        lengths[1] = 4
 
     def decode(rows, max_tokens):
         requests, outputs = [], [[] for _ in rows]
@@ -400,12 +410,19 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
         f"no live target run handled every request: {batch_runs}"
     )
     for first_slot, batch, mask, status_count, single_slot_status_count in shared:
-        assert first_slot == 0, shared
-        assert mask & 1 and mask & (1 << (batch - 1)), shared
+        if tree:
+            assert mask == ((1 << batch) - 1) << first_slot, shared
+        else:
+            assert first_slot == 0, shared
+            assert mask & 1 and mask & (1 << (batch - 1)), shared
         assert status_count == single_slot_status_count + qsa_layers * (batch - 1), shared
     if slots == 3:
         assert [run for run in shared if run[1] == 3 and run[2] == 0b101], (
             f"no live target run kept slots 0 and 2 around the finished slot 1: {batch_runs}"
+        )
+    if tree:
+        assert [run for run in shared if run[:2] == (2, slots - 2)], (
+            f"no live tree run handled the remaining contiguous slots after slot 1 finished: {batch_runs}"
         )
     assert concurrent == baseline
 

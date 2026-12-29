@@ -870,6 +870,10 @@ struct Config {
       // tree. In [0.001, 4.095]; ORT_QWEN4_VERIFY_ROW_COST overrides it. Unset: a default for the expert placement.
       std::optional<float> verify_row_cost;
 
+      // Rows that one target pass over several UBTree request slots verifies, in [16, 64]. Each of its slots gets an equal
+      // share, from 2 rows (one draft) up to the verify width of the target. One slot always gets the full width.
+      int tree_batch_rows{16};
+
       // Concurrent request slots of the Engine-hosted decode device, in [1, kMaxBatchSize]. Values above 1 need the fold
       // stack with unified fast prefill (see ValidateQwen4MultiSlotConfig).
       static constexpr int kMaxBatchSize{8};
@@ -1152,6 +1156,7 @@ struct Config {
         } qwen4_graph_prefill;
         std::optional<bool> qwen4_graph_warmup;
         std::optional<float> qwen4_graph_verify_row_cost;
+        std::optional<int> qwen4_graph_tree_batch_rows;
       } model;
 
       struct DynamicBatching {

@@ -1338,6 +1338,12 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // blocks the path closed and replays the path's transitions from the pre-step bank.
   uint8_t* TreeLinearParents(int64_t rows);
   int TreeDraftBudget() const;
+  struct TreeProposal {
+    std::vector<int32_t> tokens, parents, depths;
+    std::vector<TargetTokenSelection> distributions;
+  };
+  TreeProposal BuildTreeProposal(Dflash2Lattice& lattice, int slot, int32_t anchor, size_t budget,
+                                 uint64_t noise_key, size_t position);
   void DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor);
   // Leaves the tree in device memory: EnqueueTreeStep has the plane prepare its rows there (PrepDraftedTree, false when the
   // plane cannot) and WaitTreeStep takes it from host memory with the results (TakeDraftedTree). ReadDraftedTree reads it back
@@ -1362,17 +1368,40 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void DraftTreeAhead();
   void ReadDeviceTreeRows();
   // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
-  int32_t HybridTreeNodeStep(const LogitsRow& logits, std::span<const int> children, int& child);
+  int32_t HybridTreeNodeStep(int slot, const LogitsRow& logits, std::span<const int32_t> tokens,
+                             std::span<const TargetTokenSelection> distributions, std::span<const int> children,
+                             int& child);
   // The sample of a row of the tree with the noise of its position.
   int32_t SampleWithSharedNoise(int row);
+  int32_t SampleWithSharedNoise(int slot, const LogitsRow& logits, uint64_t key, int64_t position);
   // with_features: the drafter still needs the features of the path.
   void CommitTreePath(int source_bank, size_t committed_length, bool with_features);
   void BuildTreeCommitDescs();
-  Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
+  void CommitTreePath(int bank, int slot, size_t length, std::span<const int32_t> path, bool with_features);
+  Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor, int slot) const;
+  void BeginBatchTreeSlot(int slot);
+  void DraftBatchTrees(std::span<const size_t> active_slots);
+  void EnqueueBatchTrees(std::span<const size_t> active_slots);
+  Qwen4CycleRecord WaitBatchTree(int slot);
+  struct BatchTreeSlot {
+    Qwen4TreeRows rows{};
+    std::array<int64_t, 2> context{};
+    std::vector<TargetTokenSelection> distributions;
+    std::vector<int32_t> path;
+    uint64_t noise_key{};
+    size_t feature_rows{}, feature_position{};
+    size_t step_row{};    // its first row in d_dflash_step_aux_
+    int rows_per_slot{};  // BatchVerifyRows of the pass it joins
+    size_t token_budget{kMaxVerifyRows};
+    int64_t sequence{};
+    bool prompt_features{}, drafted{};
+  };
+  std::array<BatchTreeSlot, kMaxBatch> batch_trees_;
+  PlaneHostBuffer batch_tree_results_;
   bool tree_mode_{false};
   bool tree_inflight_{false};
   // sampled_proposal shared_noise: the noise of the running turn, drawn from its sampling generator.
-  bool SharedNoiseActive() const;
+  bool SharedNoiseActive(int slot = 0) const;
   // Whether the device samples the rows, so that the next tree can follow without the host.
   bool SharedNoiseOnDevice() const;
   uint64_t sample_noise_key_{0};
@@ -1404,10 +1433,11 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   PlaneHostBuffer tree_desc_host_;  // uploads of tree_rows_descs_
   // Per source bank: the captures of the target, the row sets that move with an accepted path (the captures, the KV rows
   // and the drafter features), as the device has them, and the QSA blocks to pool.
-  std::vector<Qwen4TreeRowsDesc> tree_capture_descs_[2];
-  std::vector<Qwen4TreeRowsDesc> tree_rows_descs_[2];
-  PlaneBuffer tree_rows_descs_dev_[2];
-  PlaneBuffer tree_pool_descs_dev_[2];
+  std::vector<Qwen4TreeRowsDesc> tree_capture_descs_[2][kMaxBatch];
+  std::vector<Qwen4TreeRowsDesc> tree_rows_descs_[2][kMaxBatch];
+  PlaneBuffer tree_rows_descs_dev_[2][kMaxBatch];
+  PlaneBuffer tree_pool_descs_dev_[2][kMaxBatch];
+  size_t tree_desc_stride_{0};
   int tree_pool_count_{0};
   PlaneBuffer tree_qsa_constants_;  // float32: QSA key norms, then the indexer cos / sin rows (tree_qsa_constants.txt)
   uint64_t tree_steps_{0}, tree_accepted_{0}, tree_rows_{0};
@@ -1484,6 +1514,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void PrepRow(int rows, int row, const void* tok, const void* pos, int add, const void* ctx_in, void* ctx_out);
   void PrepBatch(int batch, int first_slot = 0);
   Direction& BatchDirection(int first_slot, int batch, int phase);
+  int BatchVerifyRows(int batch) const;  // verify rows per slot of a target pass over `batch` slots
   void RunTarget(int rows, int phase, const Qwen4PromptRunHints* prompt = nullptr);
   void RunTarget(Direction& direction, const Qwen4PromptRunHints* prompt = nullptr,
                  Qwen4SlotMask participants = Qwen4SlotBit(0));
@@ -1505,9 +1536,12 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void CommitStateUpdates(int src_bank, size_t kept_count, bool host_rows_follow = false);
   // count: the pending rows of the next target run; -1 turns deferral off for it.
   void SetPendingStateUpdates(int count);
+  // The same for one of several tree slots, whose verify passes always defer when the target can.
+  bool DefersTreeSlots() const { return tree_mode_ && max_batch_ > 1 && deferred_state_updates_; }
+  void SetSlotPendingStateUpdates(int slot, int count);
   DevTensor& StateUpdateTensor(const std::string& name, int bank) const;
   // Binds a pending_state_update* input for slots [first_slot, first_slot + batch) of a run that reads `bank`. Prompt
-  // runs and batched decoding never defer. Returns false for any other input.
+  // runs and batched chain decoding never defer. Returns false for any other input.
   bool BindPendingStateUpdateInput(OrtIoBinding& binding, const std::string& name, int first_slot, int batch, int bank,
                                    bool may_defer);
   void ReplayStateUpdatesSlot(int src_bank, int slot, size_t kept_count);
