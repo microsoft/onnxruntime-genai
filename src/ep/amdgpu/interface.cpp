@@ -18,6 +18,7 @@
 #include "session_options.h"  // AMDGPUExecutionProvider::ReleaseOwnedUmbrellaEp (teardown ownership gate)
 #include "state_update_replay.h"
 
+#include <cstdio>
 #include <mutex>
 #include <stdexcept>
 
@@ -350,6 +351,16 @@ struct InterfaceImpl : DeviceInterface {
   // at a byte offset. This lets the pool bind banks in place instead of gathering and staging
   // every state tensor with a blocking copy on each step.
   bool SupportsOffsetTensorViews() const override { return true; }
+
+  bool SupportsDeviceKvMirror() const override { return true; }
+
+  void SetKvMirrorTable(State& state, KvMirrorTableHeader* table) override {
+    // hip-ep reads a process-local hexadecimal address. Zero detaches the table.
+    const auto address = table ? reinterpret_cast<uintptr_t>(table) : 0;
+    char hex[2 * sizeof(uintptr_t) + 1];
+    std::snprintf(hex, sizeof(hex), "%llx", static_cast<unsigned long long>(address));
+    state.SetRunOption("hipdnn_ep.kv_mirror", hex);
+  }
 
  private:
   void RunStateReplay(OrtSession& session, const StateUpdateReplayDesc& descriptor) {

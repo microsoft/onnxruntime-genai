@@ -19,6 +19,7 @@
 #include "sequences.h"
 #include "models/env_utils.h"
 #include "models/model.h"
+#include "models/kv_mirror.h"
 #include "models/model_type.h"
 #include "models/decoder_only.h"
 #include "models/io/kv_cache.h"
@@ -689,6 +690,12 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
   InitializePhi3RopeThreshold(params);
   InitializeSamplingMethod(params);
   strategy_ = MakeDecodingStrategy(*this);
+  if (params.kv_buffer) {
+    ValidateKvHandoff(*params.kv_buffer, "SetKvBuffer");
+    if (static_cast<size_t>(params.search.max_length) != params.kv_buffer->Capacity())
+      throw std::runtime_error("SetKvBuffer: max_length must equal the buffer capacity");
+    params.kv_buffer->ValidateSources(state_->GetKvHandoff().CollectSources(), params.search.max_length);
+  }
   LogGeneratorCreate(params);
 }
 
@@ -792,8 +799,12 @@ ValidTokenRange Generator::MakeSlidingPrefillValidRange(size_t unpadded_count, s
 }
 
 void Generator::ThrowIfAppendExceedsMaxLength(size_t input_ids_count) {
-  if ((input_ids_count / state_->params_->search.batch_size) + search_->GetSequenceLength() > state_->params_->search.max_length)
+  const size_t length = input_ids_count / state_->params_->search.batch_size + search_->GetSequenceLength();
+  if (length > state_->params_->search.max_length)
     throw std::runtime_error("input_ids size (" + std::to_string(input_ids_count) + ") + current sequence length (" + std::to_string(search_->GetSequenceLength()) + ") exceeds max length (" + std::to_string(state_->params_->search.max_length) + ")");
+  // Reject the whole append before changing search or deferring any chunk copies.
+  if (auto* mirror = state_->GetKvMirror(); mirror && length > mirror->Buffer().Capacity())
+    throw std::runtime_error("KV mirror: prompt exceeds the buffer capacity");
 }
 
 void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
@@ -1095,6 +1106,7 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
         input_ids_tensor = tensor.get();
         input_ids = {tensor->ort_tensor_->GetTensorData<int32_t>(), tensor->GetElementCount()};
       } else {
+        state_->RejectIfKvHandoffActive("extra model inputs");
         // If the nominal name is found in the map, use the graph name.
         // Else, use the nominal name as the graph name.
         [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
@@ -1195,9 +1207,11 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
     next_tokens.CopyDeviceToCpu();
     state_->PreparePrefill(ValidTokenRange{0, next_tokens.size()});
   }
+  if (auto* mirror = state_->GetKvMirror()) mirror->SetTargetLength(static_cast<size_t>(length));
 
   auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
                        : state_->Run(length, next_tokens, search_->GetNextIndices());
+  model_io_stale_ = false;
   rope_cache_length_ = length;
   return logits;
 }
@@ -1393,6 +1407,7 @@ void Generator::CropToAccepted(size_t new_length, size_t recurrent_position) {
 
 void Generator::SetHiddenStates(std::shared_ptr<Tensor> hidden_states) {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (hidden_states) state_->RejectIfKvHandoffActive("hidden_states inputs");
   hidden_states_input_ = std::move(hidden_states);  // keep alive until the feeder copies it
   state_->SetHiddenStates(hidden_states_input_ ? hidden_states_input_->GetOrtTensor() : nullptr);
 }

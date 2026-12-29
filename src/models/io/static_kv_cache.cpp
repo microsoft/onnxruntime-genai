@@ -9,6 +9,7 @@
 #include "../../config_utils.h"
 #include "../../logging.h"
 #include "../model.h"
+#include "../kv_mirror.h"
 
 #include <algorithm>
 #include <sstream>
@@ -376,6 +377,13 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     }
   }
 
+  // A decode generator over a KV handoff buffer uses the buffer's regions as its KV cache.
+  KvBuffer* kv_buffer = state_.kv_buffer_.get();
+  if (kv_buffer && &kv_buffer->GetModel() != &model_)
+    throw std::runtime_error("The KV handoff buffer was made for a different model.");
+  if (kv_buffer && (!past_present_share_buffer_ || windowed_cache_size_ > 0))
+    throw std::runtime_error("A KV handoff buffer needs past_present_share_buffer and a full-length KV cache.");
+
   try {
     // Allocate KV cache tensors - 2 per layer (key and value)
     // For per-layer shapes: alternates between key and value for each layer
@@ -396,6 +404,10 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         tensor_shape[2] = std::max<int64_t>(1, tensor_shape[2]);
       }
 
+      if (kv_buffer) {
+        presents_.push_back(kv_buffer->WrapRegion(input_name_strings_[i], tensor_shape, type_));
+        continue;
+      }
       presents_.push_back(OrtValue::CreateTensor(Allocator(), tensor_shape, type_));
       if (Device().ShouldZeroKeyValueCacheTensors()) {
         ByteWrapTensor(Device(), *presents_.back()).Zero();

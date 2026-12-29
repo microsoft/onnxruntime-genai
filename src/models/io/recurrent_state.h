@@ -24,6 +24,10 @@ struct RecurrentState {
   // in place so buffer addresses stay stable (required by CUDA-graph replay).
   void Snapshot(size_t position);
   void RestoreSnapshot();
+  void InvalidateSnapshot();
+
+  // The live conv + recurrent state, which the next step reads, as KvBuffer state sources.
+  void CollectKvMirrorSources(std::vector<KvMirrorSource>& sources);
 
   // Per-position recurrent-state cropping (lossless multi-token MTP). When the model is exported
   // with `state_window=W`, the past/present conv + recurrent state tensors carry a

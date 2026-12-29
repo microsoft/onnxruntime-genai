@@ -280,7 +280,7 @@ def test_llava_rejects_pixels_the_vision_model_cannot_take(test_data_path, tmp_p
         _process(model_path, IMAGE_TOKEN, _images(test_data_path, ["cars.jpg"]))
 
 
-def test_llava_active_adapter_reaches_the_decoder(test_data_path, tmp_path):
+def _model_with_adapter(test_data_path, tmp_path):
     ort = pytest.importorskip("onnxruntime")
     onnx = pytest.importorskip("onnx")
     model_path = _copy_model(test_data_path, tmp_path, lambda model: None)
@@ -302,6 +302,36 @@ def test_llava_active_adapter_reaches_the_decoder(test_data_path, tmp_path):
     adapter.set_model_version(1)
     adapter.set_parameters({"adapter_bias": ort.OrtValue.ortvalue_from_numpy(bias)})
     adapter.export_adapter(os.path.join(model_path, "bias.onnx_adapter"))
+    return model_path, favored
+
+
+def test_llava_kv_handoff_rejects_images_and_decoder_adapters(test_data_path, tmp_path):
+    model_path, _ = _model_with_adapter(test_data_path, tmp_path)
+    model, inputs = _process(model_path, "12<image>34", _images(test_data_path, ["cars.jpg"]))
+    adapters = og.Adapters(model)
+    adapters.load(os.path.join(model_path, "bias.onnx_adapter"), "bias")
+    params = og.GeneratorParams(model)
+    params.set_search_options(max_length=16, past_present_share_buffer=True)
+    buffer = og.KvBuffer(model, 16)
+    generator = og.Generator(model, params)
+    generator.set_kv_mirror(buffer)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        generator.set_inputs(inputs)
+    with pytest.raises(RuntimeError, match="LoRA adapters"):
+        generator.set_active_adapter(adapters, "bias")
+    assert generator.token_count() == 0
+
+    # The pipeline delegates adapter activation to its decoder. Check both orderings.
+    generator.set_kv_mirror(None)
+    generator.set_active_adapter(adapters, "bias")
+    with pytest.raises(RuntimeError, match="LoRA adapters"):
+        generator.set_kv_mirror(buffer)
+    with pytest.raises(RuntimeError, match="LoRA adapters"):
+        generator.import_state_from_kv_buffer(buffer)
+
+
+def test_llava_active_adapter_reaches_the_decoder(test_data_path, tmp_path):
+    model_path, favored = _model_with_adapter(test_data_path, tmp_path)
 
     def generate(use_adapter):
         model, inputs = _process(model_path, "12<image>34", _images(test_data_path, ["cars.jpg"]))

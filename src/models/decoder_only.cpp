@@ -446,6 +446,7 @@ void DecoderOnly_State::RewindTo(size_t index) {
   prefill_pending_ = false;
   prefill_valid_range_.reset();
   prefill_row_valid_lengths_.clear();
+  if (index == 0) input_ids_.RestoreSequenceLengths(0);
   if (engram_state_) engram_state_->RewindTo(index);
   position_inputs_->RewindTo(index);
   if (kv_cache_)
@@ -456,6 +457,17 @@ void DecoderOnly_State::RewindTo(size_t index) {
     ple_state_->RewindTo(index);
   if (indexer_cache_)
     indexer_cache_->RewindTo(index);
+}
+
+KvHandoff DecoderOnly_State::GetKvHandoff() {
+  if (!kv_cache_)
+    throw std::runtime_error("KV handoff buffers need a KV cache");
+  if (hidden_states_)
+    throw std::runtime_error("KV handoff does not support hidden_states inputs");
+  if (ple_state_ || indexer_cache_ || engram_state_)
+    throw std::runtime_error(
+        "KV handoff buffers do not support per-layer embeddings, indexer caches or engram state");
+  return {*kv_cache_, *position_inputs_, recurrent_state_.get(), &input_ids_};
 }
 
 void DecoderOnly_State::SnapshotState(size_t position) {

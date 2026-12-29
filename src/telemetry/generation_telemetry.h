@@ -42,6 +42,8 @@ class GenerationTelemetry {
   void CompleteAppend(size_t input_token_count, int num_beams, std::string_view input_modality);
   void OnTokenGenerated(int64_t active_token_count);
   void OnRewind(int64_t rewound_token_count);
+  // Close any prior request and start a new one with an imported prompt length.
+  void OnImportedRequest(size_t prompt_token_count);
   AppendTrackingSuppression SuppressAppendTracking();
 
  private:
@@ -81,6 +83,7 @@ class GenerationTelemetry {
   void CompleteAppend(size_t, int, std::string_view) {}
   void OnTokenGenerated(int64_t) {}
   void OnRewind(int64_t) {}
+  void OnImportedRequest(size_t) {}
   AppendTrackingSuppression SuppressAppendTracking() { return {}; }
 #endif
 };

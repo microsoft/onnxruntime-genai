@@ -62,8 +62,9 @@ struct Embeddings {
   // step when the device recycles mirrors (recycle_mirror_). This session writes the mirror through
   // host_view_ and CopyToConsumer uploads it. All null when the consumer's buffer is bound directly
   // (the same-device case). consumer_ is only compared, never dereferenced: it dangles after the
-  // consumer's next UpdateSequenceLength, which creates the new tensor before freeing the old, so a
-  // new buffer always has a new address.
+  // consumer's next UpdateSequenceLength, which creates the new tensor (and its OrtValue) before
+  // freeing the old, so a new buffer always has a new address, also when one prompt follows another
+  // without a decode step in between (a generator rewound to 0).
   OrtValue* consumer_{};
   DeviceInterface* consumer_device_{};
   DeviceSpan<uint8_t> consumer_bytes_;

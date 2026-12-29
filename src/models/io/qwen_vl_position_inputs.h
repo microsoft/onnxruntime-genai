@@ -51,6 +51,7 @@ struct Qwen2VLPositionInputs : PositionInputs {
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) override;
   void RewindTo(size_t index) override;
+  size_t KvHandoffPrefixLength(size_t length) const override;
   OrtValue* GetRotaryPositionIds() override { return rotary_history_value_.get(); }
   void SetRotaryPositionIds(OrtValue* positions) override { rotary_source_ = positions; }
 
@@ -95,6 +96,7 @@ struct Qwen2VLPositionInputs : PositionInputs {
   std::unique_ptr<PositionIdsBuffer> position_buffer_;
   std::unique_ptr<AttentionMaskBuffer> mask_buffer_;
   bool is_first_update_{true};
+  size_t initial_length_{};  // Only the first update excludes pad IDs from the mRoPE count.
   std::shared_ptr<Tensor> image_grid_thw_;
   std::shared_ptr<Tensor> video_grid_thw_;
   std::shared_ptr<Tensor> second_per_grid_ts_;
