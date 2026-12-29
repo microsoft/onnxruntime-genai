@@ -709,7 +709,7 @@ def dflash2_config(info: dict, session_options: dict, tree: bool = False, max_ve
         # drafts and the drafter only ingests context (context_only_steps; needs ONNX Runtime's
         # VarlenCausalConvWithState with an empty batch). H200, conversation / structured / prose prompts: 557 / 735 /
         # 1,051 / 1,573 tok/s at 2 / 4 / 8 / 16 requests (target only: 312 / 597 / 1,102 / 1,648), against 456 / 489 /
-        # 671 / 725 with 15 drafts each.
+        # 671 / 725 with 15 drafts each. The context pass is what is left at 8 and 16 (about 6% of a decode step).
         "max_verify_rows": max_verify_rows,
         "max_drafting_requests": 5,
         "context_only_steps": True,
