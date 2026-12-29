@@ -2870,11 +2870,14 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
   ws->ring_idx = static_cast<unsigned int>(first + static_cast<size_t>(rows));
   auto* host_rows = ws->prep_ring + first * kRowBytes;
   const auto* device_rows = ws->prep_ring_dev + first * kRowBytes;
-  (void)host_gather_ple_rows_batch(*ws, rows, toks, c0, c1, host_rows, kRowBytes);
+  // ORT_QWEN4_TREE_PLE_BATCH=0 gathers every row right before its launch, to compare both ways in one build.
+  static const bool batched = read_ple_env("ORT_QWEN4_TREE_PLE_BATCH") != "0";
+  if (batched) (void)host_gather_ple_rows_batch(*ws, rows, toks, c0, c1, host_rows, kRowBytes);
 
   for (int r = 0; r < rows; ++r) {
     const i64 tok = toks[r];
     const i64 pos = pos0 + depths[r];
+    if (!batched) host_gather_ple_row(*ws, tok, c0[r], c1[r], host_rows + static_cast<size_t>(r) * kRowBytes);
     hook_launch();
     BeginLaunch();
     k_prep_staged<<<1, 1024, 0, stream>>>(ws->params.capacity, ws->params.n_heads, ws->params.head_dim,
