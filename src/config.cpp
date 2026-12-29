@@ -3925,8 +3925,13 @@ struct RuntimeProfileQwen4Graph_Element : JSON::Element {
       : v_{v}, prefill_{v.qwen4_graph_prefill} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
-    if (name != "verify_row_cost") throw JSON::unknown_value_error{};
-    v_.qwen4_graph_verify_row_cost = GetVerifyRowCost(value);
+    if (name == "warmup") {
+      v_.qwen4_graph_warmup = JSON::Get<bool>(value);
+    } else if (name == "verify_row_cost") {
+      v_.qwen4_graph_verify_row_cost = GetVerifyRowCost(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
   }
 
   Element& OnObject(std::string_view name) override {
@@ -4257,8 +4262,9 @@ void ValidateRuntimeProfiles(const Config& config) {
       ValidateConfigPath(*filename, path);
     }
     const auto& prefill = profile.overlay.model.qwen4_graph_prefill;
-    const bool has_graph_overlay =
-        prefill.chunk || prefill.max_chunk || prefill.min_chunk || profile.overlay.model.qwen4_graph_verify_row_cost;
+    const bool has_graph_overlay = prefill.chunk || prefill.max_chunk || prefill.min_chunk ||
+                                   profile.overlay.model.qwen4_graph_warmup ||
+                                   profile.overlay.model.qwen4_graph_verify_row_cost;
     if (has_graph_overlay && !ModelType::IsQwen4Graph(config.model.type)) {
       throw std::runtime_error("runtime profile '" + profile.id +
                                "' model.qwen4_graph applies only to model.type qwen4_graph, not '" +
@@ -4945,6 +4951,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.qwen4_graph_prefill.min_chunk) {
     candidate.model.qwen4_graph.prefill.min_chunk = *selected->overlay.model.qwen4_graph_prefill.min_chunk;
+  }
+  if (selected->overlay.model.qwen4_graph_warmup) {
+    candidate.model.qwen4_graph.warmup = *selected->overlay.model.qwen4_graph_warmup;
   }
   if (selected->overlay.model.qwen4_graph_verify_row_cost) {
     candidate.model.qwen4_graph.verify_row_cost = *selected->overlay.model.qwen4_graph_verify_row_cost;
