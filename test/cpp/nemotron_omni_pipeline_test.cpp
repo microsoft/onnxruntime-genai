@@ -47,7 +47,7 @@ std::shared_ptr<Model> LoadModel(std::string_view overlay = {}) {
 template <typename T>
 std::shared_ptr<Tensor> MakeTensor(const std::vector<int64_t>& shape, const std::vector<T>& values) {
   auto value = OrtValue::CreateTensor<T>(Ort::Allocator::GetWithDefaultOptions(), shape);
-  std::copy(values.begin(), values.end(), value->GetTensorMutableData<T>());
+  std::copy(values.begin(), values.end(), value->template GetTensorMutableData<T>());
   return std::make_shared<Tensor>(std::move(value));
 }
 
