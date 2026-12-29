@@ -332,8 +332,9 @@ class GlimmerBuilder:
             if codes.codes.shape != (n, k // 2) or codes.scales.shape != (n, k // 16):
                 raise ValueError(f"{name}: NVFP4 weight {tuple(codes.codes.shape)} does not fit [{n}, {k}]")
             self.count(group, codes.codes.numel() + codes.scales.numel())
-            # The decode kernel reads the prepacked order about 20% faster on SM 9.0; it has none for FP16 activations.
-            prepack = self.recipe.prepack and not fp16 and fp4_prepack_supported(n, k)
+            # The decode kernel reads the prepacked order about 20% faster on SM 9.0; it has none for FP16 activations, and it
+            # needs scales without a sign.
+            prepack = self.recipe.prepack and not fp16 and fp4_prepack_supported(n, k) and not (codes.scales >> 7).any()
             return g.op(
                 "MatMulBlockQuantizedFp4Weight",
                 [
