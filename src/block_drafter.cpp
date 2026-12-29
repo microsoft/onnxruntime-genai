@@ -845,6 +845,7 @@ int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<co
   if (target_ids.empty() || target_ids.size() != target_probs.size() || child_tokens.size() != children_q.size()) {
     throw std::invalid_argument("Tree node verification needs a target distribution and one proposal per child.");
   }
+  RequireSampleableProbabilities(target_probs);
   std::vector<int32_t> ids(target_ids.begin(), target_ids.end());
   std::vector<float> p(target_probs.begin(), target_probs.end());
   std::vector<float> residual(p.size());
@@ -892,7 +893,7 @@ int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<co
     cumulative += p[i];
     if (u < cumulative) return ids[i];
   }
-  return ids[last];
+  return ids[last];  // rounding left u at the end of the distribution
 }
 
 size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,

@@ -4960,6 +4960,25 @@ TEST(Dflash2ConfigTest, VerifyTreeNodeChildrenPreservesTargetDistribution) {
   EXPECT_NEAR(static_cast<double>(accepted) / kTrials, 0.60 + 0.40 * 0.45, 0.005);
 }
 
+TEST(Dflash2ConfigTest, VerifyTreeNodeChildrenRejectsAnInvalidTargetDistribution) {
+  const std::vector<int32_t> ids{10, 11};
+  const TargetTokenSelection draft{-1, {10}, {1.0f}};
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  for (const auto& probs : {std::vector<float>{kNan, kNan}, {0.0f, 0.0f}, {1.0f, kInf}, {1.0f, -0.5f}}) {
+    for (const bool has_child : {false, true}) {
+      std::vector<int32_t> tokens;
+      std::vector<const TargetTokenSelection*> proposals;
+      if (has_child) {
+        tokens.push_back(10);
+        proposals.push_back(&draft);
+      }
+      int child = -1;
+      EXPECT_THROW(VerifyTreeNodeChildren(ids, probs, tokens, proposals, [] { return 0.5f; }, child), std::runtime_error);
+    }
+  }
+}
+
 TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTargetDistribution) {
   // 2-depth lattice over 4 candidate tokens {10, 11, 12, 13} with a skewed / mismatched drafter
   // vs target p_target = {0.35, 0.30, 0.25, 0.10}, verifying:

@@ -65,11 +65,14 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   hot-cache streaming: the builders set `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. `build_ubtree_package.py` also leaves
   target variants that only verify chains (`model*.onnx`, `target/model_s*.onnx`) out of the package and points the
   profiles that named them, or another drafter file, at the graphs of the package.
+- `tree_qsa_constants` has one set of QSA key norms and rotary tables for a package. The builders reject a package with
+  another target that the runtime can select (a context tier or a draft count) and that needs other ones, such as the 1M
+  YaRN variant.
 - `--tree-budget` lies in 2..7: the folded `SpeculativePrefixCommit` serves 3..8 verify rows (`head_rows`, equal to the
-  capture rows). Without `--lm-head-bits` the trained drafter uses the source DFlash-2 drafter's
-  INT4 LM head when it has one, otherwise the target's INT8 head. QSA key norms and rotary tables may be float32,
-  float16 or bfloat16 (written as float32), and every indexer must use the same epsilon and tables; the index caches must
-  be float32, as an fp32 precision profile of `build_package.py` exports them (for example `fp32_int8kv_v2`).
+  capture rows and to the rows the LM head scores). Without `--lm-head-bits` the trained drafter uses the source
+  DFlash-2 drafter's INT4 LM head when it has one, otherwise the target's INT8 head. QSA key norms and rotary tables may
+  be float32, float16 or bfloat16 (written as float32), and every indexer must use the same epsilon and tables; the index
+  caches must be float32, as an fp32 precision profile of `build_package.py` exports them (for example `fp32_int8kv_v2`).
 - `build_ubtree_package.py` refuses a source target with fused `GatedDeltaNetMixer` nodes (`--gdn-mixer`), which take no
   tree parents, and a `--drafter` checkpoint trained on other target layers or another vocabulary. It builds the package in
   a sibling staging folder and replaces a previous package at `--out` as a whole once the new one is complete.
@@ -80,10 +83,12 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   verify rows. Turns with guidance decode without drafts, as on a chain package: their steps run on linear rows and commit
   like those of a chain.
 - A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible. The walk
-  stops at a stop token and at the last token the turn or session may still produce: it draws nothing for tokens that would
-  be dropped, so a later turn of the request continues the random stream where the output ended.
-- `ORT_QWEN4_FORCE_REJECT=1` verifies the root of every tree alone and does not run the drafter, in greedy and sampled
-  turns.
+  of a sampled turn stops at a stop token, at the token that completes a stop string and at the last token the turn or
+  session may still produce: it draws nothing for tokens that would be dropped, so a later turn of the request continues
+  the random stream where the output ended.
+- `ORT_QWEN4_FORCE_REJECT=1` verifies the root of every tree alone and skips the drafter during decode, in greedy and
+  sampled turns. Warmup and the later chunks of a long greedy prompt still run it, so this is a root-only decode baseline,
+  not an end-to-end one without a drafter.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
   committed length and root context (each row's context follows its parent on the host); without it every row would
   read its token, position and context back with a stream synchronization.

@@ -2677,6 +2677,7 @@ TEST(Qwen4TreeWalkTest, FollowsTheConfirmedChildrenAndReportsWhatItExamined) {
       {"out of tokens on a draft", {6, 8}, 2, -1, {0, 2}, {2, 4}, true, false},
       {"out of tokens on a correction", {6, 3}, 2, -1, {0, 2}, {2, 4}, false, false},
       {"a stop token among the drafts", {6, 8}, 8, 8, {0, 2}, {2, 4}, true, false},
+      {"a stop token as the correction", {6, 3}, 8, 3, {0, 2}, {2, 4}, false, false},
   };
   for (const Case& c : cases) {
     SCOPED_TRACE(c.name);
@@ -2698,25 +2699,23 @@ TEST(Qwen4TreeWalkTest, FollowsTheConfirmedChildrenAndReportsWhatItExamined) {
               c.examined);
     EXPECT_EQ(walk.verification.ends_on_draft, c.ends_on_draft);
     EXPECT_EQ(walk.verification.ends_past_leaf, c.ends_past_leaf);
+    EXPECT_EQ(walk.verification.ends_turn, c.target.back() == c.stop);
   }
 }
 
 TEST_F(Qwen4GraphEngineTest, ASeededTreeTurnThatEndsOnAnAcceptedBranchContinuesLikeATurnWithoutDrafts) {
-  model_->config_->search.random_seed = 17;
-  const auto two_turns = [&](bool tree) {
+  SpeculativeStats first_stats;
+  const auto two_turns = [&](bool tree, int32_t a, int32_t b, const TurnOptions& first) {
     device_ = std::make_shared<ScriptedQwen4Device>();
     // Both tokens of the target's support at every node: a walk accepts two drafts and draws a bonus token.
-    if (tree) device_->SetTree({0, 12, 13, 12, 13, 12, 13}, {-1, 0, 0, 1, 1, 2, 2});
+    if (tree) device_->SetTree({0, a, b, a, b, a, b}, {-1, 0, 0, 1, 1, 2, 2});
     device_->sampling_supported = true;
     device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
-    device_->sampled_logits[12] = device_->sampled_logits[13] = 0.0f;
+    device_->sampled_logits[a] = device_->sampled_logits[b] = 0.0f;
     auto engine = MakeEngine();
     auto request = engine->CreateRequest();
     std::vector<int32_t> tokens;
-    // The first turn produces 1 token from the prompt, 3 from a whole walk and 2 from one that the limit ends on its
-    // second draft.
-    for (const size_t limit : {size_t{6}, size_t{12}}) {
-      auto options = Limit(limit);
+    for (auto options : {first, Limit(12)}) {
       options.request = request;
       options.do_sample = true;
       options.top_k = 2;
@@ -2725,20 +2724,43 @@ TEST_F(Qwen4GraphEngineTest, ASeededTreeTurnThatEndsOnAnAcceptedBranchContinuesL
       request->BeginTurn(Prompt(4), options);
       const auto turn = RunToCompletion(*engine, request);
       EXPECT_EQ(turn.failure_flags, 0u);
-      EXPECT_EQ(turn.tokens.size(), limit);
-      tokens.insert(tokens.end(), turn.tokens.begin(), turn.tokens.end());
-      if (tree && limit == 6) {
-        const auto stats = engine->GetSpeculativeStats();
-        EXPECT_EQ(stats.draft_tokens_accepted, 4u);
-        EXPECT_EQ(stats.bonus_tokens, 1u);
-        EXPECT_EQ(stats.correction_tokens, 0u);
-        EXPECT_EQ(stats.tokens_discarded, 0u);
+      if (options.stop_strings.empty()) {
+        EXPECT_EQ(turn.tokens.size(), *options.max_generated_tokens);
+      } else {
+        EXPECT_EQ(turn.finish_reason, GenerationFinishReason::StopString);
+        // The walk or the first token has shown that the turn is over: no cycle runs ahead.
+        if (tree) EXPECT_FALSE(device_->inflight());
       }
+      if (tokens.empty()) first_stats = engine->GetSpeculativeStats();
+      tokens.insert(tokens.end(), turn.tokens.begin(), turn.tokens.end());
     }
     request->Close();
     return tokens;
   };
-  EXPECT_EQ(two_turns(true), two_turns(false));
+  {
+    SCOPED_TRACE("the token limit");
+    model_->config_->search.random_seed = 17;
+    // 1 token from the prompt, 3 from a whole walk and 2 from one that the limit ends on its second draft.
+    const auto tokens = two_turns(true, 12, 13, Limit(6));
+    EXPECT_EQ(first_stats.draft_tokens_accepted, 4u);
+    EXPECT_EQ(first_stats.bonus_tokens, 1u);
+    EXPECT_EQ(first_stats.correction_tokens, 0u);
+    EXPECT_EQ(first_stats.tokens_discarded, 0u);
+    EXPECT_EQ(tokens, two_turns(false, 12, 13, Limit(6)));
+  }
+  // Tokens 5 and 6 decode to "ST" and "OP". Over the seeds, the stop strings complete on the first token of a turn, on a
+  // draft and on a bonus token.
+  for (const char* stop : {"STOP", "ST"}) {
+    for (int seed = 1; seed <= 8; ++seed) {
+      SCOPED_TRACE(std::string{stop} + ", seed " + std::to_string(seed));
+      model_->config_->search.random_seed = seed;
+      auto first = Limit(50);
+      first.stop_strings = {stop};
+      const auto tokens = two_turns(true, 5, 6, first);
+      EXPECT_EQ(first_stats.tokens_discarded, 0u);
+      EXPECT_EQ(tokens, two_turns(false, 5, 6, first));
+    }
+  }
 }
 
 TEST_F(Qwen4GraphEngineTest, TreeRoundsCountTheSiblingsTheyExaminedAndTheKindOfTheirLastToken) {
@@ -2779,6 +2801,14 @@ TEST_F(Qwen4GraphEngineTest, TreeRoundsCountTheSiblingsTheyExaminedAndTheKindOfT
     EXPECT_EQ(stats.bonus_tokens, 0u);
     EXPECT_EQ(stats.correction_tokens, 0u);
     EXPECT_EQ(stats.tokens_discarded, 0u);
+  }
+  {
+    SCOPED_TRACE("the drafter runs but proposes no node");
+    const auto stats = run({0}, {-1}, 3);
+    EXPECT_EQ(stats.rounds, 2u);
+    EXPECT_EQ(stats.draft_forward_passes, 2u);
+    EXPECT_EQ(stats.draft_tokens_proposed, 0u);
+    EXPECT_EQ(stats.target_verify_forward_passes, 0u);
   }
 }
 

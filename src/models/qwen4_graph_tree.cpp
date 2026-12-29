@@ -336,8 +336,8 @@ void Qwen4GraphEngine::SetTreeRows(int32_t anchor, std::span<const int32_t> toke
 
 void Qwen4GraphEngine::EnqueueNextTreeStep(const uint8_t* features, size_t rows, size_t position) {
   if (force_reject_) {
-    // The test hook replaces every draft: the step verifies the root alone, next to its padding rows. The drafter never
-    // runs, so it needs no features (prefill saves none for a sampled turn under the hook).
+    // The test hook replaces every draft: the step verifies the root alone, next to its padding rows. It does not run the
+    // drafter, so it needs no features (prefill saves none for a sampled turn under the hook).
     tree_distributions_.clear();
     SetTreeRows(pending_, {}, {}, {});
   } else {
@@ -433,7 +433,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   };
   // Padding rows are not part of the tree.
   const auto walk = WalkQwen4Tree(std::span<const int32_t>{tree_parents_}.first(static_cast<size_t>(tree_nodes_) + 1),
-                                  tree_token_budget_, verify_node, sampled_draft_callbacks_[0].is_stop);
+                                  tree_token_budget_, verify_node, sampled_draft_callbacks_[0].ends_turn);
   tree_path_ = walk.path;
   const int accepted = static_cast<int>(tree_path_.size()) - 1;
   std::array<int64_t, 8> preds{};
@@ -473,7 +473,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
 }
 
 Qwen4TreeWalk WalkQwen4Tree(std::span<const int32_t> parents, size_t max_tokens, const Qwen4TreeNodeVerifier& verify_node,
-                            const std::function<bool(int32_t)>& is_stop) {
+                            const std::function<bool(int32_t)>& ends_turn) {
   Qwen4TreeWalk walk;
   auto& verification = walk.verification;
   if (parents.empty() || max_tokens == 0)
@@ -494,7 +494,8 @@ Qwen4TreeWalk WalkQwen4Tree(std::span<const int32_t> parents, size_t max_tokens,
     examined += accepted < 0 ? static_cast<int>(children.size()) : accepted + 1;
     verification.examined[walk.tokens.size()] = examined;
     walk.tokens.push_back(token);
-    if (accepted < 0 || walk.tokens.size() == max_tokens || (is_stop && is_stop(token))) {
+    verification.ends_turn = ends_turn && ends_turn(token);
+    if (accepted < 0 || walk.tokens.size() == max_tokens || verification.ends_turn) {
       verification.ends_on_draft = accepted >= 0;
       verification.ends_past_leaf = children.empty();
       return walk;

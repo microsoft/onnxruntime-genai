@@ -107,10 +107,11 @@ inline const char* Qwen4FoldStateInput(std::string_view output_name) {
 // accepted prefix, but the drafts it examined and the kind of its last token do not follow from the accepted count.
 struct Qwen4TreeVerification {
   std::array<int, 8> examined{};  // drafts compared with the target up to and including the i-th produced token
-  // The last produced token is itself a draft, confirmed but not followed: a stop token, or the last token that the turn
-  // may still produce.
+  // The last produced token is itself a draft, confirmed but not followed: it ends the turn, or it is the last token that
+  // the turn may still produce.
   bool ends_on_draft{};
   bool ends_past_leaf{};  // the last token follows a row without drafts below it: a bonus, not a correction
+  bool ends_turn{};       // the last token is a stop token or completes a stop string
 };
 
 // What one draft -> verify -> commit cycle published. The verify step ran the target on [pending token, draft0, ...,
@@ -152,11 +153,11 @@ struct Qwen4TreeWalk {
 // child that token confirms (-1: none).
 using Qwen4TreeNodeVerifier = std::function<int32_t(int row, std::span<const int> children, int& accepted)>;
 
-// Walks the tree from its root along the confirmed children and stops at the first row without one, at a stop token, or
-// with `max_tokens` (1 .. 8) tokens. It asks for no token beyond those: every one a sampled turn draws advances the random
-// stream that a later turn of the request continues.
+// Walks the tree from its root along the confirmed children and stops at the first row without one, at a token that
+// `ends_turn` (asked about every token in order, if set), or with `max_tokens` (1 .. 8) tokens. It asks for no token
+// beyond those: every one a sampled turn draws advances the random stream that a later turn of the request continues.
 Qwen4TreeWalk WalkQwen4Tree(std::span<const int32_t> parents, size_t max_tokens, const Qwen4TreeNodeVerifier& verify_node,
-                            const std::function<bool(int32_t)>& is_stop);
+                            const std::function<bool(int32_t)>& ends_turn);
 
 struct Qwen4DecodeStats {
   size_t cycles{};
@@ -191,8 +192,9 @@ class Qwen4DecodeDevice {
   using UniformSampler = std::function<float()>;
   // The request's draft generator (owned by the request, reseeded with it): hybrid tree proposals draw from it.
   using DraftRng = std::function<std::mt19937&()>;
-  // Whether a token ends the turn: a tree walk stops before following a stop token.
-  using StopToken = std::function<bool(int32_t)>;
+  // Whether the next token of the turn ends it, as a stop token or by completing a stop string. The turn remembers the
+  // tokens it was asked about, so it has to be asked about each one once, in order.
+  using TurnEnd = std::function<bool(int32_t)>;
   struct SampledDraftCallbacks {
     LatticeDraftSampler sample_lattice;
     DistributionDraftSampler sample_distribution;
@@ -201,7 +203,7 @@ class Qwen4DecodeDevice {
     TargetDistribution target_distribution;
     UniformSampler uniform;
     DraftRng draft_rng;
-    StopToken is_stop;
+    TurnEnd ends_turn;
     float temperature{1.0f};
     int top_k{0};
     float top_p{1.0f};

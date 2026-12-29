@@ -493,6 +493,11 @@ struct Request : std::enable_shared_from_this<Request>,
    * appended tokens only.
    */
   RequestStepResult CommitExternalTokens(std::span<const int32_t> tokens);
+  // Whether `token`, the next one that an executor selected for this turn, ends it: a stop token, or one that completes a
+  // stop string. An executor that selects several tokens per step on the host asks for each of them, in order, so that it
+  // draws none past the end of the turn: the next turn continues the random stream. CommitExternalTokens() does not decode
+  // the tokens again that were asked about.
+  bool ExternalTokenEndsTurn(int32_t token);
   int32_t SelectGuidedExternalToken(std::span<const float> logits);
 
   /**

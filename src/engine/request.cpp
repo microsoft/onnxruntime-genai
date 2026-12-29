@@ -1865,6 +1865,15 @@ int32_t Request::SelectGuidedExternalToken(std::span<const float> logits) {
   return best;
 }
 
+bool Request::ExternalTokenEndsTurn(int32_t token) {
+  if (!IsExecuting(status_)) {
+    throw std::logic_error("Only an active turn can be asked whether a token ends it.");
+  }
+  // A stop token is not appended, so the stop strings never see it.
+  if (IsStopToken(token)) return true;
+  return stop_controller_ && stop_controller_->ObserveToken(token).has_value();
+}
+
 RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens) {
   if (tokens.empty() || tokens.size() > kMaxGeneratedTokensPerStep) {
     throw std::logic_error("An executor must commit between one and the per-step maximum of tokens.");
@@ -1900,7 +1909,15 @@ RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens)
       ++turn_generated_tokens_;
       ++appended_count;
       if (stop_controller_) {
-        if (const auto& match = stop_controller_->ObserveToken(token)) {
+        // ExternalTokenEndsTurn() can have observed this token already, with later ones of the step. It stops at a match,
+        // which therefore belongs to the last token it observed.
+        const auto& observed = stop_controller_->TurnTokens();
+        if (observed.size() < turn_generated_tokens_) {
+          stop_controller_->ObserveToken(token);
+        } else if (observed[turn_generated_tokens_ - 1] != token) {
+          throw std::logic_error("An executor committed another token than the one it asked about.");
+        }
+        if (const auto& match = stop_controller_->Match(); match && observed.size() == turn_generated_tokens_) {
           finish_reason = GenerationFinishReason::StopString;
           matched_stop_string_index = static_cast<int32_t>(match->index);
           break;

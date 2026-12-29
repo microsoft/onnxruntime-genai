@@ -139,7 +139,7 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
   // Every verify step runs this tree of drafts (row 0 is the root, `tokens[0]` unused) through the walk of the production
   // device. The token after a row is the slot sampler's draw from `sampled_logits`, or TokenAt() of its position.
   void SetTree(std::vector<int32_t> tokens, std::vector<int32_t> parents) {
-    SetDrafts(static_cast<int>(parents.size()) - 1, {0});
+    SetDrafts(std::max(static_cast<int>(parents.size()) - 1, 1), {0});
     tree_tokens_ = std::move(tokens);
     tree_parents_ = std::move(parents);
   }
@@ -615,7 +615,7 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
           }
           return token;
         },
-        sampled && callbacks != sampled_draft_callbacks.end() ? callbacks->second.is_stop : nullptr);
+        sampled && callbacks != sampled_draft_callbacks.end() ? callbacks->second.ends_turn : nullptr);
     Qwen4CycleRecord record;
     const std::array<int64_t*, 8> predictions{
         &record.pred0, &record.pred1, &record.pred2, &record.pred3,
