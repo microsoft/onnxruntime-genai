@@ -14,15 +14,24 @@ from __future__ import annotations
 
 import copy
 import json
-from pathlib import Path
+import sys
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import onnx
-from onnx import helper
+from onnx import helper, numpy_helper
+
+MODEL_BUILDER_DIR = Path(__file__).resolve().parents[3] / "src" / "python" / "py" / "models"
+if str(MODEL_BUILDER_DIR) not in sys.path:
+    sys.path.append(str(MODEL_BUILDER_DIR))
+from loaders.component import ComponentModelLoader  # noqa: E402
 
 # The row parents a tree-capable target takes, and the flattened positions its QSA indexers read next to them.
 TREE_INPUT = "tree_parent_ids"
 TREE_POSITIONS = "tree.position_ids_flat"
+# The LM head of a target gets the last rows of this output, one per verify row.
+HIDDEN_STATES = "hidden_states"
 # The LM head a drafter scores with: the target's INT8 one, or its own INT4 copy.
 INT8_LM_HEAD = ("lm_head.weight_t.qweight", "lm_head.weight_t.scales")
 INT4_LM_HEAD = ("dflash2.lm_head.int4.qweight", "dflash2.lm_head.int4.scales")
@@ -44,8 +53,18 @@ def tree_rows(target: onnx.ModelProto) -> int | None:
         if (node.op_type, attribute.name) == ("SpeculativePrefixCommit", "head_rows")
         or (attribute.name == "state_update_capacity" and attribute.i > 0)
     }
+    # The runtime binds one next token per verify row, also for a prompt chunk that is longer.
+    initializers = {tensor.name: tensor for tensor in target.graph.initializer}
+    rows |= {
+        -int(numpy_helper.to_array(initializers[node.input[1]]).item())
+        for node in target.graph.node
+        if node.op_type == "Slice" and node.input[0] == HIDDEN_STATES
+    }
     if len(rows) != 1:
-        raise ValueError(f"a tree target captures every row it verifies, but its row counts are {sorted(rows)}")
+        raise ValueError(
+            "a tree target captures and scores every row it verifies, but its row counts are "
+            f"{', '.join(map(str, sorted(rows)))}"
+        )
     return rows.pop()
 
 
@@ -93,8 +112,31 @@ def float32_initializer(tensor: onnx.TensorProto, folder: Path) -> np.ndarray:
     return values.astype(np.float32).reshape(tuple(tensor.dims))
 
 
-def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> None:
-    """Writes the constants of the QSA indexers of ``target``, whose external data is in ``source``, to ``out``.
+@dataclass(frozen=True)
+class QsaConstants:
+    """What the QSA indexers of a target pool index blocks with: a key norm per layer, one epsilon and one pair of rotary
+    tables."""
+
+    norms: dict[int, np.ndarray]
+    epsilon: float
+    cos: np.ndarray
+    sin: np.ndarray
+
+    def serves(self, other: QsaConstants) -> bool:
+        """Whether a target with the constants ``other`` can use these: they are equal, up to rotary rows that it lacks."""
+        return (
+            self.epsilon == other.epsilon
+            and self.norms.keys() == other.norms.keys()
+            and all(np.array_equal(self.norms[layer], norm) for layer, norm in other.norms.items())
+            and all(
+                np.array_equal(table[: len(needed)], needed)
+                for table, needed in ((self.cos, other.cos), (self.sin, other.sin))
+            )
+        )
+
+
+def read_qsa_constants(target: onnx.ModelProto, folder: Path) -> QsaConstants:
+    """The constants of the QSA indexers of ``target``, whose external data is in ``folder``.
 
     The runtime pools the blocks of every layer with one epsilon and one pair of rotary tables, so the layers must agree on
     them; only the key norms are per layer.
@@ -105,7 +147,7 @@ def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> Non
     def array(name: str) -> np.ndarray:
         if name not in arrays:
             # The source exporter may store the norms and rotary tables in bfloat16; float32 holds them exactly.
-            arrays[name] = float32_initializer(initializers[name], source)
+            arrays[name] = float32_initializer(initializers[name], folder)
         return arrays[name]
 
     norms: dict[int, np.ndarray] = {}
@@ -134,27 +176,32 @@ def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> Non
                 )
     if shared is None:
         raise ValueError("target has no PackedSparseAttentionIndexer")
-    _, epsilon, *names = shared
-    tables = [array(name) for name in names]
+    _, epsilon, cos, sin = shared
+    return QsaConstants(norms, epsilon, array(cos), array(sin))
+
+
+def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> None:
+    """Writes the constants of the QSA indexers of ``target``, whose external data is in ``source``, to ``out``."""
+    constants = read_qsa_constants(target, source)
     lines = [
         "qwen4_tree_qsa_consts 1",
         f"file {QSA_CONSTANTS}.bin",
-        f"epsilon {epsilon:.9g}",
-        f"width {tables[0].shape[1]}",
-        f"rows {tables[0].shape[0]}",
+        f"epsilon {constants.epsilon:.9g}",
+        f"width {constants.cos.shape[1]}",
+        f"rows {constants.cos.shape[0]}",
     ]
     with open(out / f"{QSA_CONSTANTS}.bin", "wb") as handle:
         offset = 0
-        for layer in sorted(norms):
-            handle.write(norms[layer].tobytes())
+        for layer, norm in sorted(constants.norms.items()):
+            handle.write(norm.tobytes())
             lines.append(f"knorm {layer} {offset}")
-            offset += norms[layer].nbytes
-        for label, table in zip(("cos", "sin"), tables, strict=True):
+            offset += norm.nbytes
+        for label, table in (("cos", constants.cos), ("sin", constants.sin)):
             handle.write(np.ascontiguousarray(table).tobytes())
             lines.append(f"{label} {offset}")
             offset += table.nbytes
     (out / f"{QSA_CONSTANTS}.txt").write_text("\n".join(lines) + "\n")
-    print(f"QSA constants: {len(norms)} key norms, rotary {tables[0].shape}")
+    print(f"QSA constants: {len(constants.norms)} key norms, rotary {constants.cos.shape}")
 
 
 # ---- genai_config.json ----------------------------------------------------------------------------------------------
@@ -262,7 +309,9 @@ def configure_tree(
     decoder.setdefault("session_options", {})[KV_HOT_CACHE_TOKENS] = "0"
     for profile in config.get("runtime_profiles", []):
         overlay = profile.get("overlay", {}).get("model", {})
-        overlay.get("decoder", {}).get("session_options", {}).pop(KV_HOT_CACHE_TOKENS, None)
+        options = overlay.get("decoder", {}).get("session_options", {})
+        if KV_HOT_CACHE_TOKENS in options:
+            options[KV_HOT_CACHE_TOKENS] = "0"  # not removed: the runtime rejects a profile that overlays nothing
         # A profile can name another drafter graph, under either name of the section; the package has one.
         for name in ("dflash2", "ubtree"):
             if "filename" in overlay.get(name, {}):
@@ -272,9 +321,30 @@ def configure_tree(
 
 
 # ---- packages -------------------------------------------------------------------------------------------------------
+def external_data_files(package: Path, name: str, graph: onnx.ModelProto) -> set[str]:
+    """The files of ``package`` that ``graph``, stored there as ``name``, keeps its external data in. They must be in its
+    folder and have every byte that it refers to."""
+    loader = ComponentModelLoader(package / name, name)
+    files = loader.external_data_files(list(loader.iter_external_tensors(graph)))
+    return {(PurePosixPath(name).parent / location).as_posix() for location, _ in files}
+
+
+def target_variants(package: Path, decoder: str) -> list[str]:
+    """The graphs of ``package`` that the runtime can run instead of the configured ``decoder``, for a context tier or a
+    draft count (``ResolveQwen4TargetGraphFilename``)."""
+    tiers = ("2k", "8k", "16k", "32k", "64k", "128k", "256k", "512k", "1m", "dynamic_ctx")
+    widths = ("s2", "s3", "s4")
+    folder = PurePosixPath(decoder).parent
+    names = [folder / f"model_{suffix}.onnx" for suffix in (*tiers, *widths)]
+    names += [PurePosixPath("target") / f"model_{suffix}.onnx" for suffix in widths]
+    return [name.as_posix() for name in names if name.as_posix() != decoder and (package / name).is_file()]
+
+
 def check_tree_package(package: Path) -> None:
-    """Rejects a package whose base config or a runtime profile names a graph it lacks, or a target that cannot verify the
-    trees of its drafter."""
+    """Rejects a package that the runtime cannot load or would verify trees wrongly with: a config or a runtime profile that
+    names a graph the package lacks, a graph whose weight files lack bytes it refers to, or a target, named or selectable
+    instead of a named one, that cannot verify the trees of the drafter or pools its index blocks with other constants than
+    the ones in the package."""
     config = json.loads((package / "genai_config.json").read_text())
     budget = block_drafter(config["model"])["tree_budget"]
     views = [("the base config", config["model"])]
@@ -282,7 +352,8 @@ def check_tree_package(package: Path) -> None:
         (f"runtime profile {profile.get('id')!r}", profile.get("overlay", {}).get("model", {}))
         for profile in config.get("runtime_profiles", [])
     ]
-    rows: dict[str, int | None] = {}
+    graphs: dict[str, onnx.ModelProto] = {}
+    targets: dict[str, str] = {}  # with what selects them
     for label, model in views:
         for section in ("decoder", "dflash2", "ubtree", "embedding"):
             name = model.get(section, {}).get("filename")
@@ -290,19 +361,29 @@ def check_tree_package(package: Path) -> None:
                 continue
             if not (package / name).is_file():
                 raise ValueError(f"{label} selects model.{section}.filename {name!r}, which the package does not have")
-            if name not in rows:
-                graph = onnx.load(package / name, load_external_data=False)
-                rows[name] = tree_rows(graph)
-                for location in {
-                    entry.value
-                    for tensor in graph.graph.initializer
-                    for entry in tensor.external_data
-                    if entry.key == "location"
-                }:
-                    if not (package / name).parent.joinpath(location).is_file():
-                        raise ValueError(f"{name} needs {location!r}, which the package does not have")
-            if section == "decoder" and (rows[name] is None or rows[name] <= budget):
-                raise ValueError(f"{label} selects {name!r}, which cannot verify a tree of {budget} drafts")
+            selected = {name: f"{label} selects"}
+            if section == "decoder":
+                selected |= dict.fromkeys(target_variants(package, name), f"the runtime can replace {name!r} by")
+                targets = {**selected, **targets}
+            for graph in selected.keys() - graphs.keys():
+                graphs[graph] = onnx.load(package / graph, load_external_data=False)
+                external_data_files(package, graph, graphs[graph])
+    base = config["model"]["decoder"]["filename"]
+    constants = None
+    for name, selected_by in targets.items():
+        rows = tree_rows(graphs[name])
+        if rows is None or rows <= budget:
+            raise ValueError(f"{selected_by} {name!r}, which cannot verify a tree of {budget} drafts")
+        check_index_caches(graphs[name])
+        if name == base:
+            continue
+        if constants is None:
+            constants = read_qsa_constants(graphs[base], (package / base).parent)
+        if not constants.serves(read_qsa_constants(graphs[name], (package / name).parent)):
+            raise ValueError(
+                f"{selected_by} {name!r}, whose QSA indexers use other key norms, rotary tables or another epsilon than "
+                f"those of {base!r}; {QSA_CONSTANTS} has one set for all targets of the package"
+            )
     for suffix in ("txt", "bin"):
         if not (package / f"{QSA_CONSTANTS}.{suffix}").is_file():
             raise ValueError(f"the package lacks {QSA_CONSTANTS}.{suffix}")
@@ -313,9 +394,10 @@ def finish_tree_package(package: Path, tree_budget: int) -> None:
     drafter proposes."""
     path = package / "genai_config.json"
     config = json.loads(path.read_text())
-    target = onnx.load(package / config["model"]["decoder"]["filename"], load_external_data=False)
+    name = config["model"]["decoder"]["filename"]
+    target = onnx.load(package / name, load_external_data=False)
     check_index_caches(target)
-    write_qsa_constants(package, package, target)
+    write_qsa_constants((package / name).parent, package, target)
     configure_tree(config, tree_budget=tree_budget, supertree_width=tree_budget)
     path.write_text(json.dumps(config, indent=2) + "\n")
     check_tree_package(package)

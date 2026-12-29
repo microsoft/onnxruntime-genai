@@ -13,7 +13,7 @@ that feeds
 ``DynamicSparseAttention`` needs nothing: it attends to the indexer's selected cache rows and rotates with
 ``position_ids`` (``committed length + depth`` for tree rows). A linear run passes -2 for every row. Compact capture
 rows stay in row order, so the runtime commits an accepted root-to-leaf path by compacting the rows into path order and
-replaying them (see the Qwen4 plane tree commit).
+replaying them (see the Qwen4 plane tree commit). The graph verifies, captures and scores ``tree budget + 1`` rows.
 
 The graph keeps its external-data references, so the new file can live next to a hard link of the original data file.
 
@@ -32,7 +32,7 @@ import onnx_ir as ir
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qwen4"))
 
-from tree_package import MAX_TREE_BUDGET, MIN_TREE_BUDGET, TREE_INPUT, TREE_POSITIONS
+from tree_package import HIDDEN_STATES, MAX_TREE_BUDGET, MIN_TREE_BUDGET, TREE_INPUT, TREE_POSITIONS
 
 # The inputs a tree target sets: the tree parents, last, and the flattened positions of the indexer.
 TREE_INPUTS = {"GatedDeltaNet": (13,), "CausalConvWithState": (4,), "PackedSparseAttentionIndexer": (11, 22)}
@@ -45,6 +45,14 @@ def _attribute(node: ir.Node, name: str, default=None):
 
 def _capture_nodes(graph: ir.Graph) -> list[ir.Node]:
     return [node for node in graph if _attribute(node, "state_update_capacity", 0) > 0]
+
+
+def _lm_head_start(graph: ir.Graph) -> ir.Value:
+    """The start of the Slice that gives the LM head the last rows of the hidden states: minus the verify rows."""
+    starts = [node.inputs[1] for node in graph if node.op_type == "Slice" and node.inputs[0].name == HIDDEN_STATES]
+    if len(starts) != 1 or not starts[0].is_initializer() or len(starts[0].uses()) != 1:
+        raise ValueError(f"target needs one Slice of {HIDDEN_STATES} for its LM head, with a constant start of its own")
+    return starts[0]
 
 
 def check_chain_target(graph: ir.Graph) -> int:
@@ -74,18 +82,22 @@ def check_chain_target(graph: ir.Graph) -> int:
     missing = [op_type for op_type in (*TREE_INPUTS, "SpeculativePrefixCommit") if not counts[op_type]]
     if missing:
         raise ValueError(f"target has no {', '.join(missing)} node: not a folded Qwen4 graph")
+    _lm_head_start(graph)
     capacities = {_attribute(node, "state_update_capacity") for node in _capture_nodes(graph)}
     if len(capacities) != 1:
         raise ValueError(f"target needs one compact state_update capacity, found {sorted(capacities)}")
     return capacities.pop()
 
 
-def set_capture_rows(graph: ir.Graph, old: int, rows: int) -> None:
-    """Captures `rows` rows per step instead of `old` (a tree of `rows` rows can accept a path that ends at its last row)
-    and sets the folded SpeculativePrefixCommit to as many verify rows (head_rows)."""
+def set_verify_rows(graph: ir.Graph, old: int, rows: int) -> None:
+    """Captures `rows` rows per step instead of `old` (a tree of `rows` rows can accept a path that ends at its last row),
+    and sets the LM head and the folded SpeculativePrefixCommit (head_rows) to as many verify rows. The runtime binds one
+    next token per verify row, also to a prompt chunk that is longer."""
     for node in graph:
         if node.op_type == "SpeculativePrefixCommit":
             node.attributes.add(ir.AttrInt64("head_rows", rows))
+    start = _lm_head_start(graph)
+    start.const_value = ir.tensor(np.array([-rows], dtype=np.int64), name=start.name)
     for node in _capture_nodes(graph):
         node.attributes.add(ir.AttrInt64("state_update_capacity", rows))
     for output in graph.outputs:
@@ -134,7 +146,7 @@ def migrate(model: ir.Model, tree_budget: int) -> Counter:
         raise ValueError(f"tree budget {tree_budget} must lie in [{MIN_TREE_BUDGET}, {MAX_TREE_BUDGET}]")
     old = check_chain_target(model.graph)
     counts = wire_tree_inputs(model.graph)
-    set_capture_rows(model.graph, old, tree_budget + 1)
+    set_verify_rows(model.graph, old, tree_budget + 1)
     counts["capture_rows"] = f"{old} -> {tree_budget + 1}"
     return counts
 

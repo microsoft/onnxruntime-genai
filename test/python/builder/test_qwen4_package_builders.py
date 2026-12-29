@@ -5071,6 +5071,13 @@ def test_a_tree_target_is_the_chain_target_with_the_tree_contract(builders, monk
     make_tree_target.migrate(migrated, tree_budget=5)
     migrated = ir.to_proto(migrated)
 
+    def constants(model):
+        return {
+            tensor.name: numpy_helper.to_array(tensor).tolist()
+            for tensor in model.graph.initializer
+            if tensor.data_type == TensorProto.INT64 and tensor.name != "tree.position_ids_flat_shape"
+        }
+
     def nodes(model):
         flatten = next(node for node in model.graph.node if node.name == "tree/FlattenPositionIds")
         shape = next(t for t in model.graph.initializer if t.name == flatten.input[1])
@@ -5092,9 +5099,19 @@ def test_a_tree_target_is_the_chain_target_with_the_tree_contract(builders, monk
             for v in infos
         }
 
+    assert constants(exported) == constants(migrated)  # with the rows of the LM head
     assert nodes(exported) == nodes(migrated)
     assert values(exported.graph.input) == values(migrated.graph.input)
     assert values(exported.graph.output) == values(migrated.graph.output)
+
+
+def test_a_tree_package_takes_no_target_with_other_rotary_tables(builders, tmp_path, capsys):
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    args = ["--hf-dir", str(hf_dir), "--dflash-dir", str(df_dir), "--out", str(tmp_path / "out")]
+    args += ["--tree-budget", "7", "--precision-profile", "fp32_int8kv_v2"]
+    with pytest.raises(SystemExit):
+        builders.pkg.main([*args, "--emit-1m-yarn-variant"])
+    assert "model_1m.onnx rotates with YaRN tables of its own" in capsys.readouterr().err
 
 
 def test_a_ubtree_drafter_is_exported_with_its_depth_scales_and_int4_head(builders, tmp_path, monkeypatch):

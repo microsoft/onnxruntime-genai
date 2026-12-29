@@ -5,8 +5,8 @@
       --target /data/models/Qwen4-35B-A3B --tree-budget 7 --supertree-width 12
 
 With ``--keep-source-drafter`` instead of ``--drafter`` the package verifies trees drafted by the source package's own
-DFlash-2 drafter (``dflash2.onnx`` linked unchanged): its selector lattice has the same CP bigram form, so tree
-verification needs no UBTree training.
+DFlash-2 drafter (the graph its config names, linked unchanged): its selector lattice has the same CP bigram form, so
+tree verification needs no UBTree training.
 
 The package is built in a sibling staging folder and replaces ``--out`` only when it is complete, so a failed build leaves
 the previous package as it was. It keeps the target weights byte for byte (hard links) and changes
@@ -42,7 +42,7 @@ import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import onnx
@@ -65,6 +65,7 @@ from tree_package import (  # noqa: E402
     check_index_caches,
     check_tree_package,
     configure_tree,
+    external_data_files,
     read_external,
     tree_rows,
     write_qsa_constants,
@@ -74,8 +75,6 @@ RECIPE_SOURCES = ("build_ubtree_package.py", "make_tree_target.py")
 
 # Files the build writes. A source that is a tree package has all of them: writing through a hard link would change it.
 REPLACED = {
-    "dflash2.onnx",
-    "dflash2.onnx.data",
     "ubtree.onnx",
     "ubtree.onnx.data",
     "genai_config.json",
@@ -87,9 +86,18 @@ REPLACED = {
 }
 
 
+def model_config(package: Path) -> dict:
+    return json.loads((package / "genai_config.json").read_text())["model"]
+
+
 def target_name(package: Path) -> str:
     """The target graph of the base config: the one the package verifies trees with."""
-    return json.loads((package / "genai_config.json").read_text())["model"]["decoder"]["filename"]
+    return model_config(package)["decoder"]["filename"]
+
+
+def drafter_name(package: Path) -> str:
+    """The drafter graph of the base config."""
+    return block_drafter(model_config(package))["filename"]
 
 
 def is_target_graph(relative: Path) -> bool:
@@ -106,14 +114,35 @@ def verifies_trees(graph: Path) -> bool:
     return tree_rows(onnx.load(graph, load_external_data=False)) is not None
 
 
+def drafter_files(source: Path) -> set[str]:
+    """The drafter graphs that the config of ``source`` names, in its base or in a profile, and the weight files that only
+    they refer to."""
+    config = json.loads((source / "genai_config.json").read_text())
+    models = [config["model"], *(p.get("overlay", {}).get("model", {}) for p in config.get("runtime_profiles", []))]
+    drafters = {model.get(section, {}).get("filename") for model in models for section in ("dflash2", "ubtree")}
+    own, shared = set(), set()
+    for path in source.rglob("*.onnx"):
+        name = path.relative_to(source).as_posix()
+        graph = onnx.load(path, load_external_data=False).graph
+        locations = {e.value for tensor in graph.initializer for e in tensor.external_data if e.key == "location"}
+        files = {(PurePosixPath(name).parent / location).as_posix() for location in locations}
+        if name in drafters:
+            own |= {name, *files}
+        else:
+            shared |= files
+    return own - shared
+
+
 def link_unchanged(source: Path, out: Path) -> None:
     """Hard-links every unchanged asset (recursively, at its package-relative path) into ``out``. Target graphs that only
-    verify chains stay behind: the runtime could select them."""
+    verify chains stay behind, since the runtime could select them, and so do the drafters: the package gets one, which
+    every profile runs."""
+    drafters = drafter_files(source)
     for entry in sorted(source.rglob("*")):
         relative = entry.relative_to(source)
         if any(part.startswith(".") for part in relative.parts) or not entry.is_file():
             continue
-        if len(relative.parts) == 1 and entry.name in REPLACED:
+        if (len(relative.parts) == 1 and entry.name in REPLACED) or relative.as_posix() in drafters:
             continue
         if is_target_graph(relative) and not verifies_trees(entry):
             continue
@@ -250,13 +279,13 @@ def shared_locations(source: Path, lm_head_bits: int) -> dict[str, dict]:
     if lm_head_bits == 8:
         names.update(INT8_LM_HEAD)
     found = {}
-    for graph in (target_name(source), "dflash2.onnx"):
+    for graph in (target_name(source), drafter_name(source)):
         model = onnx.load(source / graph, load_external_data=False)
         for tensor in model.graph.initializer:
             if tensor.name in names and tensor.name not in found and tensor.external_data:
                 ext = {e.key: e.value for e in tensor.external_data}
                 found[tensor.name] = {
-                    "location": ext["location"],
+                    "location": (PurePosixPath(graph).parent / ext["location"]).as_posix(),
                     "offset": int(ext["offset"]),
                     "length": int(ext["length"]),
                     "dtype": tensor.data_type,
@@ -271,16 +300,17 @@ def shared_locations(source: Path, lm_head_bits: int) -> dict[str, dict]:
 def source_int4_lm_head(source: Path) -> dict[str, tuple[bytes, int, list[int]]]:
     """The source DFlash-2 drafter's INT4 copy of the target LM head: the UBTree drafter scores with the same frozen target
     LM head, and the INT4 GEMV is cheaper per draft than the target's INT8 one."""
-    model = onnx.load(source / "dflash2.onnx", load_external_data=False)
+    path = source / drafter_name(source)
+    model = onnx.load(path, load_external_data=False)
     found = {t.name: t for t in model.graph.initializer if t.name in INT4_LM_HEAD}
     if set(found) != set(INT4_LM_HEAD):
-        raise ValueError(f"{source / 'dflash2.onnx'} has no INT4 LM head ({INT4_LM_HEAD})")
-    return {name: (read_external(t, source), t.data_type, list(t.dims)) for name, t in found.items()}
+        raise ValueError(f"{path} has no INT4 LM head ({INT4_LM_HEAD})")
+    return {name: (read_external(t, path.parent), t.data_type, list(t.dims)) for name, t in found.items()}
 
 
 def default_lm_head_bits(source: Path) -> int:
     """4 when the source DFlash-2 drafter carries an INT4 copy of the LM head, otherwise 8 (share the target's)."""
-    model = onnx.load(source / "dflash2.onnx", load_external_data=False)
+    model = onnx.load(source / drafter_name(source), load_external_data=False)
     return 4 if set(INT4_LM_HEAD) <= {t.name for t in model.graph.initializer} else 8
 
 
@@ -291,7 +321,7 @@ def write_drafter(
     import graph_builder as gb  # noqa: PLC0415
 
     arch = gb.DFlashArchSpec.from_hf_dir(converted)
-    rows = onnx.load(source / "dflash2.onnx", load_external_data=False)
+    rows = onnx.load(source / drafter_name(source), load_external_data=False)
     draft_rows = next(int(t.dims[0]) for t in rows.graph.initializer if t.name == "dflash2.cos_cache")
     depths = arch.num_draft_tokens
     gb.build_dflash2_from_hf(
@@ -326,13 +356,18 @@ def write_drafter(
 def keep_source_drafter(source: Path, out: Path, tree_budget: int) -> dict:
     """Links the source package's DFlash-2 drafter unchanged: the tree is built from its own selector lattice (the same
     CP bigram form as UBTree's; the runtime normalizes the raw scores per predecessor)."""
-    for name in ("dflash2.onnx", "dflash2.onnx.data"):
-        os.link(source / name, out / name)
-    dflash = block_drafter(json.loads((source / "genai_config.json").read_text())["model"])
+    dflash = block_drafter(model_config(source))
+    name = dflash["filename"]
     if tree_budget > int(dflash["num_draft_tokens"]) * int(dflash["selector_top_k"]):
         raise ValueError(f"tree budget {tree_budget} exceeds the drafter's lattice")
-    print(f"drafter: source dflash2.onnx, block {dflash['block_size']}, K {dflash['selector_top_k']}")
-    return {"filename": "dflash2.onnx"}
+    files = external_data_files(source, name, onnx.load(source / name, load_external_data=False))
+    for file in (name, *files):
+        target = out / file
+        if not target.exists():  # a file with weights of the target is there already
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.link(source / file, target)
+    print(f"drafter: source {name}, block {dflash['block_size']}, K {dflash['selector_top_k']}")
+    return {"filename": name}
 
 
 def write_weights_pool(source: Path, out: Path, share_lm_head: bool) -> None:

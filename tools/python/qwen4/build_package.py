@@ -5325,6 +5325,11 @@ def main(argv: list[str] | None = None) -> int:
             "--tree-budget needs float32 QSA index caches: use an fp32 precision profile such as "
             "--precision-profile fp32_int8kv_v2, or --indexer-dtype fp32"
         )
+    if args.tree_budget is not None and any(pcfg.emit_1m_yarn_variant for pcfg in job_pcfgs):
+        parser.error(
+            "--tree-budget packages have one set of QSA constants for all targets, and model_1m.onnx rotates with YaRN "
+            "tables of its own: add --no-emit-1m-yarn-variant"
+        )
 
     any_clean_job = args.clean_package or any(bool(spec.get("clean_package")) for _, spec in build_jobs)
     if any_clean_job and any(p is not None for p in (args.provider_lib, args.ort_lib_dir, args.plane_lib)):

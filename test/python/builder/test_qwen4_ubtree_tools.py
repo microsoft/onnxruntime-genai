@@ -16,6 +16,7 @@ import numpy as np
 import onnx
 import pytest
 from onnx import TensorProto, helper
+from onnx.reference import ReferenceEvaluator
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOOLS = [REPO_ROOT / "tools" / "python" / name for name in ("qwen4_ubtree", "qwen4")]
@@ -155,6 +156,20 @@ def test_every_profile_runs_the_drafter_of_the_package(builder, tmp_path):
     assert "dflash2" not in overlays[2]
 
 
+def test_a_profile_that_only_sizes_the_kv_hot_cache_stays_valid(builder, tree, tmp_path):
+    source = _config({"max_batch_size": 1, "num_blocks": 1028})
+    source["model"] |= {"type": "qwen4_graph", "context_length": 262144}
+    options = {tree.KV_HOT_CACHE_TOKENS: "4096"}
+    eligibility = {"minimum_total_device_memory_bytes": 1}
+    overlay = {"model": {"decoder": {"session_options": options}}}
+    source["runtime_profiles"] = [{"id": "hot-cache", "eligibility": eligibility, "overlay": overlay}]
+    config = _write_config(builder, tmp_path, source)
+    overlay = config["runtime_profiles"][0]["overlay"]
+    assert overlay["model"]["decoder"]["session_options"] == {tree.KV_HOT_CACHE_TOKENS: "0"}
+    # The runtime rejects a profile that overrides nothing.
+    pytest.importorskip("onnxruntime_genai").Config(str(tmp_path / "out"))
+
+
 def test_a_larger_drafter_reserves_its_own_ring(builder, tree, tmp_path):
     drafter = _dflash2(filename="ubtree.onnx", num_hidden_layers=10, sliding_window=4096, mask_token_id=7)
     config = _write_config(builder, tmp_path, _config({"max_batch_size": 1, "num_blocks": 1028}), drafter)
@@ -268,6 +283,8 @@ def _chain_target(epsilons=(1e-6, 1e-6), cos=("cos", "cos"), rows=7):
             ["z", "", "state_update.0.conv_value"],
             state_update_capacity=rows,
         ),
+        helper.make_node("Slice", ["hidden_states", "head.start", "head.end", "head.axis"], ["hidden_states.last"]),
+        helper.make_node("ArgMax", ["hidden_states.last"], ["next_tokens"], axis=-1, keepdims=0),
         _node(
             "SpeculativePrefixCommit", "fold/SpeculativePrefixCommit", ["next_tokens"], ["fold.ctl_out"], head_rows=8
         ),
@@ -280,6 +297,10 @@ def _chain_target(epsilons=(1e-6, 1e-6), cos=("cos", "cos"), rows=7):
     generator = np.random.default_rng(0)
     initializers = [
         onnx.numpy_helper.from_array(generator.random((16, 4), dtype=np.float32), name) for name in {*cos, "sin"}
+    ]
+    initializers += [
+        onnx.numpy_helper.from_array(np.array([value], dtype=np.int64), f"head.{name}")
+        for name, value in (("start", -8), ("end", np.iinfo(np.int64).max), ("axis", 1))
     ]
     for layer, epsilon, table in zip((3, 7), epsilons, cos, strict=True):
         initializers.append(onnx.numpy_helper.from_array(generator.random(128, dtype=np.float32), f"knorm.{layer}"))
@@ -297,7 +318,21 @@ def _chain_target(epsilons=(1e-6, 1e-6), cos=("cos", "cos"), rows=7):
         inputs.append(
             helper.make_tensor_value_info(f"past_key_values.{layer}.index_key", TensorProto.FLOAT, ["batch", 8, 128])
         )
+    inputs.append(helper.make_tensor_value_info("hidden_states", TensorProto.FLOAT, ["batch", "sequence_length", 4]))
     return helper.make_model(helper.make_graph(nodes, "target", inputs, outputs, initializer=initializers))
+
+
+def _next_tokens(target, rows):
+    """The next tokens that the LM head of ``target`` gives a run of ``rows`` rows."""
+    head = helper.make_graph(
+        [node for node in target.graph.node if node.op_type in ("Slice", "ArgMax")],
+        "head",
+        [value for value in target.graph.input if value.name == "hidden_states"],
+        [helper.make_tensor_value_info("next_tokens", TensorProto.INT64, None)],
+        initializer=[tensor for tensor in target.graph.initializer if tensor.name.startswith("head.")],
+    )
+    hidden_states = np.random.default_rng(0).random((1, rows, 4), dtype=np.float32)
+    return ReferenceEvaluator(helper.make_model(head)).run(None, {"hidden_states": hidden_states})[0]
 
 
 def test_a_chain_target_gains_the_tree_inputs_and_a_capture_row_per_verify_row(builder, tree, tmp_path):
@@ -313,8 +348,15 @@ def test_a_chain_target_gains_the_tree_inputs_and_a_capture_row_per_verify_row(b
     assert (indexer[11], indexer[22]) == (nodes["Reshape"].output[0], "tree_parent_ids")
     shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim][1:] for v in target.graph.output}
     assert shapes == {"state_update.0.recurrent_capsule": [36], "state_update.0.conv_value": [6, 4]}
+    # The runtime binds one next token per verify row to every run, also to a prompt chunk of more rows.
+    assert _next_tokens(target, rows=20).shape == (1, 6)
     with pytest.raises(ValueError, match="already present"):
         builder.make_tree_target.migrate(model, tree_budget=5)
+
+    start = next(tensor for tensor in target.graph.initializer if tensor.name == "head.start")
+    start.CopyFrom(onnx.numpy_helper.from_array(np.array([-8], dtype=np.int64), start.name))
+    with pytest.raises(ValueError, match="row counts are 6, 8"):
+        tree.tree_rows(target)
 
 
 def _without(model, op_type):
@@ -340,8 +382,9 @@ def _with_bf16_caches(model):
         (_with_mixer, r"layers\.1/mixer.*--gdn-mixer"),
         (_with_bf16_caches, r"past_key_values\.3\.index_key.*float32"),
         (lambda model: _without(model, "SpeculativePrefixCommit"), "no SpeculativePrefixCommit node"),
+        (lambda model: _without(model, "Slice"), "needs one Slice of hidden_states"),
     ],
-    ids=["fused mixer", "bfloat16 index cache", "not folded"],
+    ids=["fused mixer", "bfloat16 index cache", "not folded", "no LM head rows"],
 )
 def test_targets_that_cannot_be_migrated_are_rejected(builder, tmp_path, change, problem):
     onnx.save(change(_chain_target()), tmp_path / "chain.onnx")
@@ -420,6 +463,73 @@ def test_a_failed_build_leaves_the_previous_package_and_the_source_unchanged(bui
     assert _files(out)["model.onnx.data"] == b"new weights"
 
 
+def test_every_target_the_runtime_can_select_must_use_the_constants_of_the_package(
+    builder, tree, tmp_path, monkeypatch
+):
+    out = tmp_path / "out"
+    _build(builder, monkeypatch, _source_package(tmp_path / "source"), out)
+
+    def add_target(name, change):
+        """A copy of the target whose rotary tables are ``change`` of the original ones."""
+        model = onnx.load(out / "model_int8kv.onnx")
+        for tensor in model.graph.initializer:
+            if tensor.name in ("cos", "sin"):
+                tensor.CopyFrom(onnx.numpy_helper.from_array(change(onnx.numpy_helper.to_array(tensor)), tensor.name))
+        onnx.save(model, out / name)
+
+    add_target("model_8k.onnx", lambda table: table[:8])  # the same rotation for a shorter context
+    tree.check_tree_package(out)
+    # No config names it: ORT_QWEN4_CONTEXT_LENGTH and a profile's context_length select it.
+    add_target("model_1m.onnx", lambda table: table * 1.5)
+    with pytest.raises(
+        ValueError, match=r"replace 'model_int8kv\.onnx' by 'model_1m\.onnx', whose QSA indexers use other"
+    ):
+        tree.check_tree_package(out)
+
+
+def test_a_weight_file_must_have_every_byte_a_graph_refers_to(builder, tree, tmp_path, monkeypatch):
+    source, out = _source_package(tmp_path / "source"), tmp_path / "out"
+    target = _chain_target()
+    target.graph.initializer.append(_external("model.onnx.data", offset=16))
+    onnx.save(target, source / "model_int8kv.onnx")
+    (source / "model.onnx.data").write_bytes(bytes(32))
+    _build(builder, monkeypatch, source, out)
+    package = _files(out)
+    (source / "model.onnx.data").unlink()
+    (source / "model.onnx.data").write_bytes(bytes(31))
+    with pytest.raises(ValueError, match=r"model_int8kv\.onnx.* range exceeds 'model\.onnx\.data'"):
+        _build(builder, monkeypatch, source, out)
+    assert _files(out) == package
+
+
+def test_the_drafter_the_config_names_is_kept_with_all_its_weight_files(builder, tmp_path, monkeypatch):
+    source, out = _source_package(tmp_path / "source"), tmp_path / "out"
+    config = json.loads((source / "genai_config.json").read_text())
+    config["model"]["dflash2"]["filename"] = "ubtree.onnx"
+    (source / "genai_config.json").write_text(json.dumps(config))
+    for name in ("dflash2.onnx", "dflash2.onnx.data", "model.onnx.data"):
+        (source / name).unlink()
+    own = ("ubtree.onnx.data", "fused_drafter.data")
+    for graph, locations in (("model_int8kv.onnx", ["model.onnx.data"]), ("ubtree.onnx", ["model.onnx.data", *own])):
+        model = _chain_target() if graph == "model_int8kv.onnx" else _target(_opening_mixes(TAPS))
+        for location in locations:
+            (source / location).write_bytes(location.ljust(16).encode())
+            model.graph.initializer.append(_external(location))
+        onnx.save(model, source / graph)
+    _build(builder, monkeypatch, source, out)
+    package = _files(out)
+    assert json.loads(package["genai_config.json"])["model"]["dflash2"]["filename"] == "ubtree.onnx"
+    for name in ("ubtree.onnx", "model.onnx.data", *own):
+        assert package[name] == (source / name).read_bytes()
+
+    # A trained drafter replaces it, with the weights that no other graph needs.
+    trained = tmp_path / "trained"
+    trained.mkdir()
+    builder.link_unchanged(source, trained)
+    assert (trained / "model.onnx.data").exists()
+    assert not any((trained / name).exists() for name in ("ubtree.onnx", *own))
+
+
 def test_a_folder_that_is_no_package_is_not_replaced(builder, tmp_path, monkeypatch, capsys):
     source, out = _source_package(tmp_path / "source"), tmp_path / "out"
     out.mkdir()
@@ -440,8 +550,8 @@ def test_an_int4_head_needs_no_int8_head_of_the_target(builder, tmp_path):
     embedding = ("model.embed_tokens.weight", "model.embed_tokens.weight.row_scales")
     target.graph.initializer.extend(shared(name) for name in embedding)
     onnx.save(target, tmp_path / "model_int8kv.onnx")
-    onnx.save(_target(_opening_mixes(TAPS)), tmp_path / "dflash2.onnx")
-    (tmp_path / "genai_config.json").write_text(json.dumps(_config({})))
+    onnx.save(_target(_opening_mixes(TAPS)), tmp_path / "drafter.onnx")
+    (tmp_path / "genai_config.json").write_text(json.dumps(_config({}, filename="drafter.onnx")))
     assert set(builder.shared_locations(tmp_path, lm_head_bits=4)) == set(embedding)
     with pytest.raises(ValueError, match=r"lm_head\.weight_t\.qweight"):
         builder.shared_locations(tmp_path, lm_head_bits=8)
