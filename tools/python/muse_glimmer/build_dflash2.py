@@ -672,8 +672,20 @@ def tree_settings(info: dict, tree: bool) -> dict:
     return settings
 
 
-def dflash2_config(info: dict, session_options: dict, tree: bool = False) -> dict:
+def check_tree_rows(tree_budget: int, max_verify_rows: int) -> None:
+    """Rejects a tree that max_verify_rows cuts even for a single request: a round verifies the tree's nodes and their
+    anchor."""
+    if 0 < max_verify_rows <= tree_budget:
+        raise ValueError(
+            f"a tree of {tree_budget} nodes needs {tree_budget + 1} verify rows, but max_verify_rows is "
+            f"{max_verify_rows}: use --max-verify-rows {tree_budget + 1} (0: no limit) or a smaller --tree-budget"
+        )
+
+
+def dflash2_config(info: dict, session_options: dict, tree: bool = False, max_verify_rows: int = 16) -> dict:
     """The `model.dflash2` section of genai_config.json."""
+    settings = tree_settings(info, tree)
+    check_tree_rows(settings.get("tree_budget", 0), max_verify_rows)
     return {
         "filename": info.get("filename", "dflash2.onnx"),
         "session_options": session_options,
@@ -691,17 +703,18 @@ def dflash2_config(info: dict, session_options: dict, tree: bool = False) -> dic
             )
         },
         "main_aux_hidden_states": "aux_hidden_states",
-        # Concurrent requests share 16 verify rows per step (2 requests draft 7 tokens each, 4 draft 3), which keeps
-        # the target's projections on the M <= 16 GEMV instead of a GEMM. A drafting request costs a whole query block
-        # however few of its drafts the step can verify, so above 5 requests (one draft each) nobody drafts and the
-        # drafter only ingests context (context_only_steps; needs ONNX Runtime's VarlenCausalConvWithState with an
-        # empty batch). H200, conversation / structured / prose prompts: 557 / 735 / 1,051 / 1,573 tok/s at 2 / 4 / 8 /
-        # 16 requests (target only: 312 / 597 / 1,102 / 1,648), against 456 / 489 / 671 / 725 with 15 drafts each.
-        "max_verify_rows": 16,
+        # Concurrent requests share the verify rows of a step: with the default 16, 2 requests draft 7 tokens each and 4
+        # draft 3, which keeps the target's projections on the M <= 16 GEMV instead of a GEMM. A drafting request costs
+        # a whole query block however few of its drafts the step can verify, so above 5 requests (one draft each) nobody
+        # drafts and the drafter only ingests context (context_only_steps; needs ONNX Runtime's
+        # VarlenCausalConvWithState with an empty batch). H200, conversation / structured / prose prompts: 557 / 735 /
+        # 1,051 / 1,573 tok/s at 2 / 4 / 8 / 16 requests (target only: 312 / 597 / 1,102 / 1,648), against 456 / 489 /
+        # 671 / 725 with 15 drafts each.
+        "max_verify_rows": max_verify_rows,
         "max_drafting_requests": 5,
         "context_only_steps": True,
         # Draft-tree verification: see Recipe.tree in build_package.py.
-        **tree_settings(info, tree),
+        **settings,
         "inputs": {
             "aux_hidden_states": "aux_hidden_states",
             "input_ids": "input_ids",

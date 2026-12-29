@@ -27,7 +27,7 @@ import argparse
 import json
 import math
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 import torch
@@ -150,6 +150,67 @@ class Recipe:
 
 def logits_type(r: Recipe) -> int:
     return {"fp32": F32, "fp16": F16}[r.logits_dtype]
+
+
+@dataclass
+class EngineSettings:
+    """The Engine settings of genai_config.json that are not part of the recipe.
+
+    Both builders record them in build_recipe.json ("engine"). A command that starts from an existing package
+    (--config-only, build_ubtree_package.py) keeps that package's values, except for the options it is given."""
+
+    # Slots of the large-GPU runtime profile.
+    max_batch_size: int = 8
+    # How many full-context requests that profile's paged KV pool holds (None: one per slot). More slots than full
+    # contexts share the pool, which suits short requests, but the engine reserves only a request's current length and
+    # cannot pre-empt: once growing requests fill the pool, every one of them waits for a block and the engine stalls.
+    # Keep them equal unless the workload's sessions are known to fit.
+    kv_requests: int | None = None
+    # Prefill chunk: 8192 rows amortize the per-chunk INT4 weight dequantization of the dequant + cuBLAS prefill route
+    # (32K prefill +5% over 4096; 16384 gains nothing more) and keep the transient activations small.
+    max_scheduled_tokens: int = 8192
+    # Rows a step verifies over all of its requests (model.dflash2.max_verify_rows; 0: no limit). 16 keep the target's
+    # projections on the INT4 tensor-core GEMV. A tree budget needs one row more than it has nodes.
+    max_verify_rows: int = 16
+
+    def __post_init__(self):
+        for name in ("max_batch_size", "kv_requests", "max_scheduled_tokens"):
+            value = getattr(self, name)
+            if value is not None and value < 1:
+                raise ValueError(f"{name} must be at least 1, got {value}")
+        if self.max_verify_rows < 0:
+            raise ValueError(f"max_verify_rows must be at least 0 (no limit), got {self.max_verify_rows}")
+
+
+def add_engine_arguments(ap: argparse.ArgumentParser) -> None:
+    """The options of EngineSettings, None unless given."""
+    d = EngineSettings()
+    kept = "or the value of the package that is updated"
+    ap.add_argument(
+        "--max-batch-size",
+        type=int,
+        help=f"slots of the large-GPU runtime profile (default {d.max_batch_size}, {kept})",
+    )
+    ap.add_argument(
+        "--kv-requests",
+        type=int,
+        help=f"full-context requests the KV pool of that profile holds (default: one per slot, {kept})",
+    )
+    ap.add_argument(
+        "--max-scheduled-tokens", type=int, help=f"prefill chunk in tokens (default {d.max_scheduled_tokens}, {kept})"
+    )
+    ap.add_argument(
+        "--max-verify-rows",
+        type=int,
+        help="with a drafter: rows a step verifies over all of its requests, which limits each one to "
+        f"rows / requests - 1 drafts; 0: no limit (default {d.max_verify_rows}, {kept})",
+    )
+
+
+def resolve_engine_settings(args, recorded: dict | None = None) -> EngineSettings:
+    """The options given in `args` over the `recorded` settings of a package over the defaults."""
+    given = {f.name: getattr(args, f.name) for f in fields(EngineSettings)}
+    return EngineSettings(**{**(recorded or {}), **{name: value for name, value in given.items() if value is not None}})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -554,30 +615,63 @@ class GlimmerBuilder:
 # ---------------------------------------------------------------------------------------------
 
 
-def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dflash2: dict | None = None):
-    block = args.block_size
-    blocks_per_request = math.ceil(recipe.context_length / block) + 2
+def paged_pool_blocks(
+    recipe: Recipe, block: int, num_layers: int, dflash2: dict | None, max_batch_size: int, full_context_requests: int
+) -> int:
+    """engine.dynamic_batching.num_blocks: `full_context_requests` whole contexts (more, shorter requests share them),
+    plus the drafter's rings, which are carved out of the pool for every slot."""
+    blocks = full_context_requests * (math.ceil(recipe.context_length / block) + 2)
+    if dflash2:
+        from build_dflash2 import reserved_target_blocks  # noqa: PLC0415
+
+        # Only the global layers draw on the paged pool; the local layers keep a window-sized ring.
+        row_bytes = HEAD // 2 if recipe.kv_cache_global == "int4" else HEAD * (1 if recipe.kv_cache == "int8" else 2)
+        global_layers = sum(i < num_layers for i in GLOBAL_LAYERS)
+        bytes_per_block = global_layers * block * KV_HEADS * row_bytes * 2
+        blocks += reserved_target_blocks(dflash2, max_batch_size, block, bytes_per_block, HIDDEN)
+    return blocks
+
+
+def recorded_engine_settings(package: Path, saved: dict, block: int) -> dict:
+    """The EngineSettings of an existing package: what its build recipe `saved` records or, for a package from before the
+    recipe recorded them, what its genai_config.json says."""
+    if "engine" in saved:
+        return saved["engine"]
+    config = json.loads((package / "genai_config.json").read_text())
+    batching = dict(config["engine"]["dynamic_batching"])
+    for profile in config.get("runtime_profiles", []):
+        batching.update(profile["overlay"].get("engine", {}).get("dynamic_batching", {}))
+    slots = batching["max_batch_size"]
+    recipe, layers = Recipe(**saved["recipe"]), saved.get("max_layers") or LAYERS
+    pools = [paged_pool_blocks(recipe, block, layers, saved.get("dflash2"), slots, n) for n in range(1, slots + 1)]
+    if batching["num_blocks"] not in pools:
+        raise ValueError(
+            f"{package}: num_blocks {batching['num_blocks']} is not a pool of whole contexts for {slots} slots, and "
+            'build_recipe.json does not record the settings it was built with; add them to it as "engine" '
+            f"({', '.join(f.name for f in fields(EngineSettings))})"
+        )
+    requests = pools.index(batching["num_blocks"]) + 1
+    settings = {
+        "max_batch_size": slots,
+        "kv_requests": None if requests == slots else requests,
+        "max_scheduled_tokens": batching["max_scheduled_tokens"],
+    }
+    rows = config["model"].get("dflash2", {}).get("max_verify_rows")
+    return settings if rows is None else {**settings, "max_verify_rows": rows}
+
+
+def write_genai_config(
+    out_dir: Path, recipe: Recipe, block: int, settings: EngineSettings, num_layers: int, dflash2: dict | None = None
+):
     local = [i for i in LOCAL_LAYERS if i < num_layers]
-    # Only the global layers draw on the paged pool; the local layers keep a window-sized ring.
-    global_row_bytes = HEAD // 2 if recipe.kv_cache_global == "int4" else HEAD * (1 if recipe.kv_cache == "int8" else 2)
-    target_bytes_per_block = (num_layers - len(local)) * block * KV_HEADS * global_row_bytes * 2
+    slots, max_scheduled_tokens = settings.max_batch_size, settings.max_scheduled_tokens
 
     # With the drafter, a 256K request on a 30 GiB device needs a 4096-row prefill chunk: the target's auxiliary
     # hidden states, the drafter's context ingest and its INT4 dequantization scratch add about 3.5 GiB of prefill
     # transients to an 8192-row chunk, and GenAI moves the 2.5 GiB embedding onto the GPU whenever 3 GiB is free after
     # load (8192 rows then fail at 30 GiB; 4096 rows peak at 25.3 GiB). Large devices get 8192 back through the
     # runtime profile (32K prefill +6%).
-    base_chunk = min(args.max_scheduled_tokens, 4096) if dflash2 else args.max_scheduled_tokens
-
-    def num_blocks(max_batch_size: int, full_context_requests: int) -> int:
-        # The paged pool holds `full_context_requests` whole contexts (more, shorter requests share it); the drafter's
-        # per-slot rings are carved out of it for every slot.
-        blocks = full_context_requests * blocks_per_request
-        if dflash2:
-            from build_dflash2 import reserved_target_blocks  # noqa: PLC0415
-
-            blocks += reserved_target_blocks(dflash2, max_batch_size, block, target_bytes_per_block, HIDDEN)
-        return blocks
+    base_chunk = min(max_scheduled_tokens, 4096) if dflash2 else max_scheduled_tokens
 
     session_options = {
         "log_id": "onnxruntime-genai",
@@ -664,7 +758,7 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
                 "block_size": block,
                 "max_batch_size": 1,
                 "max_scheduled_tokens": base_chunk,
-                "num_blocks": num_blocks(1, 1),
+                "num_blocks": paged_pool_blocks(recipe, block, num_layers, dflash2, 1, 1),
             }
         },
     }
@@ -678,25 +772,26 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
         draft_options = {
             k: v for k, v in session_options.items() if k != "session.paged_attention.skip_input_sanitizer"
         }
-        config["model"]["dflash2"] = dflash2_config(dflash2, draft_options, tree=recipe.tree)
+        config["model"]["dflash2"] = dflash2_config(
+            dflash2, draft_options, tree=recipe.tree, max_verify_rows=settings.max_verify_rows
+        )
         # A tree verifies up to tree_budget draft nodes per step instead of the num_draft_tokens chain.
         config["speculative"] = {
             "max_draft_tokens": config["model"]["dflash2"].get("tree_budget", dflash2["num_draft_tokens"])
         }
-    if args.max_batch_size > 1:
+    if slots > 1:
+        contexts = min(slots, settings.kv_requests or slots)
         overlay = {
             "engine": {
                 "dynamic_batching": {
-                    "max_batch_size": args.max_batch_size,
-                    "num_blocks": num_blocks(
-                        args.max_batch_size, min(args.max_batch_size, args.kv_requests or args.max_batch_size)
-                    ),
+                    "max_batch_size": slots,
+                    "num_blocks": paged_pool_blocks(recipe, block, num_layers, dflash2, slots, contexts),
                 }
             }
         }
-        if base_chunk != args.max_scheduled_tokens:
-            overlay["engine"]["dynamic_batching"]["max_scheduled_tokens"] = args.max_scheduled_tokens
-            overlay["search"] = {"chunk_size": args.max_scheduled_tokens}
+        if base_chunk != max_scheduled_tokens:
+            overlay["engine"]["dynamic_batching"]["max_scheduled_tokens"] = max_scheduled_tokens
+            overlay["search"] = {"chunk_size": max_scheduled_tokens}
         config["runtime_profiles"] = [
             {
                 "id": "datacenter-gpu-120gb",
@@ -721,19 +816,12 @@ def main():
     # 128 = XQA's page size: decode attention then reads the block table directly (no per-layer page expansion).
     # --config-only keeps the package's own block size (its drafter cache shapes carry it) and rejects another one.
     ap.add_argument("--block-size", type=int, default=None, help="Engine paged block size (default 128)")
-    # Slots of the large-GPU runtime profile, and how many full-context requests its paged KV pool holds (default: one
-    # per slot). More slots than full contexts share the pool, which suits short requests, but the engine reserves only
-    # a request's current length and cannot pre-empt: once growing requests fill the pool, every one of them waits
-    # for a block and the engine stalls. Keep them equal unless the workload's sessions are known to fit.
-    ap.add_argument("--max-batch-size", type=int, default=8)
-    ap.add_argument("--kv-requests", type=int, default=None)
-    # Prefill chunk: 8192 rows amortize the per-chunk INT4 weight dequantization of the dequant + cuBLAS prefill route
-    # (32K prefill +5% over 4096; 16384 gains nothing more) and keep the transient activations small.
-    ap.add_argument("--max-scheduled-tokens", type=int, default=8192)
+    add_engine_arguments(ap)
     ap.add_argument(
         "--config-only",
         action="store_true",
-        help="Only rewrite genai_config.json (recipe from the package's build_recipe.json)",
+        help="Only rewrite genai_config.json, from the recipe and the Engine settings of the package's build_recipe.json; "
+        "Engine options given here replace the recorded ones",
     )
     ap.add_argument(
         "--embedding-from",
@@ -753,12 +841,16 @@ def main():
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.config_only:
-        args.block_size = resolve_block_size(args.out, args.block_size)
+        block = resolve_block_size(args.out, args.block_size)
         saved = json.loads((args.out / "build_recipe.json").read_text())
-        recipe = Recipe(**saved["recipe"])
-        write_genai_config(args.out, recipe, args, saved.get("max_layers") or LAYERS, saved.get("dflash2"))
+        settings = resolve_engine_settings(args, recorded_engine_settings(args.out, saved, block))
+        num_layers = saved.get("max_layers") or LAYERS
+        write_genai_config(args.out, Recipe(**saved["recipe"]), block, settings, num_layers, saved.get("dflash2"))
+        saved["engine"] = asdict(settings)  # the next --config-only starts from the config just written
+        write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
         return
     recipe = Recipe(**json.loads(args.recipe)) if args.recipe else Recipe()
+    settings = resolve_engine_settings(args)
     args.block_size = args.block_size or 128
     if args.dflash2:
         drafter_cfg = json.loads((args.dflash2 / "config.json").read_text())
@@ -779,6 +871,7 @@ def main():
         "bytes": b.stats,
         "max_layers": args.max_layers,
         "block_size": args.block_size,
+        "engine": asdict(settings),
     }
     write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
     if args.dflash2:
@@ -788,7 +881,7 @@ def main():
         copy_new(HERE / "build_dflash2.py", args.out / "build_dflash2.py.txt")
         copy_new(HERE / "onnx_graph.py", args.out / "onnx_graph.py.txt")
         write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
-    write_genai_config(args.out, recipe, args, b.num_layers, saved.get("dflash2"))
+    write_genai_config(args.out, recipe, args.block_size, settings, b.num_layers, saved.get("dflash2"))
     write_tokenizer(args.model, args.out)
     copy_new(Path(__file__), args.out / "build_package.py.txt")
     copy_new(HERE / "onnx_graph.py", args.out / "onnx_graph.py.txt")
