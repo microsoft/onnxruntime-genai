@@ -86,8 +86,8 @@ def build_drafter(out: Path, base: Path, drafter: Path, head_rows: np.ndarray, *
     groups, drafts = hidden // int(d["conv_group_size"]), block - 1
     if cfg["architectures"] != ["MuseScratchDraftModel"] or int(d["conv_kernel_size"]) != 2 or d.get("no_conv"):
         raise ValueError("expected a MuseScratchDraftModel checkpoint with convolutions of width 2")
-    if not own or d.get("anchor_feature"):
-        raise NotImplementedError("drafters without a context layer or with anchor_feature are not exported yet")
+    if not own:
+        raise NotImplementedError("drafters without a context layer are not exported yet")
     with safe_open(str(drafter / "model.safetensors"), framework="pt") as f:
         w = {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
 
@@ -154,6 +154,15 @@ def build_drafter(out: Path, base: Path, drafter: Path, head_rows: np.ndarray, *
     ctx = g.op("SimplifiedLayerNormalization", [ctx, init("hidden_norm.weight", w["hidden_norm.weight"])], "/ubtree/hidden_norm",
                axis=-1, epsilon=eps, stash_type=1)
     x = linear("inputs_embeds", w["embed_proj.weight"], "embed_proj") if hidden != TARGET_HIDDEN else "inputs_embeds"
+
+    if d.get("anchor_feature"):  # the last committed token's features and a row embedding, added to every row of a block
+        g.input("anchor_row_index", I32, ["num_drafting"])
+        last = g.op("Gather", [ctx, "anchor_row_index"], "/ubtree/anchor/context_row", axis=0)
+        last = g.op("Reshape", [linear(last, w["anchor_proj.weight"], "anchor_proj"), g.const([-1, 1, hidden])], "/ubtree/anchor/block")
+        position = g.op("Slice", [init("row_embedding", w["row_embedding"]), g.const([0]), rows_per_block, g.const([1])], "/ubtree/anchor/position")
+        added = g.op("Add", [last, position], "/ubtree/anchor/added")
+        x = g.op("Reshape", [x, g.op("Concat", [blocks, g.const([hidden])], "/ubtree/anchor/blocks_shape", axis=0)], "/ubtree/anchor/blocks")
+        x = g.op("Reshape", [g.op("Add", [x, added], "/ubtree/anchor/input"), g.const([-1, hidden])], "/ubtree/anchor/rows")
 
     state = {"output": "", "mix": "", "residual": x, "count": 0}
 
@@ -246,7 +255,7 @@ def build_drafter(out: Path, base: Path, drafter: Path, head_rows: np.ndarray, *
     g.writer.close()
     print(f"ubtree.onnx: {len(g.nodes)} nodes, INT4 {size['int4'] / 1e6:.0f} MB, other {size['other'] / 1e6:.0f} MB, readers {readers}")
     return {"taps": taps, "block": block, "own_layers": len(own), "kv_heads": kv_heads, "head": head, "window": window,
-            "mask": int(d["mask_token_id"])}
+            "mask": int(d["mask_token_id"]), "anchor": bool(d.get("anchor_feature"))}
 
 
 def drafter_section(info: dict, top_k: int) -> dict:
@@ -273,6 +282,7 @@ def drafter_section(info: dict, top_k: int) -> dict:
             "cumulative_sequence_lengths": "cumulative_sequence_lengths", "past_sequence_lengths": "past_sequence_lengths",
             "block_table": "block_table", "attention_metadata": "attention_metadata",
             "past_key_names": "past_key_values.%d.key", "past_value_names": "past_key_values.%d.value",
+            **({"anchor_row_index": "anchor_row_index"} if info["anchor"] else {}),
         },
         "outputs": {
             "candidate_ids": "draft_candidate_ids", "scores": "draft_scores",
