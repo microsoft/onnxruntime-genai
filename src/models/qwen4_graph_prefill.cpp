@@ -832,7 +832,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
   if ((!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) && peak_m >= 1024 && peak_m > max_warmed_prefill_chunk_) {
     const uint64_t full_need = (f.chunk <= 2048) ? (1152ULL << 20) : (2304ULL << 20);
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
-    Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
+    EnsureExpertFreeVram(0, req_free);
   }
   const size_t total_expected = run_hints_.BeginPromptChunk(static_cast<size_t>(slot), base, n);
   const size_t chunk_tokens = PromptChunkTokens(slot, NextPromptPositions(base + n, total_expected));
@@ -1137,7 +1137,7 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
       peak_m > max_warmed_prefill_chunk_) {
     const uint64_t full_need = (f.chunk <= 2048) ? (1152ULL << 20) : (2304ULL << 20);
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
-    Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
+    EnsureExpertFreeVram(0, req_free);
   }
   for (int b = 0; b < B_p; ++b) {
     MapKvForPromptChunk(first_slot + b, base + n, run_hints_.ExpectedPrefillTokens(static_cast<size_t>(first_slot + b)),
@@ -1450,7 +1450,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
   if ((!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) && peak_m >= 1024 && peak_m > max_warmed_prefill_chunk_) {
     const uint64_t full_need = (f.chunk <= 2048) ? (1152ULL << 20) : (2304ULL << 20);
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
-    Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
+    EnsureExpertFreeVram(0, req_free);
   }
   const size_t total_expected = run_hints_.BeginPromptChunk(base, n);
   const size_t chunk_tokens = PromptChunkTokens(0, NextPromptPositions(base + n, total_expected));

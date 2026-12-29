@@ -5566,6 +5566,15 @@ TEST(Qwen4DualGpuSplitTest, SplitsSyntheticMultiLayerQwen4OnnxModelAndWritesMani
     EXPECT_GT(fp.kv_state_bytes[l], 32ULL << 20);
   }
   EXPECT_EQ(fp.post_layer_dense_bytes, 512ULL << 20);
+  EXPECT_TRUE(fp.HasOnlyQMoE());
+  // Four layers with a cache of [1, 2, 33032, 256] BFLOAT16 grow by 14600 of the 33032 positions.
+  constexpr uint64_t kUnmappedKvBytes = 4ULL * 2 * 14600 * 256 * 2;
+  EXPECT_GE(fp.ElasticKvGrowthBytes(33032, 18432), kUnmappedKvBytes);
+  EXPECT_LT(fp.ElasticKvGrowthBytes(33032, 18432), kUnmappedKvBytes * 5 / 4);
+  EXPECT_EQ(fp.ElasticKvGrowthBytes(8192, 18432), 0u);
+  auto mixed = fp;
+  mixed.num_moe_packed_nodes = 1;
+  EXPECT_FALSE(mixed.HasOnlyQMoE());
 
   const auto split = SplitQwen4OnnxModel(model_span, /*split_layer=*/2, 2560, 4);
   EXPECT_EQ(split.num_layers, 4);

@@ -501,7 +501,10 @@ void CheckQwen4DecodeStatus(std::span<const bool> started, const std::function<i
 // The packed QSA indexer pools kQwen4IndexKeyRatio tokens into one compressed index key.
 inline constexpr int kQwen4IndexKeyRatio = 4;
 
-// Whether elastic CUDA VMM KV allocation should be used. Elastic KV trades unmapped KV pages with MoEPacked expert VRAM, so
+// KV positions that the elastic KV store maps at creation.
+inline constexpr int kQwen4ElasticKvInitialPositions = 18432;
+
+// Whether elastic CUDA VMM KV allocation should be used. Elastic KV trades unmapped KV pages with expert VRAM, so
 // non-offloaded sessions keep full upfront KV allocation (preventing VRAM prefix snapshots from consuming space needed by
 // later KV growth).
 bool ShouldUseQwen4ElasticKv(bool moe_offload_enabled, bool separate_prefill_sessions, int kv_capacity,
@@ -1561,6 +1564,10 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void WriteCtlSlot(int slot, int first, std::span<const int64_t> values);
   void EnsureStoreKvCapacity(size_t needed_positions);
   void ShrinkStoreKvCapacityToFloor();
+  // Makes offloaded experts leave the GPU until `new_bytes` for the elastic KV store and a headroom for the buffers of
+  // prompts are free.
+  void EnsureExpertFreeVram(uint64_t new_bytes, uint64_t headroom);
+  void NoteReleasedQMoEBytes(uint64_t bytes);
   void SyncStream();
 
   uint8_t* ctl_slot(int slot) const { return ctl_.data() + static_cast<size_t>(slot) * kCtlWordsPerSlot * sizeof(int64_t); }
@@ -1736,6 +1743,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   size_t initial_kv_positions_{0};
   size_t mapped_kv_positions_{0};
   size_t mapped_index_positions_{0};
+  uint64_t released_qmoe_bytes_{0};
   size_t max_dirty_kv_positions_{0};
   size_t max_warmed_prefill_chunk_{0};
   const Direction* slot_inflight_dirs_[kMaxBatch]{};
@@ -1972,6 +1980,7 @@ struct Qwen4GraphModel : Model {
   bool vmm_kv_enabled_{false};
   size_t vmm_initial_kv_tokens_{8456};
   uint64_t single_gpu_elastic_reclaim_bytes_{0};
+  bool qmoe_yields_to_kv_{false};  // QMoE experts release memory when the elastic KV store grows
   Qwen4OrtSetElasticReclaimFn ort_set_elastic_reclaim_fn_{nullptr};
   bool dual_gpu_{false};
   Qwen4ExpertPlacement expert_placement_{Qwen4ExpertPlacement::kUnknown};

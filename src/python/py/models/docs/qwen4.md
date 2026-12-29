@@ -318,6 +318,12 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   default, so a runtime profile can set it for GPUs with little memory; `ORT_QWEN4_HOST_MAP_EMBED` (`0` or `1`) overrides
   both. For Qwen4-35B-A3B without offload on an RTX 4090 the step time stays the same, and the 0.5 GB let a 200K prompt fit:
   28 s to the first token instead of 148 s, when Windows had to page device memory.
+- With expert offload on one GPU, the KV cache maps memory for 18432 positions and grows with the prompt. Experts leave the
+  GPU for it when memory gets short, and return after a request of more than 64K tokens. `MoEPacked` experts can always do
+  that. For a graph with `QMoE` nodes the model sets `session.moe.offload.elastic_reclaim_bytes` (a value in the session
+  options is kept) to the growth of the KV cache plus 1152 MiB; this needs a CUDA EP that exports
+  `OrtCudaMoeEnsureFreeVram` and `OrtCudaMoeRestoreVram`. With an older one, or with peer GPUs, `QMoE` experts keep their
+  memory, and a long prompt needs a larger `session.moe.offload.device_working_bytes`. The log reports the released bytes.
 - On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
   access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
 - On Linux, a driver that cannot register the read-only PLE mapping (the 580 open kernel modules return
