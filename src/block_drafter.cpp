@@ -1788,6 +1788,8 @@ void BlockDrafter::UseTargetCache(std::vector<std::pair<std::string, OrtValue*>>
     }
   }
   for (auto& tensor : tensors) external_inputs_.push_back(std::move(tensor));
+  // A reader's attention has one sequence per draft block, and PagedAttention takes no empty batch.
+  context_only_steps_ = false;
   target_scratch_blocks_ = std::move(scratch_blocks);
   max_target_block_table_columns_ = max_block_table_columns;
 }
