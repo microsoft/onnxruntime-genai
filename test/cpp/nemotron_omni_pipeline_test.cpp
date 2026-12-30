@@ -23,6 +23,7 @@
 #include "models/preprocessing/nemotron_omni_processor.h"
 #include "models/preprocessing/processor.h"
 #include "models/utils.h"
+#include "search.h"
 
 // nemotron_h_omni on test/models/nemotron-omni, whose encoders are fixed linear maps (see
 // test/python/create/create_dummy_nemotron_omni_models.py): every feature row can be computed from
@@ -236,6 +237,15 @@ std::string SetInputsError(const Model& model, const NamedTensors& inputs) {
   auto params = CreateGeneratorParams(model);
   Generator generator{model, *params};
   return SetInputsError(generator, inputs);
+}
+
+std::string AppendTokensError(Generator& generator, const std::vector<int32_t>& tokens) {
+  try {
+    generator.AppendTokens(tokens);
+  } catch (const std::exception& e) {
+    return e.what();
+  }
+  return {};
 }
 
 void ExpectContains(const std::string& message, std::string_view part) {
@@ -597,20 +607,16 @@ TEST(NemotronOmniPipelineTest, RejectsAPromptWhosePlaceholdersDoNotMatchTheCount
                    "the prompt holds 2 image placeholder tokens (id 3), but num_image_tokens counts 0");
   }
   {
-    // A prompt that follows its media through AppendTokens is checked when it arrives.
-    NamedTensors media;
-    AddPixels(media, pixels);
+    // Text that comes through AppendTokens has no media either. It is in the sequence when it is
+    // checked, so the generator is rewound before it takes the prompt without the placeholders.
     auto params = CreateGeneratorParams(*model);
     Generator generator{*model, *params};
-    generator.SetInputs(media);
-    const auto prompt = PromptIds(3, 0);
-    std::string message;
-    try {
-      generator.AppendTokens(prompt);
-    } catch (const std::exception& e) {
-      message = e.what();
-    }
-    ExpectContains(message, "the prompt holds 3 image placeholder tokens (id 3), but num_image_tokens counts 4");
+    ExpectContains(AppendTokensError(generator, PromptIds(0, 2)),
+                   "the prompt holds 2 audio placeholder tokens (id 6), but audio_sizes counts 0");
+    generator.RewindToLength(0);
+    EXPECT_EQ(AppendTokensError(generator, PromptIds(0, 0)), "");
+    generator.GenerateNextToken();
+    EXPECT_EQ(generator.GetSequence(0).size(), 3U);
   }
   {
     // model.image_token_id in the config names the placeholder instead of the tokenizer.
@@ -661,6 +667,130 @@ TEST(NemotronOmniPipelineTest, TakesACorrectedRequestAfterARejectedOne) {
     AddPrompt(inputs, pixels.NumRows(), 0);
     const auto prompt = PromptIds(pixels.NumRows(), 0);
     ASSERT_EQ(SetInputsError(generator, inputs), "");
+    const auto rows = EmbeddingsAt(generator, prompt, kImageToken);
+    ASSERT_EQ(rows.size(), static_cast<size_t>(pixels.NumRows() * kHidden));
+    ExpectRows(rows.data(), pixels.Rows());
+    for (int step = 0; step < 3; ++step) generator.GenerateNextToken();
+    EXPECT_EQ(generator.GetSequence(0).size(), prompt.size() + 3);
+  }
+  {
+    // The same for audio: a request without the mask the speech encoder takes, then with it.
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    NamedTensors inputs;
+    const auto frames = AddAudio(inputs, 5);
+    AddPrompt(inputs, 0, 5);
+    const auto prompt = PromptIds(0, 5);
+
+    NamedTensors without_mask = inputs;
+    without_mask.erase("audio_attention_mask");
+    ExpectContains(SetInputsError(generator, without_mask),
+                   "the speech encoder takes an input \"audio_attention_mask\" that the request does not supply");
+
+    ASSERT_EQ(SetInputsError(generator, inputs), "");
+    const auto rows = EmbeddingsAt(generator, prompt, kAudioToken);
+    ASSERT_EQ(rows.size(), static_cast<size_t>(5 * kHidden));
+    ExpectRows(rows.data(), ExpectedAudioRows(frames));
+    for (int step = 0; step < 3; ++step) generator.GenerateNextToken();
+    EXPECT_EQ(generator.GetSequence(0).size(), prompt.size() + 3);
+  }
+}
+
+// An encoder's run would refuse a tensor of another type or shape than its graph declares, but
+// with the prompt already in the sequence. The request is refused for it before it is bound.
+TEST(NemotronOmniPipelineTest, RejectsEncoderInputsTheGraphDoesNotDeclare) {
+  const auto model = LoadModel();
+  const auto audio_error = [&](const char* name, std::shared_ptr<Tensor> tensor) {
+    NamedTensors inputs;
+    AddAudio(inputs, 5);
+    AddPrompt(inputs, 0, 5);
+    inputs[name] = std::move(tensor);
+    return SetInputsError(*model, inputs);
+  };
+  ExpectContains(audio_error("audio_attention_mask", MakeTensor<float>({1, 5}, std::vector<float>(5, 1.0f))),
+                 "the speech encoder takes audio_attention_mask as int64, got float32");
+  ExpectContains(audio_error("audio_attention_mask", MakeTensor<int64_t>({5}, std::vector<int64_t>(5, 1))),
+                 "the speech encoder declares audio_attention_mask as [1, ?], got [5]");
+  ExpectContains(audio_error("audio_embeds", MakeTensor<float>({1, 5, 3}, MakeValues(15))),
+                 "the speech encoder declares audio_embeds as [1, ?, 2], got [1, 5, 3]");
+  ExpectContains(audio_error("audio_embeds", MakeTensor<double>({1, 5, 2}, std::vector<double>(10, 0.5))),
+                 "the speech encoder takes audio_embeds as float32, got float64");
+
+  const auto image_error = [](const Model& image_model, const Pixels& pixels) {
+    NamedTensors inputs;
+    AddPixels(inputs, pixels);
+    AddPrompt(inputs, pixels.NumRows(), 0);
+    return SetInputsError(image_model, inputs);
+  };
+  const auto half_precision = LoadModel(R"({"model":{"vision":{"filename":"vision_fp16.onnx"}}})");
+  ExpectContains(image_error(*half_precision, Pixels{1, 3, 2 * kBlock, 2 * kBlock}),
+                 "the vision encoder takes pixel_values as float16, got float32");
+  const auto tiles = LoadModel(R"({"model":{"vision":{"filename":"vision_tiles.onnx"}}})");
+  ExpectContains(image_error(*tiles, Pixels{1, 3, 2 * kBlock, 3 * kBlock}),
+                 "the vision encoder declares pixel_values as [1, 3, 64, 64], got [1, 3, 64, 96]");
+  // An encoder traced for one slice is run once per slice, so the slice count is not its batch.
+  EXPECT_EQ(image_error(*tiles, Pixels{3, 3, 2 * kBlock, 2 * kBlock}), "");
+}
+
+// A prompt is checked against its media before either is kept, so the two come in one SetInputs
+// call. Media alone is refused, and the generator is left as it was.
+TEST(NemotronOmniPipelineTest, TakesMediaOnlyTogetherWithItsPrompt) {
+  const auto model = LoadModel();
+  const Pixels pixels{1, 3, 2 * kBlock, 2 * kBlock};
+  NamedTensors media;
+  AddPixels(media, pixels);
+  NamedTensors audio;
+  AddAudio(audio, 5);
+  const auto prompt = PromptIds(pixels.NumRows(), 0);
+
+  {
+    // Then the media with its prompt, on the same generator.
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    ExpectContains(SetInputsError(generator, media), "image, video or audio input came without input_ids");
+    ExpectContains(SetInputsError(generator, audio), "image, video or audio input came without input_ids");
+    NamedTensors inputs = media;
+    AddPrompt(inputs, pixels.NumRows(), 0);
+    ASSERT_EQ(SetInputsError(generator, inputs), "");
+    const auto rows = EmbeddingsAt(generator, prompt, kImageToken);
+    ASSERT_EQ(rows.size(), static_cast<size_t>(pixels.NumRows() * kHidden));
+    ExpectRows(rows.data(), pixels.Rows());
+    for (int step = 0; step < 3; ++step) generator.GenerateNextToken();
+    EXPECT_EQ(generator.GetSequence(0).size(), prompt.size() + 3);
+  }
+  {
+    // Then text through AppendTokens: the refused media is not waiting for it.
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    ExpectContains(SetInputsError(generator, media), "image, video or audio input came without input_ids");
+    EXPECT_EQ(AppendTokensError(generator, PromptIds(0, 0)), "");
+    generator.GenerateNextToken();
+    EXPECT_EQ(generator.GetSequence(0).size(), 3U);
+  }
+  {
+    // Media set one tensor at a time, as OgaGenerator_SetModelInput does, is on the generator
+    // before any call that could check it. Its prompt is refused by AppendTokens before a token
+    // is added, and taken by SetInputs, which checks it.
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    for (const auto& [name, tensor] : media) generator.extra_inputs_.push_back({name, tensor});
+    ExpectContains(AppendTokensError(generator, prompt),
+                   "has to be passed to SetInputs as input_ids, where it is checked against the media");
+    EXPECT_EQ(generator.search_->GetSequenceLength(), 0);
+
+    // The media a second time, with the prompt: both tensors would be bound under one name.
+    NamedTensors inputs = media;
+    AddPrompt(inputs, pixels.NumRows(), 0);
+    ExpectContains(SetInputsError(generator, inputs),
+                   "the vision encoder takes one \"pixel_values\", and this generator was given 2");
+
+    NamedTensors short_prompt;
+    AddPrompt(short_prompt, pixels.NumRows() - 1, 0);
+    ExpectContains(SetInputsError(generator, short_prompt),
+                   "the prompt holds 3 image placeholder tokens (id 3), but num_image_tokens counts 4");
+    NamedTensors only_prompt;
+    AddPrompt(only_prompt, pixels.NumRows(), 0);
+    ASSERT_EQ(SetInputsError(generator, only_prompt), "");
     const auto rows = EmbeddingsAt(generator, prompt, kImageToken);
     ASSERT_EQ(rows.size(), static_cast<size_t>(pixels.NumRows() * kHidden));
     ExpectRows(rows.data(), pixels.Rows());

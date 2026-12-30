@@ -325,6 +325,7 @@ struct MultiModalPipelineState : State {
   bool discard_next_logits_{};
   bool new_turn_{};
   bool extra_inputs_set_{};
+  bool prompt_checked_{};  // nemotron_h_omni: BindNamedInputs checked a prompt against the request's media
 
   const std::string vision_adapter_name_{"vision"};
   const std::string speech_adapter_name_{"speech"};

@@ -98,7 +98,8 @@ export expects before using `ProcessImages`. For an export made for another proc
 ## Audio and video: named tensors
 
 Set these on an `OgaNamedTensors` together with `input_ids` and pass it to
-`OgaGenerator::SetInputs`.
+`OgaGenerator::SetInputs`. Media and its prompt go in one call: media without `input_ids` is
+refused.
 
 | Name | Type and shape | Meaning |
 |---|---|---|
@@ -127,15 +128,31 @@ placeholder tokens are `<image>` and `<so_embedding>`, looked up in the tokenize
 is created. `model.image_token_id` and `model.audio_token_id` in `genai_config.json` name other
 ids. A package that has neither, no tokenizer files and no ids in its config, is not checked.
 
-Two more rules hold for a request with media:
+Every input an encoder takes must be in the request, in the element type and the shape the
+encoder's graph declares: for the published speech encoder, `audio_embeds` and
+`audio_attention_mask`. The slice count of the pixels is the exception when the encoder is run
+once per slice.
 
+Three more rules hold for a request with media:
+
+- It comes with its prompt. `SetInputs` refuses media without `input_ids` in the same call. For
+  media set one tensor at a time with `OgaGenerator::SetModelInput`, pass the prompt as
+  `input_ids` to `SetInputs`; `AppendTokens` refuses it before it adds a token.
 - It goes with the first inputs of a generator. `SetInputs` refuses media on a generator that
   already has inputs; later turns are text.
 - It needs `num_beams` 1. The feature rows are made for one sequence, and beam search repeats the
   placeholders for every beam.
 
-A request that is refused leaves nothing behind: the same generator takes a corrected request, or
-plain text, as its first inputs.
+All of the above is checked in `SetInputs` before the request is kept. A request refused there
+leaves nothing behind: the same generator takes a corrected request, or plain text, as its first
+inputs. Two errors come later than that:
+
+- An error from a graph while it runs, such as an `audio_sizes` that is not the number of rows
+  the speech encoder returns. The prompt is in the generator's sequence by then. Create a new
+  generator.
+- A placeholder token in text passed with `AppendTokens`, which has no media. The text is in the
+  sequence when it is checked. Call `RewindTo(0)` on the generator before appending the prompt
+  without the placeholder.
 
 ### Example: audio
 
