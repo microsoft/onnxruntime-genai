@@ -84,7 +84,7 @@ ModelLoadInfo BuildModelLoadInfo(const Model& model) {
     info.modality = "multimodal";
   } else if (ModelType::IsVLM(model_type)) {
     info.modality = "vision";
-  } else if (ModelType::IsALM(model_type) || ModelType::IsTransducer(model_type)) {
+  } else if (ModelType::IsALM(model_type) || ModelType::IsTransducer(model_type) || ModelType::IsTTS(model_type)) {
     info.modality = "audio";
   } else {
     info.modality = "text";

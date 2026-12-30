@@ -441,9 +441,16 @@ struct Config {
       std::string g2p_resources;
       std::string vocab_config{"config.json"};
       std::string lang_code{"en-US"};
+      std::string default_voice;
+      std::vector<NamedString> voices;  // Voice ID -> voice pack file, relative to the model directory
       struct Inputs {
-        std::string tokens{"tokens"};
+        std::string tokens{"input_ids"};
+        std::string style{"style"};
+        std::string speed{"speed"};
       } inputs;
+      struct Outputs {
+        std::string waveform{"waveform"};
+      } outputs;
     } kokoro;
 
     struct Moonshine {

@@ -1,9 +1,8 @@
 # Kokoro POS preprocessing
 
-The native `KokoroTTSProcessor` prepares text inputs through the Extensions G2P
-API. It does not implement Kokoro synthesis, voice selection, speed inputs, or
-waveform output. There is deliberately no registered `kokoro` model type until
-the main model implementation exists.
+The native `KokoroTTSProcessor` prepares text inputs for the `kokoro`
+text-to-speech model through the Extensions G2P API. Synthesis, voices, speed,
+and audio output are described in [kokoro-tts.md](kokoro-tts.md).
 
 ## Components
 
@@ -39,8 +38,8 @@ buffers, not manually implemented network layers.
 
 ## Configuration
 
-These are additional sections of `genai_config.json`, not a complete synthesis
-model configuration:
+These are the preprocessing sections of `genai_config.json`. The complete
+model configuration is in [kokoro-tts.md](kokoro-tts.md#model-directory):
 
 ```json
 {
@@ -54,10 +53,7 @@ model configuration:
     "kokoro": {
       "g2p_resources": "g2p",
       "vocab_config": "config.json",
-      "lang_code": "en-US",
-      "inputs": {
-        "tokens": "tokens"
-      }
+      "lang_code": "en-US"
     }
   }
 }
@@ -94,8 +90,7 @@ conversion is required.
 `N` counts spaCy tokens; `M` counts mapped phoneme IDs. Extensions selects tags,
 resolves pronunciations, applies the Kokoro vocabulary, and adds boundary IDs.
 An empty request skips POS inference and returns a `[1, 2]` tensor with values
-`{0, 0}`. Future synthesis must skip such requests rather than run on the two
-boundary IDs.
+`{0, 0}`. Synthesis skips such requests and returns no audio.
 
 The processor accepts one prompt string or a one-element prompt list. It rejects
 media inputs, batching, malformed text, and missing/incompatible resources.
@@ -109,7 +104,8 @@ processor across requests so its POS session and G2P tables are reused.
 An empty prompt list follows the existing wrapper convention and is treated
 as empty text, producing the same boundary IDs as an empty prompt string.
 
-The returned nominal key is always `tokens`, mapped to `model.kokoro.inputs.tokens`.
+The returned nominal key is always `tokens`, mapped to `model.kokoro.inputs.tokens`
+(`input_ids` by default, the synthesis model's input name).
 It is not the reserved `input_ids` key, whose existing generator handling expects
 `int32`.
 
