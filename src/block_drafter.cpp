@@ -9,6 +9,7 @@
 #include "engine/paged_key_value_cache.h"
 #include "models/env_utils.h"
 #include "models/io/kv_cache.h"
+#include "shared_noise.h"
 
 #include <algorithm>
 #include <array>
@@ -369,7 +370,8 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
     out_depths.clear();
     return;
   }
-  const float inv_temperature = temperature > 0.0f && std::isfinite(temperature) ? 1.0f / temperature : 1.0f;
+  const float inv_temperature =
+      !lattice.has_noise && temperature > 0.0f && std::isfinite(temperature) ? 1.0f / temperature : 1.0f;
   const size_t width = std::min(std::max<size_t>(1, supertree_width), candidate_k);
   const size_t max_nodes = 1 + depth_count * width;
   const size_t actual_budget = std::min(budget, max_nodes - 1);
@@ -565,6 +567,25 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
     }
     out_parent_ids[i + 1] = new_parent;
     out_depths[i + 1] = depths[old_node];
+  }
+}
+
+void ApplySharedNoise(BlockDrafterLattice& lattice, uint64_t key, int64_t first_position, float edge_scale, float noise_scale) {
+  const size_t k = lattice.top_k;
+  lattice.has_noise = true;
+  thread_local std::vector<float> noise;
+  noise.resize(k);
+  for (size_t step = 0; step < lattice.Steps(); ++step) {
+    const uint64_t position_key = PositionNoiseKey(key, first_position + static_cast<int64_t>(step));
+    for (size_t j = 0; j < k; ++j) {
+      noise[j] = noise_scale * GumbelNoise(position_key, lattice.candidate_ids[step * k + j]);
+    }
+    for (size_t i = 0; i < k; ++i) {
+      float* row = lattice.scores.data() + (step * k + i) * k;
+      for (size_t j = 0; j < k; ++j) {
+        if (row[j] > -0.5f * std::numeric_limits<float>::max()) row[j] = row[j] * edge_scale + noise[j];
+      }
+    }
   }
 }
 
@@ -2054,6 +2075,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     lattices->resize(feeds.size());
     for (auto& lattice : *lattices) {
       lattice.top_k = 0;
+      lattice.has_noise = false;
       lattice.candidate_ids.clear();
       lattice.scores.clear();
     }

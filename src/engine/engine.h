@@ -291,6 +291,8 @@ struct Engine : std::enable_shared_from_this<Engine>,
   // feeds are captured before Request::CommitStep clears the accepted-draft counts they depend on.
   void PrepareDflash2Feeds(const StepPlan& plan, const std::vector<RequestStepResult>& results);
   void RunDflash2Proposal(ScheduledRequests& scheduled_requests);
+  // With sampled_proposal shared_noise: adds the noise that a sampled turn draws its next tokens with to its lattice.
+  void AddSharedNoiseToDflash2Lattices();
   void PublishDflash2PrefixCheckpoints();
   void ReleaseConsumedDflash2Checkpoints() noexcept;
   void PublishDflash2DraftResults();

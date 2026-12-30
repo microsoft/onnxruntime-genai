@@ -77,6 +77,7 @@ struct BlockDrafterLattice {
   size_t top_k{};
   std::vector<int32_t> candidate_ids;  // [steps, top_k]
   std::vector<float> scores;           // [steps, top_k, top_k]
+  bool has_noise{};                    // The scores include noise and its temperature (ApplySharedNoise).
 
   size_t Steps() const noexcept { return top_k == 0 ? 0 : candidate_ids.size() / top_k; }
 };
@@ -86,8 +87,8 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
                                    std::vector<int32_t>& tokens,
                                    std::vector<TargetTokenSelection>& distributions);
 
-// Edge scores are divided by `temperature` before each predecessor's log-softmax ranks the paths; a temperature above
-// 1 flattens the drafter's confidence and spends more of the budget on siblings near the root. `out_log_probs`, when
+// Edge scores without noise are divided by `temperature` before each predecessor's log-softmax ranks the paths; a temperature
+// above 1 flattens the drafter's confidence and spends more of the budget on siblings near the root. `out_log_probs`, when
 // given, receives each draft's cumulative log-probability at temperature 1, and `out_scores` the score that selected
 // it, in the order of `out_tokens`.
 void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
@@ -98,6 +99,11 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
                          float temperature = 1.0f,
                          std::vector<float>* out_log_probs = nullptr,
                          std::vector<float>* out_scores = nullptr);
+
+// sampled_proposal shared_noise: adds the noise (src/shared_noise.h) that the target will sample with to the lattice's edge scores.
+// The candidates of step s take the noise of position `first_position` + s. The scores become score * edge_scale + noise_scale *
+// noise, which BuildUbTreeProposal normalizes.
+void ApplySharedNoise(BlockDrafterLattice& lattice, uint64_t key, int64_t first_position, float edge_scale, float noise_scale);
 
 // One plus the summed path probabilities of a tree's drafts (BuildUbTreeProposal's out_log_probs): the tokens a
 // verification round is expected to yield if the drafter's probabilities are calibrated.

@@ -514,7 +514,23 @@ void Engine::RunDflash2Proposal(ScheduledRequests& scheduled_requests) {
     ++speculative_stats_.draft_forward_passes;
   }
   ReleaseConsumedDflash2Checkpoints();
+  AddSharedNoiseToDflash2Lattices();
   PublishDflash2DraftResults();
+}
+
+void Engine::AddSharedNoiseToDflash2Lattices() {
+  const auto& config = model_->config_->model.dflash2;
+  if (config.tree_budget <= 0 || config.sampled_proposal != Config::Model::Dflash2::SampledProposal::SharedNoise) return;
+  for (size_t i = 0; i < std::min(dflash2_feeds_.size(), dflash2_lattices_.size()); ++i) {
+    const auto& feed = dflash2_feeds_[i];
+    const auto& policy = feed.request->TurnPolicy();
+    if (dflash2_lattices_[i].top_k == 0 || policy.IsGreedy()) continue;
+    // The anchor stands right behind the context rows, the first draft at the position after it.
+    ApplySharedNoise(dflash2_lattices_[i], feed.request->SharedNoiseKey(),
+                     static_cast<int64_t>(feed.first_position + feed.aux_row_count) + 1,
+                     1.0f / (policy.temperature * config.tree_noise_temperature),
+                     config.tree_noise_weight / config.tree_noise_temperature);
+  }
 }
 
 void Engine::PublishDflash2PrefixCheckpoints() {
@@ -587,7 +603,7 @@ void Engine::PublishDflash2DraftResults() {
           GetEnv("ORTGENAI_UBTREE_SAMPLED_DRAFT", enabled);
           return enabled;
         }();
-        // greedy_path verifies a deterministic tree by sampling the target and matching, so only the
+        // greedy_path and shared_noise verify a deterministic tree by sampling the target and matching, so only the
         // lattice proposal samples the tree from the drafter distribution.
         const bool sample_tree = !policy.IsGreedy() && sampled_ubtree_enabled &&
                                  dflash2_cfg.sampled_proposal ==

@@ -648,6 +648,25 @@ struct Request : std::enable_shared_from_this<Request>,
   uint64_t SamplerSeedBasis() const noexcept { return current_seed_basis_; }
 
   /**
+   * @brief Key of the noise that the running turn samples with (model.dflash2.sampled_proposal "shared_noise").
+   *
+   * Drawn from the draft stream when the turn first needs it, so a seeded turn is reproducible and no two turns share noise.
+   */
+  uint64_t SharedNoiseKey();
+
+  /**
+   * @brief Whether the next token of the running turn has to be sampled with that noise, even in a step without drafts.
+   *
+   * Once the drafter has ranked candidates with the noise, it decides which steps have drafts (a tree is cut at a guidance
+   * marker, for example). Another draw in the steps without drafts would then redraw the tokens that the noise disfavours.
+   * Inside a guided region the drafter does not run, and the sampler applies the grammar's mask.
+   */
+  bool SamplesWithSharedNoise() const noexcept {
+    return shared_noise_turn_id_ != 0 && shared_noise_turn_id_ == current_turn_id_ && !turn_policy_.IsGreedy() &&
+           !HasGuidance();
+  }
+
+  /**
    * @brief True while an admitted turn's reseed is still waiting to be applied or committed.
    */
   bool HasPendingTurnSeed() const noexcept { return pending_reseed_.has_value(); }
@@ -814,6 +833,8 @@ struct Request : std::enable_shared_from_this<Request>,
   bool pending_reseed_applied_{};
   std::mt19937 rng_;
   std::mt19937 draft_rng_;
+  uint64_t shared_noise_key_{};
+  uint64_t shared_noise_turn_id_{};  // the turn that drew the key, 0: none
   std::mt19937 transaction_rng_;
   int64_t transaction_processed_sequence_length_{};
   size_t transaction_tokens_host_size_{};

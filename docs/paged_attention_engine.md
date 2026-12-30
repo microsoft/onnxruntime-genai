@@ -1160,7 +1160,7 @@ child `depths`, and optional per-node `TargetTokenSelection` distributions for s
 verification) or automatically when `model.dflash2.tree_budget > 0` builds a top-scoring supertree
 from the DFlash 2 candidate lattice. The tree ranks paths by accumulating conditional log
 probabilities, normalizing each predecessor's selector row before scoring. Greedy turns and sampled
-turns in `greedy_path` mode use a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
+turns in `greedy_path` and `shared_noise` mode use a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
 `SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
 These are tree proposal modes, distinct from the linear DFlash 2 paths below.
 Intermediate prefill can use the CUDA append-only drafter attention path only in eager runs,
@@ -2703,6 +2703,7 @@ in how many drafts the target accepts.
 | `lattice` (default) | A path sampled through the lattice: each slot draws from the edge-score row its predecessor's draw selects, tempered and truncated with the turn's own temperature, top-k and top-p. | $\min(1, p(x) / q(x))$, residual on rejection. |
 | `greedy_path` | The same greedy lattice path a greedy turn drafts. | Sample the target row and accept while it matches the draft. |
 | `independent` | Each slot samples independently from its own sparse top-k distribution. | $\min(1, p(x) / q(x))$, residual on rejection. |
+| `shared_noise` | Trees only: the best tree by the drafter's scores plus the noise of the target's draw. | Sample the target row with that noise and accept while it matches a draft. |
 | `none` | Sampled turns do not draft. | - |
 
 Sampled-only draft verification computes target top-k scores without a separate argmax
@@ -2715,6 +2716,15 @@ and the request decodes without block drafts until rewind or close. Once a reque
 later sampled turns continue feeding their committed context into its cache without requesting
 drafts, so a subsequent greedy turn can resume drafting without a cache hole. These ingest-only
 steps still execute the drafter session to preserve that continuity.
+
+With `shared_noise` the target picks the token with the largest $\log p + g$, where $p$ is its distribution after temperature,
+top-k and top-p, and $g$ is a standard Gumbel value that is a function of the turn, the position and the token
+(`src/shared_noise.h`). That is an exact sample of $p$. The noise does not depend on the drafts, so the drafter may use it: it
+ranks its candidates by $(\log q + w g) / \tau$ with `tree_noise_weight` $w$ (default 0.5) and `tree_noise_temperature` $\tau$
+(default 1.1), and foresees part of the draw. A weight below 1 allows for the differences between $q$ and $p$. Once a turn has
+drafted this way, the target also uses the noise in steps without drafts: the drafter's ranking decides which steps those are,
+so another draw there would change the distribution. With Muse Glimmer 1.5 30B at temperature 1, trees of 15 drafts accept 4%
+more tokens per step than with `lattice`. The `qwen4_graph` engine has no such noise yet and treats the value like `greedy_path`.
 
 `independent_sampling: true` is the older spelling of `sampled_proposal: "independent"`. A
 section that sets both keys must agree (`independent_sampling` is true exactly when
