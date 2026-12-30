@@ -3,7 +3,8 @@
 """GenAI Engine helpers for Muse Glimmer packages.
 
 smoke:   greedy generation of one chat prompt (prints the reply)
-bench:   single-request TTFT / prefill / decode tokens-per-second (forced --max-new tokens, EOS suppressed)
+bench:   single-request TTFT / prefill / decode tokens-per-second (forced --max-new tokens, EOS suppressed); prints the
+         runtime profile, the FP8 prefill option and the prompt chunk it runs with
 traces:  batched sampled replies to calibration prompts (JSONL of prompt+reply ids), for GPTQ / KV calibration
 """
 
@@ -29,6 +30,12 @@ ESSAY = (
 # Consecutive Engine.run() calls that may end in a request-less CAPACITY_BLOCKED or RETRYABLE event (nothing ran)
 # before a helper gives up instead of spinning.
 MAX_BLOCKED_RUNS = 100
+PROFILE_ENV = "ORTGENAI_ENABLE_RUNTIME_PROFILE"
+# ONNX Runtime's switch for the FP8 prefill, and the environment variable it reads when the option is not set.
+FP8_OPTION, FP8_ENV = "ep.cuda.matmul_nbits_fp8_prefill", "ORT_MATMUL_NBITS_FP8_PREFILL"
+# FP8 replaces the dequantized GEMM of long prompt chunks, which starts at this many rows on SM 9.0
+# (ep.cuda.fpa_intb_dequant_gemm_min_m). Shorter chunks run on the INT4 kernels.
+FP8_MIN_ROWS = 512
 
 
 def plugin_library() -> str:
@@ -76,25 +83,103 @@ def chat(tok, prompt: str | list, effort: str = "high") -> list[int]:
     return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
 
 
+def merged(base: dict, overlay: dict) -> dict:
+    """`base` with the values of `overlay`, object by object."""
+    result = dict(base)
+    for key, value in overlay.items():
+        below = result.get(key)
+        result[key] = merged(below, value) if isinstance(value, dict) and isinstance(below, dict) else value
+    return result
+
+
+def resolve_overlay(
+    config: dict, profile: str | None = None, fp8_prefill: bool | None = None, overlay: dict | None = None
+) -> tuple[dict, str]:
+    """The changes of one run to a package's genai_config.json `config`, and the runtime profile they contain.
+
+    In this order: the overlay of runtime profile `profile` ("none": the base config; default: what
+    ORTGENAI_ENABLE_RUNTIME_PROFILE names, else "none"), the FP8 prefill switched on or off (None: as configured), and
+    `overlay`."""
+    profile = profile or os.environ.get(PROFILE_ENV) or "none"
+    overlays = {p["id"]: p["overlay"] for p in config.get("runtime_profiles", [])}
+    if profile != "none" and profile not in overlays:
+        raise ValueError(f"the package has no runtime profile {profile!r}, only: {', '.join(['none', *overlays])}")
+    changes = overlays.get(profile, {})
+    if fp8_prefill is not None:
+        options = {"session_options": {FP8_OPTION: "1" if fp8_prefill else "0"}}
+        sections = {"decoder": options}
+        if FP8_OPTION in config["model"].get("dflash2", {}).get("session_options", {}):
+            sections["dflash2"] = options  # a package from before the option moved into the runtime profile
+        changes = merged(changes, {"model": sections})
+    return merged(changes, overlay or {}), profile
+
+
+def prompt_settings(profile: str, session_options: dict, chunk_size: int) -> dict:
+    """How a run processes prompts, for the commands to print and save with their results."""
+    fp8 = session_options.get(FP8_OPTION, os.environ.get(FP8_ENV) or "0")
+    return {"runtime_profile": profile, FP8_OPTION: fp8, "chunk_size": chunk_size}
+
+
+def check_fp8_rows(settings: dict, prompt_tokens: int) -> None:
+    """Rejects a measurement of the FP8 prefill that would run on the INT4 kernels because its prompt is too short."""
+    rows = min(prompt_tokens, settings["chunk_size"])
+    if settings[FP8_OPTION] == "1" and rows < FP8_MIN_ROWS:
+        raise ValueError(
+            f"the FP8 prefill starts at prompt chunks of {FP8_MIN_ROWS} rows, but the longest chunk here has {rows}: use "
+            "a longer prompt or chunk"
+        )
+
+
+def add_prompt_arguments(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument(
+        "--profile",
+        help="runtime profile of genai_config.json to run with, whatever GPU this is, or none for the base config "
+        f"(default: ${PROFILE_ENV}, else none)",
+    )
+    ap.add_argument(
+        "--fp8-prefill",
+        choices=("on", "off"),
+        help=f"run prompt chunks of at least {FP8_MIN_ROWS} rows as FP8 GEMMs (SM 9.0), or on the INT4 kernels "
+        "(default: as the package and the profile say)",
+    )
+
+
+def switch(value: str | None) -> bool | None:
+    """An on / off option, None unless given."""
+    return None if value is None else value == "on"
+
+
 class GenAIEngine:
-    def __init__(self, model_dir, overlay: dict | None = None, cuda_graph: bool | None = None):
-        """overlay: config overrides (e.g. engine.dynamic_batching.max_batch_size) that hold on every device. A runtime
-        profile would otherwise replace them after the overlay, so profile selection is pinned to the base config
-        unless ORTGENAI_ENABLE_RUNTIME_PROFILE is set."""
+    def __init__(
+        self,
+        model_dir,
+        overlay: dict | None = None,
+        cuda_graph: bool | None = None,
+        profile: str | None = None,
+        fp8_prefill: bool | None = None,
+    ):
+        """overlay: config overrides (e.g. engine.dynamic_batching.max_batch_size) that hold on every device. GenAI applies
+        a runtime profile after an overlay, which would undo them, so a run with overrides gets the profile
+        (resolve_overlay) as part of its overlay and pins GenAI's own selection to the base config."""
         og = load_genai()
         self.og = og
         self._blocked_runs = 0
-        overlay = dict(overlay or {})
-        if overlay:
-            os.environ.setdefault("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
+        config = json.loads((Path(model_dir) / "genai_config.json").read_text())
+        self.settings = None  # prompt_settings, unless GenAI selects the profile
         if cuda_graph is not None:
             # GenAI syncs the CUDA provider's enable_cuda_graph to this session entry, for the decoder and the drafter.
-            value = "1" if cuda_graph else "0"
-            cfg = json.loads((Path(model_dir) / "genai_config.json").read_text())
-            model = overlay.setdefault("model", {})
-            for section in ("decoder", "dflash2"):
-                if section in cfg["model"]:
-                    model.setdefault(section, {}).setdefault("session_options", {})["ep.cuda.enable_cuda_graph"] = value
+            graph = {"session_options": {"ep.cuda.enable_cuda_graph": "1" if cuda_graph else "0"}}
+            sections = {name: graph for name in ("decoder", "dflash2") if name in config["model"]}
+            overlay = merged({"model": sections}, overlay or {})
+        if overlay or profile or fp8_prefill is not None:
+            overlay, profile = resolve_overlay(config, profile, fp8_prefill, overlay)
+            os.environ[PROFILE_ENV] = "none"
+            config = merged(config, overlay)
+            self.settings = prompt_settings(
+                profile,
+                config["model"]["decoder"]["session_options"],
+                min(config["search"]["chunk_size"], config["engine"]["dynamic_batching"]["max_scheduled_tokens"]),
+            )
         t0 = time.time()
         cfg = og.Config(str(model_dir))
         if overlay:
@@ -173,7 +258,9 @@ def smoke(args):
 
 def bench(args):
     tok = tokenizer(args.model)
-    eng = GenAIEngine(args.model, {"engine": {"dynamic_batching": {"max_batch_size": 1}}}, args.cuda_graph)
+    one_slot = {"engine": {"dynamic_batching": {"max_batch_size": 1}}}
+    eng = GenAIEngine(args.model, one_slot, args.cuda_graph, args.profile, switch(args.fp8_prefill))
+    print(json.dumps(eng.settings), flush=True)
     ids = chat(tok, args.prompt, "high")
     if args.prompt_tokens > len(ids):
         corpus = json.loads(Path(args.corpus).read_text())
@@ -181,6 +268,8 @@ def bench(args):
         need = args.prompt_tokens - len(ids)
         filler = (filler * (need // len(filler) + 1))[:need]
         ids = ids[:1] + filler + ids[1:]
+    if args.fp8_prefill == "on":
+        check_fp8_rows(eng.settings, len(ids))
     eng.generate(ids[:64], 16)  # warm up; graphs are captured on later sightings of a shape
     eng.generate(ids[:64], 16)
     if args.prompt_tokens:
@@ -194,6 +283,7 @@ def bench(args):
         if hi - lo >= 16:
             windows[f"{lo}-{hi}"] = round((hi - lo) / (t[hi] - t[lo]), 1)
     res = {
+        **eng.settings,
         "prompt_tokens": len(ids),
         "new_tokens": len(out),
         "load_s": round(eng.load_s, 1),
@@ -339,6 +429,7 @@ def main():
     b.add_argument("--prompt-tokens", type=int, default=0)
     b.add_argument("--corpus", default="/data/models/Muse-Glimmer-1.5-30B-ONNX-work/kld_ref/corpus.json")
     b.add_argument("--cuda-graph", type=int, default=1)
+    add_prompt_arguments(b)
     b.add_argument("--save", type=Path, default=None)
     t = sub.add_parser("traces")
     t.add_argument("--model", type=Path, required=True)

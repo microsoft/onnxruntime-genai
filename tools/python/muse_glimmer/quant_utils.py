@@ -61,12 +61,12 @@ def quantize_blockwise(w: torch.Tensor, bits: int, block: int, scale_dtype=torch
     return packed.cpu(), scale.squeeze(-1).to(scale_dtype).cpu()
 
 
-def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat16, short: bool = True):
+def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat16):
     """quantize_blockwise for 4 bits with the scale of each block chosen to minimize its squared error.
 
     Candidates are the signed max / -8 scale of quantize_blockwise and 20 positive scales from 0.68 to 1.12 times
     max|w| / 7.5, each rounded to scale_dtype (short_scales) before its codes are chosen. Same return format as
-    quantize_blockwise. `short=False` reproduces packages from before short_scales.
+    quantize_blockwise.
     """
     n, k = w.shape
     nb = k // block
@@ -79,8 +79,7 @@ def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat
         return torch.clamp(torch.round(wf / scale), -8, 7)
 
     def stored(scale):
-        scale = scale.to(scale_dtype)
-        return (short_scales(scale) if short else scale).float()
+        return short_scales(scale.to(scale_dtype)).float()
 
     idx = wf.abs().argmax(dim=-1, keepdim=True)
     best = wf.gather(-1, idx) / -8.0
@@ -126,6 +125,22 @@ def prepack_sm80(packed: torch.Tensor, n: int, k: int, bits: int) -> torch.Tenso
     from quantization.cuda_quantizer import CudaQuantizer  # noqa: PLC0415
 
     return torch.from_numpy(CudaQuantizer.prepack_matmulnbits_weight(packed.numpy(), n, k, bits, 80).copy())
+
+
+def unpack_sm80(packed: torch.Tensor, n: int, k: int, bits: int) -> torch.Tensor:
+    """The inverse of prepack_sm80, for 4 and 8 bits: the SM80 fpA_intB layout -> offset codes [N, K/32, 4*bits]."""
+    codes = packed.reshape(-1)
+    if bits == 4:
+        codes = torch.stack((codes & 15, codes >> 4), dim=-1)
+    # A 32-bit word holds its even codes before its odd ones.
+    codes = codes.reshape(-1, 2, 16 // bits).transpose(1, 2)
+    # 16 / bits neighbouring rows alternate in tiles of 64 codes.
+    codes = codes.reshape(-1, k // 64, 16 // bits, 64).transpose(1, 2)
+    # Each run of 128 / bits codes takes its pairs from every eighth position.
+    codes = codes.reshape(n, -1, 4, 16 // bits, 2).transpose(2, 3).reshape(n, k)
+    if bits == 4:
+        codes = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return codes.reshape(n, k // 32, 4 * bits)
 
 
 def dequantize_blockwise(packed: torch.Tensor, scales: torch.Tensor, bits: int) -> torch.Tensor:

@@ -1,13 +1,16 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-"""Parity of a (possibly truncated, --max-layers) ONNX package against the HF reference with the same layers.
+"""Parity of a (possibly truncated, --max-layers) ONNX package with the HF model on the package's own weights.
 
-The reference applies the package's recipe (build_recipe.json): the GPTQ codes of its `int4_weights` directory for INT4
-groups, round-to-nearest fake quantization otherwise, and FP16 scales for an FP16 LM head, so a package is compared
-with the same quantized weights. Reports KLD / top-1 / max |dlogit| for chunked prefill positions before and
-after the 2048-token sliding window, and for token-by-token decode steps.
+The reference runs what the package ships (package_weights.py): the dequantized codes and scales of every projection, the
+LM head in the type of its activations, and the rounding of the KV cache. The differences left are the runtime's
+arithmetic. Reports KLD / top-1 / max |dlogit| for chunked prefill positions before and after the 2048-token sliding
+window, and for token-by-token decode steps.
 
-  python parity.py --onnx <pkg> [--tokens 5000] [--decode 64]
+Parity does not say whether the package's weights are any good: `--checkpoint` compares with the BF16 checkpoint instead,
+which measures the quantization (kld.py eval does so for a complete package on its reference corpus).
+
+  python parity.py --onnx <pkg> [--tokens 5000] [--decode 64] [--checkpoint]
 """
 
 from __future__ import annotations
@@ -17,17 +20,17 @@ import json
 from pathlib import Path
 
 import torch
-from onnx_graph import has_short_scales
 from ort_runner import OrtGlimmer
+from package_weights import DECODER_PROJECTIONS, GraphWeights, kv_cache_scales, module_weights, round_to_cache
 from pytorch_ref import LAYER_LINEARS, MODEL, compute_kld
-from quant_utils import fake_quant
 from safetensors import safe_open
-from sweep import GptqCodes
 
 
 class TruncatedRef:
-    def __init__(self, num_layers: int, recipe: dict | None, short: bool = True, device="cuda:0"):
-        # `short`: whether the compared package has short INT4 scales (onnx_graph.has_short_scales).
+    """The first `num_layers` layers of the HF text model and its LM head, with the weights of `package` or, without one,
+    of the checkpoint."""
+
+    def __init__(self, num_layers: int, package: Path | None, device="cuda:0"):
         # Needs a transformers build with Muse Glimmer.
         from transformers import AutoConfig  # noqa: PLC0415
         from transformers.models.muse_glimmer import modeling_muse_glimmer  # noqa: PLC0415
@@ -51,38 +54,46 @@ class TruncatedRef:
                 files[f] = safe_open(str(MODEL / f), framework="pt")
             return files[f].get_tensor(key)
 
-        sd = {}
-        for k in self.model.state_dict():
-            sd[k] = get(f"model.language_model.{k}")
-        self.model.load_state_dict(sd)
-        self.lm_head = get("lm_head.weight").to(device)
+        self.model.load_state_dict({k: get(f"model.language_model.{k}") for k in self.model.state_dict()})
         self.cfg = cfg
-        if recipe:
-            groups = {"attn_qkv", "attn_gate", "attn_o", "mlp_up", "mlp_down"}
-            gptq = GptqCodes(Path(recipe["int4_weights"]), short) if recipe.get("int4_weights") else None
-            for i, layer in enumerate(self.model.layers):
-                for suffix, group in LAYER_LINEARS.items():
-                    bits = (
-                        int(recipe.get("overrides", {}).get(f"{i}.{group}", recipe[group])) if group in groups else 16
-                    )
-                    if bits < 16:
-                        mod = layer.get_submodule(suffix)
-                        if bits == 4 and gptq is not None:  # the builder exports these GPTQ codes
-                            w = gptq.dequant(f"layers.{i}.{suffix}")
-                        else:
-                            w = fake_quant(mod.weight.data, bits, recipe["block_size"])
-                        mod.weight.data.copy_(w.to(mod.weight.device, mod.weight.dtype))
-            if recipe["lm_head"] < 16:
-                scale_dtype = torch.float16 if recipe.get("lm_head_dtype", "fp16") == "fp16" else torch.bfloat16
-                self.lm_head = fake_quant(self.lm_head, recipe["lm_head"], recipe["block_size"], scale_dtype)
+        self.cache_scales = {}
+        if package is None:
+            self.lm_head, self.head_dtype = get("lm_head.weight").to(device), torch.float32
+            return
+        graph = GraphWeights(package / "model.onnx")
+        for i, layer in enumerate(self.model.layers):
+            rows = {module: layer.get_submodule(module).out_features for module in LAYER_LINEARS}
+            for module, weight in module_weights(graph, f"/model/layers.{i}/", DECODER_PROJECTIONS, rows, device):
+                layer.get_submodule(module).weight.data.copy_(weight)
+            self.cache_scales[i] = kv_cache_scales(graph, i, device)
+        self.lm_head = graph.weight("lm_head", device)
+        self.head_dtype = self.lm_head.dtype
+
+    def cache(self):
+        """A KV cache that stores K and V as the package's does."""
+        from transformers import DynamicCache  # noqa: PLC0415
+
+        cache_scales = self.cache_scales
+
+        class RoundedCache(DynamicCache):
+            def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+                if cache_scales[layer_idx] is not None:
+                    k_scale, v_scale, bits = cache_scales[layer_idx]
+                    key_states = round_to_cache(key_states, k_scale, bits)
+                    value_states = round_to_cache(value_states, v_scale, bits)
+                return super().update(key_states, value_states, layer_idx, *args, **kwargs)
+
+        return RoundedCache(config=self.cfg)
 
     @torch.no_grad()
     def logits(self, ids):
         x = torch.tensor([ids], device=self.lm_head.device)
-        h = self.model(input_ids=x, use_cache=False).last_hidden_state[0]
+        cache = {"use_cache": True, "cache": self.cache()} if self.cache_scales else {"use_cache": False}
+        h = self.model(input_ids=x, **cache).last_hidden_state[0]
+        # MatMulNBits reads and writes the head's type and sums its products in FP32.
+        raw = (h.to(self.head_dtype).float() @ self.lm_head.float().t()).to(self.head_dtype).float()
         cap = float(self.cfg.final_logit_softcapping)
-        out = (h.float() @ self.lm_head.float().t()) * float(self.cfg.output_multiplier)
-        return cap * torch.tanh(out / cap)
+        return cap * torch.tanh(raw * float(self.cfg.output_multiplier) / cap)
 
 
 def main():
@@ -92,17 +103,22 @@ def main():
     ap.add_argument("--tokens", type=int, default=5000)
     ap.add_argument("--decode", type=int, default=48)
     ap.add_argument("--chunk", type=int, default=2048)
-    ap.add_argument("--exact", action="store_true", help="Compare with the BF16 reference (no fake quantization)")
+    ap.add_argument(
+        "--checkpoint",
+        action="store_true",
+        help="compare with the BF16 checkpoint: the quality of the quantization instead of the parity of the runtime",
+    )
     args = ap.parse_args()
     meta = json.loads((args.onnx / "build_recipe.json").read_text())
     num_layers = meta.get("max_layers") or 52
     ids = json.loads((args.ref_corpus / "corpus.json").read_text())["prose"][: args.tokens + args.decode]
     prompt, tail = ids[: args.tokens], ids[args.tokens :]
-    ref = TruncatedRef(num_layers, None if args.exact else meta["recipe"], has_short_scales(args.onnx / "model.onnx"))
+    ref = TruncatedRef(num_layers, None if args.checkpoint else args.onnx)
     ref_logits = ref.logits(ids)
     del ref
     torch.cuda.empty_cache()
     model = OrtGlimmer(args.onnx, max_tokens=len(ids) + 256, chunk=args.chunk)
+    print(json.dumps({"reference": "BF16 checkpoint" if args.checkpoint else "package weights", **model.settings}))
     pre = model.prefill(prompt, chunk=args.chunk)
     dec = torch.cat([model.forward([t]) for t in tail]) if tail else None
     rows = {"prefill<=2048": (0, min(2048, args.tokens)), "prefill>2048": (2048, args.tokens)}

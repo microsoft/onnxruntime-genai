@@ -126,14 +126,11 @@ class QadRtn:
 
 
 class GptqCodes:
-    """Dequantized GPTQ INT4 weights (gptq.py output) for single linears of the HF model.
+    """Dequantized GPTQ INT4 weights (gptq.py output) for single linears of the HF model, with the scales rounded as the
+    builder exports them."""
 
-    The scales are rounded as the builder exports them; `short=False` is for a package from before short scales
-    (onnx_graph.has_short_scales)."""
-
-    def __init__(self, path: Path, short: bool = True):
+    def __init__(self, path: Path):
         self.path = path
-        self.short = short
         self._layers = {}
 
     def dequant(self, name: str) -> torch.Tensor:
@@ -142,8 +139,7 @@ class GptqCodes:
         if i not in self._layers:
             self._layers[i] = load_file(str(self.path / f"layer_{i}.safetensors"))
         group = next(g for g, mods in GROUP_MODULES.items() if suffix in mods)
-        scales = self._layers[i][f"{group}.scales"]
-        w = dequant_packed(self._layers[i][f"{group}.qweight"], short_scales(scales) if self.short else scales)
+        w = dequant_packed(self._layers[i][f"{group}.qweight"], short_scales(self._layers[i][f"{group}.scales"]))
         mods = GROUP_MODULES[group]
         sizes = {
             "self_attn.q_proj": 4096,

@@ -60,13 +60,14 @@ requests).
 | `kv_calibrate.py` | Per-channel INT8 (or, with `--qmax 7 --layers global`, INT4) KV cache scales from model-written replies |
 | `lm_head_gptq.py` | GPTQ INT4 codes of the LM head from the Hessian of its FP16 input (`lm_head_codes`) |
 | `pytorch_ref.py` | Hugging Face reference model with per-linear fake quantization and KLD helpers |
-| `kld.py` | KLD reference corpus (prose, code and model-written reasoning replies) and package evaluation |
+| `kld.py` | KLD reference corpus (prose, code and model-written reasoning replies) and package evaluation, also after long prompts |
 | `sweep.py` | Per-group and per-layer precision sweeps on the PyTorch reference |
-| `parity.py` | Logit parity of a (possibly `--max-layers` truncated) package against the reference with the same weights |
+| `package_weights.py` | Reads the codes and scales of a package's graphs back as Hugging Face weights, for the parity scripts |
+| `parity.py` | Logit parity of a (possibly `--max-layers` truncated) package with the Hugging Face model on the package's own weights, LM head type and KV cache rounding; `--checkpoint` compares with the BF16 checkpoint instead |
 | `ort_runner.py` | Runs a package's decoder directly with ONNX Runtime, mirroring the Engine's paged bindings |
 | `genai_tools.py` | Engine helpers: smoke test, single-request benchmark (with speculative statistics) and calibration traces |
 | `dflash2_ref.py` | PyTorch reference of the drafter and offline acceptance on reasoning traces |
-| `dflash2_parity.py` | Drafter parity: ONNX candidates and accepted lengths against the PyTorch reference |
+| `dflash2_parity.py` | Drafter parity: ONNX candidates and accepted lengths against the PyTorch reference with the package's weights |
 
 ## Workflow
 
@@ -95,10 +96,12 @@ python build_ubtree_package.py --source <dflash2 package> --out <32-row package>
     --tree-budget 31 --max-verify-rows 32 --adaptive-tree-budget 0
 # Other Engine settings for an existing package; every setting that is not named keeps its value
 python build_package.py --out <package> --config-only --max-batch-size 4 --kv-requests 2
-# Validation
+# Parity of the runtime: the package against PyTorch with the package's own weights
+python parity.py --onnx <package, complete or built with --max-layers 4>
+python dflash2_parity.py --package <package with dflash2.onnx>
+# Quality of the quantization: the package against the BF16 checkpoint
 python kld.py eval --onnx <package> --ref <kld reference dir>
-python parity.py --onnx <package built with --max-layers 4>
-python dflash2_parity.py --package <package with dflash2>
+# Speed of one request
 python genai_tools.py bench --model <package> [--prompt-tokens 32768]
 ```
 
@@ -113,6 +116,25 @@ libraries bundled with those clash with the plugin's otherwise. Environment vari
 - `GLIMMER_EP_LIB`: the CUDA plugin EP library (default: the one in the installed `onnxruntime` package).
 - `GLIMMER_GENAI_WHEEL`: an ONNX Runtime GenAI build's wheel directory, imported instead of the installed package.
 - `GLIMMER_GENAI_LOG=1`: GenAI warnings and graph-capture logging.
+
+### FP8 prefill on and off
+
+The FP8 prefill is part of the `datacenter-gpu-120gb` runtime profile, and only prompt chunks of at least 512 rows use it.
+`bench` and `kld.py eval` run with a package's base config unless `--profile` names one of its profiles, so by default they
+measure the INT4 prefill. `--fp8-prefill on` / `off` sets the option whatever the package and the profile say; both commands
+print the runtime profile, the session option and the prompt chunk of the run first, and `on` rejects a prompt that is too
+short for the FP8 kernels.
+
+```bash
+# Time to first token, with the other settings of the large-GPU profile
+python genai_tools.py bench --model <package> --profile datacenter-gpu-120gb --prompt-tokens 32768 --fp8-prefill on
+python genai_tools.py bench --model <package> --profile datacenter-gpu-120gb --prompt-tokens 32768 --fp8-prefill off
+# KLD of the prompt's rows
+python kld.py eval --onnx <package> --ref <kld reference dir> --chunk 8192 --fp8-prefill on   # or off
+# KLD after a 64K prompt: of its last rows, and of the 1,024 tokens after them in 16-row decode steps
+python kld.py make-ref --out $W/kld_ref_64k --seq-len 65536 --score-last 4096 --only prose code
+python kld.py eval --onnx <package> --ref $W/kld_ref_64k --chunk 8192 --decode-rows 1024 --fp8-prefill on   # or off
+```
 
 ## Results (H200; INT4 GPTQ decoder and LM head, fused SwiGLU, INT8 KV)
 
