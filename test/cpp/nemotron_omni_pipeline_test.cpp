@@ -22,6 +22,7 @@
 #include "models/preprocessing/multi_modal_processor.h"
 #include "models/preprocessing/nemotron_omni_processor.h"
 #include "models/preprocessing/processor.h"
+#include "models/utils.h"
 
 // nemotron_h_omni on test/models/nemotron-omni, whose encoders are fixed linear maps (see
 // test/python/create/create_dummy_nemotron_omni_models.py): every feature row can be computed from
@@ -222,15 +223,19 @@ std::vector<float> EmbeddingsAt(Generator& generator, const std::vector<int32_t>
   return rows;
 }
 
-std::string SetInputsError(const Model& model, const NamedTensors& inputs) {
-  auto params = CreateGeneratorParams(model);
-  Generator generator{model, *params};
+std::string SetInputsError(Generator& generator, const NamedTensors& inputs) {
   try {
     generator.SetInputs(inputs);
   } catch (const std::exception& e) {
     return e.what();
   }
   return {};
+}
+
+std::string SetInputsError(const Model& model, const NamedTensors& inputs) {
+  auto params = CreateGeneratorParams(model);
+  Generator generator{model, *params};
+  return SetInputsError(generator, inputs);
 }
 
 void ExpectContains(const std::string& message, std::string_view part) {
@@ -380,7 +385,58 @@ TEST(NemotronOmniVisionStateTest, OptsEveryEncoderRunOutOfGraphCapture) {
   ASSERT_NE(graph_id, nullptr);
   EXPECT_STREQ(graph_id, "-1");
 }
+
+// Run options from the config are applied to every run. A graph id among them does not bring an
+// encoder run back into capture.
+TEST(NemotronOmniVisionStateTest, KeepsEncoderRunsOutOfGraphCaptureAgainstConfiguredRunOptions) {
+  const auto model = LoadModel(R"({"model":{
+      "vision":{"run_options":{"gpu_graph_id":"7"}},
+      "speech":{"run_options":{"gpu_graph_id":"7"}}}})");
+  auto params = CreateGeneratorParams(*model);
+  const auto& omni = dynamic_cast<const MultiModalLanguageModel&>(*model);
+  DeviceSpan<int32_t> tokens;
+
+  const Pixels pixels{2, 3, 2 * kBlock, 2 * kBlock};
+  const std::vector<ExtraInput> image{{"pixel_values", pixels.AsTensor()}};
+  TestVisionState vision{omni, *params};
+  vision.SetExtraInputs(image, 1, pixels.NumRows());
+  vision.Run(0, tokens);
+  EXPECT_STREQ(Ort::api->GetRunConfigEntry(vision.run_options_.get(), "gpu_graph_id"), "-1");
+
+  struct TestSpeechState : NemotronOmniSpeechState {
+    using NemotronOmniSpeechState::NemotronOmniSpeechState;
+    using State::run_options_;
+  };
+  const std::vector<ExtraInput> audio{{"audio_embeds", MakeTensor<float>({1, 5, 2}, MakeValues(10))},
+                                      {"audio_attention_mask", MakeTensor<int64_t>({1, 5}, {1, 1, 1, 1, 1})}};
+  TestSpeechState speech{omni, *params};
+  speech.SetExtraInputs(audio, 5);
+  speech.Run(0, tokens);
+  EXPECT_STREQ(Ort::api->GetRunConfigEntry(speech.run_options_.get(), "gpu_graph_id"), "-1");
+}
 #endif
+
+// The CUDA provider takes its graph capture switch from the session options as they are, so the
+// encoder sessions are created from options with the switch off.
+TEST(NemotronOmniVisionStateTest, SwitchesCudaGraphCaptureOffInEncoderSessionOptions) {
+  Config::SessionOptions options;
+  Config::ProviderOptions cuda;
+  cuda.name = "cuda";
+  cuda.options = {{"device_id", "0"}, {"enable_cuda_graph", "1"}};
+  Config::ProviderOptions other;
+  other.name = "NvTensorRtRtx";
+  other.options = {{"enable_cuda_graph", "1"}};
+  options.provider_options = {cuda, other};
+  options.config_entries = {{"ep.cuda.enable_cuda_graph", "1"}, {"session.disable_prepacking", "1"}};
+
+  DisableCudaGraphCapture(options);
+
+  const Config::NamedString device_id{"device_id", "0"}, graph_off{"enable_cuda_graph", "0"}, graph_on{"enable_cuda_graph", "1"};
+  EXPECT_EQ(options.provider_options[0].options, (std::vector<Config::NamedString>{device_id, graph_off}));
+  EXPECT_EQ(options.provider_options[1].options, (std::vector<Config::NamedString>{graph_on}));
+  const Config::NamedString entry_off{"ep.cuda.enable_cuda_graph", "0"}, prepacking{"session.disable_prepacking", "1"};
+  EXPECT_EQ(options.config_entries, (std::vector<Config::NamedString>{entry_off, prepacking}));
+}
 
 // The whole prompt stage: each encoder's rows reach the decoder at their placeholders, in order.
 TEST(NemotronOmniPipelineTest, PutsImageAndAudioRowsAtTheirPlaceholders) {
@@ -514,6 +570,124 @@ TEST(NemotronOmniPipelineTest, RejectsCountsThatDoNotDescribeTheRequest) {
   }
 }
 
+// The embedding model writes one feature row at each placeholder of the prompt. With fewer
+// placeholders than rows, or more, it would still return embeddings, and the decoder an answer.
+TEST(NemotronOmniPipelineTest, RejectsAPromptWhosePlaceholdersDoNotMatchTheCounts) {
+  const auto model = LoadModel();
+  const Pixels pixels{1, 3, 2 * kBlock, 2 * kBlock};  // 4 rows
+  for (const int64_t in_prompt : {3, 5}) {
+    NamedTensors inputs;
+    AddPixels(inputs, pixels);
+    AddPrompt(inputs, in_prompt, 0);
+    ExpectContains(SetInputsError(*model, inputs), "the prompt holds " + std::to_string(in_prompt) +
+                                                       " image placeholder tokens (id 3), but num_image_tokens counts 4");
+  }
+  for (const int64_t in_prompt : {4, 6}) {
+    NamedTensors inputs;
+    AddAudio(inputs, 5);
+    AddPrompt(inputs, 0, in_prompt);
+    ExpectContains(SetInputsError(*model, inputs), "the prompt holds " + std::to_string(in_prompt) +
+                                                       " audio placeholder tokens (id 6), but audio_sizes counts 5");
+  }
+  {
+    // Placeholders with no media behind them.
+    NamedTensors inputs;
+    AddPrompt(inputs, 2, 0);
+    ExpectContains(SetInputsError(*model, inputs),
+                   "the prompt holds 2 image placeholder tokens (id 3), but num_image_tokens counts 0");
+  }
+  {
+    // A prompt that follows its media through AppendTokens is checked when it arrives.
+    NamedTensors media;
+    AddPixels(media, pixels);
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    generator.SetInputs(media);
+    const auto prompt = PromptIds(3, 0);
+    std::string message;
+    try {
+      generator.AppendTokens(prompt);
+    } catch (const std::exception& e) {
+      message = e.what();
+    }
+    ExpectContains(message, "the prompt holds 3 image placeholder tokens (id 3), but num_image_tokens counts 4");
+  }
+  {
+    // model.image_token_id in the config names the placeholder instead of the tokenizer.
+    const auto renamed = LoadModel(R"({"model":{"image_token_id":8}})");
+    NamedTensors inputs;
+    AddPixels(inputs, pixels);
+    AddPrompt(inputs, pixels.NumRows(), 0);
+    ExpectContains(SetInputsError(*renamed, inputs),
+                   "the prompt holds 1 image placeholder tokens (id 8), but num_image_tokens counts 4");
+  }
+}
+
+// A request that is refused leaves nothing on the generator: the next one is taken as if it were
+// the first.
+TEST(NemotronOmniPipelineTest, TakesACorrectedRequestAfterARejectedOne) {
+  const auto model = LoadModel();
+  const Pixels pixels{3, 3, 2 * kBlock, 3 * kBlock};
+  const auto rejected_requests = [&] {
+    std::vector<NamedTensors> requests(3);
+    for (auto& request : requests) {
+      AddPixels(request, pixels);
+      AddPrompt(request, pixels.NumRows(), 0);
+    }
+    requests[0]["num_image_tokens"] = MakeTensor<int64_t>({2}, {8, -4});            // refused for its count
+    requests[1]["pixel_values"] = Pixels{1, 4, 2 * kBlock, 2 * kBlock}.AsTensor();  // refused by the encoder's declaration
+    AddPrompt(requests[2], pixels.NumRows() - 1, 0);                                // refused for its placeholders
+    return requests;
+  }();
+
+  {
+    // Then text on the same generator.
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    for (const auto& request : rejected_requests) EXPECT_NE(SetInputsError(generator, request), "");
+    NamedTensors text;
+    AddPrompt(text, 0, 0);
+    EXPECT_EQ(SetInputsError(generator, text), "");
+    generator.GenerateNextToken();
+    EXPECT_EQ(generator.GetSequence(0).size(), 3U);
+  }
+  {
+    // Then the request as it should have been.
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    for (const auto& request : rejected_requests) EXPECT_NE(SetInputsError(generator, request), "");
+    NamedTensors inputs;
+    AddPixels(inputs, pixels);
+    AddPrompt(inputs, pixels.NumRows(), 0);
+    const auto prompt = PromptIds(pixels.NumRows(), 0);
+    ASSERT_EQ(SetInputsError(generator, inputs), "");
+    const auto rows = EmbeddingsAt(generator, prompt, kImageToken);
+    ASSERT_EQ(rows.size(), static_cast<size_t>(pixels.NumRows() * kHidden));
+    ExpectRows(rows.data(), pixels.Rows());
+    for (int step = 0; step < 3; ++step) generator.GenerateNextToken();
+    EXPECT_EQ(generator.GetSequence(0).size(), prompt.size() + 3);
+  }
+}
+
+// The feature rows are made for one sequence; beam search repeats the placeholders for each beam.
+TEST(NemotronOmniPipelineTest, RejectsMediaWithBeamSearch) {
+  const auto model = LoadModel();
+  auto params = CreateGeneratorParams(*model);
+  params->search.num_beams = 2;
+
+  const Pixels pixels{1, 3, 2 * kBlock, 2 * kBlock};
+  NamedTensors image;
+  AddPixels(image, pixels);
+  AddPrompt(image, pixels.NumRows(), 0);
+  NamedTensors audio;
+  AddAudio(audio, 5);
+  AddPrompt(audio, 0, 5);
+  for (const auto* request : {&image, &audio}) {
+    Generator generator{*model, *params};
+    ExpectContains(SetInputsError(generator, *request), "does not support beam search; got num_beams 2");
+  }
+}
+
 TEST(NemotronOmniPipelineTest, RejectsMediaTheModelHasNoEncoderFor) {
   const auto without_vision = LoadModel(R"({"model":{"vision":{"filename":""}}})");
   const Pixels pixels{1, 3, 2 * kBlock, 2 * kBlock};
@@ -570,11 +744,11 @@ TEST(NemotronOmniPipelineTest, AsksTheEmbeddingGraphWhetherItTakesImageFeatures)
   ExpectRows(audio_rows.data(), ExpectedAudioRows(frames));
 }
 
-// The native processor against a PyTorch reimplementation of the image path of the processor
-// published with the BF16 checkpoint; the published processor class itself was not run to make
-// these values. They are test/images/sheet.png in float32: the 50x22 patch grid of a 487x206
-// image, torch.nn.functional.interpolate(mode="bicubic", align_corners=False, antialias=True) of
-// the 0..255 RGB image to 800x352, then (x / 255 - mean) / std.
+// The native processor against the image processor published with the BF16 checkpoint:
+// NemotronH_Nano_Omni_Reasoning_V3ImageProcessor, image_processing.py of
+// nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 at revision e5e9932, run with the
+// preprocessor_config.json next to it. These are its values for test/images/sheet.png in float32.
+// The image is enlarged: the 50x22 patch grid of a 487x206 image is 800x352 pixels.
 TEST(NemotronOmniProcessorTest, MatchesTheReferenceProcessor) {
   const auto model = LoadModel();
   const auto processor = model->CreateMultiModalProcessor();
@@ -627,6 +801,81 @@ TEST(NemotronOmniProcessorTest, MatchesTheReferenceProcessor) {
   const auto rows = EmbeddingsAt(generator, ids, kImageToken);
   ASSERT_EQ(rows.size(), static_cast<size_t>(kTokens * kHidden));
   ExpectRows(rows.data(), ExpectedVisionRows(data, 1, 3, kHeight, kWidth));
+}
+
+// The two ways the processor treats the size of an image that sheet.png does not cover, on an
+// encoder that takes float16 pixels, as the published export does. The values are those of the
+// same published class, converted to float16. Both images are lossless, so the pixels that go in
+// do not depend on the decoder.
+TEST(NemotronOmniProcessorTest, MatchesTheReferenceProcessorInFloat16) {
+  struct Sample {
+    int64_t channel, y, x;
+    float value;
+  };
+  struct Case {
+    const char* image;
+    int64_t height, width, tokens;
+    std::array<Sample, 8> samples;
+    std::array<double, 3> means;
+  };
+  const Case cases[] = {
+      // 640x416 is a grid of 40x26 patches already. The pixels are normalized and not resized.
+      {"image_640x416.png",
+       416,
+       640,
+       260,
+       {{{0, 0, 0, 1.9306641f}, {2, 415, 639, 1.0791016f}, {1, 212, 483, 0.1539307f}, {2, 14, 92, 2.1464844f}, {2, 394, 159, 1.2070312f}, {0, 361, 270, 1.9306641f}, {0, 344, 164, -1.3398438f}, {1, 267, 351, 0.0338135f}}},
+       {0.12192499442742422, 0.2521710790120638, 0.2755902991845058}},
+      // 208x120 patches are more than the 13312 an image may have. It is reduced to 150x88
+      // patches, and every sample after the two corners is a value the reduction made.
+      {"image_3328x1920.png",
+       1408,
+       2400,
+       3300,
+       {{{0, 0, 0, 1.9306641f}, {2, 1407, 2399, -1.4804688f}, {0, 1223, 1015, -0.8774414f}, {2, 1179, 1291, 0.9458008f}, {2, 286, 1205, 1.3437500f}, {0, 27, 1800, 1.8037109f}, {1, 164, 2353, 0.2976074f}, {0, 834, 1930, -1.5166016f}}},
+       {0.09132781507479111, 0.2711625245402595, 0.34374195344943664}},
+  };
+
+  const auto model = LoadModel(R"({"model":{"vision":{"filename":"vision_fp16.onnx"}}})");
+  const auto processor = model->CreateMultiModalProcessor();
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.image);
+    const std::string image_path = std::string(kModelPath) + "/" + test_case.image;
+    const std::array<const char*, 1> image_paths{image_path.c_str()};
+    const auto images = LoadImages(image_paths);
+    const auto inputs = processor->Process("1<image>2", images.get(), nullptr);
+
+    const auto& pixels = inputs->at("pixel_values");
+    ASSERT_EQ(pixels->GetType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+    ASSERT_EQ(pixels->GetShape(), (std::vector<int64_t>{1, 3, test_case.height, test_case.width}));
+    const int64_t plane = test_case.height * test_case.width;
+    std::vector<float> data(static_cast<size_t>(3 * plane));
+    ConvertFloat16ToFloat32(static_cast<const uint16_t*>(pixels->GetRawData()), data.data(), data.size());
+
+    // A float16 value between 2 and 4 has a neighbour 2e-3 away. A float32 result that differs
+    // in its last bits can round to that neighbour, so a sample may be one step off.
+    for (const auto& sample : test_case.samples) {
+      EXPECT_NEAR(data[static_cast<size_t>(sample.channel * plane + sample.y * test_case.width + sample.x)], sample.value, 2e-3f)
+          << "channel " << sample.channel << ", y " << sample.y << ", x " << sample.x;
+    }
+    for (int64_t c = 0; c < 3; ++c) {
+      double sum = 0.0;
+      for (int64_t i = 0; i < plane; ++i) sum += data[static_cast<size_t>(c * plane + i)];
+      EXPECT_NEAR(sum / static_cast<double>(plane), test_case.means[static_cast<size_t>(c)], 1e-5) << "channel " << c;
+    }
+    EXPECT_EQ(*inputs->at("num_image_tokens")->GetData<int64_t>(), test_case.tokens);
+
+    // The float16 tensor is what the float16 encoder takes. The reduced image has more rows
+    // than the context of the fixture holds, so only the other one is run.
+    if (test_case.tokens > model->config_->model.context_length) continue;
+    const auto ids = PromptIds(test_case.tokens, 0);
+    auto params = CreateGeneratorParams(*model);
+    Generator generator{*model, *params};
+    generator.SetInputs(*inputs);
+    const auto rows = EmbeddingsAt(generator, ids, kImageToken);
+    ASSERT_EQ(rows.size(), static_cast<size_t>(test_case.tokens * kHidden));
+    ExpectRows(rows.data(), ExpectedVisionRows(data.data(), 1, 3, test_case.height, test_case.width));
+  }
 }
 
 // An encoder exported for fixed-size tiles needs another processor; this one says so instead of

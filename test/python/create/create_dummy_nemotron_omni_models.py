@@ -40,6 +40,7 @@ the default graphs:
   vision_batched.onnx         pixel_values [N, 3, H, W] in one run, returning [rows, 4]
   vision_batched_rank3.onnx   the same, returning [N, rows of one slice, 4]
   vision_tiles.onnx           pixel_values [1, 3, 64, 64]: an encoder exported for fixed-size tiles
+  vision_fp16.onnx            the image encoder taking float16 pixels, as the published export does
   video_scaled.onnx           the video encoder with a second input, feature_scale [1]
   speech_with_image_features.onnx
                               the speech encoder with an extra input named image_features
@@ -49,6 +50,13 @@ the default graphs:
 The tokenizer knows the ten digits and the special tokens <unk>, <s>, </s>, <image>, <img>, </img>
 and <so_embedding>.
 
+Images for the native processor, one for each way it can treat the size of an image that
+test/images/sheet.png, which it enlarges, does not cover. They are lossless, so every decoder
+reads the same pixels:
+
+  image_640x416.png           a size that is a patch grid already: not resized
+  image_3328x1920.png         more patches than an image may have: reduced to 2400x1408
+
 Usage:
     python create_dummy_nemotron_omni_models.py --output test/models/nemotron-omni
 """
@@ -56,6 +64,8 @@ Usage:
 import argparse
 import json
 import os
+import struct
+import zlib
 
 import numpy as np
 import onnx
@@ -91,7 +101,9 @@ def _int64(name, values):
     return numpy_helper.from_array(np.array(values, dtype=np.int64), name)
 
 
-def make_vision(path, *, video=False, batch=1, height="height", width="width", rank3=False, scaled=False):
+def make_vision(
+    path, *, video=False, batch=1, height="height", width="width", rank3=False, scaled=False, fp16=False
+):
     """Average each POOL x POOL block of a [batch, 3, H, W] tensor and project it to one row.
 
     With `video`, the batch is the frames of a clip and each row is made from a pair of them.
@@ -100,7 +112,17 @@ def make_vision(path, *, video=False, batch=1, height="height", width="width", r
     weight = VIDEO_WEIGHT if video else IMAGE_WEIGHT
     width_in = weight.shape[0]
     rows_shape = [0, -1, width_in] if rank3 else [-1, width_in]
-    nodes = [helper.make_node("AveragePool", [pixels], ["pooled"], kernel_shape=[POOL, POOL], strides=[POOL, POOL])]
+    nodes = [
+        helper.make_node(
+            "AveragePool",
+            ["pixels_float" if fp16 else pixels],
+            ["pooled"],
+            kernel_shape=[POOL, POOL],
+            strides=[POOL, POOL],
+        )
+    ]
+    if fp16:
+        nodes.insert(0, helper.make_node("Cast", [pixels], ["pixels_float"], to=TensorProto.FLOAT))
     initializers = [numpy_helper.from_array(weight, "weight"), _int64("rows_shape", rows_shape)]
     if video:
         # [2 * tubelets, 3, h, w] -> [tubelets, 6, h, w]: frames 2t and 2t + 1 side by side in the channels.
@@ -111,7 +133,8 @@ def make_vision(path, *, video=False, batch=1, height="height", width="width", r
         helper.make_node("Reshape", ["blocks", "rows_shape"], ["rows"]),
         helper.make_node("MatMul", ["rows", "weight"], ["projected" if scaled else "image_features"]),
     ]
-    inputs = [helper.make_tensor_value_info(pixels, TensorProto.FLOAT, [batch, 3, height, width])]
+    pixels_type = TensorProto.FLOAT16 if fp16 else TensorProto.FLOAT
+    inputs = [helper.make_tensor_value_info(pixels, pixels_type, [batch, 3, height, width])]
     if scaled:
         nodes.append(helper.make_node("Mul", ["projected", "feature_scale"], ["image_features"]))
         inputs.append(helper.make_tensor_value_info("feature_scale", TensorProto.FLOAT, [1]))
@@ -282,6 +305,48 @@ def make_decoder(path, rng):
     _save(graph, path)
 
 
+IMAGE_PALETTE = np.array(
+    [
+        [255, 255, 255],
+        [0, 0, 0],
+        [214, 39, 40],
+        [44, 160, 44],
+        [31, 119, 180],
+        [255, 187, 120],
+        [148, 103, 189],
+        [23, 190, 207],
+        [127, 127, 127],
+        [140, 86, 75],
+        [227, 119, 194],
+        [188, 189, 34],
+    ],
+    dtype=np.uint8,
+)
+
+
+def make_image(path, width, height):
+    """An 8-bit palette PNG of what a resize changes: flat areas with hard edges, stripes finer
+    than a patch, and a disc of diagonal bands. Written here, so it needs no imaging library."""
+    y, x = np.mgrid[0:height, 0:width]
+    indices = (x // 96 + 2 * (y // 64)) % 7
+    stripe_width = 1 + (x // 416) % 4
+    indices = np.where((y // 160) % 3 == 1, 7 + (x // stripe_width) % 2, indices)
+    disc = (x - width // 2) ** 2 + (y - height // 2) ** 2 < (height // 3) ** 2
+    indices = np.where(disc, 9 + ((x + y) // 24) % 3, indices).astype(np.uint8)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    # Each row starts with its filter type; 0 stores the row as it is.
+    rows = np.concatenate([np.zeros((height, 1), dtype=np.uint8), indices], axis=1)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0)))
+        f.write(chunk(b"PLTE", IMAGE_PALETTE.tobytes()))
+        f.write(chunk(b"IDAT", zlib.compress(rows.tobytes(), 9)))
+        f.write(chunk(b"IEND", b""))
+
+
 def make_tokenizer(output):
     added = [
         {
@@ -410,12 +475,15 @@ def main():
     make_vision(path("vision_batched.onnx"), batch="slices")
     make_vision(path("vision_batched_rank3.onnx"), batch="slices", rank3=True)
     make_vision(path("vision_tiles.onnx"), height=2 * POOL, width=2 * POOL)
+    make_vision(path("vision_fp16.onnx"), fp16=True)
     make_vision(path("video_scaled.onnx"), video=True, batch="frames", scaled=True)
     make_speech(path("speech.onnx"))
     make_speech(path("speech_with_image_features.onnx"), with_image_features=True)
     make_embedding(path("embedding.onnx"), rng)
     make_embedding(path("embedding_without_image_features.onnx"), np.random.default_rng(0), with_image_features=False)
     make_decoder(path("decoder.onnx"), rng)
+    make_image(path("image_640x416.png"), 640, 416)
+    make_image(path("image_3328x1920.png"), 3328, 1920)
     make_tokenizer(args.output)
     make_config(args.output)
 

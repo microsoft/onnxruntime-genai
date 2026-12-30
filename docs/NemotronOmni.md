@@ -60,10 +60,15 @@ The names are the defaults; `model.vision.inputs`, `model.vision.outputs`, `mode
   with a symbolic leading dimension, as the video encoder has, takes all slices in one run.
 - Every input of the vision encoder is bound from the request, and an encoder input the request
   does not supply is an error.
-- `image_features` may be declared with rank 2 or rank 3. Other ranks are rejected.
-- Vision and speech encoder runs are never captured as a CUDA graph, whatever
-  `enable_cuda_graph` says in the encoder's provider options: their input and output buffers change
-  from request to request.
+- `image_features` may be declared with rank 2 or rank 3. Other ranks are rejected. Rank 3 is
+  `[slices, rows per slice, hidden]` with one slice of rows for each slice of pixels, so it needs
+  an encoder that keeps the slice count. An encoder that merges slices, as a video encoder that
+  pairs two frames into one tubelet does, must return rank 2, `[rows, hidden]`; the published
+  video encoder does.
+- Vision and speech encoder runs are never captured as a CUDA graph: their input and output
+  buffers change from request to request. The encoder sessions are created with
+  `enable_cuda_graph` off, whatever the config says, and every encoder run carries
+  `gpu_graph_id` `-1`, whatever the encoder's `run_options` say.
 
 ## Images: the native processor
 
@@ -82,9 +87,13 @@ checkpoint:
 
 It fits an export whose image encoder accepts any `H` and `W` and was exported with that processor.
 It does not implement a processor that cuts an image into fixed-size tiles and adds a thumbnail.
-For an export made for such a processor, whose image encoder declares a fixed height and width,
-`ProcessImages` fails with an error that says so. Prepare `pixel_values` and `num_image_tokens`
-yourself for those exports and pass them as named tensors.
+
+`ProcessImages` compares the tensor it made with the shape the image encoder declares for its
+pixels, and fails when a fixed dimension differs. That catches a size the graph cannot take. It
+does not tell which processor an export was made for: a graph made for tiles passes when its
+dimensions are symbolic, or happen to equal those of the resized image. Check which processor the
+export expects before using `ProcessImages`. For an export made for another processor, prepare
+`pixel_values` and `num_image_tokens` yourself and pass them as named tensors.
 
 ## Audio and video: named tensors
 
@@ -111,7 +120,74 @@ are checked before anything is allocated:
   the same holds for `audio_embeds` and `audio_sizes`;
 - with slices run one at a time, `num_image_tokens` must divide evenly over the slices.
 
-The number of placeholder tokens in `input_ids` must equal the counts.
+The prompt is checked against the counts before any encoder runs. `input_ids` must hold exactly
+`num_image_tokens` image placeholder tokens and `audio_sizes` audio placeholder tokens: too few
+is an error, too many is an error, and so is a placeholder in a request without that media. The
+placeholder tokens are `<image>` and `<so_embedding>`, looked up in the tokenizer when the model
+is created. `model.image_token_id` and `model.audio_token_id` in `genai_config.json` name other
+ids. A package that has neither, no tokenizer files and no ids in its config, is not checked.
+
+Two more rules hold for a request with media:
+
+- It goes with the first inputs of a generator. `SetInputs` refuses media on a generator that
+  already has inputs; later turns are text.
+- It needs `num_beams` 1. The feature rows are made for one sequence, and beam search repeats the
+  placeholders for every beam.
+
+A request that is refused leaves nothing behind: the same generator takes a corrected request, or
+plain text, as its first inputs.
+
+### Example: audio
+
+This runs on the published export. Its speech encoder takes log-mel features as FP16
+`[1, frames, 128]` with an int64 mask `[1, frames]` and returns `ceil(frames / 8)` rows, and the
+prompt holds that many `<so_embedding>` tokens between `<so_start>` and `<so_end>`. The tensors
+must be contiguous.
+
+```python
+import json
+
+import librosa
+import numpy as np
+import onnxruntime_genai as og
+from transformers import ParakeetFeatureExtractor
+
+model = og.Model("path/to/model")  # the folder that holds genai_config.json
+tokenizer = og.Tokenizer(model)
+
+waveform, _ = librosa.load("speech.wav", sr=16000, mono=True)
+extractor = ParakeetFeatureExtractor(sampling_rate=16000, feature_size=128)
+features = extractor([waveform], sampling_rate=16000, return_tensors="np")
+audio_embeds = np.ascontiguousarray(features["input_features"], dtype=np.float16)
+audio_attention_mask = np.ascontiguousarray(features["attention_mask"], dtype=np.int64)
+rows = -(-audio_embeds.shape[1] // 8)  # ceil(frames / 8)
+
+audio = "<so_start>" + "<so_embedding>" * rows + "<so_end>"
+messages = [{"role": "user", "content": audio + "\nTranscribe the audio."}]
+prompt = tokenizer.apply_chat_template(json.dumps(messages), add_generation_prompt=True)
+input_ids = np.asarray([tokenizer.encode(prompt)], dtype=np.int32)
+
+inputs = og.NamedTensors()
+inputs["input_ids"] = input_ids
+inputs["audio_embeds"] = audio_embeds
+inputs["audio_attention_mask"] = audio_attention_mask
+inputs["audio_sizes"] = np.asarray([rows], dtype=np.int64)
+
+params = og.GeneratorParams(model)
+params.set_search_options(max_length=input_ids.shape[1] + 512)
+generator = og.Generator(model, params)
+generator.set_inputs(inputs)  # the first inputs of this generator: the prompt and its audio
+
+stream = tokenizer.create_stream()
+while not generator.is_done():
+    generator.generate_next_token()
+    print(stream.decode(generator.get_next_tokens()[0]), end="", flush=True)
+```
+
+Video follows the same steps on a model created with the video overlay. The frames go in as
+`pixel_values_videos`, FP16 `[2 * tubelets, 3, H, W]`, resized and normalized as images are, and
+`num_image_tokens` counts `tubelets * (H / 16) * (W / 16) / 4` rows. In the prompt each tubelet
+is `<img>`, its `(H / 16) * (W / 16) / 4` `<image>` tokens, and `</img>`.
 
 ## Tests
 

@@ -62,7 +62,16 @@ struct MultiModalLanguageModel : Model {
   DeviceInterface* vision_device_{};
   DeviceInterface* speech_device_{};
   DeviceInterface* embedding_device_{};
+
+  // nemotron_h_omni: the tokens the embedding model replaces with image and audio feature rows,
+  // when the config or the tokenizer names them. A prompt is checked against its counts with them.
+  std::optional<int32_t> image_placeholder_id_;
+  std::optional<int32_t> audio_placeholder_id_;
 };
+
+// Switches CUDA graph capture off in `session_options`, where they set it: the provider option
+// enable_cuda_graph and the session entry ep.cuda.enable_cuda_graph.
+void DisableCudaGraphCapture(Config::SessionOptions& session_options);
 
 // Base VisionState: runs vision.onnx with a single State::Run() call.
 // Works for models whose vision encoder accepts batched input (Phi, Gemma).
@@ -92,8 +101,9 @@ struct VisionState : State {
 // [total_tokens, hidden] feature buffer the embedding model reads. An encoder with a symbolic
 // batch dimension takes the N slices in one run instead: the video encoder that a config overlay
 // swaps in for model.vision, which takes the RGB frames of a clip as [2 * tubelets, 3, H, W] and
-// pairs consecutive frames itself. Either may return its rows as [rows, hidden] or as
-// [slices, rows, hidden].
+// pairs consecutive frames itself. An encoder returns its rows as [rows, hidden], or as
+// [slices, rows, hidden] with one slice of rows for each slice of pixels; one that merges slices,
+// as the video encoder merges frames into tubelets, has to return [rows, hidden].
 struct NemotronOmniVisionState : VisionState {
   using VisionState::VisionState;  // inherit constructor
 
@@ -172,7 +182,8 @@ struct Lfm2AudioSpeechState : SpeechState {
 };
 
 // The speech encoder of nemotron_h_omni. Like NemotronOmniVisionState, it keeps its runs out of
-// graph capture: the buffers it is bound to belong to one request.
+// graph capture, whatever the configured run options say: the buffers it is bound to belong to
+// one request.
 struct NemotronOmniSpeechState : SpeechState {
   using SpeechState::SpeechState;  // inherit constructor
 
@@ -268,6 +279,7 @@ struct MultiModalPipelineState : State {
   MultiModalPipelineState& operator=(const MultiModalPipelineState&) = delete;
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  bool BindNamedInputs(const Tensor* input_ids, const std::vector<ExtraInput>& extra_inputs) override;
   void DiscardNextLogits() override { discard_next_logits_ = true; }
   void StartTurn() override { new_turn_ = true; }
   // LoRA weights are decoder inputs, so the adapter is activated on the decoder's runs.
@@ -312,6 +324,7 @@ struct MultiModalPipelineState : State {
   bool is_prompt_{true};
   bool discard_next_logits_{};
   bool new_turn_{};
+  bool extra_inputs_set_{};
 
   const std::string vision_adapter_name_{"vision"};
   const std::string speech_adapter_name_{"speech"};
