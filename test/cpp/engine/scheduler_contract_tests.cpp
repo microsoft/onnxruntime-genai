@@ -574,15 +574,14 @@ TEST_F(SchedulerContractTest, SharedTreeBudgetMakesUnevenVerifyStepsCapturable) 
     size_t first, second;
     size_t shared_rows;
   };
+  model_->config_->model.dflash2.max_verify_rows = 8;
+  model_->config_->engine.dynamic_batching->max_scheduled_tokens = 64;
   for (const auto& test : {Case{true, 1, 5, 8}, Case{true, 4, 2, 8}, Case{true, 1, 4, 0}, Case{false, 1, 3, 0}}) {
-    auto model = LoadSyntheticPagedModel();
-    model->config_->model.dflash2.shared_tree_budget = test.shared;
-    model->config_->model.dflash2.max_verify_rows = 8;
-    model->config_->engine.dynamic_batching->max_scheduled_tokens = 64;
-    auto cache = std::make_shared<RecordingCacheManager>(model, 8);
+    model_->config_->model.dflash2.shared_tree_budget = test.shared;
+    auto cache = std::make_shared<RecordingCacheManager>(model_, 8);
     cache->SetMaxDraftTokensPerStep(7);
-    DynamicBatchScheduler scheduler(model, cache);
-    auto drafting = MakeDoublesEngine(model, /*capacity=*/8, EosToken(*model));
+    DynamicBatchScheduler scheduler(model_, cache);
+    auto drafting = MakeDoublesEngine(model_, /*capacity=*/8, EosToken(*model_));
     drafting.cache->SetMaxDraftTokensPerStep(7);
     for (const size_t drafts : {test.first, test.second}) {
       auto request = CreateRequestWithPrompt(drafting.engine, Prompt(20));
