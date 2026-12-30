@@ -2674,8 +2674,8 @@ total stays `max_verify_rows`, and one captured graph serves every distribution 
 How many rows a step should verify depends on the GPU: a row is almost free while the GPU waits for its memory, and costs its
 arithmetic otherwise. With `model.dflash2.verify_row_choices`, for example `[8, 16, 32]`, the Engine finds out by itself. It
 measures the time of steps with each of these row counts, separately for every number of requests and for contexts below 16K
-tokens, below 64K and above (5 steps each, when they first occur), and then takes for every step the count with the best ratio of
-expected tokens to time. A larger step has to win by 1.2 times its extra cost, because drafters are slightly too confident. A
+tokens, below 64K and above (5 steps each, when they first occur, and again after 128, 512 and then every 2,048 steps without use),
+and then takes for every step the count with the best ratio of expected tokens to time. A larger step has to win by 1.2 times its extra cost, because drafters are slightly too confident. A
 count that the drafter's trees cannot fill is left out. One request verifies up to `tree_budget + 1` rows; several requests need
 `shared_tree_budget` for this and stay within `max_verify_rows`. The setting replaces `adaptive_tree_budget`. Every row count
 gets its own captured graphs. The Engine keeps at most 64 graphs per session; a new shape replaces a graph that was not used in

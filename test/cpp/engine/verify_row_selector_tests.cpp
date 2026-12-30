@@ -79,13 +79,30 @@ TEST(VerifyRowSelectorTest, UnusedSizesFollowTheDriftOfTheOthers) {
   VerifyRowSelector selector{kChoices};
   Measure(selector, 1, 100, 32, [](size_t rows) { return static_cast<float>(rows); });
   const std::vector<float> gains(31, 0.0f);
-  for (size_t step = 0; step < 400; ++step) {  // the clock drops to half
+  for (size_t step = 0; step < 100; ++step) {  // the clock drops to half
     ASSERT_EQ(selector.Choose(1, 100, 32, gains), 8u);
     selector.Record(1, 100, 8, 16.0f);
   }
   EXPECT_NEAR(selector.StepTime(1, 100, 8), 16.0f, 0.1f);
   // They start to follow after kStaleAfter steps, when most of the change is already in the average of the used size.
   EXPECT_GT(selector.StepTime(1, 100, 32), 32.0f);
+}
+
+TEST(VerifyRowSelectorTest, MeasuresIdleSizesAgain) {
+  VerifyRowSelector selector{kChoices};
+  std::vector<float> gains(31);
+  for (size_t i = 0; i < gains.size(); ++i) gains[i] = 0.9f / static_cast<float>(1 + i);
+  std::vector<size_t> rows;
+  for (size_t step = 0; step < 6000; ++step) {
+    rows.push_back(selector.Choose(1, 100, 32, gains));
+    const float step_ms = 5.0f + 0.25f * static_cast<float>(rows.back());
+    selector.Record(1, 100, rows.back(), step < VerifyRowSelector::kSamples ? 2.0f * step_ms : step_ms);  // a slow start
+  }
+  // The slow first steps had 8 rows, the best number here. It is out of use until it is measured again.
+  const auto count = [&](size_t first, size_t last) { return std::count(rows.begin() + first, rows.begin() + last, size_t{8}); };
+  EXPECT_EQ(count(20, 120), 0);
+  EXPECT_GE(count(200, 6000), 5800 * 99 / 100);
+  EXPECT_FLOAT_EQ(selector.StepTime(1, 100, 8), 7.0f);
 }
 
 TEST(VerifyRowSelectorTest, LeavesEveryRequestADraft) {

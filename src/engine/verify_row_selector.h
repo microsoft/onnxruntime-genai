@@ -13,14 +13,18 @@ namespace Generators {
 // Chooses how many rows a step of a tree drafter verifies (model.dflash2.verify_row_choices): the number with the best ratio of the
 // tokens that the drafter expects to the time that steps of this size take. The times are measured on the running device: a row is
 // almost free on a GPU that waits for its memory, and costs its arithmetic on one that does not. Every size is measured for each
-// number of requests and for contexts below 16K, below 64K and above, in the first steps that can use it.
+// number of requests and for contexts below 16K, below 64K and above, in the first steps that can use it. The first steps of a
+// session are not typical (clocks, cold caches), so a size that is not in use is measured again after 128 steps, then after 512
+// and from then on after every 2,048.
 class VerifyRowSelector {
  public:
   static constexpr size_t kMaxChoices = 4;
-  static constexpr size_t kSamples = 5;       // the median of the first steps starts the average
-  static constexpr size_t kMaxAttempts = 24;  // steps in a row that a size gets to deliver these samples
-  static constexpr size_t kRetryAfter = 512;  // steps before it gets the next ones
-  static constexpr size_t kStaleAfter = 64;   // steps after which an average follows the others
+  static constexpr size_t kSamples = 5;        // the median of the first steps starts the average
+  static constexpr size_t kMaxAttempts = 24;   // steps in a row that a size gets to deliver these samples
+  static constexpr size_t kRetryAfter = 512;   // steps before it gets the next ones
+  static constexpr size_t kStaleAfter = 64;    // steps after which an average follows the others
+  static constexpr size_t kFirstRepeat = 128;  // idle steps before a size is measured again; four times as many after every repeat
+  static constexpr size_t kLastRepeat = 2048;
 
   // `choices`: ascending row counts, at most kMaxChoices.
   explicit VerifyRowSelector(std::span<const int> choices);
@@ -50,6 +54,7 @@ class VerifyRowSelector {
     size_t attempts{};
     size_t next_attempt{};  // the step of the load from which on it may be tried again
     size_t last_record{};
+    size_t repeat_after{kFirstRepeat};
     float average_ms{};
   };
   struct Load {

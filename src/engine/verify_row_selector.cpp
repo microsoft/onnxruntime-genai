@@ -66,6 +66,11 @@ size_t VerifyRowSelector::Choose(size_t requests, size_t context_length, size_t 
     if (!Allowed(i, requests, max_rows) || choices_[i] - requests > gains.size()) continue;
     if (smallest == 0) smallest = choices_[i];
     auto& cost = load.costs[i];
+    if (cost.sample_count == kSamples && load.steps > cost.last_record + cost.repeat_after) {
+      cost.sample_count = 0;
+      cost.attempts = 0;
+      cost.repeat_after = std::min(4 * cost.repeat_after, kLastRepeat);
+    }
     if (cost.sample_count < kSamples && load.steps >= cost.next_attempt) {
       if (++cost.attempts == kMaxAttempts) {  // steps with prompts in them cannot be timed, for example
         cost.attempts = 0;
