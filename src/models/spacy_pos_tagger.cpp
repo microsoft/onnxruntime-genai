@@ -25,7 +25,9 @@ void SpacyPosTagger::Initialize() {
   SetProviderSessionOptions(*session_options_, options.providers, options.provider_options,
                             false, *model_.config_, true);
   session_device_ = ResolveSessionDevice(options, false);
-  session_ = model_.CreateSession(GetOrtEnv(), config.filename, session_options_.get());
+  // CreateSession is non-const only because it records paged host view state for the decoder's own session, which
+  // this session never is. EnsureEngramSession calls it the same way.
+  session_ = const_cast<Model&>(model_).CreateSession(GetOrtEnv(), config.filename, session_options_.get());
   if (session_->GetInputNames() != std::vector<std::string>{"features"} ||
       session_->GetOutputNames() != std::vector<std::string>{"scores"}) {
     throw std::runtime_error("SpacyPosTagger: expected one input 'features' and one output 'scores'.");
