@@ -143,10 +143,11 @@ python kld.py eval --onnx <package> --ref $W/kld_ref_64k --chunk 8192 --decode-r
 | Target only | 0.0161 | 86.0% | - | 162 (151 after a 32K prompt) | 124.7 tok/s | 19.2 GiB (CPU embedding) / 21.8 GiB (GPU) |
 | Target + DFlash 2, 16-row verification | same target | 85.0% | 90.9% | 417 - 655 on reasoning | 255 tok/s | 25.3 GiB under a 30 GiB limit |
 
-Quality differences between the two rows are within the sampling error of the benchmarks; speculative decoding keeps
-the target's distribution. The v1 recipe (INT8 LM head, no fused SwiGLU) scores KLD 0.0153, MMLU-Pro 85.5% and
-LiveCodeBench 91.4% and decodes at 156 tok/s on the same runtime; with 8-row verification its drafter package reached
-228 tok/s on SPEED-Bench.
+The benchmark scores are one run each. Both rows run the same target, whose distribution speculative decoding keeps, so
+their two MMLU-Pro questions of difference (172 and 170 of 200) do not rank the packages. The v1 recipe (INT8 LM head, no
+fused SwiGLU) scored KLD 0.0153, MMLU-Pro 85.5% (171 of 200) and LiveCodeBench 91.4% (160 of 175 problems, against 159
+for the package above), and decodes at 156 tok/s on the same runtime; with 8-row verification its drafter package
+reached 228 tok/s on SPEED-Bench.
 
 ### Draft trees
 
@@ -171,6 +172,10 @@ for packages derived from the same `--dflash2` package with `build_ubtree_packag
 - Concurrent requests: the `max_verify_rows` / `max_drafting_requests` / `context_only_steps` limits also bound trees.
   DFlash 2 tree at 2 / 4 / 8 / 16 requests: 590 / 762 / 1,049 / 1,573 tok/s, against 553 / 723 / 859 / 895 when
   every request verifies its full tree.
+- Above 5 requests nobody drafts, but the drafter still reads every request's context so that drafting can resume.
+  That costs about 6% of a decode step: 6.26 ms instead of 5.90 ms at 8 requests and 7.57 ms instead of 7.11 ms at 16
+  (the same package with and without its drafter, ONNX Runtime main). A deployment that always serves more requests than
+  that should turn the drafter off with an empty `model.dflash2.filename` in `genai_config.json`.
 - Short INT4 scales, the smaller drafter graph and ONNX Runtime's faster SM90 decode kernels (562 SPEED-Bench and
   LiveCodeBench requests, one at a time, UBTree drafter with adaptive trees and FP8 prefill): 507 -> 595 decode tok/s
   greedy and 441 -> 516 at temperature 1.0. MMLU-Pro 200 stays at 85.0%, with and without FP8 prefill; LiveCodeBench v6

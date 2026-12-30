@@ -2646,6 +2646,23 @@ On H200 with Muse Glimmer (conversation, structured-output and prose prompts, `m
 
 The builder therefore writes `max_drafting_requests: 5` with `context_only_steps: true`.
 
+A drafter that steps aside still costs its context-only pass, so that drafting can resume when requests
+finish. Steady decoding on H200 (ONNX Runtime main, `max_drafting_requests` 5), for one Muse Glimmer
+package with and without its drafter:
+
+| Decoding requests | With the drafter | Without | Remaining cost |
+|---:|---:|---:|---:|
+| 6 | 6.08 ms, 987 tok/s | 5.74 ms, 1,046 tok/s | 0.34 ms (6.0% of the step) |
+| 8 | 6.26 ms, 1,279 tok/s | 5.90 ms, 1,356 tok/s | 0.36 ms (6.1%) |
+| 16 | 7.57 ms, 2,114 tok/s | 7.11 ms, 2,250 tok/s | 0.46 ms (6.4%) |
+
+At 8 requests the drafter graph takes 0.29 ms of that on the GPU: it projects the auxiliary hidden
+states and runs the K/V projection and an attention kernel in each drafter layer. The rest is the second
+graph launch and the copy of the context rows. A deployment that always serves more than
+`max_drafting_requests` requests avoids the whole cost with an empty `model.dflash2.filename` in
+`genai_config.json` or in a config overlay (a runtime profile cannot set an empty one). The step then
+takes as long as with a package built without a drafter.
+
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only
 prefill stays eager. Engine
