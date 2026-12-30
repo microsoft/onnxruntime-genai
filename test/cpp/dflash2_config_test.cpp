@@ -651,6 +651,65 @@ TEST(Dflash2ConfigTest, ParsesMultiRequestOptions) {
   EXPECT_TRUE(config.model.dflash2.context_only_steps);
 }
 
+TEST(Dflash2ConfigTest, SharedNoiseSamplesTheTargetDistribution) {
+  const std::vector<int32_t> ids{7, 123, 45, 200000, 9};
+  const std::vector<float> probs{0.5f, 0.25f, 0.0f, 0.2f, 0.05f};
+  constexpr int kPositions = 100000;
+  std::map<int32_t, int> counts;
+  int repeats = 0;
+  for (int position = 0; position < kPositions; ++position) {
+    const int32_t token = SampleWithSharedNoise(ids, probs, /*key=*/42, position);
+    ++counts[token];
+    repeats += token == SampleWithSharedNoise(ids, probs, /*key=*/43, position);
+  }
+  EXPECT_EQ(counts.count(45), 0u);
+  double chi_square = 0.0;
+  double same = 0.0;  // two turns agree as often as independent samples do
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (probs[i] == 0.0f) continue;
+    const double expected = kPositions * static_cast<double>(probs[i]);
+    chi_square += (counts[ids[i]] - expected) * (counts[ids[i]] - expected) / expected;
+    same += static_cast<double>(probs[i]) * probs[i];
+  }
+  EXPECT_LT(chi_square, 16.3);  // 3 degrees of freedom, p = 0.001
+  EXPECT_NEAR(static_cast<double>(repeats) / kPositions, same, 0.007);
+}
+
+TEST(Dflash2ConfigTest, SharedNoiseTellsAPerfectDrafterTheSample) {
+  // The drafter's rows hold the target's log-probabilities plus a constant, as raw selector scores do.
+  const std::vector<int32_t> ids{11, 12, 13, 14};
+  const std::vector<float> probs{0.4f, 0.3f, 0.2f, 0.1f};
+  constexpr size_t kSteps = 6;
+  constexpr uint64_t kKey = 99;
+  constexpr float kTemperature = 0.7f;
+  BlockDrafterLattice lattice;
+  lattice.top_k = ids.size();
+  for (size_t step = 0; step < kSteps; ++step) {
+    lattice.candidate_ids.insert(lattice.candidate_ids.end(), ids.begin(), ids.end());
+    for (size_t parent = 0; parent < ids.size(); ++parent) {
+      for (const float p : probs) lattice.scores.push_back(kTemperature * std::log(p) + 3.0f);
+    }
+  }
+  for (const int64_t first_position : {0, 1000, 77777}) {
+    BlockDrafterLattice noisy = lattice;
+    ApplySharedNoise(noisy, kKey, first_position, 1.0f / kTemperature, 1.0f);
+    for (size_t step = 0; step < kSteps; ++step) {
+      const auto row = noisy.scores.begin() + static_cast<std::ptrdiff_t>(step * ids.size() * ids.size());
+      const auto best = std::max_element(row, row + static_cast<std::ptrdiff_t>(ids.size())) - row;
+      EXPECT_EQ(ids[static_cast<size_t>(best)],
+                SampleWithSharedNoise(ids, probs, kKey, first_position + static_cast<int64_t>(step)));
+    }
+    // A tree temperature is for scores without noise.
+    const auto tree = [](const BlockDrafterLattice& scored, float temperature) {
+      std::vector<int32_t> tokens, parents, depths;
+      BuildUbTreeProposal(scored, /*anchor_token=*/5, /*budget=*/8, /*supertree_width=*/4, 0.0f, tokens, parents, depths, temperature);
+      return parents;
+    };
+    EXPECT_NE(tree(lattice, 1.0f), tree(lattice, 0.2f));
+    EXPECT_EQ(tree(noisy, 1.0f), tree(noisy, 0.2f));
+  }
+}
+
 TEST(Dflash2ConfigTest, ParsesSampledProposal) {
   using Proposal = Config::Model::Dflash2::SampledProposal;
   auto parse = [](std::string_view name, std::string_view options) {
@@ -4305,57 +4364,6 @@ TEST(Dflash2ConfigTest, ConcurrencyCapBoundsTheRowsAMultiRequestStepVerifies) {
   EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 0), kUnlimited);
   EXPECT_EQ(Dflash2ConcurrencyDraftCap(3, 2, 0), 0u);
   EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 16), 7u);
-}
-
-TEST(Dflash2ConfigTest, SharedNoiseSamplesTheTargetDistribution) {
-  const std::vector<int32_t> ids{7, 123, 45, 200000, 9};
-  const std::vector<float> probs{0.5f, 0.25f, 0.0f, 0.2f, 0.05f};
-  constexpr int kPositions = 100000;
-  std::map<int32_t, int> counts;
-  int repeats = 0;
-  for (int position = 0; position < kPositions; ++position) {
-    const int32_t token = SampleWithSharedNoise(ids, probs, /*key=*/42, position);
-    ++counts[token];
-    repeats += token == SampleWithSharedNoise(ids, probs, /*key=*/43, position);
-  }
-  EXPECT_EQ(counts.count(45), 0u);
-  double chi_square = 0.0;
-  double same = 0.0;  // two turns agree as often as independent samples do
-  for (size_t i = 0; i < ids.size(); ++i) {
-    if (probs[i] == 0.0f) continue;
-    const double expected = kPositions * static_cast<double>(probs[i]);
-    chi_square += (counts[ids[i]] - expected) * (counts[ids[i]] - expected) / expected;
-    same += static_cast<double>(probs[i]) * probs[i];
-  }
-  EXPECT_LT(chi_square, 16.3);  // 3 degrees of freedom, p = 0.001
-  EXPECT_NEAR(static_cast<double>(repeats) / kPositions, same, 0.007);
-}
-
-TEST(Dflash2ConfigTest, SharedNoiseTellsAPerfectDrafterTheSample) {
-  // The drafter's rows hold the target's log-probabilities plus a constant, as raw selector scores do.
-  const std::vector<int32_t> ids{11, 12, 13, 14};
-  const std::vector<float> probs{0.4f, 0.3f, 0.2f, 0.1f};
-  constexpr size_t kSteps = 6;
-  constexpr uint64_t kKey = 99;
-  constexpr float kTemperature = 0.7f;
-  BlockDrafterLattice lattice;
-  lattice.top_k = ids.size();
-  for (size_t step = 0; step < kSteps; ++step) {
-    lattice.candidate_ids.insert(lattice.candidate_ids.end(), ids.begin(), ids.end());
-    for (size_t parent = 0; parent < ids.size(); ++parent) {
-      for (const float p : probs) lattice.scores.push_back(kTemperature * std::log(p) + 3.0f);
-    }
-  }
-  for (const int64_t first_position : {0, 1000, 77777}) {
-    BlockDrafterLattice noisy = lattice;
-    ApplySharedNoise(noisy, kKey, first_position, 1.0f / kTemperature, 1.0f);
-    for (size_t step = 0; step < kSteps; ++step) {
-      const auto row = noisy.scores.begin() + static_cast<std::ptrdiff_t>(step * ids.size() * ids.size());
-      const auto best = std::max_element(row, row + static_cast<std::ptrdiff_t>(ids.size())) - row;
-      EXPECT_EQ(ids[static_cast<size_t>(best)],
-                SampleWithSharedNoise(ids, probs, kKey, first_position + static_cast<int64_t>(step)));
-    }
-  }
 }
 
 TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {
