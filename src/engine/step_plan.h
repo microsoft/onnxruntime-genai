@@ -76,8 +76,7 @@ inline size_t SharedTreeNodes(size_t decoding_requests, int max_drafting_request
 
 // The depth that every request drafts for a shared tree budget: one and a half times its equal share of the rows. Sharing gains
 // little without room for a deeper tree.
-inline size_t SharedTreeDepth(size_t decoding_requests, int max_verify_rows) {
-  const size_t rows = static_cast<size_t>(max_verify_rows);
+inline size_t SharedTreeDepth(size_t decoding_requests, size_t rows) {
   return (3 * rows + 2 * decoding_requests - 1) / (2 * decoding_requests) - 1;
 }
 

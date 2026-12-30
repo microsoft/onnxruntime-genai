@@ -1705,6 +1705,19 @@ struct Dflash2Outputs_Element : JSON::Element {
   Config::Model::Dflash2::Outputs& v_;
 };
 
+// Empty when model.dflash2's row settings fit together, else what is wrong with them.
+std::string VerifyRowsError(const Config::Model::Dflash2& v) {
+  if (v.shared_tree_budget && (v.tree_budget <= 0 || v.max_verify_rows <= 0)) {
+    return "shared_tree_budget needs tree verification (tree_budget > 0) and max_verify_rows > 0";
+  }
+  const auto& rows = v.verify_row_choices;
+  if (!rows.empty() && (v.tree_budget <= 0 || rows.size() > 4 || rows.front() < 2 || rows.back() > 32 ||
+                        std::adjacent_find(rows.begin(), rows.end(), std::greater_equal<>{}) != rows.end())) {
+    return "verify_row_choices needs tree verification (tree_budget > 0) and at most 4 ascending values from 2 to 32";
+  }
+  return {};
+}
+
 struct Dflash2_Element : JSON::Element {
   explicit Dflash2_Element(Config::Model::Dflash2& v) : v_{v} {}
 
@@ -1864,6 +1877,10 @@ struct Dflash2_Element : JSON::Element {
     if (name == "aux_hidden_state_layers") {
       return aux_hidden_state_layers_;
     }
+    if (name == "verify_row_choices") {
+      v_.verify_row_choices.clear();
+      return verify_row_choices_;
+    }
     throw JSON::unknown_value_error{};
   }
 
@@ -1905,8 +1922,8 @@ struct Dflash2_Element : JSON::Element {
       throw std::runtime_error(
           "adaptive_tree_budget must be smaller than tree_budget and needs adaptive_tree_cost_ratio > 0");
     }
-    if (v_.shared_tree_budget && (v_.tree_budget <= 0 || v_.max_verify_rows <= 0)) {
-      throw std::runtime_error("shared_tree_budget needs tree verification (tree_budget > 0) and max_verify_rows > 0");
+    if (const auto error = VerifyRowsError(v_); !error.empty()) {
+      throw std::runtime_error(error);
     }
   }
 
@@ -1922,6 +1939,7 @@ struct Dflash2_Element : JSON::Element {
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
   GgufInitializers_Element gguf_initializers_{v_.gguf_initializers};
   IntArray_Element aux_hidden_state_layers_{v_.aux_hidden_state_layers};
+  IntArray_Element verify_row_choices_{v_.verify_row_choices};
 };
 
 struct VisionInputs_Element : JSON::Element {
@@ -3801,6 +3819,47 @@ struct RuntimeProfileFilename_Element : JSON::Element {
   std::optional<std::string>& filename_;
 };
 
+struct RuntimeProfileDflash2_Element : JSON::Element {
+  explicit RuntimeProfileDflash2_Element(Config::RuntimeProfile::Overlay::Model& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "filename") {
+      v_.dflash2_filename = JSON::Get<std::string_view>(value);
+      return;
+    }
+    Config::Model::Dflash2 parsed;
+    Dflash2_Element element{parsed};  // checks the range as in the base config
+    element.OnValue(name, value);
+    if (name == "max_verify_rows") {
+      v_.dflash2.max_verify_rows = parsed.max_verify_rows;
+    } else if (name == "max_drafting_requests") {
+      v_.dflash2.max_drafting_requests = parsed.max_drafting_requests;
+    } else if (name == "tree_budget") {
+      v_.dflash2.tree_budget = parsed.tree_budget;
+    } else if (name == "supertree_width") {
+      v_.dflash2.supertree_width = parsed.supertree_width;
+    } else if (name == "adaptive_tree_budget") {
+      v_.dflash2.adaptive_tree_budget = parsed.adaptive_tree_budget;
+    } else if (name == "adaptive_tree_cost_ratio") {
+      v_.dflash2.adaptive_tree_cost_ratio = parsed.adaptive_tree_cost_ratio;
+    } else if (name == "shared_tree_budget") {
+      v_.dflash2.shared_tree_budget = parsed.shared_tree_budget;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnArray(std::string_view name) override {
+    if (name != "verify_row_choices") throw JSON::unknown_value_error{};
+    verify_row_choices_.emplace(v_.dflash2.verify_row_choices.emplace());
+    return *verify_row_choices_;
+  }
+
+ private:
+  Config::RuntimeProfile::Overlay::Model& v_;
+  std::optional<IntArray_Element> verify_row_choices_;
+};
+
 struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
   explicit RuntimeProfileQwen4GraphPrefill_Element(Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v)
       : v_{v} {}
@@ -3840,7 +3899,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
   explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v)
       : decoder_{v},
         embedding_{v.embedding_filename},
-        dflash2_{v.dflash2_filename},
+        dflash2_{v},
         qwen4_graph_{v.qwen4_graph_prefill} {}
 
   Element& OnObject(std::string_view name) override {
@@ -3859,7 +3918,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
  private:
   RuntimeProfileDecoder_Element decoder_;
   RuntimeProfileFilename_Element embedding_;
-  RuntimeProfileFilename_Element dflash2_;
+  RuntimeProfileDflash2_Element dflash2_;
   RuntimeProfileQwen4Graph_Element qwen4_graph_;
   std::optional<std::string> graph_spelling_;
 };
@@ -4146,6 +4205,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     }
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
+        !profile.overlay.model.dflash2.HasAny() &&
         profile.overlay.model.decoder_session_options.empty() &&
         !profile.overlay.model.decoder_kv_cache &&
         !profile.overlay.model.qwen4_graph_prefill.chunk &&
@@ -4814,6 +4874,31 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.dflash2_filename) {
     candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
+  }
+  {
+    const auto& overlay = selected->overlay.model.dflash2;
+    auto& drafter = candidate.model.dflash2;
+    if (overlay.tree_budget && (*overlay.tree_budget > 0) != (drafter.tree_budget > 0)) {
+      throw std::runtime_error("runtime profile '" + selected->id +
+                               "' cannot turn tree verification on or off (model.dflash2.tree_budget)");
+    }
+    if (overlay.max_verify_rows) drafter.max_verify_rows = *overlay.max_verify_rows;
+    if (overlay.max_drafting_requests) drafter.max_drafting_requests = *overlay.max_drafting_requests;
+    if (overlay.tree_budget) drafter.tree_budget = *overlay.tree_budget;
+    if (overlay.supertree_width) drafter.supertree_width = *overlay.supertree_width;
+    if (overlay.adaptive_tree_budget) drafter.adaptive_tree_budget = *overlay.adaptive_tree_budget;
+    if (overlay.adaptive_tree_cost_ratio) drafter.adaptive_tree_cost_ratio = *overlay.adaptive_tree_cost_ratio;
+    if (overlay.shared_tree_budget) drafter.shared_tree_budget = *overlay.shared_tree_budget;
+    if (overlay.verify_row_choices) drafter.verify_row_choices = *overlay.verify_row_choices;
+    if (drafter.adaptive_tree_budget > 0 &&
+        (drafter.adaptive_tree_budget >= drafter.tree_budget || !(drafter.adaptive_tree_cost_ratio > 0.0f))) {
+      throw std::runtime_error("runtime profile '" + selected->id +
+                               "': model.dflash2.adaptive_tree_budget must be smaller than tree_budget and needs "
+                               "adaptive_tree_cost_ratio > 0");
+    }
+    if (const auto error = VerifyRowsError(drafter); !error.empty()) {
+      throw std::runtime_error("runtime profile '" + selected->id + "': model.dflash2." + error);
+    }
   }
   if (selected->overlay.model.qwen4_graph_prefill.chunk) {
     candidate.model.qwen4_graph.prefill.chunk = *selected->overlay.model.qwen4_graph_prefill.chunk;

@@ -417,6 +417,30 @@ TEST(VarlenDecoderIOTest, SharedTreeStepsHaveOneQueryBoundAndOneGraph) {
   EXPECT_NE(shared, DecodeGraphKey(2, 7, 16, 0, 0, nullptr, false, 0, /*shared_rows=*/14));
 }
 
+TEST(GraphAnnotationIdsTest, AnExhaustedBudgetReleasesTheGraphThatIdledLongest) {
+  GraphAnnotationIds ids;
+  std::vector<int> released;
+  const auto release = [&](int id) {
+    released.push_back(id);
+    return true;
+  };
+  std::vector<int> assigned;
+  for (size_t shape = 1; shape <= GraphAnnotationIds::kMaxCapturedShapes; ++shape) {
+    assigned.push_back(ids.GetOrReplace({shape}, release)->id);
+  }
+  // Every graph ran a moment ago: replacing one would only move the capture to another shape.
+  EXPECT_EQ(ids.GetOrReplace({1000}, release), nullptr);
+  for (uint64_t use = 0; use < GraphAnnotationIds::kMinIdleUses; ++use) ids.GetOrReplace({1}, release);
+  EXPECT_TRUE(released.empty());
+  // A session that cannot drop graphs keeps all of them.
+  EXPECT_EQ(ids.GetOrReplace({1000}, [](int) { return false; }), nullptr);
+  EXPECT_EQ(ids.size(), GraphAnnotationIds::kMaxCapturedShapes);
+  ASSERT_NE(ids.GetOrReplace({1000}, release), nullptr);
+  EXPECT_EQ(released, (std::vector<int>{assigned[1]}));
+  EXPECT_EQ(ids.GetOrReplace({1}, release)->id, assigned[0]);
+  EXPECT_EQ(ids.size(), GraphAnnotationIds::kMaxCapturedShapes);
+}
+
 TEST(VarlenDecoderIOTest, SelectsOnlyConsumedLogitsRowsInRequestOrder) {
   StepPlan plan;
   RequestStepPlan verified;
