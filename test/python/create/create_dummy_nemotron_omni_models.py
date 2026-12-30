@@ -17,11 +17,6 @@ pixels it passes in and tell which slice each row came from.
                      Each 32x32 block of the image (a 16-pixel patch, pixel-shuffled by 2, as in the
                      published export) is averaged to one row (r, g, b, r + g + b), in row-major
                      block order. Traced for batch 1, as the published export is.
-  video.onnx         pixel_values_videos [frames, 3, H, W] -> image_features [rows, 4]
-                     The RGB frames of a clip, in one run, as the published video export takes
-                     them. Consecutive frames are paired into tubelets in the graph, so the rows of
-                     a pair are (r1 + 2 r2, g1 + 2 g2, b1 + 2 b2, sum of the six): swapped frames
-                     show, and so do frames run one at a time on the image encoder.
   speech.onnx        audio_embeds [1, T, 2], audio_attention_mask [1, T] -> audio_features [T, 4]
                      Each masked frame (a, b) becomes the row (a, b, a + b, a - b).
   embedding.onnx     input_ids [B, L], image_features [N, 4], audio_features [M, 4] -> inputs_embeds [B, L, 4]
@@ -31,14 +26,21 @@ pixels it passes in and tell which slice each row came from.
                      The decoder of create_dummy_llava_models.py: the logits depend on every
                      embedding so far and on its position.
 
-Graphs a test selects with a config overlay, each breaking one assumption of the default ones:
+Graphs a test selects with a config overlay. video.onnx takes the place of vision.onnx the way
+video_overlay.json of the published export does; each of the others breaks one assumption of
+the default graphs:
 
+  video.onnx                  pixel_values_videos [frames, 3, H, W] -> image_features [rows, 4]
+                              The RGB frames of a clip, in one run, as the published video
+                              export takes them. Consecutive frames are paired into tubelets in
+                              the graph, so the rows of a pair are (r1 + 2 r2, g1 + 2 g2,
+                              b1 + 2 b2, sum of the six): swapped frames show, and so do frames
+                              run one at a time on the image encoder.
   vision_rank3.onnx           the image encoder returning [1, rows, 4]
   vision_batched.onnx         pixel_values [N, 3, H, W] in one run, returning [rows, 4]
   vision_batched_rank3.onnx   the same, returning [N, rows of one slice, 4]
   vision_tiles.onnx           pixel_values [1, 3, 64, 64]: an encoder exported for fixed-size tiles
   video_scaled.onnx           the video encoder with a second input, feature_scale [1]
-  video_wide.onnx             a video encoder returning rows of another width, [rows, 5]
   speech_with_image_features.onnx
                               the speech encoder with an extra input named image_features
   embedding_without_image_features.onnx
@@ -89,9 +91,7 @@ def _int64(name, values):
     return numpy_helper.from_array(np.array(values, dtype=np.int64), name)
 
 
-def make_vision(
-    path, *, video=False, batch=1, height="height", width="width", rank3=False, scaled=False, hidden=HIDDEN_SIZE
-):
+def make_vision(path, *, video=False, batch=1, height="height", width="width", rank3=False, scaled=False):
     """Average each POOL x POOL block of a [batch, 3, H, W] tensor and project it to one row.
 
     With `video`, the batch is the frames of a clip and each row is made from a pair of them.
@@ -99,8 +99,6 @@ def make_vision(
     pixels = "pixel_values_videos" if video else "pixel_values"
     weight = VIDEO_WEIGHT if video else IMAGE_WEIGHT
     width_in = weight.shape[0]
-    if hidden != HIDDEN_SIZE:
-        weight = np.concatenate([weight, np.ones((width_in, hidden - HIDDEN_SIZE), np.float32)], axis=1)
     rows_shape = [0, -1, width_in] if rank3 else [-1, width_in]
     nodes = [helper.make_node("AveragePool", [pixels], ["pooled"], kernel_shape=[POOL, POOL], strides=[POOL, POOL])]
     initializers = [numpy_helper.from_array(weight, "weight"), _int64("rows_shape", rows_shape)]
@@ -117,7 +115,7 @@ def make_vision(
     if scaled:
         nodes.append(helper.make_node("Mul", ["projected", "feature_scale"], ["image_features"]))
         inputs.append(helper.make_tensor_value_info("feature_scale", TensorProto.FLOAT, [1]))
-    output_shape = [batch, "rows", hidden] if rank3 else ["rows", hidden]
+    output_shape = [batch, "rows", HIDDEN_SIZE] if rank3 else ["rows", HIDDEN_SIZE]
     graph = helper.make_graph(
         nodes,
         "vision",
@@ -373,8 +371,7 @@ def make_config(output):
             },
             "vision": {
                 "filename": "vision.onnx",
-                "video_filename": "video.onnx",
-                "inputs": {"pixel_values": "pixel_values", "pixel_values_videos": "pixel_values_videos"},
+                "inputs": {"pixel_values": "pixel_values"},
                 "outputs": {"image_features": "image_features"},
             },
             "speech": {
@@ -414,7 +411,6 @@ def main():
     make_vision(path("vision_batched_rank3.onnx"), batch="slices", rank3=True)
     make_vision(path("vision_tiles.onnx"), height=2 * POOL, width=2 * POOL)
     make_vision(path("video_scaled.onnx"), video=True, batch="frames", scaled=True)
-    make_vision(path("video_wide.onnx"), video=True, batch="frames", hidden=HIDDEN_SIZE + 1)
     make_speech(path("speech.onnx"))
     make_speech(path("speech_with_image_features.onnx"), with_image_features=True)
     make_embedding(path("embedding.onnx"), rng)

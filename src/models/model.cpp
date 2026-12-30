@@ -2155,27 +2155,13 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
   if (config->model.type == "marian-ssru")
     return std::make_shared<MarianModel>(std::move(config), ort_env);
   // Omni export: embedding + decoder, plus the vision and speech encoders when the config names
-  // them. NemotronOmniProcessor prepares text and one image; for audio and video, callers feed
-  // pixel_values_videos, audio_embeds, audio_attention_mask and the num_image_tokens/audio_sizes
-  // counts as named tensors.
+  // them. NemotronOmniProcessor prepares text and one image; for audio and video, callers feed the
+  // encoder inputs and the num_image_tokens/audio_sizes counts as named tensors. model.vision is
+  // one encoder: an export takes video on a model created with the config overlay that points
+  // model.vision at its video encoder.
   if (config->model.type == "nemotron_h_omni") {
-    const auto& vision = config->model.vision;
-    const bool has_vision = !vision.filename.empty();
+    const bool has_vision = !config->model.vision.filename.empty();
     const bool has_speech = !config->model.speech.filename.empty();
-    // The video encoder runs in the vision state, which exists only with an image encoder. Loading
-    // this config would accept video input and then answer as if there were none.
-    if (!has_vision && !vision.video_filename.empty()) {
-      throw std::runtime_error(
-          "model.vision.video_filename is set but model.vision.filename is not. nemotron_h_omni runs the video "
-          "encoder alongside the image encoder: set both, or remove video_filename.");
-    }
-    // A request picks its encoder by the name its pixels come under.
-    if (!vision.video_filename.empty() && vision.inputs.pixel_values == vision.inputs.pixel_values_videos) {
-      throw std::runtime_error(
-          "model.vision.inputs.pixel_values and model.vision.inputs.pixel_values_videos are both \"" +
-          vision.inputs.pixel_values + "\". With model.vision.video_filename set, the image and the video encoder " +
-          "need different input names.");
-    }
     return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, has_vision, has_speech);
   }
 

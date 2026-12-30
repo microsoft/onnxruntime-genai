@@ -309,9 +309,7 @@ struct TableRowCompactionDesc {
 // Version 35: DeviceInterface gained GetKeyValueCacheBlockSize.
 // Version 36: DeviceInterface gained UsesInitSessionAllocator, shifting the virtual slots that follow
 //             ShapeInitSessionProviderOptions.
-// Version 37: Config::Model::Vision gained video_filename and inputs.pixel_values_videos, changing the layouts of
-//             Config::Model and Config.
-inline constexpr uint32_t kDeviceInterfaceVersion = 37;
+inline constexpr uint32_t kDeviceInterfaceVersion = 36;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

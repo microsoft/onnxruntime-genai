@@ -1917,8 +1917,6 @@ struct VisionInputs_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "pixel_values") {
       v_.pixel_values = JSON::Get<std::string_view>(value);
-    } else if (name == "pixel_values_videos") {
-      v_.pixel_values_videos = JSON::Get<std::string_view>(value);
     } else if (name == "pixel_position_ids") {
       v_.pixel_position_ids = JSON::Get<std::string_view>(value);
     } else if (name == "image_sizes") {
@@ -2030,8 +2028,6 @@ struct Vision_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename") {
       v_.filename = JSON::Get<std::string_view>(value);
-    } else if (name == "video_filename") {
-      v_.video_filename = JSON::Get<std::string_view>(value);
     } else if (name == "config_filename") {
       v_.config_filename = JSON::Get<std::string_view>(value);
     } else if (name == "adapter_filename") {
@@ -4889,7 +4885,6 @@ void ValidateModelPaths(const Config& config) {
   ValidateConfigPath(m.embedding.filename, "model.embedding.filename");
 
   ValidateConfigPath(m.vision.filename, "model.vision.filename");
-  ValidateConfigPath(m.vision.video_filename, "model.vision.video_filename");
   ValidateConfigPath(m.vision.config_filename, "model.vision.config_filename");
   if (m.vision.adapter_filename.has_value()) {
     ValidateConfigPath(*m.vision.adapter_filename, "model.vision.adapter_filename");

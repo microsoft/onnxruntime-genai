@@ -5,7 +5,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -40,13 +39,7 @@ struct MultiModalLanguageModel : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths, const GeneratorParams& params) const override;
   OrtSession* GetVisionSession() const override { return vision_session_.get(); }
 
-  std::unique_ptr<OrtSession> vision_session_;  // pixel_values, [image_attention_mask], image_sizes -> image_features
-
-  // The video encoder, created on first use from model.vision.video_filename with the vision
-  // session's options. It takes its frames as model.vision.inputs.pixel_values_videos and returns
-  // image_features of the same type and width as the image encoder.
-  OrtSession& GetVideoVisionSession() const;
-
+  std::unique_ptr<OrtSession> vision_session_;     // pixel_values, [image_attention_mask], image_sizes -> image_features
   std::unique_ptr<OrtSession> speech_session_;     // audio_embeds, audio_sizes, audio_projection_mode -> audio_features
   std::unique_ptr<OrtSession> embedding_session_;  // input_ids, image_features, audio_features -> inputs_embeds
   std::unique_ptr<OrtSession> engram_session_;     // input_ids, token history -> engram_embeddings
@@ -69,11 +62,6 @@ struct MultiModalLanguageModel : Model {
   DeviceInterface* vision_device_{};
   DeviceInterface* speech_device_{};
   DeviceInterface* embedding_device_{};
-
- private:
-  OrtEnv* ort_env_{};
-  mutable std::once_flag video_vision_once_;
-  mutable std::unique_ptr<OrtSession> video_vision_session_;
 };
 
 // Base VisionState: runs vision.onnx with a single State::Run() call.
@@ -96,17 +84,16 @@ struct VisionState : State {
   std::unique_ptr<MultiModalFeatures> image_features_;
 };
 
-// NemotronOmniVisionState: the image or the video encoder of a request, picked by input name.
+// NemotronOmniVisionState: the encoder of model.vision, for images or for the frames of a video.
 //
 // The RADIO ViT image export is traced for batch 1 and a single patch grid, so the processor
 // stacks the images into one [N, 3, H, W] tensor and this state runs the encoder N times on
 // [1, 3, H, W] slices, writing each result one after another into the contiguous
 // [total_tokens, hidden] feature buffer the embedding model reads. An encoder with a symbolic
-// batch dimension takes the N slices in one run instead: the video encoder, which takes the RGB
-// frames of a clip as [2 * tubelets, 3, H, W] and pairs consecutive frames itself. Both take
-// three-channel pixels, so the request names its encoder: model.vision.inputs.pixel_values is for
-// the image encoder, model.vision.inputs.pixel_values_videos for the video encoder. Either may
-// return its rows as [rows, hidden] or as [slices, rows, hidden].
+// batch dimension takes the N slices in one run instead: the video encoder that a config overlay
+// swaps in for model.vision, which takes the RGB frames of a clip as [2 * tubelets, 3, H, W] and
+// pairs consecutive frames itself. Either may return its rows as [rows, hidden] or as
+// [slices, rows, hidden].
 struct NemotronOmniVisionState : VisionState {
   using VisionState::VisionState;  // inherit constructor
 
@@ -119,9 +106,7 @@ struct NemotronOmniVisionState : VisionState {
   virtual bool CanBindOffsetViews(const DeviceInterface& device) const { return device.SupportsOffsetTensorViews(); }
 
  private:
-  // Decided by SetExtraInputs from the names of the request's tensors, before any input is bound.
-  OrtSession* session_{};                  // the image or the video encoder
-  const std::string* pixel_name_{};        // the input of session_ that takes the request's pixels
+  // Decided by SetExtraInputs from the request's pixels and what the encoder declares.
   int64_t num_runs_{1};                    // 1, or one run per slice for an encoder traced for batch 1
   std::vector<int64_t> run_output_shape_;  // what each run returns; empty when the request has no image tokens
 };
