@@ -37,6 +37,10 @@ constexpr std::string_view kImageToken = "<image>";
 constexpr std::string_view kImageStartToken = "<img>";
 constexpr std::string_view kImageEndToken = "</img>";
 
+// The name the video encoder of an export gives the frames of a clip. The config overlay that
+// swaps that encoder in for model.vision sets model.vision.inputs.pixel_values to it.
+constexpr std::string_view kVideoFramesName = "pixel_values_videos";
+
 // The model directory carries no processor configuration, so the decode-only workflow is given
 // to ort-extensions inline.
 constexpr char kImageDecoderDefinition[] =
@@ -305,6 +309,7 @@ NemotronOmniProcessor::NemotronOmniProcessor(Config& config, const SessionInfo& 
       throw std::runtime_error("NemotronOmniProcessor: pixel_values must be float, float16 or bfloat16.");
     }
     pixel_values_shape_ = session_info.GetInputShape(config.model.vision.inputs.pixel_values);
+    takes_video_frames_ = config.model.vision.inputs.pixel_values == kVideoFramesName;
     CheckResult(OrtxCreateProcessor(image_decoder_.ToBeAssigned(), kImageDecoderDefinition));
     config.AddMapping(std::string(Config::Defaults::PixelValuesName), config.model.vision.inputs.pixel_values);
   }
@@ -331,6 +336,18 @@ std::unique_ptr<NamedTensors> NemotronOmniProcessor::Process(const Tokenizer& to
   }
   if (!has_vision_) {
     throw std::runtime_error("NemotronOmniProcessor: the model has no vision encoder, so it takes no image.");
+  }
+  // The video encoder pairs consecutive frames, so the one image made here is not an input it
+  // takes, and the request would fail inside the graph.
+  if (takes_video_frames_) {
+    const std::string frames{kVideoFramesName};
+    throw std::runtime_error("NemotronOmniProcessor: model.vision.inputs.pixel_values is \"" + frames +
+                             "\": this model was created with a config overlay that puts its video encoder in the "
+                             "place of model.vision, so it takes the frames of a video and no image. The native "
+                             "processor does not prepare video: pass the frames as " +
+                             frames +
+                             " together with num_image_tokens as named tensors, or create the model without the "
+                             "overlay for images.");
   }
   // The encoder runs on one patch grid per request, and images of different sizes resize to
   // different grids.

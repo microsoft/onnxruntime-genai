@@ -31,8 +31,9 @@ that swaps its video encoder, `video.onnx`, in for `model.vision` and gives
 ```
 
 Apply the overlay to the config before creating the model (`OgaConfigOverlay`). A model created
-that way takes the frames of a video as `pixel_values_videos`; create a second model without the
-overlay for images.
+that way takes the frames of a video as `pixel_values_videos`, passed as a named tensor; create a
+second model without the overlay for images. `ProcessImages` with an image fails on it with an
+error that says so: the video encoder pairs consecutive frames, and one image is not a clip.
 
 ## Graph contracts
 

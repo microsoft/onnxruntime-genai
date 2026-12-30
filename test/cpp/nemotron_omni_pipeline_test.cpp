@@ -648,6 +648,30 @@ TEST(NemotronOmniProcessorTest, RejectsAnEncoderExportedForFixedSizeTiles) {
   ExpectContains(message, "fixed-size tiles is not supported");
 }
 
+// On a model created with the video overlay the processor finds the video encoder where the image
+// encoder was. One image is not a clip, so it is refused here instead of failing in the graph.
+TEST(NemotronOmniProcessorTest, RejectsAnImageForAVideoEncoderSwappedInForTheImageEncoder) {
+  const auto model = LoadModel(kVideoOverlay);
+  const auto processor = model->CreateMultiModalProcessor();
+  const std::string image_path = MODEL_PATH "../images/sheet.png";
+  const std::array<const char*, 1> image_paths{image_path.c_str()};
+  const auto images = LoadImages(image_paths);
+  std::string message;
+  try {
+    processor->Process("1<image>2", images.get(), nullptr);
+  } catch (const std::exception& e) {
+    message = e.what();
+  }
+  ExpectContains(message, "model.vision.inputs.pixel_values is \"pixel_values_videos\"");
+  ExpectContains(message, "it takes the frames of a video and no image");
+  ExpectContains(message, "pass the frames as pixel_values_videos together with num_image_tokens as named tensors");
+
+  // Text needs no encoder, so it still goes through the processor.
+  const auto text = processor->Process("12", nullptr, nullptr);
+  EXPECT_EQ(text->count("input_ids"), 1U);
+  EXPECT_EQ(text->size(), 1U);
+}
+
 TEST(NemotronOmniProcessorTest, ChecksThePixelShapeTheEncoderDeclares) {
   EXPECT_NO_THROW(CheckNemotronOmniPixelShape({1, 3, -1, -1}, 352, 800));
   EXPECT_NO_THROW(CheckNemotronOmniPixelShape({-1, 3, -1, -1}, 352, 800));

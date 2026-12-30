@@ -51,6 +51,7 @@ struct NemotronOmniProcessor : Processor {
  private:
   ort_extensions::OrtxObjectPtr<OrtxProcessor> image_decoder_;
   bool has_vision_{};
+  bool takes_video_frames_{};  // model.vision is a video encoder that a config overlay swapped in
   ONNXTensorElementDataType pixel_values_type_{ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
   std::vector<int64_t> pixel_values_shape_;  // as the vision encoder declares it
 };
