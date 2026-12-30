@@ -127,6 +127,15 @@ struct CacheManager {
   virtual const void* TargetCachePoolKey() const { return nullptr; }
   virtual size_t TargetBlockSize() const { return 0; }
   virtual std::span<const std::shared_ptr<Block>> RequestBlocks(const void*) const { return {}; }
+  // The key and value tensors of a layer that keeps the whole sequence, for a drafter that reads them. They stay at their
+  // addresses.
+  virtual std::pair<OrtValue*, OrtValue*> LayerKeyValueTensors(int) const {
+    throw std::runtime_error("Only a paged cache lets a drafter read the target's keys and values.");
+  }
+  // Takes cache blocks out of the pool for good, for rows that belong to no request.
+  virtual std::vector<int32_t> ReserveScratchBlocks(size_t) {
+    throw std::runtime_error("Only a paged cache has scratch blocks.");
+  }
   virtual void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache>) {}
   virtual bool WindowPrefixSnapshotEnabled() const { return false; }
   virtual std::shared_ptr<const PagedWindowPrefixCheckpoint> CaptureWindowPrefix(
@@ -288,6 +297,12 @@ struct PagedCacheManager : CacheManager {
   size_t TargetBlockSize() const override { return key_value_cache_->BlockSize(); }
   std::span<const std::shared_ptr<Block>> RequestBlocks(const void* request_id) const override {
     return key_value_cache_->RequestBlocks(request_id);
+  }
+  std::pair<OrtValue*, OrtValue*> LayerKeyValueTensors(int layer) const override {
+    return key_value_cache_->LayerKeyValueTensors(layer);
+  }
+  std::vector<int32_t> ReserveScratchBlocks(size_t count) override {
+    return key_value_cache_->ReserveScratchBlocks(count);
   }
   void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> cache) override {
     key_value_cache_->InitializeSnapshotCache(std::move(cache));

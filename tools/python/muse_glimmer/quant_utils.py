@@ -143,6 +143,26 @@ def unpack_sm80(packed: torch.Tensor, n: int, k: int, bits: int) -> torch.Tensor
     return codes.reshape(n, k // 32, 4 * bits)
 
 
+def fp4_prepack_supported(n: int, k: int) -> bool:
+    """Whether a MatMulBlockQuantizedFp4Weight with BF16 activations may have weight_prepacked=1."""
+    return n % 16 == 0 and k % 128 == 0
+
+
+def prepack_fp4(codes: torch.Tensor) -> torch.Tensor:
+    """E2M1 codes [N, K / 2] (low nibble first) -> the order of weight_prepacked=1, same shape: [N / 4, K / 128, 4, 64] bytes,
+    and in every 32-bit word the 2-bit fields of the lower and the upper half alternate."""
+    n, row_bytes = codes.shape
+    words = codes.contiguous().numpy().view("<u4").reshape(n // 4, 4, row_bytes // 64, 16).transpose(0, 2, 1, 3)
+
+    def spread(half):  # eight 2-bit fields to every other field of a word
+        half = (half | half << 8) & 0x00FF00FF
+        half = (half | half << 4) & 0x0F0F0F0F
+        return (half | half << 2) & 0x33333333
+
+    words = spread(words & 0xFFFF) | spread(words >> 16) << 2
+    return torch.from_numpy(words.reshape(n, row_bytes // 4).view("u1").copy())
+
+
 def dequantize_blockwise(packed: torch.Tensor, scales: torch.Tensor, bits: int) -> torch.Tensor:
     if bits == 4:
         q = torch.stack(((packed & 15), (packed >> 4)), dim=-1).flatten(-2).int() - 8

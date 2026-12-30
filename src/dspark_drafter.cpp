@@ -394,7 +394,8 @@ void DsparkPackedDecodeViews::InitializeFixedSingleRequest(DeviceInterface* devi
 void DsparkPackedDecodeViews::InitializeDynamicSingleDecode(DeviceInterface* device,
                                                             size_t block_size,
                                                             size_t num_spec,
-                                                            size_t top_k) {
+                                                            size_t top_k,
+                                                            bool ids_per_block) {
   if (!device || !device->SupportsOffsetTensorViews()) return;
   constexpr auto int32_type = Ort::TypeToTensorType<int32_t>;
   const size_t fixed_tokens = 2 * block_size;
@@ -411,7 +412,10 @@ void DsparkPackedDecodeViews::InitializeDynamicSingleDecode(DeviceInterface* dev
   const std::array<int64_t, 1> block_shape{static_cast<int64_t>(block_size)};
   const std::array<int64_t, 1> one_shape{1};
   const std::array<int64_t, 1> two_shape{2};
-  fixed_input_ids = make_view(base, block_size * sizeof(int64_t), block_shape, Ort::TypeToTensorType<int64_t>);
+  const std::array<int64_t, 2> ids_shape{1, static_cast<int64_t>(block_size)};
+  fixed_input_ids = make_view(base, block_size * sizeof(int64_t),
+                              ids_per_block ? std::span<const int64_t>(ids_shape) : std::span<const int64_t>(block_shape),
+                              Ort::TypeToTensorType<int64_t>);
   fixed_block_row_index = make_view(base + 2 * block_size, block_size * sizeof(int32_t), block_shape, int32_type);
   fixed_anchor_row_index = make_view(base + 3 * block_size, sizeof(int32_t), one_shape, int32_type);
   fixed_cumulative_sequence_lengths = make_view(base + 3 * block_size + 4, 2 * sizeof(int32_t), two_shape, int32_type);

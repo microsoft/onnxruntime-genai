@@ -274,6 +274,23 @@ def test_unpacking_inverts_the_sm80_layout(tool, bits):
     assert torch.equal(quant_utils.unpack_sm80(packed, n, k, bits), codes)
 
 
+def test_prepacked_fp4_codes_have_the_order_of_the_operator(tool):
+    """weight_prepacked=1 of MatMulBlockQuantizedFp4Weight: runs of 64 bytes from four columns alternate, and so do the 2-bit
+    fields of the two halves of every 32-bit word."""
+    n, k = 16, 384
+    codes = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=torch.Generator().manual_seed(0)).numpy()
+    prepacked = tool("quant_utils").prepack_fp4(torch.from_numpy(codes)).numpy().tobytes()
+    assert len(prepacked) == codes.size
+    for column in range(n):
+        for word in range(k // 8):
+            plain = int.from_bytes(codes[column, 4 * word : 4 * word + 4].tobytes(), "little")
+            fields = [plain >> 2 * i & 3 for i in range(16)]
+            want = sum(fields[i] << 4 * i | fields[i + 8] << 4 * i + 2 for i in range(8))
+            run, offset = divmod(word, 16)
+            at = 4 * (64 * (column // 4 * (k // 128) + run) + 16 * (column % 4) + offset)
+            assert int.from_bytes(prepacked[at : at + 4], "little") == want
+
+
 @pytest.mark.parametrize("recipe", [{}, {"fused_swiglu": True}, {"packed_gate": False}, {"attn_qkv": 16, "mlp_up": 8}])
 def test_every_module_gets_the_weight_that_its_projection_applies(tiny_decoder, tool, recipe):
     package, reader = tiny_decoder("package", **recipe), tool("package_weights")

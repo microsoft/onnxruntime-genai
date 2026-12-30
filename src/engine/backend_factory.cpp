@@ -365,6 +365,16 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
   }
   if (dflash2_drafter) {
     dflash2_drafter->SetElasticSessionKey(model.get());
+    if (const auto layers = dflash2_drafter->TargetCacheLayers(); !layers.empty()) {
+      std::vector<std::pair<std::string, OrtValue*>> tensors;
+      for (const int layer : layers) {
+        const auto [key, value] = cache_manager->LayerKeyValueTensors(layer);
+        tensors.emplace_back("target_key." + std::to_string(layer), key);
+        tensors.emplace_back("target_value." + std::to_string(layer), value);
+      }
+      dflash2_drafter->UseTargetCache(std::move(tensors), cache_manager->ReserveScratchBlocks(dflash2_max_batch_size),
+                                      cache_manager->Snapshot().total_blocks);
+    }
   }
   cache_manager->InitializeSnapshotCache(snapshot_cache);
   if (dflash2_drafter && dflash2_cache.prefix_reuse == DraftPrefixReuse::TargetBlocks &&

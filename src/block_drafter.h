@@ -49,6 +49,10 @@ size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
                               size_t sequence_length_after_step, size_t sequence_limit,
                               size_t remaining_turn_tokens_after_step);
 
+// Rows of the draft block that a causal drafter computes for at most `max_drafts` draft tokens: the first 4 or 8 rows if
+// they hold the anchor and these tokens, else all `block_size` rows.
+size_t BlockDrafterBlockRows(size_t block_size, size_t max_drafts) noexcept;
+
 size_t BlockDrafterGraphBlockTableColumnLimit(size_t context_length, size_t paged_block_size,
                                               size_t query_block_size);
 
@@ -201,6 +205,9 @@ struct BlockDrafter {
     // Callers that verify adaptive-width proposals (AdaptiveDraftBuckets) opt in; others always receive the full
     // greedy path.
     bool adaptive_draft_width{};
+    // The most tokens the caller verifies, or 0 for no limit. A drafter whose graph takes blocks of any length then computes
+    // a short one and proposes fewer tokens than num_draft_tokens.
+    size_t max_drafts{};
   };
 
   BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size, size_t num_blocks,
@@ -216,6 +223,21 @@ struct BlockDrafter {
   void ShrinkTargetMappedPrefixIfIdle() noexcept;
 
   void SetPinnedBlockTableWidth(bool pinned) noexcept { pin_block_table_width_ = pinned; }
+
+  // The layers of the target whose paged KV cache the drafter reads: its graph has the inputs target_key.<layer> and
+  // target_value.<layer>, and target_past_sequence_lengths, target_cumulative_sequence_lengths, target_block_table and
+  // target_attention_metadata, which describe one sequence per draft block.
+  std::vector<int> TargetCacheLayers() const;
+  // Must be called before the first step if TargetCacheLayers() is not empty. A block's rows are appended behind the
+  // request's committed ones: into its last cache block, whose free rows the next verify step overwrites, and from there into
+  // one of `scratch_blocks` (one per request of a step), which belong to no request. Feeds then need `target_blocks`.
+  void UseTargetCache(std::vector<std::pair<std::string, OrtValue*>> tensors, std::vector<int32_t> scratch_blocks,
+                      size_t max_block_table_columns);
+  bool ReadsTargetCache() const noexcept { return !target_scratch_blocks_.empty(); }
+
+  // Inputs that every step binds as they are, such as the KV cache of the target for layers that read it. The values stay at
+  // their addresses and outlive the drafter. Call this before the first step.
+  void SetExternalInputs(std::vector<std::pair<std::string, OrtValue*>> inputs) { external_inputs_ = std::move(inputs); }
 
   static size_t BytesPerBlock(const Config& config, size_t paged_block_size,
                               ONNXTensorElementDataType cache_type);
@@ -338,6 +360,9 @@ struct BlockDrafter {
   void EnsureVmmBlocksMapped(size_t end_block);
   Tensor& StepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
                      ONNXTensorElementDataType type, const std::vector<int64_t>& shape);
+  void Upload(std::unique_ptr<Tensor>& slot, const std::vector<int64_t>& shape, std::span<const int32_t> values);
+  void FillTargetBlockTable(std::span<const Feed> feeds, std::span<const size_t> block_feed_indices, size_t block_rows,
+                            size_t columns, std::vector<int32_t>& table) const;
   DeviceSpan<uint8_t> Staging(Tensor& tensor);
   void ReleaseCapturedGraphs() noexcept;
 
@@ -347,6 +372,7 @@ struct BlockDrafter {
   size_t num_blocks_{};
   size_t context_window_{};
   bool has_q_row_map_{true};
+  bool any_block_rows_{};  // the graph takes draft blocks of any length, as input_ids of rank 2
   size_t ring_blocks_{};
   size_t max_requests_{};
   size_t query_spill_blocks_{};
@@ -373,6 +399,13 @@ struct BlockDrafter {
     std::unique_ptr<Tensor> past_sequence_lengths;
     std::unique_ptr<Tensor> block_table;
     std::unique_ptr<Tensor> attention_metadata;
+    std::unique_ptr<Tensor> target_cumulative_sequence_lengths;
+    std::unique_ptr<Tensor> target_past_sequence_lengths;
+    std::unique_ptr<Tensor> target_block_table;
+    std::unique_ptr<Tensor> target_attention_metadata;
+    std::vector<int32_t> last_target_block_table;
+    size_t last_target_block_table_columns{};
+    size_t last_target_block_table_generation{};
     std::unique_ptr<Tensor> candidate_ids;
     std::unique_ptr<Tensor> scores;
     DsparkPackedDecodeViews packed_views;
@@ -392,6 +425,9 @@ struct BlockDrafter {
   bool last_run_was_graph_warmup_{};
   GraphAnnotationIds graph_ids_;
   size_t buffer_generation_{};
+  std::vector<std::pair<std::string, OrtValue*>> external_inputs_;
+  std::vector<int32_t> target_scratch_blocks_;
+  size_t max_target_block_table_columns_{};
   std::vector<int32_t> free_blocks_;
   std::unordered_map<const Request*, RequestState> requests_;
   size_t admission_misses_{};

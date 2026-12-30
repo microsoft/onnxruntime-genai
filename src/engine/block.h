@@ -126,6 +126,9 @@ struct BlockPool {
   // used via Block::AddSlot() as the tokens are actually written to the cache.
   std::vector<std::shared_ptr<Block>> ReserveBlocks(size_t num_slots);
 
+  // Shrinks an unused pool by its last `count` blocks and returns the id of the first of them.
+  size_t Withdraw(size_t count);
+
   void AddRef(std::span<const std::shared_ptr<Block>> blocks);
   void AddRef(const std::shared_ptr<Block>& block);
   void Release(const std::shared_ptr<Block>& block);
@@ -160,7 +163,7 @@ struct BlockPool {
       bool require_references) const;
 
   const size_t block_size_;
-  const size_t capacity_;
+  size_t capacity_;
   std::vector<std::shared_ptr<Block>> blocks_;
   // Preallocated scratch for allocation-free duplicate detection in validated publication.
   // Validation mutates this scratch even through const methods and therefore relies on the

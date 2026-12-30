@@ -19,6 +19,10 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
   scales of an older source package in a copy of its weights.
 - With `fused_swiglu`, each MLP gate/up projection applies the SwiGLU itself (`MatMulNBits` `activation="swiglu"`,
   gate and up rows interleaved in blocks of 4), which saves a kernel per layer and step.
+- `"nvfp4_weights"` in the recipe replaces the INT4 weights of the decoder and the LM head by NVFP4 ones
+  (`MatMulBlockQuantizedFp4Weight`, blocks of 16), from a directory with `layer_<i>.safetensors` and `lm_head.safetensors`
+  in the layout of the official NVFP4 checkpoint. Both formats read 4.5 bits per weight. The BF16 projections are stored in
+  the order of `weight_prepacked=1`, which the decode kernel unpacks fastest.
 - `SandwichNorm` fuses each post-sublayer norm, the residual add and the next pre-sublayer norm, with FP32 `1 + w`
   scales.
 - `PagedAttention` applies the QK norms and RoPE, reads the output gate in place from the packed projection
@@ -54,8 +58,9 @@ requests).
 | `build_package.py` | Builds a package from the checkpoint: decoder, embedding, tokenizer files and `genai_config.json` (`--config-only` rewrites only the config, see below; `--dflash2` adds the drafter) |
 | `build_dflash2.py` | Exports the DFlash 2 drafter (`dflash2.onnx`), or a UBTree drafter (`ubtree.onnx`), into a package built with its `aux_layers` |
 | `build_ubtree_package.py` | Derives a draft-tree package from a `--dflash2` package: `tree_parent_ids` in `model.onnx`, the tree settings in `genai_config.json` and, with `--drafter`, a UBTree drafter (otherwise it keeps the source's drafter); the other files are hard-linked, unless the INT4 scales need rounding |
+| `build_scratch_drafter.py` | Puts a UBTree drafter that was trained from random weights (`MuseScratchDraftModel`: narrow layers, some of which read the target's KV cache, and an LM head for part of the vocabulary) into a tree package, INT4 or NVFP4 |
 | `onnx_graph.py` | ONNX graph, external-data and checkpoint helpers shared by the builders |
-| `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, short INT4 scales, MSE scale search and SM80 prepacking |
+| `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, short INT4 scales, MSE scale search, SM80 prepacking and the prepacked order of NVFP4 codes |
 | `gptq.py` | Sequential GPTQ INT4 codes per layer group, calibrated on prose, code and model-written replies |
 | `kv_calibrate.py` | Per-channel INT8 (or, with `--qmax 7 --layers global`, INT4) KV cache scales from model-written replies |
 | `lm_head_gptq.py` | GPTQ INT4 codes of the LM head from the Hessian of its FP16 input (`lm_head_codes`) |
@@ -91,6 +96,9 @@ python build_package.py --out <package> --recipe '{"int4_weights": "'$W'/gptq_in
 python build_ubtree_package.py --source <dflash2 package> --out <tree package>
 python build_ubtree_package.py --source <dflash2 package> --out <ubtree package> \
     --drafter /data/models/Muse-Glimmer-1.5-30B-UBTree
+# A UBTree drafter trained from random weights; the package has to be built with the drafter's feature layers as "aux_layers"
+python build_scratch_drafter.py --base <tree package> --drafter <checkpoint> --head-rows <checkpoint>/head_rows.npy \
+    --out <package> --rounding qat [--config-from <package whose Engine settings to use>]
 # 31 nodes in 32 verify rows, always the full tree
 python build_ubtree_package.py --source <dflash2 package> --out <32-row package> \
     --tree-budget 31 --max-verify-rows 32 --adaptive-tree-budget 0

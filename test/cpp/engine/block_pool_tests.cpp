@@ -140,6 +140,17 @@ TEST(BlockPoolTest, FailedMultiBlockAllocationLeavesPoolUnchanged) {
   EXPECT_EQ(pool.Size(), 2u);
 }
 
+TEST(BlockPoolTest, WithdrawnBlocksAreNeverAllocated) {
+  BlockPool pool(kBlockSize, /*num_blocks=*/4);
+  EXPECT_THROW(pool.Withdraw(4), std::logic_error);
+  EXPECT_EQ(pool.Withdraw(1), 3u);
+  EXPECT_EQ(pool.Capacity(), 3u);
+  const auto blocks = pool.AllocateBlocks(3 * kBlockSize);
+  for (const auto& block : blocks) EXPECT_LT(block->Id(), 3u);
+  EXPECT_THROW(pool.AllocateBlocks(1), std::runtime_error);
+  EXPECT_THROW(pool.Withdraw(1), std::logic_error);  // the pool is in use
+}
+
 // ---------------------------------------------------------------------------------------------
 // BlockPool: free
 // ---------------------------------------------------------------------------------------------

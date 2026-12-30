@@ -129,7 +129,9 @@ struct DsparkPackedDecodeViews {
 
   // Allocates packed single-request input/output views for dynamic-width CUDA graph drafters
   // (such as DSpark), with per-token-count `q_row_map` / `qkv_row_map` tensor views.
-  void InitializeDynamicSingleDecode(DeviceInterface* device, size_t block_size, size_t num_spec, size_t top_k);
+  // `ids_per_block`: fixed_input_ids has the shape [1, block_size] instead of [block_size].
+  void InitializeDynamicSingleDecode(DeviceInterface* device, size_t block_size, size_t num_spec, size_t top_k,
+                                     bool ids_per_block = false);
 
   bool CanPackSingleDecode(size_t served_count, size_t block_feed_count, size_t num_block_rows,
                            size_t block_size, size_t num_tokens, bool fixed_graph_step,
