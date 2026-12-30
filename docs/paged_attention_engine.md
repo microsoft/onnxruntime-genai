@@ -1214,16 +1214,29 @@ The effective draft limit is also at most `state_update_capacity - 1` for fixed-
 and at most the paged KV per-request query limit minus one when that limit is nonzero. Both
 limits count the mandatory anchor in the target query.
 
-To qualify greedy parity on a Qwen3.8-27B INT4 UBTree export, set
+Greedy tree verification is lossless except at near-ties. A verification row runs through wider
+kernels than a one-token decode (matrix products over all packed rows, tree attention), so its logits
+can differ from the linear ones by a few steps of the logits data type even though the committed KV and
+recurrent state are correct. When the top two tokens are that close, either can win, as they can when a
+target-only request runs at another batch size or with CUDA graph capture turned on. On H200, the
+top-two margin of a Qwen3.8-27B INT4 target differs between linear and tree verification by about one
+FP16 step (0.016) on average over 1,024 generated tokens. Without drafts, it differs as much between
+batch sizes 1 and 4.
+
+To qualify a Qwen3.8-27B INT4 UBTree export, set
 `ORTGENAI_UBTREE_CUDA_MODEL` to the package directory and run
 `python -m pytest test/python/test_onnxruntime_genai_hybrid_engine.py -k ubtree_cuda`.
-The test uses the same decoder with and without the drafter, for one and four
-requests and with CUDA graph capture off and on. If it diverges, rerun with
-`ORT_GENAI_TRACE_SPECULATIVE=1` and `pytest -s`. Compare `ubtree_target_row`
-records at the same absolute `position` after the matching prefix. `node=-1`
-denotes a linear row; `node>=0` is the packed verifier node. The logits and
-`past` fields show whether the difference appears within a verification step
-or on the next step after committing the accepted path.
+The test runs the same decoder with and without the drafter, for one and four
+requests and with CUDA graph capture off and on, and compares the target row
+behind every generated token. Different tokens pass only as a rounding-level tie
+in both runs, and the average difference of the winner's lead on the other rows is
+bounded as well, so corrupted state fails even while the tokens still agree. Each
+case has to compare the row of an accepted draft and a row of a later step, which
+reads the state that the tree committed. The rows come from the
+`ubtree_target_row` records of `ORT_GENAI_TRACE_SPECULATIVE=1`: `position` is
+absolute, `node=-1` denotes a linear row and `node>=0` the packed verifier node,
+and `past` shows whether a difference appears within a verification step or on the
+next step after committing the accepted path.
 
 Report same-weight prefill separately from decode throughput. Run the Engine
 benchmark's `long_prefill` scenario at `prompt_length_k=32`, `concurrency=1`
@@ -1231,14 +1244,21 @@ and `generation_tokens=1` for exports from the same target checkpoint, with
 identical quantization and session settings, differing only in the tree
 input. Disable the drafter and `engine.dynamic_batching.prefix_caching` in
 both benchmark configurations. Compare the actual prompt lengths, generated
-token IDs, and median TTFT rather than comparing full request times. The
-tree-enabled graph still feeds `tree_parent_ids` on linear steps; CUDA builds
-of ORT that select GatedDeltaNet's tree kernel by input presence will use that
-kernel even for prefill-only batches in this comparison.
+token IDs, and median TTFT rather than comparing full request times.
 
-With CUDA GatedDeltaNet kernels that select tree mode whenever `tree_parent_ids` is bound,
-tree-enabled hybrid targets use sequential recurrence even for linear prefill rows and do not
-use the chunked GatedDeltaNet prefill path.
+The tree-enabled graph feeds `tree_parent_ids` on linear steps too, with every row `-2`. Whether prefill
+then keeps the linear kernels depends on the ONNX Runtime build. In eager steps, which include prefill,
+the CUDA operators can treat such an input as absent: PagedAttention does, and GatedDeltaNet does in
+builds with microsoft/onnxruntime#34735. VarlenCausalConvWithState needs microsoft/onnxruntime#34822,
+which is not part of ONNX Runtime yet; without it, the convolution runs its slower tree kernel on every
+prefill chunk. Median TTFT on H200 for Qwen3.8-27B INT4 with 1,024-token chunks, where the last column
+was measured with both patches applied:
+
+| Prompt | No tree input | Tree input, before #34735 | Tree input, with #34735 | Tree input, #34735 and #34822 patches |
+|---|---|---|---|---|
+| 2K | 247 ms | 787 ms | 298 ms | 250 ms |
+| 8K | 1,036 ms | 3,181 ms | 1,231 ms | 1,044 ms |
+| 32K | 4,794 ms | 13,382 ms | 5,573 ms | 4,842 ms |
 
 Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
 matching greedy children or performing multi-draft residual rejection sampling across sibling

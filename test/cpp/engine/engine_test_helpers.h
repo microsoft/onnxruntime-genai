@@ -115,6 +115,12 @@ inline std::shared_ptr<Model> LoadSyntheticCompositeMtpModel() {
   return CreateModel(GetOrtEnv(), std::move(config));
 }
 
+// Loads the tiny checked-in paged decoder that executes tree_parent_ids on CPU. Its next token depends on the
+// tokens and positions of a row's committed prefix and ancestors, so the output exposes a wrong tree input.
+inline std::shared_ptr<Model> LoadSyntheticTreeModel() {
+  return CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-tree");
+}
+
 inline void PrepareRequestStep(const std::shared_ptr<Model>& model,
                                RequestStepPlan entry) {
   if (entry.unprocessed_token_count == 0) {

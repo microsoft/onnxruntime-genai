@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import logging
 import os
@@ -195,6 +197,12 @@ def ubtree_cuda_package(monkeypatch):
     return model_dir
 
 
+# Verification rows run wider kernels than one-token decode, so equal state still gives logits a few FP16 steps apart.
+_MAX_TIE_STEPS = 8
+_MAX_MEAN_ERROR_STEPS = 4
+_UBTREE_MAX_NEW_TOKENS = 64
+
+
 def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
     config = og.Config(model_dir)
     config.clear_providers()
@@ -216,9 +224,9 @@ def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
         ]
     )
     engine = og.Engine(model)
-    max_new_tokens = 64
+    max_new_tokens = _UBTREE_MAX_NEW_TOKENS
     sinks = {}
-    ordered_sinks = []
+    results = []
     for prompt in prompts:
         ids = tokenizer.encode(prompt)
         options = og.RequestOptions()
@@ -230,27 +238,150 @@ def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
         turn.set_do_sample(False)
         turn.set_max_generated_tokens(max_new_tokens)
         request.begin_turn(np.asarray(ids, dtype=np.int32), turn)
-        ordered_sinks.append(sink)
+        results.append((len(ids), sink))
     _run(engine, sinks, max_steps=1024, event_capacity=batch_size * max_new_tokens)
     stats = engine.get_speculative_stats()
     assert stats["dflash2_failures"] == stats["dflash2_disables"] == 0
     assert bool(stats["rounds"]) == drafting, stats
-    return [sink.tokens for sink in ordered_sinks]
+    return [(prompt_length, sink.tokens) for prompt_length, sink in results]
+
+
+def _target_rows(trace, results):
+    """The traced target row behind every generated token of each request, in request order.
+
+    A turn that ends early also keeps the row that picked its stop token, which the Engine does not emit.
+    """
+    traced = {}
+    for line in trace.splitlines():
+        _, found, record = line.partition("SpeculativeTrace ")
+        if found and '"ubtree_target_row"' in record:
+            row = json.loads(record)
+            traced.setdefault(row["request"], []).append(row)
+    remaining = list(traced.values())
+    ordered = []
+    for prompt_length, tokens in results:
+        rows = next(
+            rows
+            for rows in remaining
+            if rows[0]["position"] == prompt_length
+            and [row["target"] for row in rows[: len(tokens)]] == tokens[: len(rows)]
+        )
+        remaining.remove(rows)
+        assert [row["position"] for row in rows] == list(range(prompt_length, prompt_length + len(rows)))
+        count = min(len(tokens) + 1, _UBTREE_MAX_NEW_TOKENS)
+        assert len(rows) >= count
+        ordered.append(rows[:count])
+    return ordered
+
+
+def _assert_rows_match_up_to_ties(reference, drafted, label):
+    """Compare target rows up to the first different token, which must be a rounding-level tie of the same two tokens.
+
+    On the rows before it, the winner's lead over the runner-up has to match too, whichever token the runner-up is. Returns
+    the compared rows of `drafted`.
+    """
+
+    def steps(row):
+        return (row["target_logit"] - row["runner_up_logit"]) / float(np.spacing(np.float16(row["target_logit"])))
+
+    errors = []
+    compared = []
+    for expected, actual in itertools.zip_longest(reference, drafted):
+        assert expected and actual, f"{label}: {len(reference)} target-only rows, {len(drafted)} UBTree rows"
+        where = f"{label}, position {expected['position']}: target-only={expected}, UBTree={actual}"
+        compared.append(actual)
+        if expected["target"] != actual["target"]:
+            assert (expected["target"], expected["runner_up"]) == (actual["runner_up"], actual["target"]), where
+            assert max(steps(expected), steps(actual)) <= _MAX_TIE_STEPS, where
+            break
+        errors.append(abs(steps(expected) - steps(actual)))
+    assert compared, f"{label}: no comparable rows"
+    if errors:
+        error = np.mean(errors)
+        assert error <= _MAX_MEAN_ERROR_STEPS, f"{label}: mean margin error of {error:.1f} FP16 steps"
+    return compared
+
+
+def _cover_a_tree_commit(rows):
+    """Whether `rows` has the row of an accepted draft and a row of a later step, which reads the state it left."""
+    drafts = [row["past"] for row in rows if row["node"] > 0]
+    return bool(drafts) and rows[-1]["past"] > min(drafts)
+
+
+def _row(target, runner_up, runner_up_logit=24.0, position=0, *, node=-1, past=0):
+    return {
+        "position": position,
+        "past": past,
+        "node": node,
+        "target": target,
+        "target_logit": 25.0,
+        "runner_up": runner_up,
+        "runner_up_logit": runner_up_logit,
+    }
+
+
+_TIE = 25.0 - 1 / 64  # one FP16 step below 25
+
+
+@pytest.mark.parametrize(
+    ("reference", "drafted", "matches"),
+    [
+        ([_row(1, 2), _row(3, 4, _TIE), _row(5, 6)], [_row(1, 2), _row(4, 3, _TIE)], True),
+        ([_row(3, 4, _TIE)], [_row(4, 3, _TIE)], True),
+        ([_row(1, 2), _row(3, 4)], [_row(1, 2)], False),
+        ([_row(1, 2), _row(3, 4, _TIE)], [_row(1, 2), _row(5, 3, _TIE)], False),
+        ([_row(3, 4)], [_row(4, 3, _TIE)], False),
+        ([_row(1, 2)], [_row(1, 2, _TIE)], False),
+        ([_row(1, 2), _row(1, 2)], [_row(1, 2), _row(1, 3, _TIE)], False),
+        ([_row(1, 2)], [_row(1, 3)], True),
+    ],
+    ids=[
+        "tie",
+        "first_row_tie",
+        "truncated",
+        "unrelated_winner",
+        "not_a_tie",
+        "margin_error",
+        "margin_error_with_another_runner_up",
+        "another_runner_up",
+    ],
+)
+def test_ubtree_row_comparison_accepts_only_ties(reference, drafted, matches):
+    with contextlib.nullcontext() if matches else pytest.raises(AssertionError):
+        _assert_rows_match_up_to_ties(reference, drafted, "request")
+
+
+@pytest.mark.parametrize(
+    ("rows", "covers"),
+    [
+        ([(5, 0), (5, 1), (7, 0)], True),
+        ([(5, 0), (5, 2), (7, -1)], True),
+        ([(5, 0), (5, 1)], False),
+        ([(5, 0), (6, 0)], False),
+        ([(5, -1), (6, -1)], False),
+    ],
+    ids=["tree_after_tree", "linear_after_tree", "no_later_step", "no_accepted_draft", "linear"],
+)
+def test_ubtree_rows_cover_a_commit_only_with_a_later_step(rows, covers):
+    assert _cover_a_tree_commit([_row(1, 2, past=past, node=node) for past, node in rows]) == covers
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "captured"])
 @pytest.mark.parametrize("batch_size", [1, 4])
-def test_ubtree_cuda_long_prompt_matches_target_only(ubtree_cuda_package, capture, batch_size):
-    reference = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting=False)
-    drafted = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting=True)
-    assert len(reference[0]) == 64, "the long target-only prompt did not exercise all 64 tokens"
-    for request, (expected, actual) in enumerate(zip(reference, drafted, strict=True)):
-        for index in range(max(len(expected), len(actual))):
-            target = expected[index] if index < len(expected) else "<end>"
-            tree = actual[index] if index < len(actual) else "<end>"
-            assert target == tree, (
-                f"request {request}, generated token {index + 1}: target-only={target}, UBTree={tree}"
-            )
+def test_ubtree_cuda_long_prompt_matches_target_only(ubtree_cuda_package, monkeypatch, capfd, capture, batch_size):
+    monkeypatch.setenv("ORT_GENAI_TRACE_SPECULATIVE", "1")
+    rows = []
+    for drafting in (False, True):
+        capfd.readouterr()
+        results = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting)
+        rows.append(_target_rows(capfd.readouterr().out, results))
+        # A drafted run may stop early where a stop token ties; the comparison decides whether it does.
+        assert drafting or len(results[0][1]) == _UBTREE_MAX_NEW_TOKENS, "the long prompt did not exercise every token"
+    compared = [
+        _assert_rows_match_up_to_ties(reference, drafted, f"request {request}")
+        for request, (reference, drafted) in enumerate(zip(*rows, strict=True))
+    ]
+    assert any(map(_cover_a_tree_commit, compared)), "every request tied before a step that reads a committed tree"
 
 
 def _request(engine, prompt, max_new_tokens, sinks):
