@@ -292,6 +292,56 @@ TEST_F(StandardPositionInputsTest, RotaryHistoryRetainsImageCoordinatesThroughDe
       EXPECT_EQ(values[plane * 16 + token], static_cast<int64_t>(token));
 }
 
+TEST_F(StandardPositionInputsTest, ChunkedImagePromptMatchesSinglePassForEveryChunkSize) {
+  UseRotaryPositionHistory();
+  auto positions = CreatePositionInputs();
+  auto* qwen = dynamic_cast<Qwen2VLPositionInputs*>(positions.get());
+  ASSERT_NE(qwen, nullptr);
+  auto grid = OrtValue::CreateTensor<int64_t>(model_->allocator_cpu_, std::array<int64_t, 2>{2, 3});
+  const std::array<int64_t, 6> dimensions{1, 2, 2, 1, 1, 2};
+  std::copy(dimensions.begin(), dimensions.end(), grid->GetTensorMutableData<int64_t>());
+  qwen->SetGridTensors(std::make_shared<Tensor>(std::move(grid)), {}, {});
+  positions->Add();
+
+  auto prompt = Tokens(std::array<int32_t, 12>{5, 6, 7, 7, 7, 7, 5, 6, 7, 7, 5, 5});
+  auto next_token = Tokens(std::array<int32_t, 1>{9});
+  const int length = static_cast<int>(prompt.size());
+
+  // Prompt positions as [3, length], then the first decode position, then the rotary history.
+  auto run = [&](int chunk_size) {
+    positions->RewindTo(0);
+    if (chunk_size < length)
+      qwen->PrepareChunkedPrompt(prompt);
+    std::vector<int64_t> result(3 * length);
+    for (int start = 0; start < length; start += chunk_size) {
+      const int count = std::min(chunk_size, length - start);
+      positions->Update(prompt.subspan(start, count), start + count, count);
+      auto* chunk = state_->GetInput("position_ids");
+      EXPECT_EQ(chunk->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{3, 1, count}));
+      for (int dim = 0; dim < 3; ++dim)
+        std::copy_n(chunk->GetTensorData<int64_t>() + dim * count, count, result.begin() + dim * length + start);
+    }
+    positions->Update(next_token, length + 1, 1);
+    result.push_back(state_->GetInput("position_ids")->GetTensorData<int64_t>()[0]);
+    const auto* history = positions->GetRotaryPositionIds()->GetTensorData<int64_t>();
+    result.insert(result.end(), history, history + 3 * params_->search.max_length);
+    return result;
+  };
+
+  const auto single_pass = run(length);
+  EXPECT_EQ(single_pass[length], 0);
+  EXPECT_EQ(single_pass[length + 4], 3);
+  for (int chunk_size = 1; chunk_size < length; ++chunk_size) {
+    SCOPED_TRACE(chunk_size);
+    EXPECT_EQ(run(chunk_size), single_pass);
+  }
+
+  // A rewind drops what is left of an interrupted prompt.
+  positions->RewindTo(0);
+  qwen->PrepareChunkedPrompt(prompt);
+  positions->Update(prompt.subspan(0, 4), 4, 4);
+  EXPECT_EQ(run(length), single_pass);
+}
 TEST_F(StandardPositionInputsTest, MtpCoordinatesComeFromMainHistoryNotTextOnlyTokenIndices) {
   UseRotaryPositionHistory();
   auto positions = CreatePositionInputs();
