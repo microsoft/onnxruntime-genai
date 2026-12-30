@@ -574,7 +574,7 @@ TEST_F(SchedulerContractTest, SharedTreeBudgetMakesUnevenVerifyStepsCapturable) 
     size_t first, second;
     size_t shared_rows;
   };
-  for (const auto& test : {Case{true, 1, 5, 8}, Case{true, 4, 2, 8}, Case{true, 1, 4, 0}, Case{false, 1, 5, 0}}) {
+  for (const auto& test : {Case{true, 1, 5, 8}, Case{true, 4, 2, 8}, Case{true, 1, 4, 0}, Case{false, 1, 3, 0}}) {
     auto model = LoadSyntheticPagedModel();
     model->config_->model.dflash2.shared_tree_budget = test.shared;
     model->config_->model.dflash2.max_verify_rows = 8;
