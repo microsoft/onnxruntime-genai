@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -159,6 +160,9 @@ struct Qwen4Plane {
   Qwen4PlaneDflashSelectFn dflash_select{};
   Qwen4PlaneDflashSelectReqFn dflash_select_req{};
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
+  Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};
+  Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};
+  Qwen4PlanePrepTreeStagedFn prep_tree_staged{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};
   Qwen4PlaneGetDeviceInfoFn get_device_info{};
@@ -173,6 +177,7 @@ struct Qwen4Plane {
   Qwen4PlaneVmmFreeFn vmm_free{};
   Qwen4PlaneVmmMapPageFn vmm_map_page{};
   Qwen4PlaneVmmUnmapPageFn vmm_unmap_page{};
+  Qwen4PlaneReplayStateUpdatesBatchedFn replay_state_updates_batched{};
 
   // The QWEN4_PLANE_CAP_* bits the library reports; 0 for a library that predates qwen4_plane_capabilities.
   unsigned long long capabilities{};
@@ -361,9 +366,10 @@ void* Qwen4FindCudaEpSymbol(const char* symbol);
 
 // Whether Qwen4PleTable stages the PLE table (the CPU gathers rows into pinned buffers) instead of registering it for
 // zero-copy GPU reads: staged on smaller-RAM Windows hosts unless ORT_QWEN4_PIN_PLE=1 / ORT_QMOE_WIN_PIN_PLE=1 is set
-// (auto-pinned on Windows hosts with >= 36 GiB total and >= 24 GiB available RAM), and pinned elsewhere unless
-// ORT_QWEN4_PIN_PLE=0.
-bool Qwen4PleTableIsStaged();
+// (auto-pinned on Windows hosts with >= 36 GiB total and >= 24 GiB available RAM), and auto-pinned elsewhere unless
+// ORT_QWEN4_PIN_PLE=0. When `automatic_pin` is non-null, it is set to true iff pinning was chosen automatically rather
+// than requested explicitly by an environment variable.
+bool Qwen4PleTableIsStaged(bool* automatic_pin = nullptr);
 
 // Asks the loaded ORT CUDA provider plugin to release tail VMM MoEPacked slots if free VRAM is below
 // `required_free_bytes`.
@@ -573,6 +579,25 @@ struct Qwen4QsaConstantsDescription {
 
 Qwen4QsaConstantsDescription ParseQwen4QsaConstantsIndex(const std::filesystem::path& index_path);
 
+// Parsed "qwen4_tree_qsa_consts 1" index of the float32 key norms and rotary tables a tree commit re-pools index blocks with.
+struct Qwen4TreeQsaConstantsDescription {
+  std::string file;  // relative to the model folder
+  float epsilon{};
+  int width{};    // rotary width (leading channels)
+  size_t rows{};  // positions of the rotary tables
+  size_t cos_offset{};
+  size_t sin_offset{};
+  std::map<int, size_t> knorm_offsets;  // by layer
+};
+
+// Rejects rotary tables that cannot serve every index block a sequence of `positions` tokens closes.
+Qwen4TreeQsaConstantsDescription ParseQwen4TreeQsaConstantsIndex(const std::filesystem::path& index_path, size_t positions);
+
+// The rows of the KV cache tensor `name`, of shape [1, sets, capacity, width], as a tree commit gathers them. Throws for a
+// layout the gather kernel cannot copy.
+Qwen4TreeRowsDesc Qwen4TreeKvRows(const std::string& name, void* base, const std::vector<int64_t>& shape,
+                                  size_t element_bytes);
+
 // Host-registered FP8 PLE shards. The table file (written by tools/qwen4_graph/build_package.py) lists the shard files;
 // each is mapped read-only and registered with the CUDA driver so that the gather kernel reads it zero-copy over PCIe.
 struct Qwen4PleTable {
@@ -581,12 +606,17 @@ struct Qwen4PleTable {
   // staged buffers rather than registering shards for zero-copy GPU reads.
   Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& table_path, const std::filesystem::path& root,
                 int capacity, bool staged = Qwen4PleTableIsStaged());
+  static std::unique_ptr<Qwen4PleTable> Load(Qwen4Plane& plane, const std::filesystem::path& table_path,
+                                             const std::filesystem::path& root, int capacity, bool staged,
+                                             bool allow_staged_fallback);
   ~Qwen4PleTable();
   Qwen4PleTable(const Qwen4PleTable&) = delete;
   Qwen4PleTable& operator=(const Qwen4PleTable&) = delete;
 
   Qwen4PleParams params{};
   double register_seconds{};
+  bool pinned_copy{};  // pinned as private copies because the driver could not register the read-only mapping
+  bool device_copy{};  // ORT_QWEN4_DEVICE_PLE=1: the shards were copied into VRAM
 
  private:
   struct Mapping {
@@ -597,8 +627,12 @@ struct Qwen4PleTable {
     void* map_handle{};
     bool virtual_alloc{};
   };
+  int ReleaseMappings() noexcept;
   Qwen4Plane& plane_;
   std::vector<Mapping> mappings_;
+  // ORT_QWEN4_DEVICE_PLE=1: device copies of the shards (the gather kernels read VRAM instead of mapped host memory,
+  // for drivers that cannot register the mapping and would otherwise stage every lookup through the host).
+  std::vector<void*> device_shards_;
 };
 
 }  // namespace Generators

@@ -46,6 +46,9 @@ struct ComponentSession {
   bool UsesCuda() const { return uses_cuda_; }
 
  private:
+  // What the session's providers keep alive for it (SetProviderSessionOptions). Before session_, so it is released
+  // after it.
+  std::vector<std::shared_ptr<void>> provider_lifetimes_;
   std::unique_ptr<OrtSession> session_;
   std::vector<std::string> input_names_;
   std::vector<std::string> output_names_;

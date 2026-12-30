@@ -14,9 +14,11 @@
 #include <gtest/gtest.h>
 
 #include "engine/fixed_state_pool.h"
+#include "state_update_replay.h"
 #include "engine/prefix_cache.h"
 #include "dflash2_drafter.h"
 #include "engine_test_helpers.h"
+#include "ep/amdgpu/interface.h"
 #include "models/model_state_manifest.h"
 #include "models/session_options.h"
 #include "models/utils.h"
@@ -264,6 +266,25 @@ void ExpectInputRow(const FixedStateBinding& binding, size_t row,
     EXPECT_FLOAT_EQ(data[index], expected[index]);
   }
 }
+
+void ExpectOutputRow(const FixedStateBinding& binding, size_t row, float expected) {
+  const auto row_elements = RowElements(*binding.output);
+  const auto* data = binding.output->GetTensorData<float>();
+  for (size_t index = 0; index < row_elements; ++index) {
+    EXPECT_FLOAT_EQ(data[row * row_elements + index], expected);
+  }
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+void ExpectOutputRow(const FixedStateBinding& binding, size_t row,
+                     std::span<const float> expected) {
+  ASSERT_EQ(RowElements(*binding.output), expected.size());
+  const auto* data = binding.output->GetTensorData<float>() + row * expected.size();
+  for (size_t index = 0; index < expected.size(); ++index) {
+    EXPECT_FLOAT_EQ(data[index], expected[index]);
+  }
+}
+#endif
 
 void FillHalfTensor(OrtValue& tensor, float value) {
   std::fill_n(tensor.GetTensorMutableData<Ort::Float16_t>(), RowElements(tensor),
@@ -545,6 +566,8 @@ TEST(FixedStatePoolComponentsTest, ReplaysPleAndIndexerUpdatesAcrossBlockBoundar
   FixedStatePool pool{model, 1};
   EXPECT_TRUE(pool.SupportsStateUpdates());
   EXPECT_EQ(pool.StateUpdateCapacity(), 7u);
+  // PLE and indexer replay consume a contiguous prefix, not tree node indices.
+  EXPECT_FALSE(pool.SupportsTreeReplay());
 
   {
     auto reservation = pool.Reserve(One(kRequestA, 8, 7));
@@ -760,6 +783,463 @@ TEST(FixedStateReplayTest, ValidatesPortableElementWidths) {
       } else {
         EXPECT_THROW(ValidateFixedStateUpdateElementSize(kind, width), std::runtime_error);
       }
+    }
+  }
+}
+
+TEST(FixedStateReplayTest, CpuReplayOverlapCheckRejectsOverlapsAndAllowsAdjacentRanges) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  ASSERT_NE(cpu, nullptr);
+
+  constexpr size_t kDescriptorCount = 16;
+  constexpr size_t kRowFloats = 6;  // channel_count (2) * state_width (3)
+  constexpr size_t kRowBytes = kRowFloats * sizeof(float);
+
+  std::array<float, kRowFloats> source{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  std::array<std::array<float, kRowFloats>, kDescriptorCount> updates{};
+  for (size_t i = 0; i < kDescriptorCount; ++i) {
+    const float base = 100.0f * static_cast<float>(i + 1);
+    updates[i] = {base + 1.0f, base + 2.0f, base + 3.0f, base + 4.0f, 0.0f, 0.0f};
+  }
+  const auto expected_row = [](size_t i) -> std::array<float, kRowFloats> {
+    const float base = 100.0f * static_cast<float>(i + 1);
+    return {3.0f, base + 1.0f, base + 3.0f, 6.0f, base + 2.0f, base + 4.0f};
+  };
+  const auto make_descriptor = [&](DeviceSpan<uint8_t> dst, size_t i) {
+    StateUpdateReplayDesc desc{};
+    desc.kind = StateUpdateReplayKind::CausalConv;
+    desc.element_size = sizeof(float);
+    desc.channel_count = 2;
+    desc.state_width = 3;
+    desc.capacity = 3;
+    desc.kept_count = 2;
+    desc.source_state = HostReplayBytes(source);
+    desc.destination_state = std::move(dst);
+    desc.value = HostReplayBytes(updates[i]);
+    return desc;
+  };
+
+  // Adjacent non-overlapping destination spans (destinations[i].begin == destinations[i - 1].end)
+  // in unsorted order must be allowed and produce exact per-slice outputs.
+  {
+    std::vector<float> destination(kDescriptorCount * kRowFloats, -1.0f);
+    auto destination_bytes = HostReplayBytes(destination);
+    std::vector<StateUpdateReplayDesc> descriptors;
+    descriptors.reserve(kDescriptorCount);
+    for (size_t i = 0; i < kDescriptorCount; ++i) {
+      const size_t slice = kDescriptorCount - 1 - i;
+      descriptors.push_back(
+          make_descriptor(destination_bytes.subspan(slice * kRowBytes, kRowBytes), i));
+    }
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(
+        cpu, std::span<const StateUpdateReplayDesc>{descriptors}.first(kDescriptorCount - 1)));
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(nullptr, descriptors));
+    EXPECT_TRUE(CanParallelizeFixedStateCpuReplay(cpu, descriptors));
+
+    ExecuteFixedStateCpuReplay(*cpu, descriptors);
+    for (size_t i = 0; i < kDescriptorCount; ++i) {
+      const size_t slice = kDescriptorCount - 1 - i;
+      const auto expected = expected_row(i);
+      for (size_t j = 0; j < kRowFloats; ++j) {
+        EXPECT_FLOAT_EQ(destination[slice * kRowFloats + j], expected[j]);
+      }
+    }
+  }
+
+  // Identical destination spans must be rejected and executed serially in descriptor order so the
+  // later descriptor deterministically wins.
+  {
+    std::vector<float> destination(kDescriptorCount * kRowFloats, -1.0f);
+    auto destination_bytes = HostReplayBytes(destination);
+    std::vector<StateUpdateReplayDesc> descriptors;
+    descriptors.reserve(kDescriptorCount);
+    for (size_t i = 0; i < kDescriptorCount; ++i) {
+      const size_t slice = (i + 1 == kDescriptorCount) ? 0 : i;
+      descriptors.push_back(
+          make_descriptor(destination_bytes.subspan(slice * kRowBytes, kRowBytes), i));
+    }
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, descriptors));
+
+    ExecuteFixedStateCpuReplay(*cpu, descriptors);
+    const auto expected_last = expected_row(kDescriptorCount - 1);
+    for (size_t j = 0; j < kRowFloats; ++j) {
+      EXPECT_FLOAT_EQ(destination[j], expected_last[j]);
+      EXPECT_FLOAT_EQ(destination[(kDescriptorCount - 1) * kRowFloats + j], -1.0f);
+    }
+    for (size_t i = 1; i + 1 < kDescriptorCount; ++i) {
+      const auto expected = expected_row(i);
+      for (size_t j = 0; j < kRowFloats; ++j) {
+        EXPECT_FLOAT_EQ(destination[i * kRowFloats + j], expected[j]);
+      }
+    }
+  }
+
+  // Partially overlapping destination spans must be rejected and executed serially in descriptor
+  // order so non-overlapping elements are preserved and overlapped elements reflect the later
+  // descriptor.
+  {
+    std::vector<float> destination(kDescriptorCount * kRowFloats, -1.0f);
+    auto destination_bytes = HostReplayBytes(destination);
+    std::vector<StateUpdateReplayDesc> descriptors;
+    descriptors.reserve(kDescriptorCount);
+    for (size_t i = 0; i < kDescriptorCount; ++i) {
+      const size_t byte_offset =
+          (i + 1 == kDescriptorCount) ? (kRowFloats - 1) * sizeof(float) : i * kRowBytes;
+      descriptors.push_back(
+          make_descriptor(destination_bytes.subspan(byte_offset, kRowBytes), i));
+    }
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, descriptors));
+
+    ExecuteFixedStateCpuReplay(*cpu, descriptors);
+    const auto expected_first = expected_row(0);
+    const auto expected_second = expected_row(1);
+    const auto expected_last = expected_row(kDescriptorCount - 1);
+    for (size_t j = 0; j + 1 < kRowFloats; ++j) {
+      EXPECT_FLOAT_EQ(destination[j], expected_first[j]);
+    }
+    for (size_t j = 0; j < kRowFloats; ++j) {
+      EXPECT_FLOAT_EQ(destination[(kRowFloats - 1) + j], expected_last[j]);
+    }
+    EXPECT_FLOAT_EQ(destination[2 * kRowFloats - 1], expected_second[kRowFloats - 1]);
+    for (size_t i = 2; i + 1 < kDescriptorCount; ++i) {
+      const auto expected = expected_row(i);
+      for (size_t j = 0; j < kRowFloats; ++j) {
+        EXPECT_FLOAT_EQ(destination[i * kRowFloats + j], expected[j]);
+      }
+    }
+    for (size_t j = 0; j < kRowFloats; ++j) {
+      EXPECT_FLOAT_EQ(destination[(kDescriptorCount - 1) * kRowFloats + j], -1.0f);
+    }
+  }
+
+  // Destination/read aliasing (a later descriptor reading source_state written by an earlier
+  // descriptor, or CausalConv value overlapping any destination) must be rejected and executed
+  // serially in descriptor order.
+  {
+    std::vector<float> destination(kDescriptorCount * kRowFloats, -1.0f);
+    auto destination_bytes = HostReplayBytes(destination);
+    std::vector<StateUpdateReplayDesc> descriptors;
+    descriptors.reserve(kDescriptorCount);
+    for (size_t i = 0; i < kDescriptorCount; ++i) {
+      descriptors.push_back(
+          make_descriptor(destination_bytes.subspan(i * kRowBytes, kRowBytes), i));
+    }
+    descriptors.back().source_state = destination_bytes.subspan(0, kRowBytes);
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, descriptors));
+
+    ExecuteFixedStateCpuReplay(*cpu, descriptors);
+    const auto first_out = expected_row(0);
+    const float last_base = 100.0f * static_cast<float>(kDescriptorCount);
+    const std::array<float, kRowFloats> expected_chained{
+        first_out[2], last_base + 1.0f, last_base + 3.0f,
+        first_out[5], last_base + 2.0f, last_base + 4.0f};
+    for (size_t j = 0; j < kRowFloats; ++j) {
+      EXPECT_FLOAT_EQ(destination[(kDescriptorCount - 1) * kRowFloats + j], expected_chained[j]);
+    }
+  }
+
+  {
+    std::vector<float> destination(kDescriptorCount * kRowFloats, -1.0f);
+    auto destination_bytes = HostReplayBytes(destination);
+    std::vector<StateUpdateReplayDesc> descriptors;
+    descriptors.reserve(kDescriptorCount);
+    for (size_t i = 0; i < kDescriptorCount; ++i) {
+      descriptors.push_back(
+          make_descriptor(destination_bytes.subspan(i * kRowBytes, kRowBytes), i));
+    }
+    // Partial overlap between descriptor 0's destination and descriptor 15's CausalConv value.
+    descriptors.back().value =
+        destination_bytes.subspan((kRowFloats - 1) * sizeof(float), 4 * sizeof(float));
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, descriptors));
+  }
+
+  // GatedDeltaNet: disjoint destinations and read inputs are allowed, while overlapping any read
+  // input (source_state, decay, key, or delta) with any destination is rejected.
+  {
+    constexpr size_t kGdnStateFloats = 4;
+    constexpr size_t kGdnStateBytes = kGdnStateFloats * sizeof(float);
+    std::vector<float> gdn_source(kGdnStateFloats, 1.0f);
+    std::vector<float> gdn_destination(kDescriptorCount * kGdnStateFloats, 0.0f);
+    std::vector<float> gdn_decay(1, 0.5f);
+    std::vector<float> gdn_key(kGdnStateFloats, 0.25f);
+    std::vector<float> gdn_delta(1, 2.0f);
+    auto gdn_dst_bytes = HostReplayBytes(gdn_destination);
+    auto make_gdn_batch = [&]() {
+      std::vector<StateUpdateReplayDesc> batch;
+      batch.reserve(kDescriptorCount);
+      for (size_t i = 0; i < kDescriptorCount; ++i) {
+        StateUpdateReplayDesc desc{};
+        desc.kind = StateUpdateReplayKind::GatedDeltaNet;
+        desc.element_size = sizeof(float);
+        desc.channel_count = 1;
+        desc.state_width = 1;
+        desc.key_width = kGdnStateFloats;
+        desc.key_head_count = 1;
+        desc.capacity = 1;
+        desc.kept_count = 1;
+        desc.source_state = HostReplayBytes(gdn_source);
+        desc.destination_state = gdn_dst_bytes.subspan(i * kGdnStateBytes, kGdnStateBytes);
+        desc.decay = HostReplayBytes(gdn_decay);
+        desc.key = HostReplayBytes(gdn_key);
+        desc.delta = HostReplayBytes(gdn_delta);
+        batch.push_back(std::move(desc));
+      }
+      return batch;
+    };
+
+    auto batch = make_gdn_batch();
+    EXPECT_TRUE(CanParallelizeFixedStateCpuReplay(cpu, batch));
+
+    auto alias_self = make_gdn_batch();
+    alias_self.front().source_state = gdn_dst_bytes.subspan(0, kGdnStateBytes);
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, alias_self));
+
+    auto alias_source = make_gdn_batch();
+    alias_source.back().source_state = gdn_dst_bytes.subspan(0, kGdnStateBytes);
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, alias_source));
+
+    auto alias_decay = make_gdn_batch();
+    alias_decay.back().decay = gdn_dst_bytes.subspan(sizeof(float), sizeof(float));
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, alias_decay));
+
+    auto alias_key = make_gdn_batch();
+    alias_key.back().key = gdn_dst_bytes.subspan(0, kGdnStateBytes);
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, alias_key));
+
+    auto alias_delta = make_gdn_batch();
+    alias_delta.back().delta =
+        gdn_dst_bytes.subspan((kGdnStateFloats - 1) * sizeof(float), sizeof(float));
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, alias_delta));
+  }
+}
+
+TEST_F(FixedStatePoolTest, MixedSnapshotAndIndexerParallelReplayRespectsAliasingOrderingAndInactiveRows) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  ASSERT_NE(cpu, nullptr);
+
+  constexpr size_t kSnapshotCount = 8;
+  constexpr size_t kIndexerCount = 8;
+  constexpr size_t kSnapshotWidth = 16;
+  constexpr size_t kIndexerCapacity = 8;
+  constexpr size_t kIndexerAuxCapacity = 3;
+  constexpr uint32_t kCompressRatio = 4;
+  constexpr size_t kIndexerRowWidth = 4;
+  constexpr size_t kIndexerStateFloats = kIndexerCapacity * kIndexerRowWidth;
+  constexpr size_t kIndexerAuxFloats = kIndexerAuxCapacity * kIndexerRowWidth;
+  constexpr size_t kKeptTokens = 2;
+
+  // Disjoint mixed Snapshot + Indexer batch must parallelize and match sequential replay on every
+  // element, including inactive Indexer key/aux rows beyond the active lengths.
+  {
+    std::vector<float> snap_val(kSnapshotCount * kKeptTokens * kSnapshotWidth);
+    for (size_t i = 0; i < snap_val.size(); ++i) {
+      snap_val[i] = static_cast<float>(i + 1) * 0.25f;
+    }
+    std::vector<float> snap_dst_par(kSnapshotCount * kSnapshotWidth, -99.0f);
+    std::vector<float> snap_dst_seq(kSnapshotCount * kSnapshotWidth, -99.0f);
+
+    std::vector<float> idx_src_state(kIndexerCount * kIndexerStateFloats);
+    std::vector<float> idx_src_aux(kIndexerCount * kIndexerAuxFloats);
+    for (size_t i = 0; i < idx_src_state.size(); ++i) {
+      idx_src_state[i] = 100.0f + static_cast<float>(i);
+    }
+    for (size_t i = 0; i < idx_src_aux.size(); ++i) {
+      idx_src_aux[i] = 500.0f + static_cast<float>(i);
+    }
+    // Pre-fill destination buffers with distinct sentinels so stale inactive rows would be caught.
+    std::vector<float> idx_dst_state_par(kIndexerCount * kIndexerStateFloats, -777.0f);
+    std::vector<float> idx_dst_aux_par(kIndexerCount * kIndexerAuxFloats, -888.0f);
+    std::vector<float> idx_dst_state_seq(kIndexerCount * kIndexerStateFloats, -777.0f);
+    std::vector<float> idx_dst_aux_seq(kIndexerCount * kIndexerAuxFloats, -888.0f);
+
+    std::vector<int32_t> idx_src_lengths(kIndexerCount * 2);
+    for (size_t i = 0; i < kIndexerCount; ++i) {
+      idx_src_lengths[i * 2 + 0] = 2;  // old_key_length (< capacity=8)
+      idx_src_lengths[i * 2 + 1] = 3;  // old_buffer_length (next token flushes into key row 2!)
+    }
+    std::vector<int32_t> idx_dst_lengths_par(kIndexerCount * 2, -1);
+    std::vector<int32_t> idx_dst_lengths_seq(kIndexerCount * 2, -1);
+
+    std::vector<float> idx_values(kIndexerCount * kKeptTokens * kIndexerRowWidth);
+    for (size_t i = 0; i < idx_values.size(); ++i) {
+      idx_values[i] = 1000.0f + static_cast<float>(i);
+    }
+
+    auto build_batch = [&](std::vector<float>& snap_dst,
+                           std::vector<float>& idx_dst_state,
+                           std::vector<float>& idx_dst_aux,
+                           std::vector<int32_t>& idx_dst_lengths) {
+      std::vector<StateUpdateReplayDesc> batch;
+      batch.reserve(kSnapshotCount + kIndexerCount);
+      auto snap_val_b = HostReplayBytes(snap_val);
+      auto snap_dst_b = HostReplayBytes(snap_dst);
+      auto idx_src_s_b = HostReplayBytes(idx_src_state);
+      auto idx_dst_s_b = HostReplayBytes(idx_dst_state);
+      auto idx_src_a_b = HostReplayBytes(idx_src_aux);
+      auto idx_dst_a_b = HostReplayBytes(idx_dst_aux);
+      auto idx_src_l_b = HostReplayBytes(idx_src_lengths);
+      auto idx_dst_l_b = HostReplayBytes(idx_dst_lengths);
+      auto idx_val_b = HostReplayBytes(idx_values);
+
+      for (size_t i = 0; i < kSnapshotCount; ++i) {
+        StateUpdateReplayDesc s{};
+        s.kind = StateUpdateReplayKind::Snapshot;
+        s.element_size = sizeof(float);
+        s.state_width = kSnapshotWidth;
+        s.kept_count = kKeptTokens;
+        s.value = snap_val_b.subspan(i * kKeptTokens * kSnapshotWidth * sizeof(float),
+                                     kKeptTokens * kSnapshotWidth * sizeof(float));
+        s.destination_state = snap_dst_b.subspan(i * kSnapshotWidth * sizeof(float),
+                                                 kSnapshotWidth * sizeof(float));
+        batch.push_back(std::move(s));
+
+        StateUpdateReplayDesc idx{};
+        idx.kind = StateUpdateReplayKind::Indexer;
+        idx.element_size = sizeof(float);
+        idx.state_width = kIndexerRowWidth;
+        idx.state_capacity = kIndexerCapacity;
+        idx.aux_capacity = kIndexerAuxCapacity;
+        idx.compress_ratio = kCompressRatio;
+        idx.kept_count = kKeptTokens;
+        idx.source_state = idx_src_s_b.subspan(i * kIndexerStateFloats * sizeof(float),
+                                               kIndexerStateFloats * sizeof(float));
+        idx.destination_state = idx_dst_s_b.subspan(i * kIndexerStateFloats * sizeof(float),
+                                                    kIndexerStateFloats * sizeof(float));
+        idx.source_aux_state = idx_src_a_b.subspan(i * kIndexerAuxFloats * sizeof(float),
+                                                   kIndexerAuxFloats * sizeof(float));
+        idx.destination_aux_state = idx_dst_a_b.subspan(i * kIndexerAuxFloats * sizeof(float),
+                                                        kIndexerAuxFloats * sizeof(float));
+        idx.source_lengths = idx_src_l_b.subspan(i * 2 * sizeof(int32_t), 2 * sizeof(int32_t));
+        idx.destination_lengths = idx_dst_l_b.subspan(i * 2 * sizeof(int32_t), 2 * sizeof(int32_t));
+        idx.value = idx_val_b.subspan(i * kKeptTokens * kIndexerRowWidth * sizeof(float),
+                                      kKeptTokens * kIndexerRowWidth * sizeof(float));
+        batch.push_back(std::move(idx));
+      }
+      return batch;
+    };
+
+    auto par_batch = build_batch(snap_dst_par, idx_dst_state_par, idx_dst_aux_par, idx_dst_lengths_par);
+    auto seq_batch = build_batch(snap_dst_seq, idx_dst_state_seq, idx_dst_aux_seq, idx_dst_lengths_seq);
+    EXPECT_TRUE(CanParallelizeFixedStateCpuReplay(cpu, par_batch));
+
+    ExecuteFixedStateCpuReplay(*cpu, par_batch);
+    ReplayStateUpdatesOnCpu(seq_batch.data(), seq_batch.size());
+
+    EXPECT_EQ(snap_dst_par, snap_dst_seq);
+    EXPECT_EQ(idx_dst_state_par, idx_dst_state_seq);
+    EXPECT_EQ(idx_dst_aux_par, idx_dst_aux_seq);
+    EXPECT_EQ(idx_dst_lengths_par, idx_dst_lengths_seq);
+    // Explicitly confirm inactive key rows [3, kIndexerCapacity) and aux rows [1, kIndexerAuxCapacity)
+    // were copied from source rather than retaining the -777/-888 destination sentinel.
+    for (size_t i = 0; i < kIndexerCount; ++i) {
+      EXPECT_EQ(idx_dst_lengths_par[i * 2 + 0], 3);
+      EXPECT_EQ(idx_dst_lengths_par[i * 2 + 1], 1);
+      for (size_t row = 3; row < kIndexerCapacity; ++row) {
+        for (size_t col = 0; col < kIndexerRowWidth; ++col) {
+          const size_t offset = (i * kIndexerCapacity + row) * kIndexerRowWidth + col;
+          EXPECT_FLOAT_EQ(idx_dst_state_par[offset], idx_src_state[offset]);
+        }
+      }
+      for (size_t row = 1; row < kIndexerAuxCapacity; ++row) {
+        for (size_t col = 0; col < kIndexerRowWidth; ++col) {
+          const size_t offset = (i * kIndexerAuxCapacity + row) * kIndexerRowWidth + col;
+          EXPECT_FLOAT_EQ(idx_dst_aux_par[offset], idx_src_aux[offset]);
+        }
+      }
+    }
+  }
+
+  // Aliasing & ordering: overlapping Snapshot->Indexer->Snapshot chain must reject parallel
+  // execution and preserve exact sequential descriptor ordering.
+  {
+    std::vector<float> buf_a(kIndexerStateFloats, 1.0f);
+    std::vector<float> buf_b(kIndexerStateFloats, 2.0f);
+    std::vector<float> buf_c(kIndexerStateFloats, 3.0f);
+    std::vector<float> aux_a(kIndexerAuxFloats, 10.0f);
+    std::vector<float> aux_b(kIndexerAuxFloats, 20.0f);
+    std::vector<int32_t> len_a{1, 3};
+    std::vector<int32_t> len_b{-1, -1};
+    std::vector<float> idx_upd(kIndexerRowWidth, 99.0f);
+    std::vector<float> pad_val(13 * kSnapshotWidth, 7.0f);
+    std::vector<float> pad_dst(13 * kSnapshotWidth, 0.0f);
+
+    auto make_chained = [&](std::vector<float>& a, std::vector<float>& b, std::vector<float>& c,
+                            std::vector<float>& aa, std::vector<float>& ab,
+                            std::vector<int32_t>& lb, std::vector<float>& pdst) {
+      std::vector<StateUpdateReplayDesc> batch;
+      // Descriptor 0 (Snapshot): writes buf_a -> buf_b.
+      StateUpdateReplayDesc s0{};
+      s0.kind = StateUpdateReplayKind::Snapshot;
+      s0.element_size = sizeof(float);
+      s0.state_width = kIndexerStateFloats;
+      s0.kept_count = 1;
+      s0.value = HostReplayBytes(a);
+      s0.destination_state = HostReplayBytes(b);
+      batch.push_back(s0);
+
+      // Descriptor 1 (Indexer): reads buf_b written by Descriptor 0 and flushes idx_upd into row 1 of buf_c.
+      StateUpdateReplayDesc idx{};
+      idx.kind = StateUpdateReplayKind::Indexer;
+      idx.element_size = sizeof(float);
+      idx.state_width = kIndexerRowWidth;
+      idx.state_capacity = kIndexerCapacity;
+      idx.aux_capacity = kIndexerAuxCapacity;
+      idx.compress_ratio = kCompressRatio;
+      idx.kept_count = 1;
+      idx.source_state = HostReplayBytes(b);
+      idx.destination_state = HostReplayBytes(c);
+      idx.source_aux_state = HostReplayBytes(aa);
+      idx.destination_aux_state = HostReplayBytes(ab);
+      idx.source_lengths = HostReplayBytes(len_a);
+      idx.destination_lengths = HostReplayBytes(lb);
+      idx.value = HostReplayBytes(idx_upd);
+      batch.push_back(idx);
+
+      // Descriptor 2 (Snapshot): copies buf_c written by Descriptor 1 back into buf_a.
+      StateUpdateReplayDesc s2{};
+      s2.kind = StateUpdateReplayKind::Snapshot;
+      s2.element_size = sizeof(float);
+      s2.state_width = kIndexerStateFloats;
+      s2.kept_count = 1;
+      s2.value = HostReplayBytes(c);
+      s2.destination_state = HostReplayBytes(a);
+      batch.push_back(s2);
+
+      auto pval_b = HostReplayBytes(pad_val);
+      auto pdst_b = HostReplayBytes(pdst);
+      for (size_t i = 0; i < 13; ++i) {
+        StateUpdateReplayDesc p{};
+        p.kind = StateUpdateReplayKind::Snapshot;
+        p.element_size = sizeof(float);
+        p.state_width = kSnapshotWidth;
+        p.kept_count = 1;
+        p.value = pval_b.subspan(i * kSnapshotWidth * sizeof(float), kSnapshotWidth * sizeof(float));
+        p.destination_state =
+            pdst_b.subspan(i * kSnapshotWidth * sizeof(float), kSnapshotWidth * sizeof(float));
+        batch.push_back(p);
+      }
+      return batch;
+    };
+
+    auto a_par = buf_a, b_par = buf_b, c_par = buf_c, aa_par = aux_a, ab_par = aux_b, pd_par = pad_dst;
+    auto lb_par = len_b;
+    auto a_seq = buf_a, b_seq = buf_b, c_seq = buf_c, aa_seq = aux_a, ab_seq = aux_b, pd_seq = pad_dst;
+    auto lb_seq = len_b;
+    auto batch_par = make_chained(a_par, b_par, c_par, aa_par, ab_par, lb_par, pd_par);
+    auto batch_seq = make_chained(a_seq, b_seq, c_seq, aa_seq, ab_seq, lb_seq, pd_seq);
+
+    EXPECT_FALSE(CanParallelizeFixedStateCpuReplay(cpu, batch_par));
+    ExecuteFixedStateCpuReplay(*cpu, batch_par);
+    ReplayStateUpdatesOnCpu(batch_seq.data(), batch_seq.size());
+
+    EXPECT_EQ(a_par, a_seq);
+    EXPECT_EQ(b_par, b_seq);
+    EXPECT_EQ(c_par, c_seq);
+    EXPECT_EQ(ab_par, ab_seq);
+    EXPECT_EQ(lb_par, lb_seq);
+    EXPECT_EQ(pd_par, pd_seq);
+    for (size_t col = 0; col < kIndexerRowWidth; ++col) {
+      EXPECT_FLOAT_EQ(a_par[1 * kIndexerRowWidth + col], 99.0f);
     }
   }
 }
@@ -2377,6 +2857,7 @@ TEST_F(FixedStatePoolTest, BindsCompactOutputsOnlyWhenCaptureIsRequested) {
   auto pool = MakePool(1);
   EXPECT_TRUE(pool->SupportsStateUpdates());
   EXPECT_EQ(pool->StateUpdateCapacity(), 3u);
+  EXPECT_TRUE(pool->SupportsTreeReplay());
 
   {
     auto reservation = pool->Reserve(One(kRequestA));
@@ -2430,6 +2911,415 @@ TEST_F(FixedStatePoolTest, CompactPartialAcceptanceReplaysConvAndGdn) {
   EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 2u);
   auto reservation = pool->Reserve(One(kRequestA, 2));
   const std::array<float, 6> expected_conv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  const std::array<float, 8> expected_gdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+  ExpectInputRow(reservation.Bindings()[0], 0, expected_conv);
+  ExpectInputRow(reservation.Bindings()[1], 0, expected_conv);
+  ExpectInputRow(reservation.Bindings()[2], 0, expected_gdn);
+  ExpectInputRow(reservation.Bindings()[3], 0, expected_gdn);
+}
+
+TEST_F(FixedStatePoolTest, ParallelAndOverlappedCpuReplayMatchesExpectedState) {
+  auto pool = MakePool(4);
+  const char request_storage_d{};
+  const std::array<const void*, 4> ids{kRequestA, kRequestB, kRequestC, &request_storage_d};
+  for (const void* id : ids) {
+    MakeResident(*pool, id, 4.0f);
+  }
+
+  const std::array<Request, 4> verify_requests{
+      Request{ids[0], 4, 3}, Request{ids[1], 4, 3}, Request{ids[2], 4, 3}, Request{ids[3], 4, 3}};
+  const std::array<float, 6> conv_values{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+  const std::array<float, 6> decay{0.5f, 0.25f, 1.0f, 0.5f, 1.0f, 1.0f};
+  const std::array<float, 6> key{2.0f, 3.0f, 4.0f, 5.0f, 1.0f, 1.0f};
+  const std::array<float, 12> delta{
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f,
+      7.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  bool draft_ran = false;
+  {
+    auto reservation = pool->Reserve(verify_requests);
+    EXPECT_THROW(reservation.ReplayAlongsideDraft([&] { draft_ran = true; }), std::logic_error);
+    EXPECT_FALSE(draft_ran);
+    for (size_t row = 0; row < verify_requests.size(); ++row) {
+      FillStagedRows(reservation, row, 99.0f);
+      for (const auto& binding : reservation.Bindings()) {
+        if (binding.state_update_kind ==
+            Config::Model::Decoder::StateUpdateKind::CausalConv) {
+          FillConvUpdates(binding, row, conv_values);
+        } else {
+          FillGdnUpdates(binding, row, decay, key, delta);
+        }
+      }
+      reservation.CommitPrefix(row, 4, 2);
+    }
+    reservation.Commit();
+    reservation.ReplayAlongsideDraft([&] { draft_ran = true; });
+  }
+  EXPECT_TRUE(draft_ran);
+
+  const std::array<Request, 4> next_requests{
+      Request{ids[0], 2}, Request{ids[1], 2}, Request{ids[2], 2}, Request{ids[3], 2}};
+  auto next = pool->Reserve(next_requests);
+  const std::array<float, 6> expected_conv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  const std::array<float, 8> expected_gdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+  for (size_t row = 0; row < next_requests.size(); ++row) {
+    ExpectInputRow(next.Bindings()[0], row, expected_conv);
+    ExpectInputRow(next.Bindings()[1], row, expected_conv);
+    ExpectInputRow(next.Bindings()[2], row, expected_gdn);
+    ExpectInputRow(next.Bindings()[3], row, expected_gdn);
+  }
+}
+
+TEST(FixedStateReplayCpuTest, GatedDeltaNetSimdMatchesScalarAcrossWideAndTailKeyWidths) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  ASSERT_NE(cpu, nullptr);
+
+  constexpr uint64_t kValueHeads = 6;
+  constexpr uint64_t kKeyHeads = 2;
+  constexpr uint64_t kStateWidth = 4;
+  constexpr uint32_t kKeptCount = 7;
+
+  for (const uint64_t key_width : {uint64_t{128}, uint64_t{35}}) {
+    const size_t state_elems = static_cast<size_t>(kValueHeads * kStateWidth * key_width);
+    const size_t decay_elems = static_cast<size_t>(kKeptCount * kValueHeads);
+    const size_t key_elems = static_cast<size_t>(kKeptCount * kKeyHeads * key_width);
+    const size_t delta_elems = static_cast<size_t>(kKeptCount * kValueHeads * kStateWidth);
+
+    auto src_buf = cpu->Allocate<float>(state_elems);
+    auto dst_buf = cpu->Allocate<float>(state_elems);
+    auto decay_buf = cpu->Allocate<float>(decay_elems);
+    auto key_buf = cpu->Allocate<float>(key_elems);
+    auto delta_buf = cpu->Allocate<float>(delta_elems);
+
+    for (size_t i = 0; i < state_elems; ++i) {
+      src_buf.Span()[i] =
+          (i % 4 == 0) ? -1.0f
+                       : (static_cast<float>(static_cast<int>(i % 29) - 14) + 0.3f) / 7.0f;
+      dst_buf.Span()[i] = -999.0f;
+    }
+    for (size_t i = 0; i < decay_elems; ++i) {
+      decay_buf.Span()[i] =
+          (i < kValueHeads) ? 1.0f : (0.5f + static_cast<float>(i % 7) / 11.0f);
+    }
+    for (size_t i = 0; i < key_elems; ++i) {
+      // Include 1 + 2^-13 paired with delta 1 - 2^-13 and state -1 so unfused mul+add rounds to
+      // 0 while fused FMA preserves -2^-26.
+      key_buf.Span()[i] =
+          (i % 4 == 0) ? (1.0f + 1.0f / 8192.0f)
+                       : (static_cast<float>(static_cast<int>(i % 23) - 11) + 0.1f) / 13.0f;
+    }
+    for (size_t i = 0; i < delta_elems; ++i) {
+      delta_buf.Span()[i] =
+          (i < kValueHeads * kStateWidth)
+              ? (1.0f - 1.0f / 8192.0f)
+              : (static_cast<float>(static_cast<int>(i % 19) - 9) + 0.7f) / 3.0f;
+    }
+
+    StateUpdateReplayDesc desc{};
+    desc.kind = StateUpdateReplayKind::GatedDeltaNet;
+    desc.source_state = ReplayBytes<const float>(src_buf);
+    desc.destination_state = ReplayBytes<float>(dst_buf);
+    desc.decay = ReplayBytes<const float>(decay_buf);
+    desc.key = ReplayBytes<const float>(key_buf);
+    desc.delta = ReplayBytes<const float>(delta_buf);
+    desc.channel_count = kValueHeads;
+    desc.key_head_count = kKeyHeads;
+    desc.state_width = kStateWidth;
+    desc.key_width = key_width;
+    desc.element_size = sizeof(float);
+    desc.kept_count = kKeptCount;
+
+    cpu->ReplayStateUpdates(&desc, 1);
+
+    for (uint64_t vh = 0; vh < kValueHeads; ++vh) {
+      const uint64_t kh = vh * kKeyHeads / kValueHeads;
+      for (uint64_t vi = 0; vi < kStateWidth; ++vi) {
+        for (uint64_t ki = 0; ki < key_width; ++ki) {
+          const uint64_t idx = (vh * kStateWidth + vi) * key_width + ki;
+          float expected = src_buf.Span()[idx];
+          for (uint32_t t = 0; t < kKeptCount; ++t) {
+            expected *= decay_buf.Span()[t * kValueHeads + vh];
+            expected = std::fma(
+                key_buf.Span()[(t * kKeyHeads + kh) * key_width + ki],
+                delta_buf.Span()[(t * kValueHeads + vh) * kStateWidth + vi],
+                expected);
+          }
+          uint32_t actual_bits = 0;
+          uint32_t expected_bits = 0;
+          std::memcpy(&actual_bits, &dst_buf.Span()[idx], sizeof(actual_bits));
+          std::memcpy(&expected_bits, &expected, sizeof(expected_bits));
+          EXPECT_EQ(actual_bits, expected_bits)
+              << "bitwise mismatch at key_width=" << key_width << " idx=" << idx
+              << " actual=" << dst_buf.Span()[idx] << " expected=" << expected;
+        }
+      }
+    }
+  }
+}
+
+TEST(FixedStateReplayCpuTest, GatedDeltaNetSimdHonorsAcceptedTreeIndices) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  ASSERT_NE(cpu, nullptr);
+
+  constexpr uint64_t kValueHeads = 2;
+  constexpr uint64_t kKeyHeads = 1;
+  constexpr uint64_t kStateWidth = 2;
+  constexpr uint32_t kStagedCount = 6;
+  const std::array<uint8_t, 3> accepted{0, 2, 5};
+
+  // 128 exercises the 16-wide SIMD body on Apple Arm64; 35 also exercises its scalar tail.
+  for (const uint64_t key_width : {uint64_t{128}, uint64_t{35}}) {
+    const size_t state_elems = static_cast<size_t>(kValueHeads * kStateWidth * key_width);
+    auto src_buf = cpu->Allocate<float>(state_elems);
+    auto dst_buf = cpu->Allocate<float>(state_elems);
+    auto decay_buf = cpu->Allocate<float>(kStagedCount * kValueHeads);
+    auto key_buf = cpu->Allocate<float>(kStagedCount * kKeyHeads * key_width);
+    auto delta_buf = cpu->Allocate<float>(kStagedCount * kValueHeads * kStateWidth);
+
+    for (size_t i = 0; i < state_elems; ++i) {
+      src_buf.Span()[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 4.0f;
+      dst_buf.Span()[i] = -999.0f;
+    }
+    for (size_t i = 0; i < decay_buf.Span().size(); ++i) {
+      decay_buf.Span()[i] = 0.25f + static_cast<float>(i % 5) / 8.0f;
+    }
+    for (size_t i = 0; i < key_buf.Span().size(); ++i) {
+      key_buf.Span()[i] = static_cast<float>(static_cast<int>(i % 11) - 5) / 3.0f;
+    }
+    for (size_t i = 0; i < delta_buf.Span().size(); ++i) {
+      delta_buf.Span()[i] = static_cast<float>(static_cast<int>(i % 7) - 3) / 2.0f;
+    }
+
+    StateUpdateReplayDesc desc{};
+    desc.kind = StateUpdateReplayKind::GatedDeltaNet;
+    desc.source_state = ReplayBytes<const float>(src_buf);
+    desc.destination_state = ReplayBytes<float>(dst_buf);
+    desc.decay = ReplayBytes<const float>(decay_buf);
+    desc.key = ReplayBytes<const float>(key_buf);
+    desc.delta = ReplayBytes<const float>(delta_buf);
+    desc.channel_count = kValueHeads;
+    desc.key_head_count = kKeyHeads;
+    desc.state_width = kStateWidth;
+    desc.key_width = key_width;
+    desc.element_size = sizeof(float);
+    desc.kept_count = static_cast<uint32_t>(accepted.size());
+    desc.use_accepted_indices = 1;
+    std::copy(accepted.begin(), accepted.end(), desc.accepted_indices.begin());
+
+    cpu->ReplayStateUpdates(&desc, 1);
+
+    for (uint64_t vh = 0; vh < kValueHeads; ++vh) {
+      const uint64_t kh = vh * kKeyHeads / kValueHeads;
+      for (uint64_t vi = 0; vi < kStateWidth; ++vi) {
+        for (uint64_t ki = 0; ki < key_width; ++ki) {
+          const uint64_t idx = (vh * kStateWidth + vi) * key_width + ki;
+          float expected = src_buf.Span()[idx];
+          for (const uint8_t t : accepted) {
+            expected *= decay_buf.Span()[t * kValueHeads + vh];
+            expected = std::fma(key_buf.Span()[(t * kKeyHeads + kh) * key_width + ki],
+                                delta_buf.Span()[(t * kValueHeads + vh) * kStateWidth + vi],
+                                expected);
+          }
+          EXPECT_EQ(dst_buf.Span()[idx], expected)
+              << "key_width=" << key_width << " idx=" << idx;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(FixedStatePoolTest, ReplayAlongsideDraftJoinsReplayWhenDraftThrows) {
+  auto pool = MakePool(4);
+  const char request_storage_d{};
+  const std::array<const void*, 4> ids{kRequestA, kRequestB, kRequestC, &request_storage_d};
+  for (const void* id : ids) {
+    MakeResident(*pool, id, 4.0f);
+  }
+
+  const std::array<Request, 4> verify_requests{
+      Request{ids[0], 4, 3}, Request{ids[1], 4, 3}, Request{ids[2], 4, 3}, Request{ids[3], 4, 3}};
+  const std::array<float, 6> conv_values{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+  const std::array<float, 6> decay{0.5f, 0.25f, 1.0f, 0.5f, 1.0f, 1.0f};
+  const std::array<float, 6> key{2.0f, 3.0f, 4.0f, 5.0f, 1.0f, 1.0f};
+  const std::array<float, 12> delta{
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f,
+      7.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  const std::array<float, 6> expected_conv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  const std::array<float, 8> expected_gdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+
+  {
+    auto reservation = pool->Reserve(verify_requests);
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    for (size_t row = 0; row < verify_requests.size(); ++row) {
+      FillStagedRows(reservation, row, 99.0f);
+      for (const auto& binding : reservation.Bindings()) {
+        if (binding.state_update_kind ==
+            Config::Model::Decoder::StateUpdateKind::CausalConv) {
+          FillConvUpdates(binding, row, conv_values);
+        } else {
+          FillGdnUpdates(binding, row, decay, key, delta);
+        }
+      }
+      reservation.CommitPrefix(row, 4, 2);
+    }
+    reservation.Commit();
+    // Commit deferred the compact replay; the published destination banks still hold the staged
+    // sentinel until replay executes.
+    for (size_t row = 0; row < verify_requests.size(); ++row) {
+      ExpectOutputRow(reservation.Bindings()[0], row, 99.0f);
+      ExpectOutputRow(reservation.Bindings()[2], row, 99.0f);
+    }
+    EXPECT_THROW(
+        reservation.ReplayAlongsideDraft([] { throw std::runtime_error("draft failure"); }),
+        std::runtime_error);
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Verify before any flushing pool operation (such as Reserve) that the throwing path already
+    // completed and joined the overlapped CPU replay into the published destination banks.
+    for (size_t row = 0; row < verify_requests.size(); ++row) {
+      ExpectOutputRow(reservation.Bindings()[0], row, expected_conv);
+      ExpectOutputRow(reservation.Bindings()[1], row, expected_conv);
+      ExpectOutputRow(reservation.Bindings()[2], row, expected_gdn);
+      ExpectOutputRow(reservation.Bindings()[3], row, expected_gdn);
+    }
+#endif
+  }
+
+  EXPECT_TRUE(pool->Snapshot().healthy);
+  const std::array<Request, 4> next_requests{
+      Request{ids[0], 2}, Request{ids[1], 2}, Request{ids[2], 2}, Request{ids[3], 2}};
+  auto next = pool->Reserve(next_requests);
+  for (size_t row = 0; row < next_requests.size(); ++row) {
+    ExpectInputRow(next.Bindings()[0], row, expected_conv);
+    ExpectInputRow(next.Bindings()[2], row, expected_gdn);
+  }
+}
+
+TEST_F(FixedStatePoolTest, ReplayAlongsideDraftRejectsReentrantPoolAccess) {
+  FixedStatePool pool{model_, /*capacity=*/4, /*prefix_checkpoint_capacity=*/1};
+  const char request_storage_d{};
+  const std::array<const void*, 4> ids{kRequestA, kRequestB, kRequestC, &request_storage_d};
+  for (const void* id : ids) {
+    MakeResident(pool, id, 4.0f);
+  }
+
+  const std::array<Request, 4> verify_requests{
+      Request{ids[0], 4, 3}, Request{ids[1], 4, 3}, Request{ids[2], 4, 3}, Request{ids[3], 4, 3}};
+  const std::array<float, 6> conv_values{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+  const std::array<float, 6> decay{0.5f, 0.25f, 1.0f, 0.5f, 1.0f, 1.0f};
+  const std::array<float, 6> key{2.0f, 3.0f, 4.0f, 5.0f, 1.0f, 1.0f};
+  const std::array<float, 12> delta{
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f,
+      7.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  {
+    auto reservation = pool.Reserve(verify_requests);
+    for (size_t row = 0; row < verify_requests.size(); ++row) {
+      FillStagedRows(reservation, row, 99.0f);
+      for (const auto& binding : reservation.Bindings()) {
+        if (binding.state_update_kind ==
+            Config::Model::Decoder::StateUpdateKind::CausalConv) {
+          FillConvUpdates(binding, row, conv_values);
+        } else {
+          FillGdnUpdates(binding, row, decay, key, delta);
+        }
+      }
+      reservation.CommitPrefix(row, 4, 2);
+    }
+    reservation.Commit();
+    reservation.ReplayAlongsideDraft([&] {
+      EXPECT_THROW(pool.CapturePrefixCheckpoint(ids[0]), std::logic_error);
+      EXPECT_THROW(pool.Reserve(One(ids[0], 2)), std::logic_error);
+      EXPECT_THROW(pool.Release(pool.HandleFor(ids[0])), std::logic_error);
+      EXPECT_THROW(reservation.ReplayAlongsideDraft([] {}), std::logic_error);
+    });
+  }
+
+  EXPECT_TRUE(pool.Snapshot().healthy);
+  const std::array<Request, 4> next_requests{
+      Request{ids[0], 2}, Request{ids[1], 2}, Request{ids[2], 2}, Request{ids[3], 2}};
+  auto next = pool.Reserve(next_requests);
+  const std::array<float, 6> expected_conv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  const std::array<float, 8> expected_gdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+  for (size_t row = 0; row < next_requests.size(); ++row) {
+    ExpectInputRow(next.Bindings()[0], row, expected_conv);
+    ExpectInputRow(next.Bindings()[2], row, expected_gdn);
+  }
+}
+
+TEST_F(FixedStatePoolTest, ReplayAlongsideDraftSurvivesPoolDestructionDuringDraft) {
+  auto pool = MakePool(4);
+  const char request_storage_d{};
+  const std::array<const void*, 4> ids{kRequestA, kRequestB, kRequestC, &request_storage_d};
+  for (const void* id : ids) {
+    MakeResident(*pool, id, 4.0f);
+  }
+
+  const std::array<Request, 4> verify_requests{
+      Request{ids[0], 4, 3}, Request{ids[1], 4, 3}, Request{ids[2], 4, 3}, Request{ids[3], 4, 3}};
+  const std::array<float, 6> conv_values{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+  const std::array<float, 6> decay{0.5f, 0.25f, 1.0f, 0.5f, 1.0f, 1.0f};
+  const std::array<float, 6> key{2.0f, 3.0f, 4.0f, 5.0f, 1.0f, 1.0f};
+  const std::array<float, 12> delta{
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f,
+      7.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  auto reservation = pool->Reserve(verify_requests);
+  for (size_t row = 0; row < verify_requests.size(); ++row) {
+    FillStagedRows(reservation, row, 99.0f);
+    for (const auto& binding : reservation.Bindings()) {
+      if (binding.state_update_kind ==
+          Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        FillConvUpdates(binding, row, conv_values);
+      } else {
+        FillGdnUpdates(binding, row, decay, key, delta);
+      }
+    }
+    reservation.CommitPrefix(row, 4, 2);
+  }
+  reservation.Commit();
+  reservation.ReplayAlongsideDraft([&] { pool.reset(); });
+}
+
+TEST_F(FixedStatePoolTest, TreePathAcceptanceReplaysNonContiguousConvAndGdn) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 4.0f);
+  {
+    auto reservation = pool->Reserve(
+        std::array<FixedStateReservationRequest, 1>{
+            FixedStateReservationRequest{kRequestA, /*target_tokens=*/4, /*capture_count=*/3, {}, /*tree_verify=*/true}});
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    FillStagedRows(reservation, 0, 99.0f);
+    // Slot 0 = {10, 11}, Slot 1 (rejected branch) = {20, 21}, Slot 2 (accepted child of 0) = {30, 31}.
+    const std::array<float, 6> conv_values{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+    const std::array<float, 6> decay{0.5f, 0.25f, 0.1f, 0.1f, 1.0f, 0.5f};
+    const std::array<float, 6> key{2.0f, 3.0f, 9.0f, 9.0f, 4.0f, 5.0f};
+    const std::array<float, 12> delta{
+        1.0f, 2.0f, 3.0f, 4.0f,
+        9.0f, 9.0f, 9.0f, 9.0f,
+        5.0f, 6.0f, 7.0f, 8.0f};
+    for (const auto& binding : reservation.Bindings()) {
+      if (binding.state_update_kind ==
+          Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        FillConvUpdates(binding, 0, conv_values);
+      } else {
+        FillGdnUpdates(binding, 0, decay, key, delta);
+      }
+    }
+    const std::array<int32_t, 2> accepted_nodes{0, 2};
+    reservation.CommitTreePath(0, /*step_tokens=*/3, accepted_nodes);
+    reservation.Commit();
+  }
+
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+  auto reservation = pool->Reserve(One(kRequestA, 3));
+  // CausalConv shifts by kept=2 using slots {0, 2}: {initial[2]=4, slot0=10, slot2=30} and {4, 11, 31}.
+  const std::array<float, 6> expected_conv{4.0f, 10.0f, 30.0f, 4.0f, 11.0f, 31.0f};
+  // GDN replays transitions {0, 2}, skipping slot 1 completely (matching CompactPartialAcceptance values when slot 2 == old slot 1).
   const std::array<float, 8> expected_gdn{
       24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
   ExpectInputRow(reservation.Bindings()[0], 0, expected_conv);
@@ -2556,6 +3446,203 @@ TEST_F(FixedStatePoolTest, DirectBindingsMixPartialAndFullAcceptance) {
   ExpectInputRow(reservation.Bindings()[0], 0, expected_conv);
   ExpectInputRow(reservation.Bindings()[2], 0, expected_gdn);
   ExpectInputRows(reservation, 1, 77.0f);
+}
+
+class DeferredFixedStatePoolTest : public FixedStatePoolTest {
+ protected:
+  void SetUp() override { model_ = LoadSyntheticHybridDeferredModel(); }
+
+  // Runs one deferred verify step for a resident request: the operators would leave the
+  // post-pending state (`state`) in the output and capture `draft_count + 1` transitions.
+  void RunDeferredVerify(FixedStatePool& pool, const void* request_id, size_t committed,
+                         size_t draft_count, float state, size_t kept_tokens) {
+    auto reservation = pool.Reserve(One(request_id, committed + draft_count + 1, draft_count));
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    for (const auto& binding : reservation.Bindings()) {
+      ASSERT_NE(binding.pending_count, nullptr);
+      EXPECT_EQ(binding.state_update_capture_count->GetTensorData<int32_t>()[0],
+                static_cast<int32_t>(draft_count + 1));
+    }
+    FillStagedRows(reservation, 0, state);
+    FillCaptures(reservation);
+    if (kept_tokens != 0) {
+      reservation.CommitPrefix(0, draft_count + 1, kept_tokens);
+    }
+    reservation.Commit();
+  }
+
+  static void FillCaptures(FixedStateReservation& reservation) {
+    for (const auto& binding : reservation.Bindings()) {
+      if (binding.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        FillConvUpdates(binding, 0, kConvValues);
+      } else {
+        FillGdnUpdates(binding, 0, kDecay, kKey, kDelta);
+      }
+    }
+  }
+
+  static constexpr std::array<float, 6> kConvValues{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+  static constexpr std::array<float, 6> kDecay{0.5f, 0.25f, 1.0f, 0.5f, 1.0f, 1.0f};
+  static constexpr std::array<float, 6> kKey{2.0f, 3.0f, 4.0f, 5.0f, 1.0f, 1.0f};
+  static constexpr std::array<float, 12> kDelta{
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  // State 4.0 after the first two captured transitions above.
+  static constexpr std::array<float, 6> kTwoStepConv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  static constexpr std::array<float, 8> kTwoStepGdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+};
+
+TEST_F(DeferredFixedStatePoolTest, RejectsPendingCountsWithoutDynamicRankOneShape) {
+  for (const auto* input : {"input_ids", "state_update_active"}) {
+    SCOPED_TRACE(input);
+    model_->config_->model.decoder.inputs.state_update_pending_count = input;
+    EXPECT_THROW(MakePool(1), std::runtime_error);
+  }
+}
+
+TEST_F(DeferredFixedStatePoolTest, VerifyLeavesAcceptedPrefixPendingForTheNextStep) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, /*committed=*/1, /*draft_count=*/2, /*state=*/4.0f,
+                    /*kept_tokens=*/2);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+
+  // The next step reads the stored post-pending state plus the accepted prefix to fold in.
+  auto reservation = pool->Reserve(One(kRequestA, 4));
+  ASSERT_TRUE(reservation.UsesDirectBindings());
+  ExpectInputRows(reservation, 0, 4.0f);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 2);
+    if (binding.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv) {
+      ASSERT_NE(binding.pending_value, nullptr);
+      const auto* pending = binding.pending_value->GetTensorData<float>();
+      EXPECT_TRUE(std::equal(kConvValues.begin(), kConvValues.end(), pending));
+    } else {
+      ASSERT_NE(binding.pending_capsule, nullptr);
+      const auto* pending = binding.pending_capsule->GetTensorData<float>();
+      EXPECT_TRUE(std::equal(kDecay.begin(), kDecay.end(), pending));
+      EXPECT_TRUE(std::equal(kDelta.begin(), kDelta.end(), pending + kDecay.size() + kKey.size()));
+    }
+  }
+}
+
+TEST_F(DeferredFixedStatePoolTest, FullAcceptanceLeavesEveryCaptureAndPlainCommitClearsIt) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, /*kept_tokens=*/0);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 4u);
+  {
+    auto reservation = pool->Reserve(One(kRequestA, 5));
+    EXPECT_EQ(reservation.Bindings()[0].pending_count->GetTensorData<int32_t>()[0], 3);
+    // An ordinary step folds the pending transitions itself, so its output is the full state.
+    FillStagedRows(reservation, 0, 9.0f);
+    reservation.Commit();
+  }
+  auto reservation = pool->Reserve(One(kRequestA, 6));
+  EXPECT_EQ(reservation.Bindings()[0].pending_count->GetTensorData<int32_t>()[0], 0);
+  ExpectInputRows(reservation, 0, 9.0f);
+}
+
+// A capturing step that cannot defer replays from its input at commit, so the pool materializes the
+// pending prefix into that input first.
+TEST_F(DeferredFixedStatePoolTest, NonDeferredCaptureMaterializesPendingInput) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, 2);
+  // draft_count + 1 exceeds the capture capacity, so this verify is not deferred.
+  auto reservation = pool->Reserve(One(kRequestA, 7, 3));
+  ASSERT_TRUE(reservation.UsesDirectBindings());
+  EXPECT_EQ(reservation.Bindings()[0].state_update_capture_count->GetTensorData<int32_t>()[0], 3);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 0);
+  }
+  ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[1], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+  ExpectInputRow(reservation.Bindings()[3], 0, kTwoStepGdn);
+}
+
+TEST_F(DeferredFixedStatePoolTest, PrefixCheckpointIncludesPendingTransitions) {
+  FixedStatePool pool{model_, /*capacity=*/2, /*prefix_checkpoint_capacity=*/1};
+  MakeResident(pool, kRequestA, 1.0f);
+  RunDeferredVerify(pool, kRequestA, 1, 2, 4.0f, 2);
+  auto checkpoint = pool.CapturePrefixCheckpoint(kRequestA);
+  ASSERT_NE(checkpoint, nullptr);
+  const std::array<FixedStateReservationRequest, 1> requests{
+      FixedStateReservationRequest{kRequestB, /*target_tokens=*/4, /*capture_count=*/0, checkpoint}};
+  auto reservation = pool.Reserve(requests);
+  ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 0);
+  }
+}
+
+TEST_F(DeferredFixedStatePoolTest, GatheredBindingsReplayPendingStateOnDiscardAndRetry) {
+  auto pool = MakePool(3);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, 2);
+
+  const std::array<Request, 2> requests{Request{kRequestA, 4}, Request{kRequestB, 1}};
+  for (const bool retry : {false, true}) {
+    SCOPED_TRACE(retry);
+    auto reservation = pool->Reserve(requests);
+    ASSERT_FALSE(reservation.UsesDirectBindings());
+    ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[1], 0, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+    ExpectInputRow(reservation.Bindings()[3], 0, kTwoStepGdn);
+    ExpectInputRows(reservation, 1, 0.0f);
+    for (const auto& binding : reservation.Bindings()) {
+      ASSERT_NE(binding.pending_count, nullptr);
+      const auto* pending = binding.pending_count->GetTensorData<int32_t>();
+      EXPECT_EQ(pending[0], 0);
+      EXPECT_EQ(pending[1], 0);
+    }
+    reservation.Discard();
+    EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+  }
+}
+
+TEST_F(DeferredFixedStatePoolTest, MixedBankNormalizationMaterializesMinorityPendingRow) {
+  auto pool = MakePool(3);
+  MakeResident(*pool, kRequestA, 11.0f);
+  MakeResident(*pool, kRequestB, 22.0f);
+  MakeResident(*pool, kRequestC, 1.0f);
+  // The deferred verify flips only C's bank, leaving it the pending minority of the A/B/C cohort.
+  RunDeferredVerify(*pool, kRequestC, 1, 2, 4.0f, 2);
+
+  const std::array<Request, 3> requests{Request{kRequestA, 2}, Request{kRequestB, 2},
+                                        Request{kRequestC, 4}};
+  const auto expect_cohort = [&](const FixedStateReservation& reservation) {
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    ASSERT_EQ(reservation.Bindings().size(), 4u);
+    for (const auto& binding : reservation.Bindings()) {
+      ExpectInputRow(binding, 0, 11.0f);
+      ExpectInputRow(binding, 1, 22.0f);
+      const auto* pending = binding.pending_count->GetTensorData<int32_t>();
+      EXPECT_EQ(pending[0], 0);
+      EXPECT_EQ(pending[1], 0);
+      EXPECT_EQ(pending[2], 0);
+    }
+    ExpectInputRow(reservation.Bindings()[0], 2, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[1], 2, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[2], 2, kTwoStepGdn);
+    ExpectInputRow(reservation.Bindings()[3], 2, kTwoStepGdn);
+  };
+  {
+    auto reservation = pool->Reserve(requests);
+    expect_cohort(reservation);
+    reservation.Discard();
+  }
+
+  // Normalization only moved C's committed state into the cohort bank, so aborting the reservation
+  // leaves every request's logically committed state and token count intact.
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 1u);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestB)), 1u);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestC)), 3u);
+  auto reservation = pool->Reserve(requests);
+  expect_cohort(reservation);
 }
 
 TEST_F(FixedStatePoolTest, DirectBindingStorageOutlivesPool) {
@@ -2741,6 +3828,60 @@ TEST_F(FixedStatePoolTest, DeferredReplayFailurePoisonsPool) {
   ASSERT_EQ(actual.size_bytes(), sizeof(replayed));
   EXPECT_EQ(std::memcmp(actual.data(), replayed.data(), sizeof(replayed)), 0);
   EXPECT_THROW(pool.Reserve(One(kRequestA, 5)), std::logic_error);
+}
+
+TEST(AmdgpuFixedStatePoolTest, GatedDeltaNetReplayMatchesHostAtEveryPartialLength) {
+  const auto package = GetEnv("AMDGPU_DFLASH2_MODEL_DIR");
+  if (package.empty()) GTEST_SKIP();
+  auto model = CreateModel(GetOrtEnv(), package.c_str());
+  auto& device = *model->p_device_kvcache_;
+  ASSERT_EQ(device.GetType(), DeviceType::AMDGPU);
+  auto session = CreateAMDGPUReplaySession(*model->session_options_);
+
+  constexpr size_t width = 128, heads = 4, key_heads = 2, capacity = 7;
+  constexpr size_t state_size = heads * width * width;
+  constexpr size_t decay_size = capacity * heads;
+  constexpr size_t key_size = capacity * key_heads * width;
+  constexpr size_t delta_size = capacity * heads * width;
+  std::vector<float> initial(state_size, 0.125f);
+  std::vector<float> capsule(decay_size + key_size + delta_size);
+  std::fill_n(capsule.begin(), decay_size, 0.75f);
+  for (size_t index = decay_size; index < capsule.size(); ++index) {
+    capsule[index] = static_cast<float>(static_cast<int>(index % 17) - 8) / 64;
+  }
+  auto source = device.Allocate<float>(state_size);
+  auto destination = device.Allocate<float>(state_size);
+  auto updates = device.Allocate<float>(capsule.size());
+  source.CopyFromCpu(initial);
+  updates.CopyFromCpu(capsule);
+  const auto describe = [&](auto source_bytes, auto destination_bytes, auto capsule_bytes, uint32_t kept) {
+    StateUpdateReplayDesc descriptor{};
+    descriptor.kind = StateUpdateReplayKind::GatedDeltaNet;
+    descriptor.source_state = source_bytes;
+    descriptor.destination_state = destination_bytes;
+    descriptor.decay = capsule_bytes.subspan(0, decay_size * sizeof(float));
+    descriptor.key = capsule_bytes.subspan(decay_size * sizeof(float), key_size * sizeof(float));
+    descriptor.delta = capsule_bytes.subspan((decay_size + key_size) * sizeof(float), delta_size * sizeof(float));
+    descriptor.channel_count = heads;
+    descriptor.state_width = descriptor.key_width = width;
+    descriptor.key_head_count = key_heads;
+    descriptor.capacity = capacity;
+    descriptor.kept_count = kept;
+    descriptor.element_size = sizeof(float);
+    return descriptor;
+  };
+  std::vector<float> expected(state_size);
+  for (uint32_t kept = 1; kept < capacity; ++kept) {
+    SCOPED_TRACE(kept);
+    const auto host = describe(HostReplayBytes(initial), HostReplayBytes(expected), HostReplayBytes(capsule), kept);
+    GetDeviceInterface(DeviceType::CPU)->ReplayStateUpdates(&host, 1);
+    const auto hip = describe(ReplayBytes(source), ReplayBytes(destination), ReplayBytes(updates), kept);
+    ReplayAMDGPUStateUpdates(device, session.get(), std::span{&hip, 1});
+    const auto actual = destination.CopyDeviceToCpu();
+    for (size_t index = 0; index < state_size; ++index) {
+      ASSERT_NEAR(actual[index], expected[index], 1e-6f) << "state element " << index;
+    }
+  }
 }
 
 void RunDeviceCompactPartialAcceptanceReplay(
@@ -3233,6 +4374,183 @@ TEST(CudaFixedStatePoolTest, AdversarialReplayPreservesRequestState) {
   ClearProviders(*config);
   SetProviderOption(*config, "cuda", {}, {});
   RunDeviceAdversarialReplay(CreateModel(GetOrtEnv(), std::move(config)));
+}
+
+TEST(CudaFixedStatePoolTest, TreeIndexedReplayAndTableCompactionMatchHostReference) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& device = *model->p_device_kvcache_;
+
+  // 1. Verify both fast (key_width=128) and generic (key_width=6) GDN replay with non-contiguous tree indices {0, 3, 7, 11}.
+  const std::array<uint8_t, kMaxStateUpdateReplayIndices> tree_indices{0, 3, 7, 11};
+  constexpr size_t kKept = 4;
+  constexpr size_t kCapacity = 14;
+  struct Geometry {
+    size_t heads, key_heads, value_width, key_width;
+  };
+  const std::array<Geometry, 2> geometries{{
+      {4, 2, 40, 128},
+      {3, 3, 5, 6},
+  }};
+  uint32_t seed = 99;
+  const auto next = [&seed] {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<float>(seed >> 8) / static_cast<float>(1u << 24) - 0.5f;
+  };
+  for (const auto& g : geometries) {
+    const size_t state_count = g.heads * g.value_width * g.key_width;
+    const size_t capsule_count =
+        kCapacity * (g.heads + g.key_heads * g.key_width + g.heads * g.value_width);
+    std::vector<float> state(state_count), capsule(capsule_count);
+    for (auto& v : state) v = next();
+    for (auto& v : capsule) v = next();
+    const float* decay = capsule.data();
+    const float* key = decay + kCapacity * g.heads;
+    const float* delta = key + kCapacity * g.key_heads * g.key_width;
+
+    std::vector<float> expected = state;
+    for (size_t h = 0; h < g.heads; ++h) {
+      const size_t kh = h * g.key_heads / g.heads;
+      for (size_t v = 0; v < g.value_width; ++v) {
+        for (size_t k = 0; k < g.key_width; ++k) {
+          float s = expected[(h * g.value_width + v) * g.key_width + k];
+          for (size_t t = 0; t < kKept; ++t) {
+            const size_t src_t = tree_indices[t];
+            const volatile float scaled = s * decay[src_t * g.heads + h];
+            s = std::fma(key[(src_t * g.key_heads + kh) * g.key_width + k],
+                         delta[(src_t * g.heads + h) * g.value_width + v], scaled);
+          }
+          expected[(h * g.value_width + v) * g.key_width + k] = s;
+        }
+      }
+    }
+
+    auto src_dev = device.Allocate<float>(state_count);
+    auto dst_dev = device.Allocate<float>(state_count);
+    auto cap_dev = device.Allocate<float>(capsule_count);
+    src_dev.CopyFromCpu(state);
+    cap_dev.CopyFromCpu(capsule);
+    auto src_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(src_dev.Span().data()), state_count * sizeof(float)});
+    auto dst_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(dst_dev.Span().data()), state_count * sizeof(float)});
+    auto cap_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(cap_dev.Span().data()), capsule_count * sizeof(float)});
+    const size_t decay_bytes = kCapacity * g.heads * sizeof(float);
+    const size_t key_bytes = kCapacity * g.key_heads * g.key_width * sizeof(float);
+    const size_t delta_bytes = kCapacity * g.heads * g.value_width * sizeof(float);
+    StateUpdateReplayDesc desc{
+        src_bytes,
+        dst_bytes,
+        {},
+        cap_bytes.subspan(0, decay_bytes),
+        cap_bytes.subspan(decay_bytes, key_bytes),
+        cap_bytes.subspan(decay_bytes + key_bytes, delta_bytes),
+        g.heads,
+        g.value_width,
+        g.key_width,
+        g.key_heads,
+        static_cast<uint32_t>(kCapacity),
+        static_cast<uint32_t>(kKept),
+        static_cast<uint32_t>(sizeof(float)),
+        StateUpdateReplayKind::GatedDeltaNet,
+    };
+    desc.use_accepted_indices = 1;
+    desc.accepted_indices = tree_indices;
+    device.ReplayStateUpdates(&desc, 1);
+    device.Synchronize();
+    const auto actual = dst_dev.CopyDeviceToCpu();
+    for (size_t i = 0; i < state_count; ++i) {
+      ASSERT_EQ(actual[i], expected[i]) << "key_width=" << g.key_width << " i=" << i;
+    }
+  }
+
+  // 2. Verify CompactTableRows for both 16-byte-aligned rows (128 bytes) and unaligned rows (20 bytes).
+  for (const size_t row_floats : {size_t{32}, size_t{5}}) {
+    constexpr size_t kRows = 12;
+    std::vector<float> table(kRows * row_floats);
+    for (size_t r = 0; r < kRows; ++r) {
+      for (size_t c = 0; c < row_floats; ++c) {
+        table[r * row_floats + c] = static_cast<float>(r * 100 + c);
+      }
+    }
+    auto dev_table = device.Allocate<float>(table.size());
+    dev_table.CopyFromCpu(table);
+    TableRowCompactionDesc comp{};
+    comp.base = dev_table.Span().data();
+    comp.row_bytes = row_floats * sizeof(float);
+    comp.pair_count = 3;
+    comp.dst_rows = {1, 2, 3};
+    comp.src_rows = {3, 7, 11};
+    device.CompactTableRows(&comp, 1);
+    device.Synchronize();
+    const auto compacted = dev_table.CopyDeviceToCpu();
+    const std::array<size_t, 4> expected_src_rows{0, 3, 7, 11};
+    for (size_t r = 0; r < expected_src_rows.size(); ++r) {
+      for (size_t c = 0; c < row_floats; ++c) {
+        ASSERT_EQ(compacted[r * row_floats + c],
+                  static_cast<float>(expected_src_rows[r] * 100 + c));
+      }
+    }
+  }
+}
+
+// The tables of a tree step share a few row lists, which CUDA packs into one kernel argument. Checks several tables of
+// different row sizes and lists in one call, more pairs than one load round holds, and the two inputs that take the
+// descriptor-array kernel instead: more distinct lists than fit, and a pair whose source an earlier pair overwrites.
+TEST(CudaFixedStatePoolTest, TableCompactionOfSeveralTablesMatchesSequentialPairs) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& device = *model->p_device_kvcache_;
+
+  using Pairs = std::vector<std::pair<uint32_t, uint32_t>>;  // {destination, source}
+  struct Table {
+    size_t row_bytes;
+    Pairs pairs;
+  };
+  constexpr size_t kRows = 40;
+  Pairs eleven;
+  for (uint32_t i = 0; i < 11; ++i) eleven.push_back({i + 1, 2 * i + 4});
+  const Pairs three{{1, 3}, {2, 7}, {3, 11}};
+  const std::vector<std::vector<Table>> cases{
+      {{256, three}, {2048, eleven}, {16, three}, {4112, eleven}, {512, {{5, 39}}}},
+      {{256, {{1, 2}}}, {256, {{1, 3}}}, {256, {{1, 4}}}, {256, {{1, 5}}}, {256, {{1, 6}}}},
+      {{256, {{2, 1}, {3, 2}, {4, 3}}}, {256, three}},
+  };
+  for (size_t c = 0; c < cases.size(); ++c) {
+    SCOPED_TRACE(testing::Message() << "case " << c);
+    std::vector<DeviceSpan<uint8_t>> tables;
+    std::vector<std::vector<uint8_t>> expected;
+    std::vector<TableRowCompactionDesc> descs;
+    for (const auto& table : cases[c]) {
+      std::vector<uint8_t> bytes(kRows * table.row_bytes);
+      for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13);
+      }
+      tables.push_back(device.Allocate<uint8_t>(bytes.size()));
+      tables.back().CopyFromCpu(bytes);
+      TableRowCompactionDesc desc{};
+      desc.base = tables.back().Span().data();
+      desc.row_bytes = table.row_bytes;
+      for (const auto& [dst, src] : table.pairs) {
+        desc.dst_rows[desc.pair_count] = dst;
+        desc.src_rows[desc.pair_count++] = src;
+        std::copy_n(bytes.begin() + src * table.row_bytes, table.row_bytes, bytes.begin() + dst * table.row_bytes);
+      }
+      descs.push_back(desc);
+      expected.push_back(std::move(bytes));
+    }
+    device.CompactTableRows(descs.data(), descs.size());
+    device.Synchronize();
+    for (size_t t = 0; t < tables.size(); ++t) {
+      const auto actual = tables[t].CopyDeviceToCpu();
+      EXPECT_TRUE(std::equal(actual.begin(), actual.end(), expected[t].begin(), expected[t].end())) << "table " << t;
+    }
+  }
 }
 #endif
 

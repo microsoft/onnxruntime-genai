@@ -50,12 +50,13 @@ struct EpLibrary {
 // A single EP may ship under more than one library file name across ORT versions (e.g. CUDA); list
 // each candidate under the same registration_name. The NvTensorRtRtx library name is confirmed from
 // the WinML TRT-RTX EP package.
-inline constexpr std::array<EpLibrary, 5> kPluginEpLibraries = {{
+inline constexpr std::array<EpLibrary, 6> kPluginEpLibraries = {{
     {"WebGPU.GenAI", "onnxruntime_providers_webgpu", "WebGPU"},
     {"CUDA.GenAI", "onnxruntime_providers_cuda", "cuda"},
     {"CUDA.GenAI", "onnxruntime_providers_cuda_plugin", "cuda"},
     {"OpenVINO.GenAI", "onnxruntime_providers_openvino_plugin", "OpenVINO"},
     {"NvTensorRtRtx.GenAI", "onnxruntime_providers_nv_tensorrt_rtx", "NvTensorRtRtx"},
+    {"MLXExecutionProvider", "onnxruntime_mlx_ep", "MLXExecutionProvider"},
 }};
 
 inline std::string EpLibraryFileName(std::string_view stem) {

@@ -832,6 +832,7 @@ def test_calibrate_resolves_embedding_component_and_bindings_from_package_config
     }))
     inputs = [
         _FakeInput("token_embeds", ["tokens", 2], "tensor(float)"),
+        _FakeInput("tree_parent_ids", ["tokens"], "tensor(int32)"),
         _FakeInput("cumulative_sequence_lengths", [2], "tensor(int32)"),
         _FakeInput("past_sequence_lengths", [1], "tensor(int32)"),
         _FakeInput("block_table", [1, "blocks"], "tensor(int32)"),
@@ -843,6 +844,8 @@ def test_calibrate_resolves_embedding_component_and_bindings_from_package_config
 
     def run(output_names, feeds):
         assert "input_ids" not in feeds and "inputs_embeds" not in feeds
+        assert feeds["tree_parent_ids"].dtype == np.int32
+        np.testing.assert_array_equal(feeds["tree_parent_ids"], [-2, -2, -2])
         fed_embeddings.append(feeds["token_embeds"])
         keys = np.full((2, 2, 1, 4), 2.0, dtype=np.float32)
         return [keys, keys * 2]

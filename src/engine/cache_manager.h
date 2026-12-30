@@ -33,6 +33,13 @@ struct CacheStepReservation {
                             size_t /*step_tokens*/, size_t /*kept_tokens*/) {
     throw std::logic_error("Cache step reservation cannot commit a partial step.");
   }
+  virtual void CommitTreePath(size_t /*row*/, const void* /*request_id*/,
+                              size_t /*past_slots*/, size_t /*step_tokens*/,
+                              std::span<const int32_t> /*accepted_nodes*/,
+                              Tensor* /*aux_hidden_states*/ = nullptr,
+                              size_t /*aux_packed_offset*/ = 0) {
+    throw std::logic_error("Cache step reservation cannot commit a tree path.");
+  }
   virtual void ValidateCommit() const {}
   virtual void PrepareCommit() { ValidateCommit(); }
   virtual void Commit() = 0;
@@ -69,6 +76,8 @@ struct CacheManager {
                            ExecutionContext&) {
     Step();
   }
+
+  virtual void OnDecodeComplete() {}
 
   KeyValueCacheState* Cache() { return key_value_cache_state_.get(); };
 
@@ -131,7 +140,11 @@ struct CacheManager {
   // roll a rejected draft back. A verify step runs 1 + drafts tokens, so a model with recurrent
   // state is capped by its checkpoint window.
   virtual size_t MaxDraftTokensPerStep() const { return 0; }
+  virtual size_t MaxDraftTreeTokensPerStep() const { return MaxDraftTokensPerStep(); }
   virtual bool PrefixCachingEnabled() const { return false; }
+  // True when a step with a prefill chunk cannot also verify drafts, because fixed recurrent state
+  // cannot checkpoint draft positions beside it. The scheduler then plans that step without drafts.
+  virtual bool PrefillDefersDrafts() const { return false; }
   virtual std::shared_ptr<const PrefixCacheMatch> MatchPrefix(const Request&) {
     return nullptr;
   }
@@ -189,6 +202,11 @@ struct StaticCacheManager : CacheManager {
 
   void Step() override;
 
+  void PrepareStep(const std::vector<std::shared_ptr<Request>>& requests,
+                   ExecutionContext& context) override;
+
+  void OnDecodeComplete() override;
+
   void Deallocate(std::vector<std::shared_ptr<Request>>& requests) override;
 
   void ValidateRewind(
@@ -201,6 +219,14 @@ struct StaticCacheManager : CacheManager {
 
   bool SupportsDynamicBatching() const override;
 
+  size_t MaxBatchSize() const override { return uses_windowed_kv_cache_ ? 1 : 4; }
+
+  size_t MaxStaticBatchSize() const override { return uses_windowed_kv_cache_ ? 1 : 0; }
+
+  size_t MaxStaticRequestLength() const override {
+    return uses_windowed_kv_cache_ ? static_cast<size_t>(model_->config_->model.context_length) : 0;
+  }
+
   std::vector<std::shared_ptr<Request>> AllocatedRequests() const override;
 
   bool IsResident(const std::shared_ptr<Request>& request) const override;
@@ -208,6 +234,9 @@ struct StaticCacheManager : CacheManager {
   size_t ResidentRequestCount() const override { return cache_allocated_requests_.size(); }
 
  private:
+  void PrepareStepForRequests(const std::vector<std::shared_ptr<Request>>& requests);
+
+  bool uses_windowed_kv_cache_{false};
   std::shared_ptr<GeneratorParams> params_;
   std::unique_ptr<KeyValueCache> key_value_cache_;
   std::vector<std::shared_ptr<Request>> cache_allocated_requests_;
@@ -274,7 +303,9 @@ struct PagedCacheManager : CacheManager {
   size_t MaxQueryTokensPerRequest() const override;
 
   size_t MaxDraftTokensPerStep() const override;
+  size_t MaxDraftTreeTokensPerStep() const override;
   bool PrefixCachingEnabled() const override { return key_value_cache_->PrefixCachingEnabled(); }
+  bool PrefillDefersDrafts() const override { return fixed_state_pool_ != nullptr; }
   std::shared_ptr<const PrefixCacheMatch> MatchPrefix(
       const Request& request) override;
   void RecordDeferredPrefixMatches(size_t count) noexcept override {
@@ -312,6 +343,8 @@ struct PagedCacheManager : CacheManager {
                ? std::optional<FixedStatePoolSnapshot>{fixed_state_pool_->Snapshot()}
                : std::nullopt;
   }
+
+  PagedKeyValueCache& KeyValueCacheForTesting() { return *key_value_cache_; }
 
   StepPlanningResult PlanStepResources(StepPlan& plan) const override;
 

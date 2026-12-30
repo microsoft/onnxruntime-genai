@@ -121,6 +121,7 @@ std::vector<std::shared_ptr<Block>> BlockPool::AllocateBlocks(size_t num_slots, 
     blocks_[block->Id()] = block;
     highest_allocated_block_count_ = std::max(highest_allocated_block_count_, block->Id() + 1);
   }
+  allocated_block_count_ += allocated_blocks.size();
   if (!allocated_blocks.empty()) {
     ++mutation_generation_;
   }
@@ -188,6 +189,7 @@ void BlockPool::Release(const std::shared_ptr<Block>& block) {
     const size_t freed_id = block->Id();
     block->ClearIdentity();
     blocks_[freed_id].reset();
+    --allocated_block_count_;
     if (freed_id + 1 == highest_allocated_block_count_) {
       while (highest_allocated_block_count_ > 0 && blocks_[highest_allocated_block_count_ - 1] == nullptr) {
         --highest_allocated_block_count_;
@@ -287,6 +289,7 @@ void BlockPool::FreeValidated(
       const size_t freed_id = block->Id();
       block->ClearIdentity();
       blocks_[freed_id].reset();
+      --allocated_block_count_;
     }
   }
   if (!blocks.empty()) {
@@ -331,6 +334,7 @@ void BlockPool::RollbackReservedBlocks(
     if (block && block->Id() < blocks_.size() &&
         blocks_[block->Id()] == block) {
       blocks_[block->Id()].reset();
+      --allocated_block_count_;
       released = true;
     }
   }
@@ -361,7 +365,7 @@ std::vector<std::shared_ptr<Block>> BlockPool::OwnedBlocks() const {
 }
 
 size_t BlockPool::AvailableBlocks() const {
-  return std::count_if(blocks_.begin(), blocks_.end(), [](const std::shared_ptr<Block>& block) { return block == nullptr; });
+  return Capacity() - allocated_block_count_;
 }
 
 size_t BlockPool::Size() const {

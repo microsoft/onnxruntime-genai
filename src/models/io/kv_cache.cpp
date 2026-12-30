@@ -3,6 +3,8 @@
 // Modifications Copyright(C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 
 #include "generator/generators.h"
+#include "ep/openvino/interface.h"
+#include "ep/qnn/interface.h"
 #include "../model.h"
 #include "conv_kv_cache.h"
 #include "ep_managed_sliding_kv_cache.h"
@@ -14,7 +16,6 @@
 #include "static_kv_cache.h"
 #include "windowed_kv_cache.h"
 #include <algorithm>
-
 namespace Generators {
 
 std::string ComposeKeyValueName(const std::string& template_string, int index) {
@@ -57,7 +58,26 @@ bool CanUseTopLevelDeviceKeyValueCachePolicy(const Model& model) {
 bool UsesNonRewindableWindowedKeyValueCache(
     const Model& model, const Config::Model::Decoder& decoder) {
   return CanUseTopLevelDeviceKeyValueCachePolicy(model) &&
+         !IsOpenVINOStatefulModel(model) &&
+         !IsQNNStatefulModel(model) &&
          model.p_device_kvcache_->UsesNonRewindableWindowedKeyValueCache(decoder);
+}
+
+bool SelectsWindowedKeyValueCache(const Model& model) {
+  return !HasConvKeyValueCache(model) &&
+         IsAttentionCacheNeeded(model) &&
+         UsesNonRewindableWindowedKeyValueCache(model, model.config_->model.decoder);
+}
+
+size_t ResolveKeyValueCacheSlotWidth(const Config::Model::Decoder& decoder,
+                                     bool is_prefill,
+                                     size_t next_input_width) {
+  if (is_prefill && decoder.sliding_window.has_value() &&
+      decoder.sliding_window->slide_key_value_cache &&
+      decoder.sliding_window->window_size > 0) {
+    return static_cast<size_t>(decoder.sliding_window->window_size);
+  }
+  return next_input_width;
 }
 
 std::unique_ptr<KeyValueCache> CreateStandardKeyValueCache(State& state) {
@@ -101,6 +121,36 @@ std::unique_ptr<KeyValueCache> CreateModelManagedKeyValueCache(State& state) {
   if (g_log.enabled)
     Log("info", "CreateKeyValueCache: Creating ModelManagedKeyValueCache");
   return std::make_unique<ModelManagedKeyValueCache>(state);
+}
+
+namespace {
+
+bool HasFixedSeqDim(const std::vector<int64_t>& shape) {
+  return shape.size() >= 2 && shape[shape.size() - 2] > 0;
+}
+
+}  // namespace
+
+int64_t AlignKeyValueCacheCapacity(const Model& model, int64_t seq_len,
+                                   const std::vector<std::string>& input_names,
+                                   const std::vector<std::string>& output_names) {
+  if (!CanUseTopLevelDeviceKeyValueCachePolicy(model))
+    return seq_len;
+  const size_t block_size =
+      model.p_device_kvcache_->GetKeyValueCacheBlockSize(model.config_->model.decoder.session_options);
+  if (block_size == 0)
+    return seq_len;
+
+  const auto& session_info = model.session_info_;
+  for (const auto& name : input_names) {
+    if (HasFixedSeqDim(session_info.GetInputShape(name)))
+      return seq_len;
+  }
+  for (const auto& name : output_names) {
+    if (HasFixedSeqDim(session_info.GetOutputShape(name)))
+      return seq_len;
+  }
+  return RoundUpToKvCacheBlock(seq_len, static_cast<int64_t>(block_size));
 }
 
 }  // namespace Generators

@@ -48,7 +48,8 @@ struct StringAllocator : OrtAllocator {
   }
 
   operator std::string&&() {
-    string_.resize(string_.size() - 1);  // Remove the trailing null
+    // Nothing is allocated when the API returns no string (e.g. a metadata key that is absent).
+    if (!string_.empty()) string_.resize(string_.size() - 1);  // Remove the trailing null
     return std::move(string_);
   }
 

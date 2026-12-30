@@ -62,7 +62,16 @@ struct MultiModalLanguageModel : Model {
   DeviceInterface* vision_device_{};
   DeviceInterface* speech_device_{};
   DeviceInterface* embedding_device_{};
+
+  // nemotron_h_omni: the tokens the embedding model replaces with image and audio feature rows,
+  // when the config or the tokenizer names them. A prompt is checked against its counts with them.
+  std::optional<int32_t> image_placeholder_id_;
+  std::optional<int32_t> audio_placeholder_id_;
 };
+
+// Switches CUDA graph capture off in `session_options`, where they set it: the provider option
+// enable_cuda_graph and the session entry ep.cuda.enable_cuda_graph.
+void DisableCudaGraphCapture(Config::SessionOptions& session_options);
 
 // Base VisionState: runs vision.onnx with a single State::Run() call.
 // Works for models whose vision encoder accepts batched input (Phi, Gemma).
@@ -82,6 +91,34 @@ struct VisionState : State {
   int64_t num_images_{};
   ExtraInputs extra_inputs_{*this};  // Model inputs
   std::unique_ptr<MultiModalFeatures> image_features_;
+};
+
+// NemotronOmniVisionState: the encoder of model.vision, for images or for the frames of a video.
+//
+// The RADIO ViT image export is traced for batch 1 and a single patch grid, so the processor
+// stacks the images into one [N, 3, H, W] tensor and this state runs the encoder N times on
+// [1, 3, H, W] slices, writing each result one after another into the contiguous
+// [total_tokens, hidden] feature buffer the embedding model reads. An encoder with a symbolic
+// batch dimension takes the N slices in one run instead: the video encoder that a config overlay
+// swaps in for model.vision, which takes the RGB frames of a clip as [2 * tubelets, 3, H, W] and
+// pairs consecutive frames itself. An encoder returns its rows as [rows, hidden], or as
+// [slices, rows, hidden] with one slice of rows for each slice of pixels; one that merges slices,
+// as the video encoder merges frames into tubelets, has to return [rows, hidden].
+struct NemotronOmniVisionState : VisionState {
+  using VisionState::VisionState;  // inherit constructor
+
+  void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs, const int64_t num_images, const int64_t num_image_tokens) override;
+  DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices = {}) override;
+
+ protected:
+  // Whether a slice can be bound in place, at a byte offset into its batch. Virtual so that a test
+  // can take the copying path on a device that binds views.
+  virtual bool CanBindOffsetViews(const DeviceInterface& device) const { return device.SupportsOffsetTensorViews(); }
+
+ private:
+  // Decided by SetExtraInputs from the request's pixels and what the encoder declares.
+  int64_t num_runs_{1};                    // 1, or one run per slice for an encoder traced for batch 1
+  std::vector<int64_t> run_output_shape_;  // what each run returns; empty when the request has no image tokens
 };
 
 // Factory: pick the right VisionState subclass based on model type.
@@ -144,6 +181,15 @@ struct Lfm2AudioSpeechState : SpeechState {
   std::vector<int64_t> tokens_per_clip_;
 };
 
+// The speech encoder of nemotron_h_omni. Like NemotronOmniVisionState, it keeps its runs out of
+// graph capture, whatever the configured run options say: the buffers it is bound to belong to
+// one request.
+struct NemotronOmniSpeechState : SpeechState {
+  using SpeechState::SpeechState;  // inherit constructor
+
+  DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices = {}) override;
+};
+
 // Factory: pick the right SpeechState subclass based on model type.
 std::unique_ptr<SpeechState> CreateSpeechState(const MultiModalLanguageModel& model, const GeneratorParams& params);
 
@@ -192,7 +238,8 @@ struct DecoderState : State {
   int64_t RecurrentStateWindow() const override;
   void CropToAccepted(size_t new_length, size_t recurrent_position) override;
   void ValidateCropToAccepted(size_t new_length, size_t recurrent_position) const override;
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length, DeviceSpan<int32_t> beam_indices);
+  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length,
+                           DeviceSpan<int32_t> beam_indices, bool is_prefill = false);
 
   // Prefill chunking (see search.chunk_size). The embedding model still runs once over the whole
   // prompt (it is a lookup/projection), while the decoder prefill is split into several runs so the
@@ -206,7 +253,9 @@ struct DecoderState : State {
  private:
   friend struct MultiModalPipelineState;
 
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length, DeviceSpan<int32_t> beam_indices, size_t new_length);
+  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length,
+                           DeviceSpan<int32_t> beam_indices, size_t new_length,
+                           bool is_prefill = false);
 
   const MultiModalLanguageModel& model_;
   Embeddings inputs_embeds_{*this, Embeddings::Mode::Input,  // Model input
@@ -230,6 +279,7 @@ struct MultiModalPipelineState : State {
   MultiModalPipelineState& operator=(const MultiModalPipelineState&) = delete;
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  bool BindNamedInputs(const Tensor* input_ids, const std::vector<ExtraInput>& extra_inputs) override;
   void DiscardNextLogits() override { discard_next_logits_ = true; }
   void StartTurn() override { new_turn_ = true; }
   // LoRA weights are decoder inputs, so the adapter is activated on the decoder's runs.
@@ -274,6 +324,8 @@ struct MultiModalPipelineState : State {
   bool is_prompt_{true};
   bool discard_next_logits_{};
   bool new_turn_{};
+  bool extra_inputs_set_{};
+  bool prompt_checked_{};  // nemotron_h_omni: BindNamedInputs checked a prompt against the request's media
 
   const std::string vision_adapter_name_{"vision"};
   const std::string speech_adapter_name_{"speech"};

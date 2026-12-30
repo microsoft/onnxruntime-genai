@@ -242,5 +242,21 @@ TEST(BackendEngineRunTest, StagedOutputAckDoesNotChangeWhenCallerDrainsEventsAcr
   EXPECT_NE(single_event[0].flags & EngineEventFlagTurnFinished, 0u);
 }
 
+// A backend that selects its own tokens has no guidance support, so it rejects guidance fast-forward
+// with the same backend-capability error it gives a grammar, and the Request still awaits its first turn.
+TEST(BackendEngineRunTest, FastForwardOnABackendWithoutGuidanceGetsTheCapabilityError) {
+  auto fixture = MakeStaticEngine({}, /*selects_tokens=*/true, /*produces_tokens=*/true);
+  auto request = CreateEngineRequest(fixture.engine);
+  TurnOptions options;
+  options.guidance_fast_forward = true;
+  try {
+    request->BeginTurn(std::array<int32_t, 1>{3}, options);
+    FAIL() << "A backend without guidance admitted guidance fast-forward.";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "The selected execution backend does not support the requested turn policy.");
+  }
+  EXPECT_TRUE(request->IsAwaitingFirstTurn());
+}
+
 }  // namespace
 }  // namespace Generators::test

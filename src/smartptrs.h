@@ -128,6 +128,26 @@ struct DeviceSpan {
   friend struct DeviceSpan;  // All DeviceSpans are friends
 };
 
+struct ValidTokenRange {
+  size_t begin{};
+  size_t end{};
+
+  constexpr size_t size() const noexcept { return begin < end ? end - begin : 0; }
+  constexpr bool empty() const noexcept { return begin >= end; }
+
+  constexpr void ValidateForInputSize(size_t num_tokens) const {
+    if (begin > end || end > num_tokens) {
+      throw std::runtime_error("valid_token_range is out of bounds for input_ids");
+    }
+  }
+
+  constexpr ValidTokenRange Slice(size_t offset, size_t width) const noexcept {
+    const size_t start = std::min(std::max(begin, offset), offset + width);
+    const size_t stop = std::min(std::max(end, offset), offset + width);
+    return {start - offset, stop - offset};
+  }
+};
+
 struct PositionInputs {
   virtual ~PositionInputs() = default;
   virtual void Add() = 0;
@@ -135,6 +155,14 @@ struct PositionInputs {
   virtual void RewindTo(size_t index) = 0;
   virtual OrtValue* GetRotaryPositionIds() { return nullptr; }
   virtual void SetRotaryPositionIds(OrtValue* positions) { (void)positions; }
+  virtual void PreparePrefill(size_t /*num_tokens*/, ValidTokenRange /*valid_range*/) {}
+  virtual void PreparePrefillBatch(std::span<const size_t> /*row_valid_lengths*/) {}
+  virtual void UpdatePrefillWindow(DeviceSpan<int32_t> window_tokens,
+                                   ValidTokenRange /*window_valid*/,
+                                   int total_length,
+                                   int new_length) {
+    Update(window_tokens, total_length, new_length);
+  }
 };
 
 struct BatchedSamplerState {
@@ -182,6 +210,7 @@ enum struct DeviceType {
   NvTensorRtRtx,
   RyzenAI,
   AMDGPU,
+  VitisAI,
   MAX
 };
 
@@ -212,6 +241,9 @@ enum class StateUpdateReplayKind : uint32_t {
   Indexer = 4,
 };
 
+inline constexpr size_t kMaxStateUpdateReplayIndices = 32;
+inline constexpr size_t kMaxTableRowCompactionPairs = 32;
+
 struct StateUpdateReplayDesc {
   // DeviceSpan preserves the backing-buffer identity, byte offset, byte length, and lifetime
   // without assuming that the device exposes an addressable pointer.
@@ -236,13 +268,23 @@ struct StateUpdateReplayDesc {
   uint64_t state_capacity;
   uint64_t aux_capacity;
   uint32_t compress_ratio;
+  uint8_t use_accepted_indices{};
+  std::array<uint8_t, kMaxStateUpdateReplayIndices> accepted_indices{};
+};
+
+struct TableRowCompactionDesc {
+  void* base{};
+  uint64_t row_bytes{};
+  uint32_t pair_count{};
+  std::array<uint32_t, kMaxTableRowCompactionPairs> dst_rows{};
+  std::array<uint32_t, kMaxTableRowCompactionPairs> src_rows{};
 };
 
 // Increment whenever a layout the add-on boundary depends on changes: DeviceInterface's virtual
 // layout, or the virtual or data layout of any type constructed by, passed to, or returned across
-// that boundary (DeviceBuffer, Search, BatchedSampler, BatchedSamplerState, GeneratorParams, or Config).
-// Dynamically loaded add-ons must report this exact version before the host can safely call through
-// the C++ interface.
+// that boundary (DeviceBuffer, Search, BatchedSampler, BatchedSamplerState, GeneratorParams, Config,
+// State, PositionInputs, or KeyValueCache). Dynamically loaded add-ons must report this exact version
+// before the host can safely call through the C++ interface.
 // Version 15: DeviceInterface gained AllocatePinnedHost, CopyDeviceToHost and CopyHostToDevice.
 // Version 16: DeviceInterface gained SelectDevice.
 // Version 17: Config::Model gained the qwen4_graph member, which changed the layouts of Config::Model and Config.
@@ -258,7 +300,17 @@ struct StateUpdateReplayDesc {
 //             qwen4_graph_prefill, changing the layouts of Config::Model and Config.
 // Version 27: DeviceInterface gained GetDedicatedMemoryInfo, shifting the virtual slots that follow GetAvailableMemory.
 // Version 28: Config::Model::Decoder gained the kv_cache (runtime KV cache format) member, changing Config's layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 28;
+// Version 29: State, PositionInputs, and KeyValueCache gained explicit prefill and windowed cache lifecycle methods.
+// Version 30: Config::Model::Decoder gained allow_zero_selected_logits, changing Config's layout.
+// Version 31: Config::Model::Decoder::Inputs gained deferred state-update input names.
+// Version 32: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
+// Version 33: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
+// Version 34: State gained BindNamedInputs, changing its virtual layout.
+// Version 35: DeviceInterface gained GetKeyValueCacheBlockSize.
+// Version 36: DeviceInterface gained UsesInitSessionAllocator, shifting the virtual slots that follow
+//             ShapeInitSessionProviderOptions.
+// Version 37: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
+inline constexpr uint32_t kDeviceInterfaceVersion = 37;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
@@ -291,8 +343,8 @@ struct DeviceInterface {
   // supports it. Null default -> callers keep the current device-memory path.
   virtual Ort::Allocator* GetHostAccessibleAllocator() { return nullptr; }
 
-  // Inputs-only interface backed by that allocator, so the decode inputs are updated in place.
-  // Null default -> callers keep the current device-memory path.
+  // Inputs-only interface backed by that allocator, or the device itself when all its memory is host accessible, so
+  // the decode inputs are updated in place. Null default -> callers keep the current device-memory path.
   virtual DeviceInterface* GetHostAccessibleDevice() { return nullptr; }
 
   // Called once after the device allocator is created, so a device that offers additional
@@ -357,6 +409,12 @@ struct DeviceInterface {
   virtual void ShapeInitSessionProviderOptions(ProviderOptions& /*init_options*/,
                                                const ProviderOptions* /*user_options*/) const {}
 
+  // Whether EnsureDeviceOrtInit makes this device's allocator with the trivial init session and passes it to InitOrt.
+  // A device that returns false gets none of EnsureDeviceOrtInit's calls (InitOrt, GetDeviceId, InitDeviceAllocators,
+  // GetHostAccessibleAllocator) and makes the allocator GetAllocator returns itself, for example when its execution
+  // provider is appended to a session.
+  virtual bool UsesInitSessionAllocator() const { return true; }
+
   virtual bool SupportsPhi3RopeRewind(const Config& /*config*/) const { return true; }
 
   virtual void* GetCudaStream() {
@@ -403,6 +461,7 @@ struct DeviceInterface {
            decoder.sliding_window->slide_key_value_cache;
   }
   virtual int GetKeyValueCacheQuantizationBits(const Config::SessionOptions& /*session_options*/) const { return 0; }
+  virtual size_t GetKeyValueCacheBlockSize(const Config::SessionOptions& /*session_options*/) const { return 0; }
   virtual bool ShouldUseStaticPositionInputsForSharedBuffers(const Config::Model& /*model*/) const { return false; }
 #if defined(onnxruntime_genai_cuda_EXPORTS) || defined(ORTGENAI_CUDA_ADDON_COMPILATION)
   virtual DeviceInterface& GetCpuFallbackDevice() = 0;
@@ -459,6 +518,18 @@ struct DeviceInterface {
   // the device's stream is handed to the EP or its allocator is requested. The default does nothing,
   // for devices with no per-ordinal state. Keep last for vtable ABI stability.
   virtual void SelectDevice(int /*device_id*/) {}
+  virtual void CompactTableRows(const TableRowCompactionDesc* descs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto& d = descs[i];
+      auto* bytes = static_cast<uint8_t*>(d.base);
+      for (uint32_t p = 0; p < d.pair_count; ++p) {
+        if (d.dst_rows[p] == d.src_rows[p]) continue;
+        std::memmove(bytes + static_cast<size_t>(d.dst_rows[p]) * d.row_bytes,
+                     bytes + static_cast<size_t>(d.src_rows[p]) * d.row_bytes,
+                     static_cast<size_t>(d.row_bytes));
+      }
+    }
+  }
 };
 
 // A shared_ptr based type that we expose through our C API should inherit from this type.

@@ -13,6 +13,7 @@ struct DefaultPositionInputs : PositionInputs {
                         std::optional<int> static_mask_capacity = std::nullopt);
 
   void Add() override;
+  void PreparePrefillBatch(std::span<const size_t> row_valid_lengths) override;
   void Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) override;
   void RewindTo(size_t index) override;
 
@@ -26,9 +27,11 @@ struct DefaultPositionInputs : PositionInputs {
   template <typename T>
   void InitializeSequenceLengths(std::array<int64_t, 2> shape, cpu_span<int32_t> sequence_lengths_unk);
   template <typename T>
-  void CreateAndInitializePositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape);
+  void CreateAndInitializePositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape,
+                                      std::span<const size_t> row_valid_lengths);
   template <typename T>
-  void CreateAndInitializeAttentionMask(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape);
+  void CreateAndInitializeAttentionMask(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape,
+                                        std::span<const size_t> row_valid_lengths);
 
   const Model& model_;
   State& state_;
@@ -45,6 +48,7 @@ struct DefaultPositionInputs : PositionInputs {
   std::unique_ptr<Tensor> attention_mask_;
   std::unique_ptr<PositionIdsBuffer> position_buffer_;
   std::unique_ptr<AttentionMaskBuffer> mask_buffer_;
+  std::vector<size_t> prefill_row_valid_lengths_;
   bool is_first_update_{true};
 };
 

@@ -28,6 +28,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -1655,18 +1656,22 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 def is_recognized_package(path: Path) -> bool:
-    """True for a package written by the standalone or combined GGUF exporter."""
+    """True for a package written by the standalone or combined GGUF exporter or by the EXL3 exporter."""
     manifest = path / "package_manifest.json"
     if not manifest.is_file():
         return False
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        return isinstance(data, dict) and ("variant" in data or data.get("format") == "inkling2_gguf_dflash2")
+        return isinstance(data, dict) and (
+            "variant" in data or data.get("format") in ("inkling2_gguf_dflash2", "inkling2_exl3_dflash2")
+        )
     except (OSError, ValueError):
         return False
 
 
-def check_output_dir(out_dir: Path, inputs: list[Path]) -> None:
+def check_output_dir(
+    out_dir: Path, inputs: list[Path], *, can_replace: Callable[[Path], bool] = is_recognized_package
+) -> None:
     """Rejects an output directory that holds any input or that is not a package this tool can replace.
 
     Runs before anything is written or removed.
@@ -1677,17 +1682,19 @@ def check_output_dir(out_dir: Path, inputs: list[Path]) -> None:
     if out_dir.exists():
         if not out_dir.is_dir():
             raise ValueError(f"Output path {out_dir} exists and is not a directory")
-        if any(out_dir.iterdir()) and not is_recognized_package(out_dir):
+        if any(out_dir.iterdir()) and not can_replace(out_dir):
             raise ValueError(
                 f"Refusing to replace {out_dir}: it is not empty and has no package_manifest.json from a previous export"
             )
 
 
-def replace_package_dir(staging: Path, out_dir: Path) -> None:
+def replace_package_dir(
+    staging: Path, out_dir: Path, *, can_replace: Callable[[Path], bool] = is_recognized_package
+) -> None:
     """Moves a completed staging package into `out_dir`, replacing only a recognized previous package."""
     backup: Path | None = None
     if out_dir.exists():
-        if any(out_dir.iterdir()) and not is_recognized_package(out_dir):
+        if any(out_dir.iterdir()) and not can_replace(out_dir):
             raise ValueError(f"Refusing to replace {out_dir}: it is no longer a recognized package")
         backup = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.old-", dir=out_dir.parent))
         backup.rmdir()

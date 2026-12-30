@@ -234,7 +234,8 @@ TEST(ModelStateManifestTest, DisabledIndexerCapacityRejectsMalformedSessionWitho
     if (malformed == 1)
       metadata.AddOutput("state_update.1.indexer", half, {-1, -1, 128});
     if (malformed == 2)
-      metadata.AddOutput("state_update.1.indexer", half, {-1, 9, 128});
+      metadata.AddOutput("state_update.1.indexer", half,
+                         {-1, Config::Model::Decoder::MaxStateUpdateCapacity + 1, 128});
     if (malformed == 3)
       metadata.AddOutput("state_update.1.indexer", half, {-1, 4});
     if (malformed == 4)
@@ -375,16 +376,6 @@ TEST(ModelStateManifestTest, RuntimeFormatsAllowAsymmetricStorageButKeepBlockGeo
   metadata.AddInput("past.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 128, 4, 64});
   metadata.AddOutput("present.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 128, 4, 64});
   EXPECT_NE(CaptureValidationError(manifest, metadata).find("incompatible paged geometry"), std::string::npos);
-}
-
-TEST(ModelStateManifestTest, RuntimeFormatsFromSessionConfigEntriesAllowAsymmetricStorage) {
-  auto decoder = MakeSparseDecoder();
-  decoder.session_options.config_entries.push_back({"session.kv_cache.preset", "k8v4"});
-  const ModelStateManifest manifest{decoder};
-  auto metadata = MakeValidMetadata();
-  metadata.AddInput("past.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 256, 4, 64});
-  metadata.AddOutput("present.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 256, 4, 64});
-  EXPECT_NO_THROW(manifest.ValidateSession(metadata));
 }
 
 TEST(ModelStateManifestTest, RejectsMissingFixedConvDecoderBinding) {

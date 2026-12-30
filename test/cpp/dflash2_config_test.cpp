@@ -3,15 +3,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -20,9 +25,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#if defined(__GLIBCXX__) && defined(__linux__)
+#include <pthread.h>
+#endif
 
 #include <gtest/gtest.h>
 
+#include "decoding/speculative_sampling.h"
 #include "dflash2_drafter.h"
 #include "engine/cache_manager.h"
 #include "engine/engine.h"
@@ -31,12 +40,22 @@
 #include "engine/step_plan.h"
 #include "ep/webgpu/session_options.h"
 #include "models/decoder_only.h"
+#include "models/env_utils.h"
 #include "models/io/kv_cache.h"
 #include "models/session_options.h"
 #include "ort_genai.h"
+#include "scoped-environment-variable.h"
+#include "scoped-log-callback.h"
 #include "search.h"
 
 namespace Generators::test {
+struct BlockDrafterTestAccess {
+  static void SeedUnreadableGammaObservation(BlockDrafter& drafter) { drafter.gamma_unreadable_observed_ = true; }
+  static auto AdaptiveVerifyCosts(const BlockDrafter& drafter, size_t context) {
+    return drafter.AdaptiveVerifyCosts(context);
+  }
+};
+
 namespace {
 
 namespace fs_std = std::filesystem;
@@ -154,6 +173,10 @@ class SnapshotCountingBuffer final : public DeviceBuffer {
   void CopyCpuToDevice() override {
     ++uploads_;
     inner_->CopyCpuToDevice();
+  }
+  void CopyCpuRangeToDevice(size_t begin_bytes, size_t bytes) override {
+    if (bytes == 0) throw std::logic_error("Uploaded an empty range.");
+    DeviceBuffer::CopyCpuRangeToDevice(begin_bytes, bytes);
   }
   void CopyFrom(size_t destination, DeviceBuffer& source, size_t offset, size_t bytes) override {
     auto* wrapped = dynamic_cast<SnapshotCountingBuffer*>(&source);
@@ -393,8 +416,9 @@ fs_std::path WriteIncompleteBlockDrafterConfig() {
 // and `present.0.key[0, 0, 0, 0]` is updated to `aux_hidden_states[anchor_row_index[0], 0]`, so
 // even a non-drafting step (whose lattice is discarded) records the row gathered by its borrowed
 // placeholder block for the next step to observe. Each step offers `top_k` candidates, the reported
-// token first and zeros after it, all with zero scores.
-fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2) {
+// token first and zeros after it, with uniform scores unless calibration is requested.
+fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2,
+                                             bool calibrated_scores = false, fs_std::path root = {}) {
   auto varint = [](uint64_t v) {
     std::string out;
     while (v >= 0x80u) {
@@ -498,7 +522,7 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
            node("Sub", {"draft_candidate_ids", "draft_candidate_ids"}, {"zi"}),
            node("Cast", {"zi"}, {"zf"}, "to", static_cast<int64_t>(kFloat)),
            node("Unsqueeze", {"zf", "a3"}, {"zs"}),
-           node("Concat", score_parts, {"draft_scores"}, "axis", 3),
+           node("Concat", score_parts, {calibrated_scores ? "uniform_scores" : "draft_scores"}, "axis", 3),
            node("Gather", {"aa", "a0"}, {"fa"}, "axis", 0),
            node("Squeeze", {"fa", "a1"}, {"fv"}),
            node("Sub", {"pk", "pk"}, {"pz"}),
@@ -507,6 +531,13 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
            node("Identity", {"past_key_values.0.value"}, {"present.0.value"}),
        }) {
     nodes.push_back(tail);
+  }
+  if (calibrated_scores) {
+    nodes.push_back(node("Add", {"uniform_scores", "score_bias"}, {"draft_scores"}));
+    std::vector<float> bias(static_cast<size_t>(top_k), 0.0f);
+    bias.front() = std::log(4.0f * static_cast<float>(top_k - 1));  // A best-token probability of 0.8.
+    graph += bf(5, vf(1, static_cast<uint64_t>(top_k)) + vf(2, kFloat) + bf(8, "score_bias") +
+                       bf(9, {reinterpret_cast<const char*>(bias.data()), bias.size() * sizeof(float)}));
   }
   for (const auto& n : nodes) {
     graph += bf(1, n);
@@ -547,12 +578,13 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
   }
 
   const std::string model_bytes = vf(1, 8) + bf(7, graph) + bf(8, bf(1, "") + vf(2, 17));
-  const auto root = fs_std::temp_directory_path() /
-                    ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" +
-                     std::to_string(top_k));
-  std::error_code error;
-  fs_std::remove_all(root, error);
-  fs_std::create_directories(root);
+  if (root.empty()) {
+    root = fs_std::temp_directory_path() /
+           ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" + std::to_string(top_k));
+    std::error_code error;
+    fs_std::remove_all(root, error);
+    fs_std::create_directories(root);
+  }
   std::ofstream out(root / "dflash2_anchor.onnx", std::ios::binary);
   out.write(model_bytes.data(), static_cast<std::streamsize>(model_bytes.size()));
   return root;
@@ -597,6 +629,25 @@ TEST(Dflash2ConfigTest, ParsesIndependentSamplingOptions) {
   EXPECT_FLOAT_EQ(config.model.dflash2.sampling_temperature, 0.1f);
   EXPECT_FLOAT_EQ(config.model.dflash2.sampling_top_p, 0.95f);
   EXPECT_FLOAT_EQ(config.model.dflash2.sampling_min_p, 0.3f);
+}
+
+TEST(Dflash2ConfigTest, ParsesMultiRequestOptions) {
+  const auto root = fs_std::temp_directory_path() / "ortgenai_dflash_multi_request";
+  std::error_code error;
+  fs_std::remove_all(root, error);
+  fs_std::create_directories(root);
+  std::ofstream out(root / "genai_config.json", std::ios::binary);
+  out << R"({"model":{"type":"tiny-test-model","vocab_size":128,"context_length":32,)"
+         R"("decoder":{"filename":"model.onnx"},"dflash2":{"filename":"dflash2.onnx",)"
+         R"("num_hidden_layers":1,"num_key_value_heads":2,"head_size":8,"block_size":4,)"
+         R"("num_draft_tokens":3,"selector_top_k":4,"mask_token_id":31,"sliding_window":17,)"
+         R"("max_drafting_requests":5,"max_verify_rows":16,"context_only_steps":true}},"search":{}})";
+  out.close();
+
+  Config config(fs::path{root.string()}, "");
+  EXPECT_EQ(config.model.dflash2.max_drafting_requests, 5);
+  EXPECT_EQ(config.model.dflash2.max_verify_rows, 16);
+  EXPECT_TRUE(config.model.dflash2.context_only_steps);
 }
 
 TEST(Dflash2ConfigTest, ParsesSampledProposal) {
@@ -1167,6 +1218,13 @@ TEST(Dflash2ConfigTest, RejectsDifferentBlockDrafterAliasInOverlay) {
                std::runtime_error);
 }
 
+TEST(Dflash2ConfigTest, AllowsCanonicalDflash2OverlayForUbTree) {
+  const auto root = WriteDsparkConfig("ubtree");
+  const Config config(fs::path{root.string()}, R"({"model":{"dflash2":{"selector_top_k":3}}})");
+  EXPECT_TRUE(config.model.dflash2.is_ubtree);
+  EXPECT_EQ(config.model.dflash2.selector_top_k, 3);
+}
+
 TEST(Dflash2ConfigTest, ProjectsDrafterWithoutTargetState) {
   const auto projected = CreateDflash2Config(MakeDflash2Config());
   const auto& decoder = projected->model.decoder;
@@ -1369,6 +1427,38 @@ TEST(Dflash2ConfigTest, AccountsForWindowedPagedCache) {
             7680u);
 }
 
+TEST(Dflash2ConfigTest, AmdgpuRingPreservesIngestQueryHistory) {
+  auto config = MakeDflash2Config();
+  config.model.decoder.session_options.provider_options.push_back({"AMDGPU", {}});
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3), 15u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3, true), 21u);
+  config.model.dflash2.sliding_window = 2048;
+  config.model.dflash2.block_size = 8;
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1), 10u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1, true), 18u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 3, true), 54u);
+  EXPECT_EQ(
+      Dflash2Drafter::PrefixCheckpointBytes(config, 256, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, true),
+      Dflash2Drafter::PoolBytes(config, 256, 18, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
+  config.model.decoder.session_options.provider_options.clear();
+  config.model.dflash2.session_options.emplace();
+  config.model.dflash2.session_options->providers = {"AMDGPU"};
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1, true), 18u);
+}
+
+TEST(Dflash2ConfigTest, NumericAmdgpuProfileBudgetsExpandedRing) {
+  const auto package = GetEnv("AMDGPU_DFLASH2_MODEL_DIR");
+  if (package.empty()) GTEST_SKIP();
+  auto config = CreateConfig(GetOrtEnv(), package.c_str());
+  auto drafter_config = CreateDflash2Config(*config);
+  ClearProviders(*drafter_config);
+  SetProviderOption(*drafter_config, "AMDGPU", "profile", "5");
+  Dflash2Model drafter{std::move(drafter_config), GetOrtEnv()};
+  ASSERT_TRUE(drafter.UsesAmdgpuKvCache());
+  const bool uses_amdgpu_kv_cache = drafter.UsesAmdgpuKvCache();
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(*config, 256, 1, uses_amdgpu_kv_cache), 18u);
+}
+
 TEST(Dflash2ConfigTest, HostCheckpointDoesNotConsumeDeviceBudget) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
   auto& batching = *model->config_->engine.dynamic_batching;
@@ -1441,6 +1531,13 @@ TEST(Dflash2ConfigTest, RunsFullAttentionDsparkAcrossRequestLifecycles) {
                std::runtime_error);
   Dflash2Drafter drafter{model, /*paged_block_size=*/4, /*num_blocks=*/10,
                          /*max_requests=*/2};
+
+  for (const float latency : {100.0f, 100.0f, 10.0f}) {
+    drafter.RecordDsparkVerifyStepLatency(3, latency);
+  }
+  const auto short_cost = BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 16383);
+  EXPECT_FLOAT_EQ(short_cost[0], 10.0f);  // Keeps DSpark's first-two-observations rule.
+  EXPECT_EQ(short_cost, BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 16384));
 
   int request_a_id = 0;
   int request_b_id = 0;
@@ -1987,6 +2084,263 @@ TEST(Dflash2ConfigTest, PadsMultiSlotDecodeAndReusesGraphIds) {
   }
 }
 
+namespace {
+
+Config MakeContextOnlyDrafterConfig() {
+  auto config = MakeDflash2Config();
+  config.model.context_length = 256;
+  config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_context_only.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.sliding_window = 8;
+  draft.context_only_steps = true;
+  return config;
+}
+
+struct ContextOnlyRun {
+  std::vector<int> graph_ids;
+  std::vector<bool> graph_warmups;
+};
+
+// Runs two requests through `steps` with two new context rows per request and step: in a 'd' step both draft, in a 'c'
+// step neither does. The model drafts [anchor, sum of the context so far, K/V length] (see
+// synthetic-dspark/generate_context_only.py), so a 'd' step also checks that every step before it ingested its rows.
+ContextOnlyRun RunContextOnlySteps(const std::shared_ptr<Dflash2Model>& model, const Config& config,
+                                   DeviceInterface& device, std::string_view steps) {
+  constexpr size_t kPagedBlockSize = 4, kRequests = 2, kRows = 2;
+  Dflash2Drafter drafter{model, kPagedBlockSize, Dflash2Drafter::PoolBlocks(config, kPagedBlockSize, kRequests),
+                         kRequests};
+  drafter.SetPinnedBlockTableWidth(true);  // one captured graph per kind of step while the context grows
+  std::array<int, kRequests> request_ids{};
+  std::array<int32_t, kRequests> sums{};
+  ContextOnlyRun run;
+  for (size_t step = 0; step < steps.size(); ++step) {
+    const bool wants_drafts = steps[step] == 'd';
+    std::vector<float> values;
+    std::array<Dflash2Drafter::Feed, kRequests> feeds;
+    std::vector<std::vector<int32_t>> expected(kRequests);
+    for (size_t request = 0; request < kRequests; ++request) {
+      feeds[request] = {.request = reinterpret_cast<Request*>(&request_ids[request]),
+                        .aux_row_begin = values.size(),
+                        .aux_row_count = kRows,
+                        .first_position = step * kRows,
+                        .anchor_token = static_cast<int32_t>(20 + kRequests * step + request),
+                        .draft_eligible = true,
+                        .wants_drafts = wants_drafts};
+      for (size_t row = 0; row < kRows; ++row) {
+        const auto value = static_cast<int32_t>(1 + row + 10 * step + 1000 * request);
+        values.push_back(static_cast<float>(value));
+        sums[request] += value;
+      }
+      const auto kv_length = static_cast<int32_t>((step + 1) * kRows + config.model.dflash2.block_size);
+      if (wants_drafts) expected[request] = {feeds[request].anchor_token, sums[request], kv_length};
+    }
+    Tensor aux{&device, Ort::TypeToTensorType<float>};
+    aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(values.size()), 1});
+    aux.GetDeviceSpan<float>().CopyFromCpu(values);
+    std::vector<std::vector<int32_t>> drafts;
+    EXPECT_TRUE(drafter.Propose(aux, feeds, drafts));
+    EXPECT_EQ(drafts, expected) << "step " << step << " of " << steps;
+    run.graph_ids.push_back(drafter.LastGraphAnnotationId());
+    run.graph_warmups.push_back(drafter.LastRunWasGraphWarmup());
+  }
+  return run;
+}
+
+}  // namespace
+
+// A step in which no request drafts has no query block (context_only_steps): it binds empty block inputs, for which there
+// is nothing to copy or to upload.
+TEST(Dflash2ConfigTest, ContextOnlyStepsUploadNothingForTheirEmptyQueryBlock) {
+  const auto config = MakeContextOnlyDrafterConfig();
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  // Its buffers reject an empty upload.
+  CheckpointAllocationDevice device{*GetDeviceInterface(DeviceType::CPU), DeviceType::WEBGPU};
+  model->p_device_inputs_ = &device;
+  RunContextOnlySteps(model, config, device, "dccdcd");
+  EXPECT_GT(device.buffer_uploads, 0u);
+}
+
+#if USE_CUDA
+TEST(Dflash2ConfigTest, DraftingResumesAfterCudaContextOnlySteps) {
+  for (const bool capture : {false, true}) {
+    SCOPED_TRACE(capture ? "captured" : "eager");
+    auto config = MakeContextOnlyDrafterConfig();
+    SetProviderOption(config, "cuda", "enable_cuda_graph", capture ? "1" : "0");
+    std::shared_ptr<Dflash2Model> model;
+    try {
+      model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+    } catch (const std::exception& error) {
+      ASSERT_FALSE(capture) << "The eager session loaded: " << error.what();
+      GTEST_SKIP() << "CUDA EP unavailable: " << error.what();
+    }
+    // Both kinds of step warm up, are captured and replayed, and are then replayed in turns.
+    constexpr std::string_view kSteps = "dddcccccdcd";
+    const auto run = RunContextOnlySteps(model, config, *model->p_device_inputs_, kSteps);
+    const int drafting = run.graph_ids[kSteps.find('d')];
+    const int context_only = run.graph_ids[kSteps.find('c')];
+    for (size_t step = 0; step < kSteps.size(); ++step) {
+      EXPECT_EQ(run.graph_ids[step], kSteps[step] == 'd' ? drafting : context_only) << "step " << step;
+    }
+    if (!capture) {
+      EXPECT_EQ(drafting, -1);
+      EXPECT_EQ(context_only, -1);
+      continue;
+    }
+    EXPECT_GT(drafting, 0);
+    EXPECT_GT(context_only, 0);
+    EXPECT_NE(drafting, context_only);
+    EXPECT_TRUE(run.graph_warmups[kSteps.find('c')]);
+    EXPECT_FALSE(run.graph_warmups[kSteps.rfind('c')]);
+    EXPECT_FALSE(run.graph_warmups[kSteps.rfind('d')]);
+  }
+}
+#endif
+
+// SetPaddedDecodeSteps (the Qwen3.8 continuous-batching drafter): every decode step whose served requests each ingest
+// 1..block_size rows packs to served * block_size context rows, with or without CUDA graph capture and with a pinned
+// block-table width. Alternating ingest counts ({1, 8} then {8, 1}), distinct auxiliary values, and active batch sizes
+// that change between steps must produce the same anchor mapping, KV-carried state, block rows, and sequence lengths as
+// unpadded execution, and a captured graph must be replayed for every later step of the same batch size.
+TEST(Dflash2ConfigTest, PaddedDecodeStepsMatchUnpaddedProposalsAcrossBatchSizes) {
+  const auto root = WriteAnchorRowIndexDrafterModel(8);
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  int req_a_id = 0, req_b_id = 0, req_c_id = 0;
+  auto* req_a = reinterpret_cast<Request*>(&req_a_id);
+  auto* req_b = reinterpret_cast<Request*>(&req_b_id);
+  auto* req_c = reinterpret_cast<Request*>(&req_c_id);
+
+  struct StepSpec {
+    std::vector<std::pair<Request*, size_t>> req_counts;
+    int32_t base_anchor;
+  };
+  const std::vector<StepSpec> steps = {
+      {{{req_a, 1}, {req_b, 8}}, 10},              // B=2 (1, 8)
+      {{{req_a, 8}, {req_b, 1}}, 20},              // B=2 (8, 1): replays the B=2 graph
+      {{{req_a, 3}, {req_b, 5}, {req_c, 2}}, 30},  // B=2 -> B=3
+      {{{req_b, 4}}, 40},                          // B=3 -> B=1 (a request other than the first)
+      {{{req_a, 1}, {req_b, 8}, {req_c, 8}}, 50},  // B=1 -> B=3: replays the B=3 graph
+      {{{req_c, 8}, {req_a, 1}}, 60},              // B=2 with the served order changed: replays the B=2 graph
+  };
+
+  struct Mode {
+    bool skip_sanitizer;
+    bool graph;
+    bool padded_steps;
+  };
+  struct RunResult {
+    std::vector<std::vector<std::vector<int32_t>>> drafts_per_step;
+    std::vector<int> graph_ids;
+  };
+
+  auto run_sequence = [&](Mode mode) -> RunResult {
+    auto config = MakeDflash2Config();
+    config.model.context_length = 256;
+    config.config_path = fs::path{root.string()};
+    auto& draft = config.model.dflash2;
+    draft.filename = "dflash2_anchor.onnx";
+    draft.num_hidden_layers = 1;
+    draft.num_key_value_heads = 1;
+    draft.head_size = 1;
+    draft.block_size = 8;
+    draft.num_draft_tokens = 7;
+    draft.selector_top_k = 2;
+    draft.sliding_window = 8;  // context_window_ = 16.
+    draft.inputs.anchor_row_index = "anchor_row_index";
+    draft.session_options.emplace();
+    draft.session_options->config_entries.emplace_back(
+        "session.paged_attention.skip_input_sanitizer", mode.skip_sanitizer ? "1" : "0");
+
+    auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+    if (mode.graph) {
+      model->config_->model.decoder.session_options.providers.push_back("cuda");
+      model->config_->model.decoder.session_options.provider_options.push_back(
+          Config::ProviderOptions{"cuda", {{"enable_cuda_graph", "1"}}});
+    }
+    Dflash2Drafter drafter{model, /*paged_block_size=*/4,
+                           Dflash2Drafter::PoolBlocks(config, /*paged_block_size=*/4, /*max_batch_size=*/3),
+                           /*max_requests=*/3, /*fixed_single_request=*/false};
+    if (mode.graph) drafter.SetPinnedBlockTableWidth(true);
+    if (mode.padded_steps) drafter.SetPaddedDecodeSteps(true);
+
+    std::unordered_map<Request*, size_t> pos;
+    RunResult out;
+    int step_idx = 0;
+    for (const auto& spec : steps) {
+      ++step_idx;
+      std::vector<float> aux_vals;
+      std::vector<Dflash2Drafter::Feed> feeds;
+      for (size_t i = 0; i < spec.req_counts.size(); ++i) {
+        Request* req = spec.req_counts[i].first;
+        const size_t cnt = spec.req_counts[i].second;
+        const size_t begin = aux_vals.size();
+        for (size_t j = 0; j < cnt; ++j) {
+          aux_vals.push_back(static_cast<float>(step_idx * 1000 + static_cast<int>(i) * 100 + static_cast<int>(j)));
+        }
+        feeds.push_back(Dflash2Drafter::Feed{
+            .request = req,
+            .aux_row_begin = begin,
+            .aux_row_count = cnt,
+            .first_position = pos[req],
+            .anchor_token = spec.base_anchor + static_cast<int32_t>(i),
+            .draft_eligible = true,
+            .wants_drafts = true});
+        pos[req] += cnt;
+      }
+      auto aux = std::make_unique<Tensor>(device, Ort::TypeToTensorType<float>);
+      aux->CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(aux_vals.size()), 1});
+      aux->GetDeviceSpan<float>().CopyFromCpu(aux_vals);
+      std::vector<std::vector<int32_t>> drafts;
+      EXPECT_TRUE(drafter.Propose(*aux, feeds, drafts)) << "step " << step_idx;
+      out.drafts_per_step.push_back(std::move(drafts));
+      out.graph_ids.push_back(drafter.LastGraphAnnotationId());
+    }
+    return out;
+  };
+
+  const RunResult unpadded = run_sequence({/*skip_sanitizer=*/false, /*graph=*/false, /*padded_steps=*/false});
+  const bool padding_enabled = Ort::runtime_api_version >= 32;
+  for (const bool graph : {false, true}) {
+    SCOPED_TRACE(graph ? "graph" : "eager");
+    const RunResult padded = run_sequence({/*skip_sanitizer=*/true, graph, /*padded_steps=*/true});
+    ASSERT_EQ(padded.drafts_per_step.size(), steps.size());
+    for (size_t s = 0; s < steps.size(); ++s) {
+      const size_t batch = steps[s].req_counts.size();
+      ASSERT_EQ(padded.drafts_per_step[s].size(), batch);
+      ASSERT_EQ(unpadded.drafts_per_step[s].size(), batch);
+      size_t actual_ctx_rows = 0;
+      for (const auto& rc : steps[s].req_counts) actual_ctx_rows += rc.second;
+      const int32_t pad_rows = padding_enabled ? static_cast<int32_t>(batch * 8 - actual_ctx_rows) : 0;
+      const int32_t block_rows = static_cast<int32_t>(batch * 8);
+      for (size_t r = 0; r < batch; ++r) {
+        const auto& pd = padded.drafts_per_step[s][r];
+        const auto& ud = unpadded.drafts_per_step[s][r];
+        ASSERT_EQ(pd.size(), 7u);
+        ASSERT_EQ(ud.size(), 7u);
+        EXPECT_EQ(pd[0], ud[0]) << "step " << s << " req " << r << " anchor_row";
+        EXPECT_EQ(pd[1], ud[1]) << "step " << s << " req " << r << " anchor_aux";
+        EXPECT_EQ(pd[2], ud[2]) << "step " << s << " req " << r << " prev_anchor_aux (KV state)";
+        EXPECT_EQ(pd[3], ud[3] + pad_rows) << "step " << s << " req " << r << " padded q_row_map check";
+        EXPECT_EQ(pd[4], ud[4] + pad_rows * block_rows) << "step " << s << " req " << r << " padded qkv_row_map sum";
+        EXPECT_EQ(pd[5], ud[5]) << "step " << s << " req " << r << " logical block_row_sum";
+        EXPECT_EQ(pd[6], ud[6]) << "step " << s << " req " << r << " seq_check";
+      }
+    }
+    if (graph && padding_enabled) {
+      EXPECT_GT(padded.graph_ids[0], 0);
+      EXPECT_EQ(padded.graph_ids[0], padded.graph_ids[1]) << "B=2 replays must reuse the graph id";
+      EXPECT_EQ(padded.graph_ids[0], padded.graph_ids[5]) << "B=2 replays must reuse the graph id";
+      EXPECT_GT(padded.graph_ids[2], 0);
+      EXPECT_EQ(padded.graph_ids[2], padded.graph_ids[4]) << "B=3 replays must reuse the graph id";
+      EXPECT_GT(padded.graph_ids[3], 0);
+      EXPECT_NE(padded.graph_ids[0], padded.graph_ids[2]);
+      EXPECT_NE(padded.graph_ids[0], padded.graph_ids[3]);
+      EXPECT_NE(padded.graph_ids[2], padded.graph_ids[3]);
+    }
+  }
+}
+
 TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   auto config = MakeDflash2Config();
   if (GetParam()) {
@@ -2003,9 +2357,16 @@ TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   draft.num_draft_tokens = 3;
   draft.selector_top_k = 2;
   draft.sliding_window = 8;
+  config.model.decoder.session_options.providers = {"AMDGPU"};
+  config.model.decoder.session_options.provider_options.push_back({"AMDGPU", {{"profile", "hip"}}});
+  draft.session_options.emplace();
+  draft.session_options->providers = {"CPU"};
+  draft.session_options->provider_options.push_back({"CPU", {}});
 
   auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
-  const size_t ring_blocks = Dflash2Drafter::PoolBlocks(config, 4, 1);
+  EXPECT_FALSE(model->UsesAmdgpuKvCache());
+  const size_t ring_blocks = Dflash2Drafter::PoolBlocks(config, 4, 1, model->UsesAmdgpuKvCache());
+  ASSERT_LT(ring_blocks * 4, 24u);
   Dflash2Drafter drafter{model, /*paged_block_size=*/4, ring_blocks * 2,
                          /*max_requests=*/2};
   drafter.InitializeSnapshotCache(MakeSnapshotCache(config));
@@ -2016,14 +2377,37 @@ TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   auto* extra = reinterpret_cast<Request*>(&extra_id);
   auto* remap = reinterpret_cast<Request*>(&remap_id);
   Tensor aux{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
-  aux.CreateTensor(std::array<int64_t, 2>{8, 1});
+  aux.CreateTensor(std::array<int64_t, 2>{16, 1});
+  Tensor isolated_aux{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
+  isolated_aux.CreateTensor(std::array<int64_t, 2>{8, 1});
+  Dflash2Drafter isolated_source{model, /*paged_block_size=*/4, ring_blocks, /*max_requests=*/1};
+  Dflash2Drafter isolated_peer{model, /*paged_block_size=*/4, ring_blocks, /*max_requests=*/1};
+  const std::array isolated{&isolated_source, &isolated_peer};
   std::vector<std::vector<int32_t>> proposals;
+  std::vector<std::vector<int32_t>> isolated_proposals;
 
   for (size_t position = 0; position < 24; position += 8) {
-    const std::array feeds{Dflash2Drafter::Feed{
-        .request = source, .aux_row_count = 8, .first_position = position, .anchor_token = 11, .draft_eligible = true, .wants_drafts = true}};
+    std::array<float, 16> values{};
+    for (size_t row = 0; row < 8; ++row) {
+      values[8 + row] = static_cast<float>(position + row + 1);
+    }
+    aux.GetDeviceSpan<float>().CopyFromCpu(values);
+    const std::array feeds{
+        Dflash2Drafter::Feed{.request = source, .aux_row_count = 8, .first_position = position, .anchor_token = 11, .draft_eligible = true, .wants_drafts = true},
+        Dflash2Drafter::Feed{.request = peer, .aux_row_begin = 8, .aux_row_count = 8, .first_position = position, .anchor_token = 13, .draft_eligible = true, .wants_drafts = true}};
     ASSERT_TRUE(drafter.Propose(aux, feeds, proposals));
+    ASSERT_EQ(proposals.size(), feeds.size());
+    for (size_t row = 0; row < feeds.size(); ++row) {
+      auto feed = feeds[row];
+      isolated_aux.GetDeviceSpan<float>().CopyFromCpu(std::span{values}.subspan(feed.aux_row_begin, 8));
+      feed.aux_row_begin = 0;
+      ASSERT_TRUE(isolated[row]->Propose(isolated_aux, std::span{&feed, 1}, isolated_proposals));
+      ASSERT_EQ(isolated_proposals.size(), 1u);
+      ASSERT_FALSE(isolated_proposals.front().empty());
+      EXPECT_EQ(proposals[row], isolated_proposals.front());
+    }
   }
+  drafter.Release(peer);
   model->config_->engine.dynamic_batching->prefix_caching.reset();
   auto checkpoint = drafter.CapturePrefix(source, 24);
   ASSERT_NE(checkpoint, nullptr);
@@ -2095,10 +2479,19 @@ TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   EXPECT_TRUE(proposals.back().empty());
   EXPECT_EQ(drafter.AdmissionMisses(), 1u);
 
-  drafter.ReleaseAll();
-  ASSERT_TRUE(drafter.Propose(next_aux, resumed, proposals));
-  ASSERT_EQ(proposals.size(), 1u);
-  EXPECT_FALSE(proposals.front().empty());
+  drafter.Release(extra);
+  Tensor replacement_aux{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
+  replacement_aux.CreateTensor(std::array<int64_t, 2>{2, 1});
+  replacement_aux.GetByteSpan().Zero();
+  auto with_replacement = full_pool;
+  with_replacement.front().first_position = 2;
+  with_replacement.back().aux_row_begin = 1;
+  ASSERT_TRUE(drafter.Propose(replacement_aux, with_replacement, proposals));
+  ASSERT_EQ(proposals.size(), 2u);
+  ASSERT_FALSE(proposals.front().empty());
+  EXPECT_EQ(proposals.front().front(), 2);
+  EXPECT_EQ(proposals.back(), expected);
+  EXPECT_EQ(drafter.AdmissionMisses(), 1u);
 
   drafter.ReleaseAll();
   auto alternate = resumed;
@@ -2345,6 +2738,12 @@ TEST(Dflash2ConfigTest, PinsTheBlockTableWidthOnlyWhenOptedInOrDeviceSelected) {
                                         /*served=*/1, /*device_selection=*/true));
   EXPECT_FALSE(Dflash2CapturesPinnedStep(false, 1, kBlock, 1, true));
   EXPECT_FALSE(Dflash2CapturesPinnedStep(true, kBlock + 1, kBlock, 1, true));
+  EXPECT_FALSE(Dflash2CapturesPinnedStep(true, 4 * kBlock, kBlock, /*served=*/4,
+                                         /*device_selection=*/true, /*padded_batch=*/false));
+  EXPECT_TRUE(Dflash2CapturesPinnedStep(true, 4 * kBlock, kBlock, /*served=*/4,
+                                        /*device_selection=*/true, /*padded_batch=*/true));
+  EXPECT_FALSE(Dflash2CapturesPinnedStep(true, 4 * kBlock + 1, kBlock, /*served=*/4,
+                                         /*device_selection=*/true, /*padded_batch=*/true));
 }
 
 TEST(Dflash2ConfigTest, TrackedDsparkIngestsSampledTurnsAndResumesDrafting) {
@@ -3804,9 +4203,29 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthSelectsBucketByConfidenceAndCost) {
   const std::array<float, 7> high_conf{0.97f, 0.96f, 0.95f, 0.95f, 0.94f, 0.94f, 0.93f};
   const std::array<float, 7> mid_conf{0.95f, 0.92f, 0.88f, 0.85f, 0.35f, 0.25f, 0.20f};
   const std::array<float, 7> low_conf{0.55f, 0.45f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f};
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high_conf, /*is_dspark=*/false, spark_cost), 7u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid_conf, /*is_dspark=*/false, spark_cost), 4u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low_conf, /*is_dspark=*/false, spark_cost), 2u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high_conf, /*is_dspark=*/false, spark_cost, 8192), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid_conf, /*is_dspark=*/false, spark_cost, 8192), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low_conf, /*is_dspark=*/false, spark_cost, 8192), 2u);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthUsesLongContextCalibration) {
+  const std::array<float, 3> relative_cost{1.0f, 1.3f, 1.6f};
+  const std::array<float, 7> medium_conf{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383, 1.0f), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384, 1.25f), 4u);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthKeepsDsparkCalibrationIndependent) {
+  const std::array<float, 3> relative_cost{1.0f, 1.21f, 1.6f};
+  std::array<float, 7> confidence;
+  confidence.fill(0.9f);
+  // DSpark selects four; also applying gamma 1.25 or 2.0 would select two.
+  for (const size_t context : {16383u, 16384u}) {
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, /*is_dspark=*/true, relative_cost, context), 4u);
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, /*is_dspark=*/true, relative_cost, context, 2.0f), 4u);
+  }
 }
 
 TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
@@ -3819,6 +4238,145 @@ TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, false, 7));
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 4));
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 6));
+}
+
+TEST(Dflash2ConfigTest, FifteenDraftBlocksAdaptGreedyAndLatticeSampledTurns) {
+  using Proposal = Config::Model::Dflash2::SampledProposal;
+  auto config = MakeDflash2Config().model.dflash2;
+  config.block_size = 16;
+  config.num_draft_tokens = 15;
+  config.selector_top_k = 16;
+  config.sampled_proposal = Proposal::Lattice;
+  EXPECT_TRUE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 15));
+  EXPECT_TRUE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, false, 15));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 2, false, 15));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 7));
+  config.sampled_proposal = Proposal::Independent;
+  EXPECT_TRUE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 15));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, false, 15));
+
+  // Verify rows 4 / 8 / 16 at the H200 round-cost ratios: a confident block keeps 15 drafts, a block whose
+  // confidence collapses after a few steps verifies 8 rows, and an unconfident one 4.
+  const auto buckets = BlockDrafter::AdaptiveDraftBuckets(15);
+  ASSERT_EQ(std::vector<size_t>(buckets.begin(), buckets.end()), (std::vector<size_t>{3, 7, 15}));
+  const std::array<float, 3> cost{0.86f, 0.88f, 1.0f};
+  std::array<float, 15> high{}, mid{}, low{};
+  high.fill(0.99f);
+  mid.fill(0.2f);
+  std::fill(mid.begin(), mid.begin() + 6, 0.97f);
+  low.fill(0.3f);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high, false, cost, 8192, 1.25f, buckets), 15u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid, false, cost, 8192, 1.25f, buckets), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low, false, cost, 8192, 1.25f, buckets), 3u);
+}
+
+TEST(Dflash2ConfigTest, LatticeGreedyConfidenceFollowsTheArgmaxWalk) {
+  // Step 0's leader is candidate 1; step 1 then reads row 1, whose leader holds 1 / (1 + e^-1). The walk reads no
+  // sampled candidate, so a width chosen from it cannot depend on the drafts it keeps.
+  Dflash2Lattice lattice;
+  lattice.top_k = 2;
+  lattice.candidate_ids = {10, 11, 20, 21};
+  lattice.scores = {-100.0f, 0.0f, -100.0f, 0.0f,
+                    0.0f, 0.0f, -1.0f, 0.0f};
+  std::vector<float> confidence;
+  Dflash2LatticeGreedyConfidence(lattice, 2, confidence);
+  ASSERT_EQ(confidence.size(), 2u);
+  EXPECT_NEAR(confidence[0], 1.0f, 1e-6f);
+  EXPECT_NEAR(confidence[1], 1.0f / (1.0f + std::exp(-1.0f)), 1e-6f);
+  Dflash2LatticeGreedyConfidence(lattice, 5, confidence);
+  EXPECT_EQ(confidence.size(), 2u);
+}
+
+TEST(Dflash2ConfigTest, ConcurrencyCapBoundsTheRowsAMultiRequestStepVerifies) {
+  constexpr size_t kUnlimited = std::numeric_limits<size_t>::max();
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(1, 0, 0), kUnlimited);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(1, 0, 16), 15u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 0, 16), 7u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(3, 0, 16), 4u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(8, 0, 16), 1u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(16, 0, 16), 0u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(32, 0, 16), 0u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 0), kUnlimited);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(3, 2, 0), 0u);
+  EXPECT_EQ(Dflash2ConcurrencyDraftCap(2, 2, 16), 7u);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {
+  ScopedSnapshotDirectory directory{"ortgenai-dflash-verify-cost"};
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.native()};
+  config.model.context_length = 32768;
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 8;
+  draft.num_draft_tokens = 7;
+  draft.selector_top_k = 8;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+
+  constexpr size_t short_context = 16383;
+  constexpr size_t long_context = 16384;
+  const auto costs = [&](size_t length) { return BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, length); };
+  drafter.RecordDflash2VerifyStepLatency(3, 10.0f, short_context - 1, short_context, false);
+  drafter.RecordDflash2VerifyStepLatency(8, 80.0f, long_context, long_context + 1, false);
+  drafter.RecordDflash2VerifyStepLatency(8, 1000.0f, short_context, long_context, false);
+  drafter.RecordDflash2VerifyStepLatency(3, 1000.0f, long_context, long_context + 1, true);
+  drafter.RecordDflash2VerifyStepLatency(6, 1000.0f, long_context, long_context + 1, false);
+
+  // With one width measured in each context the other widths still follow their local priors.
+  const std::array<float, 3> expected_short{10.0f, 13.0f, 16.0f};
+  const std::array<float, 3> expected_long{50.0f, 65.0f, 80.0f};
+  for (size_t i = 0; i < expected_short.size(); ++i) {
+    EXPECT_FLOAT_EQ(costs(short_context)[i], expected_short[i]);
+    EXPECT_FLOAT_EQ(costs(long_context)[i], expected_long[i]);
+  }
+
+  // This is the bias with shared timings: comparing the 10ms short width to the 80ms long
+  // width makes the long request choose four even though the long-context ratios favor seven.
+  std::array<float, 7> confidence;
+  confidence.fill(0.8f);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, {10.0f, 13.0f, 80.0f}, long_context), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, costs(long_context), long_context), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, costs(short_context), short_context), 4u);
+
+  drafter.RecordDflash2VerifyStepLatency(5, 60.0f, long_context + 1, long_context + 2, false);
+  EXPECT_FLOAT_EQ(costs(long_context)[1], 60.0f);
+  EXPECT_FLOAT_EQ(costs(short_context)[1], 13.0f);
+
+  // Exercise actual choices as alternating requests join and leave one live drafter. Use a
+  // wide timing spread so the outcome is independent of any process-level gamma override.
+  Dflash2Drafter alternating{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+  for (size_t width : {3u, 5u, 8u}) {
+    alternating.RecordDflash2VerifyStepLatency(width, width == 3 ? 1.0f : 100.0f, 8192, 8193, false);
+    alternating.RecordDflash2VerifyStepLatency(width, width == 8 ? 1.0f : 100.0f, 32000, 32001, false);
+  }
+  Tensor aux{GetDeviceInterface(DeviceType::CPU), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+  aux.CreateTensor(std::array<int64_t, 2>{16, 1});
+  auto rows = aux.GetDeviceSpan<float>().CpuSpan();
+  std::fill(rows.begin(), rows.end(), 100.0f);
+  std::vector<std::vector<int32_t>> drafts;
+  std::array<int, 4> request_ids{};
+  for (size_t i = 0; i < request_ids.size(); ++i) {
+    const size_t context = i % 2 == 0 ? 8192 : 32000;
+    auto* request = reinterpret_cast<Request*>(&request_ids[i]);
+    const std::array feeds{Dflash2Drafter::Feed{
+        .request = request,
+        .aux_row_count = 16,
+        .first_position = context - 17,
+        .anchor_token = 20,
+        .draft_eligible = true,
+        .wants_drafts = true,
+        .adaptive_draft_width = true,
+    }};
+    ASSERT_TRUE(alternating.Propose(aux, feeds, drafts));
+    ASSERT_EQ(drafts.size(), 1u);
+    EXPECT_EQ(drafts.front().size(), i % 2 == 0 ? 2u : 7u);
+    alternating.Release(request);
+  }
 }
 
 TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidth) {
@@ -3858,7 +4416,960 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
     ASSERT_EQ(drafts.size(), 1u);
     // Uniform scores give each step 1/8 confidence, so an opted-in proposal shrinks to two drafts.
     EXPECT_EQ(drafts[0].size(), adaptive ? 2u : 7u);
+    const auto proposal = drafter.LastAdaptiveProposal(feeds[0].request);
+    EXPECT_EQ(proposal.draft_width, adaptive ? 2u : 0u);
+    EXPECT_EQ(proposal.context_length, adaptive ? 2u : 0u);
+    drafter.Release(feeds[0].request);
+    EXPECT_EQ(drafter.LastAdaptiveProposal(feeds[0].request).draft_width, 0u);
   }
+}
+
+TEST(LogCallbackTest, NestedLogsArriveOnceAndLaterLogsSurviveAThrowingCallback) {
+  static size_t outer_logs;
+  static size_t nested_logs;
+  static size_t later_logs;
+  outer_logs = 0;
+  nested_logs = 0;
+  later_logs = 0;
+  {
+    const ScopedLogCallback logging{[](const char* text, size_t length) {
+      const std::string_view message{text, length};
+      if (message.find("log callback nested log") != std::string_view::npos) {
+        ++nested_logs;
+      }
+      if (message.find("log callback later log") != std::string_view::npos) {
+        ++later_logs;
+      }
+      if (message.find("log callback outer log") != std::string_view::npos && ++outer_logs == 1) {
+        // A nested log must not replay the message still being delivered.
+        Log("warning", "log callback nested log");
+        throw std::runtime_error("test log callback failed");
+      }
+    }};
+    EXPECT_TRUE(Log("warning", "log callback outer log").good());
+    // A throwing callback must leave the stream usable without any manual clear().
+    EXPECT_TRUE(Log("warning", "log callback later log").good());
+  }
+  EXPECT_EQ(outer_logs, 1u);
+  EXPECT_EQ(nested_logs, 1u);
+  EXPECT_EQ(later_logs, 1u);
+}
+
+TEST(LogCallbackTest, ThreadsKeepPartialMessagesSeparate) {
+  static std::vector<std::string> messages;
+  messages.clear();
+  const ScopedLogCallback logging{[](const char* text, size_t length) { messages.emplace_back(text, length); }};
+
+  auto& stream = Log("warning");
+  stream << "first part";
+  std::thread worker{[] { Log("warning", "second thread"); }};
+  worker.join();
+  stream << ", then the rest" << std::endl;
+
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_NE(messages[0].find("second thread"), std::string::npos);
+  EXPECT_EQ(messages[0].find("first part"), std::string::npos);
+  EXPECT_NE(messages[1].find("first part, then the rest"), std::string::npos);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold) {
+  const char* mode = std::getenv("ORTGENAI_TEST_DFLASH2_GAMMA_MODE");
+  if (!mode) {
+    GTEST_SKIP() << "Run the DFlash2AdaptiveGamma CTests to configure the process environment.";
+  }
+  const bool expect_override = std::string_view{mode} == "override";
+  const bool oversized = std::string_view{mode} == "oversized";
+  const bool seeded = std::string_view{mode} == "seeded";
+  ASSERT_TRUE(expect_override || oversized || seeded || std::string_view{mode} == "default");
+  std::optional<std::string> value;
+  if (expect_override) value = "2.0";
+  if (oversized) value.emplace(kMaxEnvironmentVariableBytes + 1, 'x');
+  const ScopedEnvironmentVariable gamma_override{"ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", value};
+  ScopedSnapshotDirectory directory{"ortgenai-dflash-gamma"};
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.native()};
+  config.model.context_length = 32768;
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 8;
+  draft.num_draft_tokens = 7;
+  draft.selector_top_k = 8;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  Tensor aux{device, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+  // A late join needs the full sliding window plus one draft block of context.
+  const size_t context_rows = draft.sliding_window + draft.block_size;
+  aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(context_rows), 1});
+  auto aux_rows = aux.GetDeviceSpan<float>().CpuSpan();
+  std::fill(aux_rows.begin(), aux_rows.end(), 100.0f);
+  int request_id{};
+  // Feeds the trailing `row_count` auxiliary rows ending just before the anchor at `committed - 1`.
+  const auto propose_width = [&](Dflash2Drafter& drafter, size_t row_count, size_t committed) {
+    const std::array feeds{
+        Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
+                             .aux_row_begin = 0,
+                             .aux_row_count = row_count,
+                             .first_position = committed - row_count - 1,
+                             .anchor_token = 20,
+                             .draft_eligible = true,
+                             .wants_drafts = true,
+                             .adaptive_draft_width = true}};
+    std::vector<std::vector<int32_t>> drafts;
+    EXPECT_TRUE(drafter.Propose(aux, feeds, drafts));
+    EXPECT_EQ(drafts.size(), 1u);
+    EXPECT_EQ(drafter.LastAdaptiveProposal(feeds[0].request).context_length, committed);
+    return drafts.size() == 1 ? drafts.front().size() : size_t{0};
+  };
+  const auto expected_width = [&](size_t committed) {
+    return expect_override ? size_t{2} : (committed >= 16384 ? size_t{7} : size_t{4});
+  };
+  if (!oversized && !seeded) {
+    // One drafter and request cross the threshold, so a cached exponent would keep the first width.
+    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+    EXPECT_EQ(propose_width(drafter, context_rows, 16383), expected_width(16383));
+    // The previous anchor's hidden state becomes the next step's only auxiliary row.
+    EXPECT_EQ(propose_width(drafter, 1, 16384), expected_width(16384));
+    EXPECT_FALSE(drafter.TakeUnreadableGammaObservation());
+    return;
+  }
+
+  static thread_local OgaEngine* running_engine{};
+  static thread_local OgaEngineEventBuffer* step_buffer{};
+  static bool first_run_returned;
+  static bool backlog_drained;
+  static bool events_visible;
+  static bool nested_run_rejected;
+  static bool events_kept;
+  static bool callback_finished;
+  static bool run_returned;
+  static size_t logs;
+  static size_t warnings;
+  static size_t nested_logs;
+  static size_t later_logs;
+  first_run_returned = false;
+  backlog_drained = false;
+  events_visible = false;
+  nested_run_rejected = false;
+  events_kept = false;
+  callback_finished = false;
+  run_returned = false;
+  logs = 0;
+  warnings = 0;
+  nested_logs = 0;
+  later_logs = 0;
+  const ScopedLogCallback logging{[](const char* text, size_t length) {
+    ++logs;
+    const std::string_view message{text, length};
+    if (message.find("dflash2 gamma nested log") != std::string_view::npos) {
+      ++nested_logs;
+    }
+    if (message.find("dflash2 gamma later log") != std::string_view::npos) {
+      ++later_logs;
+    }
+    if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") == std::string_view::npos ||
+        ++warnings != 1) {
+      return;
+    }
+    ASSERT_NE(running_engine, nullptr);
+    ASSERT_NE(step_buffer, nullptr);
+    // The warning waits for the run that drains the step's last queued event.
+    backlog_drained = first_run_returned;
+    // The committed step's token event is already visible through the C API.
+    const auto token = [] {
+      const auto* event = step_buffer->Count() == 1 ? step_buffer->Get(0) : nullptr;
+      return event && (event->Flags() & OgaEngineEventFlag_Token) != 0 ? event->Token() : -1;
+    };
+    const int32_t delivered = token();
+    events_visible = delivered >= 0;
+    Log("warning", "dflash2 gamma nested log");
+    // Reusing the populated buffer must fail before it invalidates the outer run's events.
+    OgaResult* nested = OgaEngineRun(running_engine, step_buffer);
+    nested_run_rejected = nested &&
+                          std::string_view{OgaResultGetError(nested)}.find("log callback invoked by Engine::Run") !=
+                              std::string_view::npos;
+    OgaDestroyResult(nested);
+    events_kept = events_visible && token() == delivered;
+    callback_finished = true;
+#if defined(__GLIBCXX__) && defined(__linux__)
+    pthread_exit(nullptr);
+#else
+    throw std::runtime_error("test warning callback failed");
+#endif
+  }};
+
+  auto drafter = std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
+  if (seeded) {
+    BlockDrafterTestAccess::SeedUnreadableGammaObservation(*drafter);
+  } else {
+    EXPECT_EQ(propose_width(*drafter, context_rows, 16383), expected_width(16383));
+    EXPECT_EQ(propose_width(*drafter, 1, 16384), expected_width(16384));
+  }
+  // Proposals run inside the Engine's catch-all step handlers, so they only record the failure.
+  EXPECT_EQ(logs, 0u);
+  // The Engine adopts the drafter with its observation but none of the proposals' request state.
+  drafter->ReleaseAll();
+  auto target = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  std::thread step{[&] {
+    try {
+      // The Engine owning the observing drafter logs the warning once Run has published its events.
+      auto dependencies = Engine::CreateDependencies(target);
+      dependencies.dflash2_drafter = std::move(drafter);
+      const auto engine = std::make_shared<Engine>(target, std::move(dependencies));
+      auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
+      auto buffer = c_engine->CreateEventBuffer(1);
+      const std::array<int32_t, 3> prompt{2, 3, 4};
+      auto first = engine->CreateRequest();
+      auto second = engine->CreateRequest();
+      first->BeginTurn(prompt, size_t{2});
+      second->BeginTurn(prompt, size_t{2});
+      running_engine = c_engine;
+      step_buffer = buffer.get();
+      struct ClearCallbackHandles {
+        ~ClearCallbackHandles() {
+          step_buffer = nullptr;
+          running_engine = nullptr;
+        }
+      } clear_callback_handles;
+      // The step emits one event per request, so the one-slot buffer leaves an event queued.
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      EXPECT_EQ(warnings, 0u);
+      first_run_returned = true;
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      run_returned = true;
+    } catch (const std::exception& error) {
+      ADD_FAILURE() << error.what();
+    }
+  }};
+  step.join();
+  // A callback that threw or exited its thread must not affect logging on this thread.
+  EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
+#if defined(__GLIBCXX__) && defined(__linux__)
+  // pthread_exit() unwound out of Engine::Run and joined instead of aborting the process.
+  EXPECT_FALSE(run_returned);
+#else
+  EXPECT_TRUE(run_returned);
+#endif
+  EXPECT_TRUE(backlog_drained);
+  EXPECT_TRUE(events_visible);
+  EXPECT_TRUE(nested_run_rejected);
+  EXPECT_TRUE(events_kept);
+  EXPECT_TRUE(callback_finished);
+  ASSERT_EQ(warnings, 1u);
+  EXPECT_EQ(nested_logs, 1u);
+  EXPECT_EQ(later_logs, 1u);
+
+  // A second Engine whose drafter also observed the unreadable override must stay silent, so the
+  // warning is suppressed once per process rather than once per Engine or per pending observation.
+  auto second_drafter =
+      std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
+  if (seeded) {
+    BlockDrafterTestAccess::SeedUnreadableGammaObservation(*second_drafter);
+  } else {
+    EXPECT_EQ(propose_width(*second_drafter, context_rows, 16383), expected_width(16383));
+  }
+  second_drafter->ReleaseAll();
+  auto* second_observer = second_drafter.get();
+  bool second_observation_consumed = false;
+  std::thread second_step{[&] {
+    try {
+      auto dependencies = Engine::CreateDependencies(target);
+      dependencies.dflash2_drafter = std::move(second_drafter);
+      const auto engine = std::make_shared<Engine>(target, std::move(dependencies));
+      auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
+      auto buffer = c_engine->CreateEventBuffer(2);
+      const std::array<int32_t, 3> prompt{2, 3, 4};
+      auto request = engine->CreateRequest();
+      request->BeginTurn(prompt, size_t{2});
+      // One event fits the buffer, so this Run drains the queue and reaches deferred delivery.
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      // The Engine took the drafter's observation, so only the process-wide guard suppressed it.
+      second_observation_consumed = !second_observer->TakeUnreadableGammaObservation();
+    } catch (const std::exception& error) {
+      ADD_FAILURE() << error.what();
+    }
+  }};
+  second_step.join();
+  EXPECT_TRUE(second_observation_consumed);
+  EXPECT_EQ(warnings, 1u);
+}
+
+TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "inputs": {"tree_parent_ids": "tree_parent_ids"}
+      },
+      "ubtree": {
+        "filename": "ubtree.onnx",
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 4,
+        "head_size": 256,
+        "block_size": 16,
+        "num_draft_tokens": 15,
+        "selector_top_k": 64,
+        "mask_token_id": 248319,
+        "sliding_window": -1,
+        "tree_budget": 15,
+        "tree_budget_multibatch": 7,
+        "supertree_width": 12,
+        "tree_depth_bonus": -0.05
+      }
+    },
+    "speculative": {"max_draft_tokens": 15}
+  })");
+
+  EXPECT_TRUE(config.model.dflash2.is_ubtree);
+  EXPECT_EQ(config.model.dflash2.filename, "ubtree.onnx");
+  EXPECT_EQ(config.model.dflash2.tree_budget, 15);
+  EXPECT_EQ(config.model.dflash2.tree_budget_multibatch, 7);
+  EXPECT_EQ(config.model.dflash2.supertree_width, 12);
+  EXPECT_NEAR(config.model.dflash2.tree_depth_bonus, -0.05f, 1e-6f);
+  EXPECT_EQ(config.model.decoder.inputs.tree_parent_ids, "tree_parent_ids");
+  EXPECT_EQ(CapturedDraftWidthWarnings(config), "");
+
+  config.speculative.max_draft_tokens = 31;
+  EXPECT_NE(CapturedDraftWidthWarnings(config).find("model.ubtree.tree_budget"),
+            std::string::npos);
+
+  Config conflict_cfg;
+  EXPECT_THROW(OverlayConfig(conflict_cfg, R"({
+    "model": {
+      "dflash2": {"filename": "a.onnx"},
+      "ubtree": {"filename": "b.onnx"}
+    }
+  })"),
+               std::runtime_error);
+
+  Config range_cfg;
+  EXPECT_THROW(OverlayConfig(range_cfg, R"({
+    "model": {
+      "ubtree": {"tree_budget": 32}
+    }
+  })"),
+               std::runtime_error);
+  EXPECT_THROW(OverlayConfig(range_cfg, R"({
+    "model": {
+      "ubtree": {"tree_budget_long_context": 32}
+    }
+  })"),
+               std::runtime_error);
+  EXPECT_NO_THROW(OverlayConfig(range_cfg, R"({
+    "model": {
+      "ubtree": {"tree_budget": 15, "tree_budget_long_context": 9}
+    }
+  })"));
+  EXPECT_EQ(range_cfg.model.dflash2.tree_budget_long_context, 9);
+
+  // is_ubtree resolves after the section regardless of key order, and contradictions are rejected.
+  for (const char* json : {R"({"model": {"dflash2": {"tree_budget": 7, "is_ubtree": false}}})",
+                           R"({"model": {"dflash2": {"is_ubtree": false, "tree_budget": 7}}})",
+                           R"({"model": {"ubtree": {"is_ubtree": false}}})"}) {
+    Config order_cfg;
+    EXPECT_THROW(OverlayConfig(order_cfg, json), std::runtime_error) << json;
+  }
+  for (const char* json : {R"({"model": {"dflash2": {"tree_budget": 7, "is_ubtree": true}}})",
+                           R"({"model": {"dflash2": {"is_ubtree": true, "tree_budget": 7}}})"}) {
+    Config order_cfg;
+    OverlayConfig(order_cfg, json);
+    EXPECT_TRUE(order_cfg.model.dflash2.is_ubtree) << json;
+  }
+  Config linear_cfg;
+  OverlayConfig(linear_cfg, R"({"model": {"dflash2": {"is_ubtree": false}}})");
+  EXPECT_FALSE(linear_cfg.model.dflash2.is_ubtree);
+
+  // Tree verification has no independent-proposal path.
+  Config independent_cfg;
+  EXPECT_THROW(OverlayConfig(independent_cfg, R"({
+    "model": {"ubtree": {"tree_budget": 7, "sampled_proposal": "independent"}}
+  })"),
+               std::runtime_error);
+
+  // Only engine-hosted drafters use the wider draft bound; n-gram keeps its own limit of 16.
+  Config ngram_cfg;
+  EXPECT_THROW(OverlayConfig(ngram_cfg, R"({"speculative": {"ngram_size": 3, "max_draft_tokens": 20}})"),
+               std::runtime_error);
+  EXPECT_NO_THROW(OverlayConfig(ngram_cfg, R"({"speculative": {"ngram_size": 3, "max_draft_tokens": 16}})"));
+  Config hosted_cfg;
+  EXPECT_NO_THROW(OverlayConfig(hosted_cfg, R"({"speculative": {"max_draft_tokens": 20}})"));
+
+  // tree_budget_multibatch caps the base budget instead of replacing it.
+  Config multibatch_cfg;
+  OverlayConfig(multibatch_cfg, R"({"model": {"ubtree": {"tree_budget": 5, "tree_budget_multibatch": 7}}})");
+  EXPECT_EQ(EffectiveUbTreeDraftCap(multibatch_cfg, /*batch_size=*/4, /*committed_seq_len=*/64), 5u);
+  EXPECT_EQ(EffectiveUbTreeDraftCap(multibatch_cfg, /*batch_size=*/1, /*committed_seq_len=*/64), 5u);
+
+  Config trellis_cfg;
+  OverlayConfig(trellis_cfg, R"({
+    "model": {
+      "decoder": {
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "shared_initializers": [{"name": "lm_head.trellis", "data_file": "model_exl3.safetensors", "offset": "0", "length": "16", "data_type": 2, "shape": [4, 4]}]
+      },
+      "ubtree": {"tree_budget": 15, "tree_budget_multibatch": 7}
+    }
+  })");
+  EXPECT_EQ(EffectiveUbTreeDraftCap(trellis_cfg, /*batch_size=*/1, /*committed_seq_len=*/8192), 15u);
+  EXPECT_EQ(EffectiveUbTreeDraftCap(trellis_cfg, /*batch_size=*/1, /*committed_seq_len=*/16384), 9u);
+  EXPECT_EQ(EffectiveUbTreeDraftCap(trellis_cfg, /*batch_size=*/4, /*committed_seq_len=*/32768), 7u);
+
+  Config int4_cfg;
+  OverlayConfig(int4_cfg, R"({
+    "model": {
+      "decoder": {
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "shared_initializers": [{"name": "lm_head.MatMul.weight_Q4", "data_file": "model.onnx.data", "offset": "0", "length": "16", "data_type": 2, "shape": [4, 4]}]
+      },
+      "ubtree": {"tree_budget": 15}
+    }
+  })");
+  EXPECT_EQ(EffectiveUbTreeDraftCap(int4_cfg, /*batch_size=*/1, /*committed_seq_len=*/32768), 15u);
+}
+
+TEST(Dflash2ConfigTest, BuildUbTreeProposalConstructsValidTopologicalTree) {
+  BlockDrafterLattice lattice;
+  lattice.top_k = 4;
+  // Depth 0: candidates {100, 101, 102, 103}; Depth 1: {200, 201, 202, 203}; Depth 2: {300, 301, 302, 303}
+  lattice.candidate_ids = {
+      100,
+      101,
+      102,
+      103,
+      200,
+      201,
+      202,
+      203,
+      300,
+      301,
+      302,
+      303,
+  };
+  lattice.scores.assign(lattice.Steps() * lattice.top_k * lattice.top_k, std::log(0.25f));
+  const auto set_row = [&](size_t depth, size_t parent, const std::array<float, 4>& probabilities) {
+    std::transform(probabilities.begin(), probabilities.end(),
+                   lattice.scores.begin() + (depth * 4 + parent) * 4,
+                   [](float probability) { return std::log(probability); });
+  };
+  set_row(0, 0, {0.60f, 0.30f, 0.07f, 0.03f});
+  set_row(1, 0, {0.80f, 0.12f, 0.04f, 0.04f});
+  set_row(1, 1, {0.05f, 0.05f, 0.85f, 0.05f});
+  set_row(2, 0, {0.90f, 0.04f, 0.03f, 0.03f});
+
+  std::vector<int32_t> draft_tokens;
+  std::vector<int32_t> parent_ids;
+  std::vector<int32_t> depths;
+  BuildUbTreeProposal(lattice, /*anchor_token=*/42, /*max_draft_nodes=*/5,
+                      /*supertree_width=*/3, /*depth_bonus=*/0.0f,
+                      draft_tokens, parent_ids, depths);
+
+  ASSERT_EQ(draft_tokens.size(), 5u);
+  ASSERT_EQ(parent_ids.size(), 6u);
+  ASSERT_EQ(depths.size(), 6u);
+  EXPECT_EQ(parent_ids[0], -1);
+  EXPECT_EQ(depths[0], 0);
+
+  // Verify topological parent ordering (0 <= parent[u] < u), depth consistency, and distinct sibling tokens.
+  for (size_t u = 1; u < parent_ids.size(); ++u) {
+    ASSERT_GE(parent_ids[u], 0);
+    ASSERT_LT(static_cast<size_t>(parent_ids[u]), u);
+    EXPECT_EQ(depths[u], depths[static_cast<size_t>(parent_ids[u])] + 1);
+    for (size_t v = u + 1; v < parent_ids.size(); ++v) {
+      if (parent_ids[v] == parent_ids[u]) {
+        EXPECT_NE(draft_tokens[v - 1], draft_tokens[u - 1]);
+      }
+    }
+  }
+  // Select the highest joint probabilities: 100 (.60), 200 (.48), 300 (.432), 101 (.30), 202 (.255).
+  const std::vector<int32_t> expected_sorted_drafts{100, 101, 200, 202, 300};
+  std::vector<int32_t> sorted_drafts = draft_tokens;
+  std::sort(sorted_drafts.begin(), sorted_drafts.end());
+  EXPECT_EQ(sorted_drafts, expected_sorted_drafts);
+
+  // Verify NaN/Inf resilience, duplicate sibling deduplication, and positive-score prefix closure.
+  BlockDrafterLattice edge_lattice;
+  edge_lattice.top_k = 4;
+  edge_lattice.candidate_ids = {7, 7, 8, 9, 20, 21, 22, 23};
+  edge_lattice.scores.assign(2 * 16, std::numeric_limits<float>::quiet_NaN());
+  edge_lattice.scores[0 * 16 + 0 * 4 + 0] = -0.1f;
+  edge_lattice.scores[0 * 16 + 0 * 4 + 1] = -0.2f;  // duplicate token 7 under root 0
+  edge_lattice.scores[0 * 16 + 0 * 4 + 2] = -0.5f;  // token 8
+  edge_lattice.scores[1 * 16 + 2 * 4 + 0] = 1e-5f;  // slight positive fast-math log_softmax noise
+  std::vector<int32_t> edge_tokens, edge_parents, edge_depths;
+  EXPECT_NO_THROW(BuildUbTreeProposal(edge_lattice, 1, /*budget=*/2, /*supertree_width=*/4, 0.0f,
+                                      edge_tokens, edge_parents, edge_depths));
+  ASSERT_EQ(edge_tokens.size(), 2u);
+  EXPECT_NE(edge_tokens[0], edge_tokens[1]);
+}
+
+TEST(Dflash2ConfigTest, BuildUbTreeProposalNormalizesRawSelectorLogits) {
+  const BlockDrafterLattice lattice{
+      2,
+      {10, 11, 20, 21},
+      {1.0f, 1.25f, 0.0f, 0.0f,
+       100.0f, 91.0f, 1.0f, 1.0f},
+  };
+  std::vector<int32_t> tokens, parents, depths;
+  BuildUbTreeProposal(lattice, 42, /*budget=*/1, /*supertree_width=*/2, 0.0f, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{11}));
+
+  // Token 20 under 10 has ~0.438 joint probability, more than either child under 11 (~0.281).
+  BuildUbTreeProposal(lattice, 42, /*budget=*/3, /*supertree_width=*/2, 0.0f, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{11, 10, 20}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0, 2}));
+  EXPECT_EQ(depths, (std::vector<int32_t>{0, 1, 1, 2}));
+}
+
+TEST(Dflash2ConfigTest, UbTreeTemperatureWidensTheTreeAndReportsPathProbabilities) {
+  // Depth 0 prefers 10 (logit 3) over 11 (logit 0); each depth-1 row is peaked on candidate 20.
+  const BlockDrafterLattice lattice{
+      2,
+      {10, 11, 20, 21},
+      {3.0f, 0.0f, 0.0f, 0.0f,
+       2.0f, 0.0f, 2.0f, 0.0f},
+  };
+  std::vector<int32_t> tokens, parents, depths;
+  std::vector<float> log_probs, scores;
+  // At temperature 1 both continuations of 10 (p = 0.953 * 0.881 = 0.839 and 0.953 * 0.119 = 0.113) outrank the
+  // sibling 11 (p = 0.047).
+  BuildUbTreeProposal(lattice, 42, /*budget=*/3, /*supertree_width=*/2, 0.0f, tokens, parents, depths, 1.0f,
+                      &log_probs, &scores);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{10, 20, 21}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 1, 1}));
+  // At temperature 4 the sibling (1 / (exp(0.75) + 1) = 0.32) outranks 10 -> 21 (0.68 * 0.38 = 0.26).
+  BuildUbTreeProposal(lattice, 42, /*budget=*/3, /*supertree_width=*/2, 0.0f, tokens, parents, depths, 4.0f,
+                      &log_probs, &scores);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{10, 11, 20}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0, 1}));
+  // The reported log-probabilities stay at temperature 1, whatever ranked the paths; scores never rise to a child.
+  ASSERT_EQ(log_probs.size(), 3u);
+  const double p10 = 1.0 / (1.0 + std::exp(-3.0));
+  const double p20 = 1.0 / (1.0 + std::exp(-2.0));
+  EXPECT_NEAR(std::exp(log_probs[0]), p10, 1e-5);
+  EXPECT_NEAR(std::exp(log_probs[1]), 1.0 - p10, 1e-5);
+  EXPECT_NEAR(std::exp(log_probs[2]), p10 * p20, 1e-5);
+  ASSERT_EQ(scores.size(), 3u);
+  EXPECT_GE(scores[0], scores[2]);
+}
+
+TEST(Dflash2ConfigTest, WideUbTreeBeamSelectsTheBestFirstTree) {
+  // With a beam as wide as the budget, no path the budget selects can fall out of the beam, so the selection is the
+  // budget's best nodes over all lattice paths, which a best-first search finds directly. The builder drops beam paths
+  // that the budget's nodes already outscore, so this also checks that dropping them never changes the tree.
+  std::mt19937 rng(5);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  for (int trial = 0; trial < 300; ++trial) {
+    const size_t top_k = 2 + static_cast<size_t>(trial % 15);
+    const size_t steps = 1 + static_cast<size_t>(trial % 6);
+    const size_t budget = 1 + static_cast<size_t>(trial % 7) % top_k;
+    BlockDrafterLattice lattice;
+    lattice.top_k = top_k;
+    lattice.candidate_ids.resize(steps * top_k);
+    lattice.scores.resize(steps * top_k * top_k);
+    for (size_t i = 0; i < lattice.candidate_ids.size(); ++i) lattice.candidate_ids[i] = static_cast<int32_t>(i);
+    for (float& score : lattice.scores) score = normal(rng);
+    std::vector<int32_t> tokens, parents, depths;
+    BuildUbTreeProposal(lattice, 1, budget, /*supertree_width=*/budget, 0.0f, tokens, parents, depths);
+
+    // Best-first reference: expand the open path of highest log-probability, `budget` times.
+    struct Path {
+      float log_prob;
+      std::vector<size_t> slots;  // candidate slot per depth
+    };
+    std::vector<Path> open{{0.0f, {}}};
+    std::vector<std::vector<int32_t>> expected;
+    std::vector<Path> chosen;
+    while (expected.size() < budget) {
+      // Children of every chosen path and of the root, not yet chosen.
+      std::vector<Path> frontier;
+      std::vector<Path> parents_to_expand{{0.0f, {}}};
+      parents_to_expand.insert(parents_to_expand.end(), chosen.begin(), chosen.end());
+      for (const Path& parent : parents_to_expand) {
+        const size_t depth = parent.slots.size();
+        if (depth >= steps) continue;
+        const size_t prev = depth == 0 ? 0 : parent.slots.back();
+        const float* row = lattice.scores.data() + (depth * top_k + prev) * top_k;
+        const float max_v = *std::max_element(row, row + top_k);
+        float sum = 0.0f;
+        for (size_t c = 0; c < top_k; ++c) sum += std::exp(row[c] - max_v);
+        for (size_t c = 0; c < top_k; ++c) {
+          Path child{parent.log_prob + (row[c] - max_v) - std::log(sum), parent.slots};
+          child.slots.push_back(c);
+          const bool taken = std::any_of(chosen.begin(), chosen.end(),
+                                         [&](const Path& p) { return p.slots == child.slots; });
+          if (!taken) frontier.push_back(std::move(child));
+        }
+      }
+      if (frontier.empty()) break;
+      const auto best = std::max_element(frontier.begin(), frontier.end(),
+                                         [](const Path& a, const Path& b) { return a.log_prob < b.log_prob; });
+      chosen.push_back(*best);
+      std::vector<int32_t> path_tokens;
+      for (size_t d = 0; d < best->slots.size(); ++d) {
+        path_tokens.push_back(lattice.candidate_ids[d * top_k + best->slots[d]]);
+      }
+      expected.push_back(std::move(path_tokens));
+    }
+    std::vector<std::vector<int32_t>> actual;
+    for (size_t node = 1; node <= tokens.size(); ++node) {
+      std::vector<int32_t> path_tokens;
+      for (int32_t cur = static_cast<int32_t>(node); cur > 0; cur = parents[static_cast<size_t>(cur)]) {
+        path_tokens.insert(path_tokens.begin(), tokens[static_cast<size_t>(cur) - 1]);
+      }
+      actual.push_back(std::move(path_tokens));
+    }
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    EXPECT_EQ(actual, expected) << "trial " << trial;
+  }
+}
+
+TEST(Dflash2ConfigTest, UbTreesDifferFromTheExactRankingOnlyBetweenTiedPaths) {
+  // Scores from a few levels make many paths tie, and FP32 rounding then decides which of the equal paths are drafted.
+  // The tree can hold other nodes than a double-precision search that drops nothing, but its nodes must score like the
+  // reference's, rank by rank. The beams are at least as wide as the budget: a beam cut between tied paths then leaves
+  // the scores of the best `budget` nodes as they are.
+  struct Node {
+    size_t slot;
+    double score;
+  };
+  std::mt19937 rng(1);
+  constexpr int kTrials = 2000;
+  int boundary_ties = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const size_t top_k = std::array<size_t, 3>{8, 16, 32}[rng() % 3];
+    const size_t steps = std::array<size_t, 3>{3, 7, 15}[rng() % 3];
+    const float temperature = std::array<float, 3>{1.0f, 1.5f, 0.7f}[rng() % 3];
+    const float depth_bonus = trial % 3 == 0 ? -0.1f : 0.0f;
+    const auto [width, budget] = trial % 2 == 0 ? std::pair<size_t, size_t>{16, 15} : std::pair<size_t, size_t>{12, 7};
+    const uint32_t levels = 2 + rng() % 4;
+    BlockDrafterLattice lattice;
+    lattice.top_k = top_k;
+    lattice.candidate_ids.resize(steps * top_k);
+    lattice.scores.resize(steps * top_k * top_k);
+    for (size_t i = 0; i < lattice.candidate_ids.size(); ++i) lattice.candidate_ids[i] = static_cast<int32_t>(i);
+    for (float& score : lattice.scores) score = 0.7f * static_cast<float>(rng() % levels);
+
+    const auto edge = [&](size_t depth, size_t prev, size_t slot) {
+      const float* row = lattice.scores.data() + (depth * top_k + prev) * top_k;
+      double sum = 0.0;
+      for (size_t c = 0; c < top_k; ++c) sum += std::exp(static_cast<double>(row[c]) / temperature);
+      return static_cast<double>(row[slot]) / temperature - std::log(sum);
+    };
+    std::vector<double> expected;
+    std::vector<Node> beam{{0, 0.0}};
+    for (size_t depth = 0; depth < steps; ++depth) {
+      std::vector<Node> next;
+      for (const Node& node : beam) {
+        for (size_t slot = 0; slot < top_k; ++slot) next.push_back({slot, node.score + edge(depth, node.slot, slot)});
+      }
+      std::stable_sort(next.begin(), next.end(), [](const Node& a, const Node& b) { return a.score > b.score; });
+      next.resize(std::min(next.size(), std::min(width, top_k)));
+      for (const Node& node : next) expected.push_back(node.score + depth_bonus * static_cast<double>(depth + 1));
+      beam = std::move(next);
+    }
+    std::sort(expected.begin(), expected.end(), std::greater<>());
+
+    std::vector<int32_t> tokens, parents, depths;
+    BuildUbTreeProposal(lattice, 1, budget, width, depth_bonus, tokens, parents, depths, temperature);
+    ASSERT_EQ(tokens.size(), std::min(budget, expected.size())) << "trial " << trial;
+    if (expected.size() > budget && expected[budget - 1] - expected[budget] < 1e-9) ++boundary_ties;
+    std::vector<Node> nodes{{0, 0.0}};
+    std::vector<double> actual;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const size_t depth = static_cast<size_t>(depths[i + 1] - 1);
+      const size_t slot = static_cast<size_t>(tokens[i]) - depth * top_k;
+      const Node& parent = nodes[static_cast<size_t>(parents[i + 1])];
+      nodes.push_back({slot, parent.score + edge(depth, parent.slot, slot)});
+      actual.push_back(nodes.back().score + depth_bonus * static_cast<double>(depth + 1));
+    }
+    std::sort(actual.begin(), actual.end(), std::greater<>());
+    for (size_t rank = 0; rank < actual.size(); ++rank) {
+      ASSERT_NEAR(actual[rank], expected[rank], 1e-4) << "trial " << trial << " rank " << rank;
+    }
+  }
+  EXPECT_GT(boundary_ties, kTrials / 2);  // the budget itself cuts between tied paths
+}
+
+TEST(Dflash2ConfigTest, SampledUbTreeTailTemperatureSharpensTheTailDistribution) {
+  // One depth whose row ranks 10 > 11 > 12 > 13; a 2-node budget gives the root two children: the first is the
+  // deterministic top candidate and the second is drawn from the tail {11, 12, 13}.
+  const BlockDrafterLattice lattice{
+      4,
+      {10, 11, 12, 13},
+      {3.0f, 2.0f, 1.0f, 0.0f,
+       0.0f, 0.0f, 0.0f, 0.0f,
+       0.0f, 0.0f, 0.0f, 0.0f,
+       0.0f, 0.0f, 0.0f, 0.0f},
+  };
+  const auto tail_of = [&](float tail_temperature) {
+    std::mt19937 rng(3);
+    std::vector<int32_t> tokens, parents, depths;
+    std::vector<TargetTokenSelection> distributions;
+    SampleUbTreeProposal(lattice, 1, /*budget=*/2, /*supertree_width=*/4, 0.0f, /*temperature=*/1.0f,
+                         /*top_k=*/0, /*top_p=*/1.0f, rng, tokens, parents, depths, distributions, 1.0f,
+                         tail_temperature);
+    EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0}));
+    return distributions.at(1);
+  };
+  const auto plain = tail_of(1.0f);
+  const auto sharp = tail_of(0.5f);
+  ASSERT_EQ(plain.indices, (std::vector<int32_t>{11, 12, 13}));
+  ASSERT_EQ(sharp.indices, plain.indices);
+  // At tail temperature 0.5 each tail probability is proportional to the square of the plain one.
+  float sum = 0.0f;
+  for (float p : plain.probs) sum += p * p;
+  for (size_t i = 0; i < plain.probs.size(); ++i) {
+    EXPECT_NEAR(sharp.probs[i], plain.probs[i] * plain.probs[i] / sum, 1e-6f);
+  }
+}
+
+TEST(Dflash2ConfigTest, ParsesUbTreeTemperatures) {
+  Config config;
+  OverlayConfig(config, R"({"model": {"ubtree": {"tree_temperature": 1.5, "tree_tail_temperature": 0.5}}})");
+  EXPECT_FLOAT_EQ(config.model.dflash2.tree_temperature, 1.5f);
+  EXPECT_FLOAT_EQ(config.model.dflash2.tree_tail_temperature, 0.5f);
+  Config bad;
+  EXPECT_THROW(OverlayConfig(bad, R"({"model": {"ubtree": {"tree_tail_temperature": 0}}})"), std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, TrimmedUbTreeEqualsTheTreeBuiltForTheSmallerBudget) {
+  std::mt19937 rng(11);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  for (int trial = 0; trial < 200; ++trial) {
+    const size_t top_k = 4 + static_cast<size_t>(trial % 13);
+    const size_t steps = 1 + static_cast<size_t>(trial % 15);
+    BlockDrafterLattice lattice;
+    lattice.top_k = top_k;
+    lattice.candidate_ids.resize(steps * top_k);
+    lattice.scores.resize(steps * top_k * top_k);
+    for (size_t i = 0; i < lattice.candidate_ids.size(); ++i) lattice.candidate_ids[i] = static_cast<int32_t>(i);
+    for (float& score : lattice.scores) score = normal(rng);
+    const float temperature = trial % 2 == 0 ? 1.0f : 1.5f;
+    const float depth_bonus = trial % 3 == 0 ? -0.1f : 0.0f;
+    std::vector<int32_t> tokens, parents, depths;
+    std::vector<float> log_probs, scores;
+    BuildUbTreeProposal(lattice, 1, /*budget=*/15, /*supertree_width=*/12, depth_bonus, tokens, parents, depths,
+                        temperature, &log_probs, &scores);
+    std::vector<int32_t> small_tokens, small_parents, small_depths;
+    std::vector<float> small_log_probs;
+    BuildUbTreeProposal(lattice, 1, /*budget=*/7, /*supertree_width=*/12, depth_bonus, small_tokens, small_parents,
+                        small_depths, temperature, &small_log_probs);
+    TrimUbTreeProposal(7, tokens, parents, depths, log_probs, scores);
+    EXPECT_EQ(tokens, small_tokens) << trial;
+    EXPECT_EQ(parents, small_parents) << trial;
+    EXPECT_EQ(depths, small_depths) << trial;
+    EXPECT_EQ(log_probs, small_log_probs) << trial;
+  }
+  EXPECT_NEAR(UbTreeExpectedTokens(std::vector<float>{0.0f, std::log(0.5f)}), 2.5f, 1e-6f);
+}
+
+TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
+  Config config;
+  OverlayConfig(config, R"({"model": {"ubtree": {"tree_budget": 15, "adaptive_tree_budget": 7,
+                                                 "adaptive_tree_cost_ratio": 1.22}}})");
+  EXPECT_EQ(config.model.dflash2.adaptive_tree_budget, 7);
+  EXPECT_FLOAT_EQ(config.model.dflash2.adaptive_tree_cost_ratio, 1.22f);
+  // The smaller tree of a single request replays a captured graph; other partial widths do not.
+  EXPECT_TRUE(IsAdaptiveUbTreeStep(config.model.dflash2, 1, 16, 8));
+  EXPECT_FALSE(IsAdaptiveUbTreeStep(config.model.dflash2, 2, 16, 8));
+  EXPECT_FALSE(IsAdaptiveUbTreeStep(config.model.dflash2, 1, 16, 7));
+
+  Config no_ratio;
+  EXPECT_THROW(OverlayConfig(no_ratio, R"({"model": {"ubtree": {"tree_budget": 15, "adaptive_tree_budget": 7}}})"),
+               std::runtime_error);
+  Config too_wide;
+  EXPECT_THROW(OverlayConfig(too_wide, R"({"model": {"ubtree": {"tree_budget": 7, "adaptive_tree_budget": 7,
+                                                                 "adaptive_tree_cost_ratio": 1.2}}})"),
+               std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, VerifyTreeNodeChildrenPreservesTargetDistribution) {
+  // A hybrid node: two deterministic children (point masses on 10 and 12) and a sampled child from a tail over
+  // {11, 13, 14}; the emitted token must follow p = {0.35, 0.30, 0.25, 0.10} over {10, 11, 12, 13} whichever child
+  // (or residual) produced it. Token 14 lies outside p's support.
+  const std::vector<int32_t> p_ids{10, 11, 12, 13};
+  const std::vector<float> p_probs{0.35f, 0.30f, 0.25f, 0.10f};
+  const TargetTokenSelection det_a{-1, {10}, {1.0f}};
+  const TargetTokenSelection det_b{-1, {12}, {1.0f}};
+  const TargetTokenSelection tail{-1, {11, 13, 14}, {0.2f, 0.5f, 0.3f}};
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+  const std::function<float()> uniform = [&]() { return unit(rng); };
+  constexpr int kTrials = 200000;
+  std::map<int32_t, int> counts;
+  int accepted = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    std::vector<int32_t> tokens{10, 12, 0};
+    tokens[2] = tail.indices[std::discrete_distribution<size_t>(tail.probs.begin(), tail.probs.end())(rng)];
+    const std::vector<const TargetTokenSelection*> proposals{&det_a, &det_b, &tail};
+    int child = -1;
+    const int32_t token = VerifyTreeNodeChildren(p_ids, p_probs, tokens, proposals, uniform, child);
+    if (child >= 0) {
+      EXPECT_EQ(token, tokens[static_cast<size_t>(child)]);
+      ++accepted;
+    }
+    ++counts[token];
+  }
+  EXPECT_EQ(counts.count(14), 0u);
+  for (size_t i = 0; i < p_ids.size(); ++i) {
+    EXPECT_NEAR(static_cast<double>(counts[p_ids[i]]) / kTrials, p_probs[i], 0.005) << "token " << p_ids[i];
+  }
+  // 0.35 + 0.25 from the point masses, then the sampled tail child against the residual {11: 0.75, 13: 0.25}:
+  // sum_x min(p_res(x), q(x)) = min(0.75, 0.2) + min(0.25, 0.5) = 0.45 of the remaining 0.40.
+  EXPECT_NEAR(static_cast<double>(accepted) / kTrials, 0.60 + 0.40 * 0.45, 0.005);
+}
+
+TEST(Dflash2ConfigTest, VerifyTreeNodeChildrenRejectsAnInvalidTargetDistribution) {
+  const std::vector<int32_t> ids{10, 11};
+  const TargetTokenSelection draft{-1, {10}, {1.0f}};
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  for (const auto& probs : {std::vector<float>{kNan, kNan}, {0.0f, 0.0f}, {1.0f, kInf}, {1.0f, -0.5f}}) {
+    for (const bool has_child : {false, true}) {
+      std::vector<int32_t> tokens;
+      std::vector<const TargetTokenSelection*> proposals;
+      if (has_child) {
+        tokens.push_back(10);
+        proposals.push_back(&draft);
+      }
+      int child = -1;
+      EXPECT_THROW(VerifyTreeNodeChildren(ids, probs, tokens, proposals, [] { return 0.5f; }, child), std::runtime_error);
+    }
+  }
+}
+
+TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTargetDistribution) {
+  // 2-depth lattice over 4 candidate tokens {10, 11, 12, 13} with a skewed / mismatched drafter
+  // vs target p_target = {0.35, 0.30, 0.25, 0.10}, verifying:
+  //   1. Topological invariants and distinct sibling tokens without replacement.
+  //   2. Multi-round residual tree rejection sampling reproduces p_target to statistical precision.
+  //   3. Multi-sibling stochastic acceptance beats single-child deterministic matching.
+  BlockDrafterLattice lattice;
+  lattice.top_k = 4;
+  lattice.candidate_ids = {10, 11, 12, 13, 20, 21, 22, 23};
+  lattice.scores.assign(2 * 16, -5.0f);
+  // Root draft log-probs intentionally differ from p_target so rejection + residual rounds fire often:
+  lattice.scores[0 * 16 + 0 * 4 + 0] = -0.60f;  // tok 10
+  lattice.scores[0 * 16 + 0 * 4 + 1] = -1.40f;  // tok 11
+  lattice.scores[0 * 16 + 0 * 4 + 2] = -1.60f;  // tok 12
+  lattice.scores[0 * 16 + 0 * 4 + 3] = -2.20f;  // tok 13
+  for (size_t p = 0; p < 4; ++p) {
+    lattice.scores[1 * 16 + p * 4 + 0] = -0.5f;
+    lattice.scores[1 * 16 + p * 4 + 1] = -1.0f;
+  }
+
+  const std::vector<int32_t> target_indices{10, 11, 12, 13};
+  const std::vector<float> target_probs{0.35f, 0.30f, 0.25f, 0.10f};
+
+  std::mt19937 draft_rng(12345);
+  std::mt19937 verify_rng(67890);
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+
+  constexpr int kTrials = 25000;
+  std::array<int, 4> emitted_counts{};
+  int accepted_root_count = 0;
+
+  std::vector<int32_t> tokens, parents, depths;
+  std::vector<TargetTokenSelection> dists;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    SampleUbTreeProposal(lattice, /*anchor_token=*/1, /*budget=*/3, /*supertree_width=*/2,
+                         /*depth_bonus=*/0.0f,
+                         /*temperature=*/1.0f, /*top_k=*/4, /*top_p=*/1.0f,
+                         draft_rng, tokens, parents, depths, dists);
+    ASSERT_FALSE(tokens.empty());
+    ASSERT_EQ(parents.size(), tokens.size() + 1);
+    ASSERT_EQ(depths.size(), tokens.size() + 1);
+    ASSERT_EQ(dists.size(), tokens.size());
+    for (size_t u = 1; u < parents.size(); ++u) {
+      ASSERT_GE(parents[u], 0);
+      ASSERT_LT(static_cast<size_t>(parents[u]), u);
+      for (size_t v = u + 1; v < parents.size(); ++v) {
+        if (parents[v] == parents[u]) {
+          EXPECT_NE(tokens[v - 1], tokens[u - 1]);
+        }
+      }
+    }
+
+    // Run the exact root-level multi-round residual tree verification step.
+    std::vector<float> residual = target_probs;
+    int32_t out_tok = -1;
+    for (size_t node = 1; node <= tokens.size(); ++node) {
+      if (parents[node] != 0) continue;
+      const int32_t d_tok = tokens[node - 1];
+      const auto& q_dist = dists[node - 1];
+      const float p_x = GetSparseTokenProbability(target_indices, residual, d_tok);
+      const float q_x = GetSparseTokenProbability(q_dist.indices, q_dist.probs, d_tok);
+      const float acc = q_x > 0.0f ? std::min(1.0f, p_x / q_x) : 0.0f;
+      if (uniform(verify_rng) < acc) {
+        out_tok = d_tok;
+        ++accepted_root_count;
+        break;
+      }
+      float sum_res = 0.0f;
+      for (size_t k = 0; k < target_indices.size(); ++k) {
+        const float q_yk = GetSparseTokenProbability(q_dist.indices, q_dist.probs, target_indices[k]);
+        residual[k] = std::max(0.0f, residual[k] - q_yk);
+        sum_res += residual[k];
+      }
+      if (sum_res > 0.0f) {
+        for (float& v : residual) v /= sum_res;
+      } else {
+        out_tok = d_tok;
+        ++accepted_root_count;
+        break;
+      }
+    }
+    if (out_tok < 0) {
+      out_tok = SampleSparseToken(target_indices, residual, verify_rng);
+    }
+    ASSERT_GE(out_tok, 10);
+    ASSERT_LE(out_tok, 13);
+    ++emitted_counts[static_cast<size_t>(out_tok - 10)];
+  }
+
+  for (size_t k = 0; k < 4; ++k) {
+    EXPECT_NEAR(static_cast<double>(emitted_counts[k]) / kTrials, target_probs[k], 0.012)
+        << "Token index " << k << " diverged from exact target distribution";
+  }
+  // Single deterministic argmax child (tok 10) could accept at most p(10) = 0.35; SpecInfer
+  // multi-sibling without-replacement sampling accepts > 0.80 here.
+  EXPECT_GT(static_cast<double>(accepted_root_count) / kTrials, 0.78);
+}
+
+TEST(Dflash2ConfigTest, FifteenDraftAdaptiveCostsUseTheirWidthsAndPriors) {
+  const auto root = WriteAnchorRowIndexDrafterModel(16, 16);
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.string()};
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 16;
+  draft.num_draft_tokens = 15;
+  draft.selector_top_k = 16;
+  draft.sliding_window = 16;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+  const auto costs = [&] { return BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 8192); };
+  const std::array<float, 3> priors{0.86f, 0.88f, 1.0f};
+  EXPECT_EQ(costs(), priors);
+  // Verify rows 3 and 5 are 7-draft widths only, so they train nothing here.
+  drafter.RecordDflash2VerifyStepLatency(3, 5.0f, 8192, 8193, false);
+  drafter.RecordDflash2VerifyStepLatency(5, 5.0f, 8192, 8193, false);
+  EXPECT_EQ(costs(), priors);
+  // 16 verify rows train the 15-draft width; the unseen 3- and 7-draft widths follow it at the priors' ratios.
+  drafter.RecordDflash2VerifyStepLatency(16, 10.0f, 8192, 8193, false);
+  EXPECT_FLOAT_EQ(costs()[0], 8.6f);
+  EXPECT_FLOAT_EQ(costs()[1], 8.8f);
+  EXPECT_FLOAT_EQ(costs()[2], 10.0f);
+  drafter.RecordDflash2VerifyStepLatency(8, 9.5f, 8192, 8193, false);
+  EXPECT_FLOAT_EQ(costs()[1], 9.5f);
 }
 
 #if USE_CUDA

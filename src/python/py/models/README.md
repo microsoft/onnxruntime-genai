@@ -69,6 +69,7 @@ The tool currently supports the following model architectures.
 - ChatGLM
 - DeepSeek
 - ERNIE 4.5
+- Florence-2 Base and Base-FT (see [export and inference](docs/florence2.md))
 - Gemma
 - gpt-oss
 - Granite
@@ -79,8 +80,8 @@ The tool currently supports the following model architectures.
 - LFM2 MoE
 - LFM3 (text, d1-2B text decisions, LFM3-VL with its vision model, LFM3-Audio with its speech encoder and embedding model, and the decoder of LFM3-Omni)
   - d1-2B (`D1Model`) needs `hf_remote=true`, because only its remote code registers the model. Its full-attention layers read the whole prompt in both directions (GroupQueryAttention `causal=0`), so an export is for [`d1-decisions.py`](../../../../examples/python/d1-decisions.py), not for generating text. It runs on CPU and CUDA with ONNX Runtime 1.30 or newer; the builder refuses other execution providers, which do not have `causal=0`. Like LFM3-1.7B below, its CPU and CUDA exports give the 5 sliding-window layers window-sized KV caches. See the [d1 tutorial](../../../../examples/python/d1-tutorial.md).
-  - The builder refuses d1-2B with `exclude_embeds=true`, because it does not write d1-2B's vision and embedding models yet. With `exclude_embeds=true` the LFM3-Omni decoder is a stage of the `lfm3_omni` pipeline, which the runtime cannot load yet.
-  - LFM3-1.7B has a 262144-token context. Its RoPE caches take about 134 MB in a model with fp16 inputs and outputs and 268 MB with fp32 ones (CPU exports, int4 included). Its full-attention layers keep a KV cache of `search.max_length` tokens, which defaults to that context, so set `search.max_length` to the length you need. In text and LFM3-VL exports for CPU and CUDA the sliding-window layers keep only their 256-token window (272 rows on CPU, 256 on CUDA). In text exports each prompt of a right-padded batch runs alone; with `include_hidden_states` the export refuses such a batch instead. An export with window-sized caches needs a runtime with this support: an older onnxruntime-genai fails on it on CUDA at the first step and on CPU with padded batches or beam search, and the WebGPU provider does not load it. Export with `windowed_kv_cache=false` to get full-length caches in every layer, as earlier exports have. Exports with `use_paged_attention` or `enable_cuda_graph`, LFM3-Audio and LFM3-Omni exports with `exclude_embeds`, and exports for WebGPU or TRT-RTX keep `search.max_length` tokens in those layers too. The runtime refuses CUDA graph capture on an export with window-sized caches. No LFM3 checkpoint has finished a run on TRT-RTX yet.
+  - The builder refuses d1-2B with `exclude_embeds=true`, because it does not write d1-2B's vision and embedding models yet. It also refuses LFM3-Omni with `exclude_embeds=true`, because the runtime has no `lfm3_omni` pipeline yet; without it the LFM3-Omni decoder is a text model.
+  - LFM3-1.7B has a 262144-token context. Its RoPE caches take about 134 MB in a model with fp16 inputs and outputs and 268 MB with fp32 ones (CPU exports, int4 included). Its full-attention layers keep a KV cache of `search.max_length` tokens, which defaults to that context, so set `search.max_length` to the length you need. In text, LFM3-VL and LFM3-Audio exports for CPU and CUDA the sliding-window layers keep only their 256-token window (272 rows on CPU, 256 on CUDA). In text exports each prompt of a right-padded batch runs alone; with `include_hidden_states` the export refuses such a batch instead. An export with window-sized caches needs a runtime with this support: an older onnxruntime-genai fails on it on CUDA at the first step and on CPU with padded batches or beam search, and the WebGPU provider does not load it. Export with `windowed_kv_cache=false` to get full-length caches in every layer, as earlier exports have. Exports with `use_paged_attention` or `enable_cuda_graph`, and exports for WebGPU or TRT-RTX, keep `search.max_length` tokens in those layers too. The runtime refuses CUDA graph capture on an export with window-sized caches. No LFM3 checkpoint has finished a run on TRT-RTX yet.
 - Llama
 - Mistral
 - Nemotron
@@ -439,7 +440,7 @@ python builder.py -i path_to_local_folder_on_disk -o path_to_output_folder -p pr
 
 This scenario is for when you want to build a model that uses the `PagedAttention` operator so it can be served by ONNX Runtime GenAI's continuous-batching engine. When enabled, the builder replaces `GroupQueryAttention` with `PagedAttention`, packs all sequences of the batch into a single flattened token axis (`input_ids` becomes 1D), stores the KV-cache in paged `[num_blocks, block_size, num_key_value_heads, head_size]` buffers, and removes the `attention_mask` input in favor of the `block_table`, `cumulative_sequence_lengths`, and `past_sequence_lengths` metadata inputs. It also removes `position_ids` when RoPE is fused into attention; architectures that require an external MRoPE op retain packed position IDs (for example, Qwen3.5/3.8 uses `[3, num_tokens]`). Set `prune_lm_head=true` to add a `logits_indices` input, gather the packed hidden states consumed by generation or draft verification, and output `[num_logits, vocab_size]` logits. By default, it projects every packed hidden state and outputs `[num_tokens, vocab_size]` logits.
 
-Paged attention supports CUDA with `fp16` or `bf16` precision and WebGPU with `fp16` precision. Paged exports include the CPU `attention_metadata` input used by the runtime to provide stable query and KV bounds without downloading device sequence lengths in every attention layer. Paged attention cannot be combined with `exclude_lm_head`; `exclude_embeds` is supported only for the packed vision packages described below. `paged_block_size` defaults to `256` and must be a power of two and at least `16`, matching what the ONNX Runtime PagedAttention op accepts; for models with short and long rotary caches, it must also evenly divide `original_max_position_embeddings`. The vendored FlashAttention paged kernel needs the block to be a multiple of its tile as well (256 for `head_size <= 64`, 128 for `head_size <= 128`, otherwise 64), so a smaller block stays valid but makes ORT fall back to another attention backend. A quantized KV cache is exempt from the tile requirement alone: FlashAttention still serves it, through a dense dequantized path with no page alignment to satisfy. A block drafter (`dflash2_path`/`dspark_path`) shares the target's block size and usually has the smaller head size, so it reaches its tile at a larger block than the target does. `gpu_utilization_factor` defaults to `0.6` and must be greater than `0` and at most `1`. `max_batch_size` defaults to `100` and must be a positive integer no greater than `256`. `paged_chunk_size` must be a positive integer and is written to `search.chunk_size`. It caps the prompt tokens a single request contributes to one step, whereas `max_scheduled_tokens` caps the step as a whole; a value at or above `max_scheduled_tokens` therefore has no effect, and a smaller one lets concurrent prefills interleave rather than letting one request consume the step budget on its own. Models whose sliding-window layers are served from a ring of blocks hold only `paged_chunk_size + window_size - 1` positions, so they require chunked prefill and default to `paged_block_size`. For every other paged model it is written only when passed.
+Paged attention supports CUDA with `fp16` or `bf16` precision and WebGPU with `fp16` precision. Paged exports include the CPU `attention_metadata` input used by the runtime to provide stable query and KV bounds without downloading device sequence lengths in every attention layer. Paged attention cannot be combined with `exclude_lm_head`; `exclude_embeds` is supported for the packed vision packages described below and for CUDA Qwen3.5-family text-only exports. `paged_block_size` defaults to `256` and must be a power of two and at least `16`, matching what the ONNX Runtime PagedAttention op accepts; for models with short and long rotary caches, it must also evenly divide `original_max_position_embeddings`. The vendored FlashAttention paged kernel needs the block to be a multiple of its tile as well (256 for `head_size <= 64`, 128 for `head_size <= 128`, otherwise 64), so a smaller block stays valid but makes ORT fall back to another attention backend. A quantized KV cache is exempt from the tile requirement alone: FlashAttention still serves it, through a dense dequantized path with no page alignment to satisfy. A block drafter (`dflash2_path`/`dspark_path`) shares the target's block size and usually has the smaller head size, so it reaches its tile at a larger block than the target does. `gpu_utilization_factor` defaults to `0.6` and must be greater than `0` and at most `1`. `max_batch_size` defaults to `100` and must be a positive integer no greater than `256`. `paged_chunk_size` must be a positive integer and is written to `search.chunk_size`. It caps the prompt tokens a single request contributes to one step, whereas `max_scheduled_tokens` caps the step as a whole; a value at or above `max_scheduled_tokens` therefore has no effect, and a smaller one lets concurrent prefills interleave rather than letting one request consume the step budget on its own. Models whose sliding-window layers are served from a ring of blocks hold only `paged_chunk_size + window_size - 1` positions, so they require chunked prefill and default to `paged_block_size`. For every other paged model it is written only when passed.
 
 ### Ling vision for the Engine
 
@@ -496,7 +497,7 @@ conversion; it does not change general CPU tensor-cast semantics.
 
 ### Packed Qwen vision for the Engine
 
-Vision-bearing `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForConditionalGeneration`, and `Qwen4ExpForConditionalGeneration` checkpoints can combine `use_paged_attention=true` with `exclude_embeds=true`. This includes Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`) and Flash-Next (`Qwen4ExpForConditionalGeneration`). The composite emits a floating-point vision encoder, processor/tokenizer/template assets, a pure CPU embedding lookup, and the packed decoder; the lookup does not require a drafter. `text_only=true` cannot be combined with this excluded-embedding vision path. Existing text-only exports remain unchanged, and other paged/excluded-embedding combinations remain rejected.
+Vision-bearing `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForConditionalGeneration`, and `Qwen4ExpForConditionalGeneration` checkpoints can combine `use_paged_attention=true` with `exclude_embeds=true`. This includes Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`) and Flash-Next (`Qwen4ExpForConditionalGeneration`). The composite emits a floating-point vision encoder, processor/tokenizer/template assets, a pure CPU embedding lookup, and the packed decoder; the lookup does not require a drafter. On CUDA, the Qwen3.5 dense and MoE builders can also combine these options with `text_only=true` to emit the CPU lookup and a decoder that reads `inputs_embeds`, without a vision graph or image processor. For this text-only path, omit MTP with `exclude_mtp=true` if the checkpoint includes it. Text-only exports without `exclude_embeds=true` still embed tokens in the decoder.
 
 Complete packed vision exports retain the source model type (`qwen3_5`, `qwen3_5_moe`, or `qwen4_exp`). Text-only exports use the corresponding `_text` type and reject images. The Engine selects the packed execution path from the dynamic-batching configuration and validates the exported components, including three-axis positions and Flash-Next's sparse-indexer rotary history; renaming an existing text-only package does not make it vision-capable.
 
@@ -513,6 +514,35 @@ python src/python/py/models/builder.py -i path_to_qwen_checkpoint -o output -p i
 This package uses the Engine prompt/images overload, not Generator's merge-embedding execution. DFlash2, auxiliary taps, and target INT8 KV retain their existing export options. Vision precision is independent of INT4 target weights. Runtime media limits are `engine.dynamic_batching.media_host_bytes` (512 MiB by default) and `media_device_bytes` (128 MiB by default), both positive integer byte counts; structured `runtime_config` and runtime profiles accept them. They bound canonical preprocessing/retention and projected features respectively, not provider workspace. See the [Engine vision contract](../../../../docs/paged_attention_engine.md#vision-inputs) and `examples/python/engine/vision-qa.py` for admission, incremental formatting, resource accounting, and limitations.
 
 Packed vision with MTP is not supported: use `exclude_mtp=true`, or select a supported block drafter for Qwen3.5-family targets. Flash-Next packed vision requires floating KV and does not support MTP or block drafters. It uses the ordinary paged Engine, not the specialized `qwen4_graph` backend; a freshly exported complete package is required. Native FP8/NVFP4 checkpoint and operator requirements remain unchanged. Text-only MTP is unchanged. Vision-targeted adapters must first be merged into the source checkpoint; export rejects them instead of silently omitting their weights. Text-only adapters remain supported, and the vision loader accepts safetensors and PyTorch checkpoints, including sharded checkpoints.
+
+#### AMDGPU HIP paged export
+
+The source builder accepts `-e amdgpu` for the AMDGPU umbrella EP's HIP profile.
+Paged exports use FP16 I/O (also with INT4 weights), FP16 KV caches, and FP32
+Qwen recurrent states. Graph capture is disabled in the exported provider options.
+This exporter targets optimized Qwen FP16 layouts, not generic HIP FP16 targets
+such as local-window attention. This is an export restriction, not a limit on all HIP kernels.
+CUDA-specific packing and quantized KV caches are not enabled for AMDGPU.
+Qwen compact recurrent-state capture is supported with `state_update_capacity=1`
+through `7`; partial draft acceptance requires a HIP EP implementing
+`com.amd:GatedDeltaNetStateReplay`. With a block-size-8 DFlash2 checkpoint,
+capture capacity 7 permits runtime `speculative.max_draft_tokens` values up to 7
+without re-exporting.
+
+For a text-only Qwen3.8-27B INT4 export without MTP, run from the repository root
+in a Python environment with the model-builder dependencies:
+
+```powershell
+python .\src\python\py\models\builder.py -m Qwen/Qwen3.8-27B -o .\models\Qwen3.8-27B-amdgpu-int4-paged -p int4 -e amdgpu --extra_options use_paged_attention=true exclude_mtp=true text_only=true prune_lm_head=true paged_block_size=256 paged_chunk_size=256 max_batch_size=1 max_scheduled_tokens=256 num_blocks=128
+```
+
+`exclude_mtp` is the option name, not `exclude_mpt`. The fixed block pool avoids
+depending on automatic GPU-memory sizing; adjust it to the device's memory budget.
+This only enables export: inference requires an AMDGPU EP and GenAI Engine that
+support the emitted `PagedAttention`, `VarlenCausalConv`, and `VarlenGatedDeltaNet`
+operators and packed state layout. Export does not validate those runtime capabilities.
+Use the Engine, not the legacy Generator API, for paged models.
+See the [Qwen AMDGPU benchmark reproduction steps](../../../../QWEN3.8-27B-AMD-REPRO.md) for the DFlash2 setup.
 
 #### Flash-Next packed vision setup
 
@@ -616,6 +646,41 @@ python -m onnxruntime_genai.models.builder -i path_to_local_folder_on_disk -o pa
 ```
 
 Paged builds can describe non-legacy decoder state in `model.decoder.state_groups`. The Qwen hybrid builder emits exact logical layer IDs for sparse paged KV, fixed convolution state, and fixed recurrent state. Tensor name templates are emitted once under the decoder's `inputs` and `outputs`. Legacy models whose every decoder layer uses paged KV omit the manifest and preserve the existing implicit contract. The hybrid state manifest is experimental and its schema is not yet stable. GenAI's Engine supports Qwen3.8 hybrid paged-KV, fixed convolution, and recurrent-state execution on WebGPU, including 3-plane MRoPE position IDs shaped `[3, num_tokens]`. Multimodal coordinates are enabled only for the packed Qwen vision contract above; other multimodal model/backend combinations are not enabled by the position tensor shape alone.
+
+On CUDA, `deferred_state_update=true` lets a supported hybrid model fold accepted
+compact state updates into the next forward pass. Set `state_update_capacity` to
+at least `max_draft_tokens + 1` for the exported draft budget; the extra entry
+covers the mandatory token. These examples export capacity four for up to three
+drafts supplied at runtime.
+
+```bash
+# From wheel:
+python -m onnxruntime_genai.models.builder -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true deferred_state_update=true state_update_capacity=4 max_draft_tokens=3
+
+# From source:
+python builder.py -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true deferred_state_update=true state_update_capacity=4 max_draft_tokens=3
+```
+
+To package an INT4 Qwen3.8-27B / MSR-Code-1 target with UBTree, start with the BF16 target checkpoint and export a text-only CUDA decoder with paged attention. Set `state_update_capacity=32` to cover the verification tree including its root. Keep the symmetric INT4 LM head and export the five auxiliary layer taps shown below. `exclude_embeds=true` emits the separate CPU token lookup under `model.embedding`, which both decoder and drafter use.
+
+```bash
+# From wheel:
+python -m onnxruntime_genai.models.builder -i path_to_target -o target_int4 -p int4 -e cuda \
+  --extra_options text_only=true exclude_embeds=true exclude_mtp=true use_paged_attention=true \
+    tree_verification=true state_update_capacity=32 aux_hidden_state_layers=6,20,34,48,62
+
+# From the repository root, using the source builder:
+python src/python/py/models/builder.py -i path_to_target -o target_int4 -p int4 -e cuda \
+  --extra_options text_only=true exclude_embeds=true exclude_mtp=true use_paged_attention=true \
+    tree_verification=true state_update_capacity=32 aux_hidden_state_layers=6,20,34,48,62
+
+# From the repository root, package the exported target with the matching UBTree checkpoint:
+python tools/python/msr_code_1_ubtree/build_packages_ubtree.py \
+  --src-int4-pkg target_int4 --dst-int4-pkg target_int4_ubtree \
+  --target-bf16-dir path_to_target --ubtree-ckpt path_to_ubtree_checkpoint
+```
+
+Use a destination separate from both source checkpoints and the target export. The packager reserves the runtime profile ID `32g-batch4` and checks the final profile layout before writing. It stages each package beside its destination and replaces an existing package only once all requested variants have been built. During publication, each destination is replaced separately; if installation of a staged directory fails, the packager restores that destination's previous directory.
 
 Fresh Qwen3.8 sparse paged exports compute selections internally with `PackedSparseAttentionIndexer` and feed its indices/counts directly to `SparsePagedAttention`. The Engine owns the declared indexer state pools and supplies request-specific rotary history for complete vision exports. Older graphs exposing external `sparse_attention.%d.selected_indices` and `sparse_attention.%d.selected_counts` still require their selector; re-export rather than relabeling them to use the current contract.
 

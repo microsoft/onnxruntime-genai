@@ -167,6 +167,12 @@ struct DynamicBatchScheduler : Scheduler {
   std::shared_ptr<Model> model_;
   std::shared_ptr<CacheManager> cache_manager_;
   std::vector<std::shared_ptr<Request>> requests_pool_;
+  // Counts planned steps. A request is stamped with it when admitted or when it reads spare chunk
+  // tokens, and the stamp takes effect only if that step commits.
+  uint64_t chunk_service_clock_{};
+  // Dflash2ConcurrencyLimits: bounds the drafts of the batch a step selects.
+  int max_drafting_requests_{};
+  int max_verify_rows_{};
 };
 
 std::unique_ptr<Scheduler> CreateScheduler(std::shared_ptr<Model> model, std::shared_ptr<CacheManager> cache_manager);

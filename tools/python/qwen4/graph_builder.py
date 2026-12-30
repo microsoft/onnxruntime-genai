@@ -14,12 +14,13 @@ import base64
 import dataclasses
 import json
 import math
+import posixpath
 import re
 import struct
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 import onnx
@@ -27,6 +28,7 @@ import torch
 from onnx import TensorProto, helper, numpy_helper
 from package_io import CheckpointTensorLoader, write_text_replacing
 from rope import DEFAULT_ROPE, DRAFT_NAMES, TARGET_NAMES, RopeConfig, dflash_rope, target_rope
+from tree_package import INT4_LM_HEAD, INT8_LM_HEAD, TREE_INPUT, TREE_POSITIONS
 
 MODEL_BUILDER_DIR = Path(__file__).resolve().parents[3] / "src" / "python" / "py" / "models"
 if str(MODEL_BUILDER_DIR) not in sys.path:
@@ -480,8 +482,14 @@ def build_dflash2_model_proto(
     selector_top_k: int = 16,
     sliding_window: int = 2048,
     dflash_arch: DFlashArchSpec = DEFAULT_DFLASH_ARCH,
+    selector_depth_scales: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> onnx.ModelProto:
-    """Procedurally construct the `dflash2.onnx` block-diffusion speculative drafter graph."""
+    """Procedurally construct the `dflash2.onnx` block-diffusion speculative drafter graph.
+
+    `selector_depth_scales`, the unary and pair scales of a UBTree selector per draft depth, weighs the two terms of
+    `draft_scores`; DFlash2 adds them unscaled. The drafter scores with its own INT4 LM head (`INT4_LM_HEAD`) when
+    `tensor_locations` has one, otherwise with the target's INT8 LM head.
+    """
     eps = 9.999999974752427e-07
     h_dim = dflash_arch.hidden_size
     inter_dim = dflash_arch.intermediate_size
@@ -501,6 +509,26 @@ def build_dflash2_model_proto(
     shape_3d_name = f"dflash2.shape_m1_4_{h_dim}"
     shape_2d_name = f"dflash2.shape_m1_{h_dim}"
     zero_row_name = f"dflash2.zero_row_1x{h_dim}"
+    int4_lm_head = INT4_LM_HEAD[0] in tensor_locations
+
+    pair_scores, unary_scores = "/dflash2/selector/pair_cast/output_0", "/dflash2/selector/unary4/output_0"
+    depth_scale_nodes: list[onnx.NodeProto] = []
+    depth_scale_inits: list[TensorProto] = []
+    if selector_depth_scales is not None:
+        for term, scores, scales in zip(
+            ("unary", "pair"), (unary_scores, pair_scores), selector_depth_scales, strict=True
+        ):
+            values = np.asarray(scales, dtype=np.float32)
+            if values.shape != (num_draft_tokens,):
+                raise ValueError(f"The selector needs {num_draft_tokens} {term} depth scales, got {values.shape}")
+            name = f"/dflash2/selector/{term}_scale"
+            depth_scale_inits.append(
+                numpy_helper.from_array(values.reshape(1, -1, 1, 1), f"dflash2.selector.{term}_scale")
+            )
+            depth_scale_nodes.append(
+                helper.make_node("Mul", [scores, f"dflash2.selector.{term}_scale"], [f"{name}/output_0"], name=name)
+            )
+        unary_scores, pair_scores = (node.output[0] for node in depth_scale_nodes)
 
     def make_const(name: str, arr) -> onnx.NodeProto:
         return helper.make_node(
@@ -945,14 +973,14 @@ def build_dflash2_model_proto(
             ),
             helper.make_node(
                 "MatMulNBits",
-                ["/dflash2/select/Flatten/output_0", "lm_head.weight_t.qweight", "lm_head.weight_t.scales"],
+                ["/dflash2/select/Flatten/output_0", *(INT4_LM_HEAD if int4_lm_head else INT8_LM_HEAD)],
                 ["/lm_head/MatMul/output_0"],
                 name="/lm_head/MatMul",
                 domain="com.microsoft",
                 K=h_dim,
                 N=vocab_size,
                 accuracy_level=0,
-                bits=8,
+                bits=4 if int4_lm_head else 8,
                 block_size=32,
                 weight_prepacked=1,
             ),
@@ -1085,9 +1113,10 @@ def build_dflash2_model_proto(
                 ["/dflash2/selector/unary4/output_0"],
                 name="/dflash2/selector/unary4",
             ),
+            *depth_scale_nodes,
             helper.make_node(
                 "Add",
-                ["/dflash2/selector/pair_cast/output_0", "/dflash2/selector/unary4/output_0"],
+                [pair_scores, unary_scores],
                 ["draft_scores"],
                 name="/dflash2/selector/scores",
             ),
@@ -1178,6 +1207,7 @@ def build_dflash2_model_proto(
             numpy_helper.from_array(np.array([-1, 4, h_dim], dtype=np.int64), name=shape_3d_name),
             numpy_helper.from_array(np.array([-1, h_dim], dtype=np.int64), name=shape_2d_name),
             numpy_helper.from_array(np.array([1, 1, 1, 1], dtype=np.int64), name="dflash2.split_4x1"),
+            *depth_scale_inits,
         ]
     )
     for lid in range(n_layers):
@@ -1207,10 +1237,15 @@ def build_target_model_proto(
     indexer_state_capacity_attr: int = 8259,
     verify_rows: int = 8,
     state_update_capacity: int = 7,
+    tree_verify: bool = False,
     arch: TargetArchSpec = DEFAULT_TARGET_ARCH,
     dflash_arch: DFlashArchSpec | None = None,
 ) -> onnx.ModelProto:
     """Procedurally construct the unified Qwen3.8/Qwen4 RC5 `model.onnx` target graph.
+
+    With `tree_verify` the graph verifies token trees of `verify_rows` rows: every GatedDeltaNet, CausalConvWithState and
+    QSA PackedSparseAttentionIndexer takes the row parents (`tree_parent_ids`, -2 for the rows of a linear run), and all
+    `verify_rows` rows are captured, since a tree can accept a path that ends at its last row.
 
     By default, cache capacity dimensions (`kv_capacity` and `state_capacity`) are symbolic and
     `contrib_const_dsa_total_seq` is set to `max_total_sequence_length` (`262152`), allowing a single
@@ -1218,6 +1253,9 @@ def build_target_model_proto(
     """
     if kv_scales is None:
         kv_scales = load_calibrated_kv_scales(arch=arch)
+    if tree_verify:
+        state_update_capacity = verify_rows
+    tree_parents = [TREE_INPUT] if tree_verify else []
     eff_indexer_state_cap = int(state_capacity) if isinstance(state_capacity, int) else int(indexer_state_capacity_attr)
     eff_dsa_total_seq = int(kv_capacity) if isinstance(kv_capacity, int) else int(max_total_sequence_length)
 
@@ -1276,6 +1314,16 @@ def build_target_model_proto(
         ),
         helper.make_node("Identity", ["past_position_ids"], ["present_position_ids"], name="node_Identity_16"),
     ]
+    if tree_verify:
+        # The indexer takes one position per row of the packed batch.
+        nodes.append(
+            helper.make_node(
+                "Reshape",
+                ["position_ids", "const_axis_neg1"],
+                [TREE_POSITIONS],
+                name="tree/FlattenPositionIds",
+            )
+        )
 
     base = 87
     prev_streams = "v_model.Concat_8"
@@ -1490,6 +1538,7 @@ def build_target_model_proto(
                             f"model.layers.{ple_layer}.ple.conv1d.weight",
                             "",
                             f"past_key_values.{ple_layer}.ple_conv_state",
+                            *tree_parents,
                         ],
                         [
                             f"v_model.layers.{ple_layer}.ple.conv1d.CausalConvWithState_231_0",
@@ -1609,6 +1658,7 @@ def build_target_model_proto(
                             f"model.layers.{i}.linear_attn.conv1d.weight",
                             "",
                             f"past_key_values.{i}.conv_state",
+                            *tree_parents,
                         ],
                         [
                             f"model/layers.{i}/linear_attn/GatedDeltaNet_node_{gdn_n}/GdnProjPrep/conv_qkv_out",
@@ -1640,6 +1690,7 @@ def build_target_model_proto(
                             f"model.layers.{i}.linear_attn.A_log.f32",
                             f"model.layers.{i}.linear_attn.dt_bias.f32",
                             "state_update_capture_count",
+                            *(["", "", "", *tree_parents] if tree_verify else []),
                         ],
                         [
                             f"v_model.layers.{i}.linear_attn.GatedDeltaNet_{gdn_n}_0",
@@ -1807,12 +1858,13 @@ def build_target_model_proto(
                             "",
                             "",
                             "",
-                            "",
+                            TREE_POSITIONS if tree_verify else "",
                             f"past_key_values.{i}.index_key",
                             f"past_key_values.{i}.index_buffer",
                             "",
                             f"past_key_values.{i}.index_lengths",
                             "state_update_capture_count",
+                            *(["", "", "", "", "", *tree_parents] if tree_verify else []),
                         ],
                         [
                             f"v_model.layers.{i}.self_attn.indexer.SparseAttentionIndexer_{base + 33}_0",
@@ -2251,6 +2303,8 @@ def build_target_model_proto(
             helper.make_tensor_value_info("state_update_capture_count", TensorProto.INT32, ["batch"]),
         ]
     )
+    if tree_verify:
+        inputs.append(helper.make_tensor_value_info(TREE_INPUT, TensorProto.INT32, ["total_tokens"]))
 
     logits_vi = onnx.ValueInfoProto()
     logits_vi.name = "logits"
@@ -2859,8 +2913,16 @@ def build_dflash2_from_hf(
     fast_quant_prepack_fn: Callable,
     max_position: int = 262148,
     dflash_arch: DFlashArchSpec | None = None,
+    *,
+    filename: str = "dflash2.onnx",
+    int4_lm_head: Mapping[str, tuple[bytes, int, list[int]]] | None = None,
+    selector_depth_scales: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, dict]:
-    """Quantize and pack `dflash2.onnx.data` and save `dflash2.onnx` from `dflash_dir`."""
+    """Quantize and pack `<filename>.data` and save `filename` from `dflash_dir`.
+
+    `int4_lm_head` maps the `INT4_LM_HEAD` tensors to their (bytes, type, dims): the drafter stores that head and needs only
+    the embedding of the target in `shared_locations`. Without it the drafter shares the target's INT8 LM head.
+    """
     dflash_loader = CheckpointTensorLoader(dflash_dir)
     if dflash_arch is None:
         dflash_arch = DFlashArchSpec.from_hf_dir(dflash_dir)
@@ -2883,13 +2945,11 @@ def build_dflash2_from_hf(
             f"RC5 DFlash2 requires independent default RoPE with head_dim=128 and theta>1, got head_dim={head_dim}, theta={rope_theta}"
         )
 
-    writer = BinaryBlobWriter(out_dir / "dflash2.onnx.data")
-    dflash_locations: dict[str, dict] = {
-        "model.embed_tokens.weight": shared_locations["model.embed_tokens.weight"],
-        "model.embed_tokens.weight.row_scales": shared_locations["model.embed_tokens.weight.row_scales"],
-        "lm_head.weight_t.qweight": shared_locations["lm_head.weight_t.qweight"],
-        "lm_head.weight_t.scales": shared_locations["lm_head.weight_t.scales"],
-    }
+    shared = ["model.embed_tokens.weight", "model.embed_tokens.weight.row_scales"]
+    if int4_lm_head is None:
+        shared.extend(INT8_LM_HEAD)
+    dflash_locations: dict[str, dict] = {name: shared_locations[name] for name in shared}
+    writer = BinaryBlobWriter(out_dir / f"{filename}.data")
     base_kernels_u16: dict[str, np.ndarray] = {}
 
     try:
@@ -2995,6 +3055,9 @@ def build_dflash2_from_hf(
             dflash_loader.read_tensor("candidate_selector.hidden_projection.weight").T,
         )
         write_bf16("dflash2.sin_cache", sin_d)
+        if int4_lm_head is not None:
+            for name in INT4_LM_HEAD:
+                dflash_locations[name] = writer.write_aligned(*int4_lm_head[name])
     finally:
         writer.close()
 
@@ -3006,8 +3069,9 @@ def build_dflash2_from_hf(
         selector_top_k=selector_top_k,
         sliding_window=sliding_window,
         dflash_arch=dflash_arch,
+        selector_depth_scales=selector_depth_scales,
     )
-    onnx.save_model(dflash_proto, str(out_dir / "dflash2.onnx"), save_as_external_data=False)
+    onnx.save_model(dflash_proto, str(out_dir / filename), save_as_external_data=False)
     return dflash_locations
 
 
@@ -3079,31 +3143,49 @@ def write_weights_pool_txt(out_dir: Path, tensor_locations: dict[str, dict]) -> 
     (out_dir / "weights_pool.txt").write_text("\n".join(pool_lines + session_lines) + "\n")
 
 
-def _extract_bank_metadata_from_onnx(bank_dir: Path) -> tuple[dict[str, dict], dict[str, TensorProto]]:
+def _extract_bank_metadata_from_onnx(
+    bank_dir: Path, read_only_dir: Path | None = None
+) -> tuple[dict[str, dict], dict[str, TensorProto]]:
     tensor_locations: dict[str, dict] = {}
     embedded_weights: dict[str, TensorProto] = {}
+
+    def resolve(rel: str) -> Path:
+        # Files absent from a partially staged `bank_dir` are unchanged, so they are read from `read_only_dir`.
+        p = bank_dir / rel
+        return read_only_dir / rel if read_only_dir is not None and not p.is_file() else p
+
     target_filename = "model.onnx"
-    config_path = bank_dir / "genai_config.json"
+    config_path = resolve("genai_config.json")
     if config_path.is_file():
         target_filename = (
             json.loads(config_path.read_text()).get("model", {}).get("decoder", {}).get("filename", "model.onnx")
         )
-    if not (bank_dir / target_filename).is_file() and (bank_dir / "model.onnx").is_file():
+    if not resolve(target_filename).is_file() and resolve("model.onnx").is_file():
         target_filename = "model.onnx"
-    if not (bank_dir / target_filename).resolve().is_relative_to(bank_dir.resolve()):
+    target_root = bank_dir if read_only_dir is None or (bank_dir / target_filename).is_file() else read_only_dir
+    if not (target_root / target_filename).resolve().is_relative_to(target_root.resolve()):
         raise ValueError("Target graph must be inside the reused package")
     for m_name in ("embedding.onnx", target_filename, "dflash2.onnx"):
-        p = bank_dir / m_name
+        p = resolve(m_name)
         if not p.is_file():
             continue
         m = onnx.load(str(p), load_external_data=False)
+        # External-data locations are relative to their graph; the metadata records them relative to the package.
+        graph_dir = PurePosixPath(m_name.replace("\\", "/")).parent
         for t in m.graph.initializer:
             ext = {e.key: e.value for e in t.external_data}
             if ext and "location" in ext:
                 if ".mlp.fc1_experts_" in t.name or ".mlp.fc2_experts_" in t.name:
                     continue
+                location = ext["location"]
+                # ONNX Runtime resolves external data inside the graph's own folder, so a location may not leave it.
+                in_graph_dir = posixpath.normpath(location.replace("\\", "/"))
+                if in_graph_dir == ".." or in_graph_dir.startswith(("../", "/")) or PureWindowsPath(location).drive:
+                    raise ValueError(f"{m_name}: external data of {t.name} ({location!r}) leaves the graph's folder")
+                if graph_dir != PurePosixPath("."):
+                    location = (graph_dir / in_graph_dir).as_posix()
                 tensor_locations[t.name] = {
-                    "location": ext["location"],
+                    "location": location,
                     "offset": int(ext.get("offset", 0)),
                     "length": int(ext.get("length", 0)),
                     "dtype": int(t.data_type),
@@ -3233,14 +3315,20 @@ def load_bank_arch_metadata(bank_dir: Path) -> tuple[TargetArchSpec | None, DFla
     return target, dflash, int(bits) if bits is not None else None
 
 
-def sync_bank_metadata_from_models(pkg_dir: Path) -> None:
-    """Re-synchronize `bank_metadata.json` with the current ONNX headers in `pkg_dir` after precision conversion or consolidation."""
-    tensor_locations, embedded_weights = _extract_bank_metadata_from_onnx(pkg_dir)
+def sync_bank_metadata_from_models(pkg_dir: Path, read_only_dir: Path | None = None) -> None:
+    """Re-synchronize `bank_metadata.json` with the current ONNX headers in `pkg_dir` after precision conversion or consolidation.
+
+    When `pkg_dir` stages only the files being rewritten, `read_only_dir` is the package that holds the rest.
+    """
+    tensor_locations, embedded_weights = _extract_bank_metadata_from_onnx(pkg_dir, read_only_dir)
     meta_json = pkg_dir / "bank_metadata.json"
     if meta_json.is_file():
         prev_locs = json.loads(meta_json.read_text()).get("tensor_locations", {})
         for k, v in prev_locs.items():
-            if k not in tensor_locations and (pkg_dir / str(v.get("location", ""))).is_file():
+            loc = str(v.get("location", ""))
+            if k not in tensor_locations and (
+                (pkg_dir / loc).is_file() or (read_only_dir is not None and (read_only_dir / loc).is_file())
+            ):
                 tensor_locations[k] = v
     save_bank_metadata_to_dir(pkg_dir, tensor_locations, embedded_weights)
 

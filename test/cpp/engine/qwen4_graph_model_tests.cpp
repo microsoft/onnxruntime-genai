@@ -20,16 +20,23 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <winerror.h>
+#endif
 
 #include <gtest/gtest.h>
 
 #include "config.h"
+#include "engine/kv_cache_format.h"
 #include "engine_test_helpers.h"
 #include "models/io/kv_cache.h"
 #include "models/model_state_manifest.h"
 #include "models/model_type.h"
+#include "models/paged_cache_graph.h"
 #include "models/qwen4_decode_device.h"
 #include "models/qwen4_dflash_prompt.h"
 #include "models/qwen4_graph.h"
@@ -1222,6 +1229,95 @@ TEST(Qwen4MultiSlotConfigTest, TheOutputNamesOfTheModelFileAreReadWithoutParsing
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) {
+  const auto dir = MakeScratchDir("onnx_active_rows");
+  const auto write_graph = [&](const char* filename, const std::string& attr) {
+    const std::string node = ProtoBytes(4, "SpeculativePrefixCommit") + attr;
+    return WriteFile(dir / filename, ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, node)));
+  };
+  const auto opt_in = [](uint64_t value) {
+    return ProtoBytes(5, ProtoBytes(1, "use_active_verify_rows") + ProtoVarintField(3, value));
+  };
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("reused.onnx", "")));
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("disabled.onnx", opt_in(0))));
+  EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("fresh.onnx", opt_in(1))));
+
+  // The target session loads by path; the opt-in is read from that file around the load, and a file replaced while the
+  // session loads is rejected rather than paired with the other graph's setting.
+  const auto swapped = write_graph("swapped.onnx", opt_in(1));
+  int loads = 0;
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(swapped, [&] { ++loads; }));
+  EXPECT_EQ(loads, 1);
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(swapped, [&] { write_graph("swapped.onnx", opt_in(0)); }),
+               std::runtime_error);
+  EXPECT_FALSE(LoadQwen4TargetGraphByPath(swapped, [] {}));
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(dir / "missing.onnx", [&] { ++loads; }), std::runtime_error);
+  EXPECT_EQ(loads, 1);
+
+  // Non-ASCII package folders are opened through the wide path on Windows, and a symlinked graph reads its target.
+#if defined(__cpp_char8_t)
+  const auto unicode_dir = dir / std::filesystem::path(u8"\u00e9t\u00e9_\u6a21\u578b");
+#else
+  const auto unicode_dir = dir / std::filesystem::u8path("\xc3\xa9t\xc3\xa9_\xe6\xa8\xa1\xe5\x9e\x8b");
+#endif
+  std::filesystem::create_directories(unicode_dir);
+  const std::string unicode_model =
+      ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, ProtoBytes(4, "SpeculativePrefixCommit") + opt_in(1)));
+  const auto unicode_graph = WriteFile(unicode_dir / "model.onnx", unicode_model);
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(unicode_graph, [] {}));
+  std::error_code link_error;
+  std::filesystem::create_symlink(unicode_graph, dir / "linked.onnx", link_error);
+  if (!link_error) EXPECT_TRUE(LoadQwen4TargetGraphByPath(dir / "linked.onnx", [] {}));
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4ActiveVerifyRowsTest, TrimsWithoutCommitAttributeOnlyForCapturedRunsOnAFixedProvider) {
+  // Eager runs (no CUDA graph, or no warmup capture before live decoding) never trim without the graph attribute.
+  for (const char* override_value : {"", "1", "0"}) {
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, false, true));
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, true, false));
+  }
+  // The CUDA EP is loaded independently of the ORT core and cannot prove onnxruntime#34551, so a captured run trims
+  // only when the user declares the fixed provider; any core version alone keeps full-width verification.
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("0", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("auto", true, true));
+  EXPECT_TRUE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("1", true, true));
+
+  // warmup=true does not capture the target when its capacity cannot hold one rotation of every bank after a
+  // verify window.
+  const Qwen4DflashWarmupPlan on = PlanQwen4DflashWarmup(true, 8, 2);
+  EXPECT_FALSE(Qwen4DflashWarmupRunsTarget(on, 24, 8, 2));
+  EXPECT_TRUE(Qwen4DflashWarmupRunsTarget(on, 25, 8, 2));
+  EXPECT_FALSE(Qwen4DflashWarmupRunsTarget(PlanQwen4DflashWarmup(false, 8, 2), 4096, 8, 2));
+}
+
+TEST(Qwen4SessionOptionsTest, CudaPrefillFastPathsDefaultOnButKeepExplicitEntries) {
+  const auto entry = [](const OrtSessionOptions& options, const char* key) {
+    if (!options.HasConfigEntry(key)) return std::string{"<unset>"};
+    size_t size = 0;
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, nullptr, &size));
+    std::string value(size, '\0');
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, value.data(), &size));
+    if (!value.empty() && value.back() == '\0') value.pop_back();
+    return value;
+  };
+  constexpr const char* kKeys[] = {"ep.cuda.matmul_nbits_w8a8_prefill", "ep.cuda.hyper_connection_hc8_fused_up",
+                                   "ep.cuda.hyper_connection_hc8_w8a8_down_prefill",
+                                   "ep.cuda.router_gate_up_w8a8_prefill"};
+  // The target and the split Stage 0 sessions both start from options the config may already have filled in.
+  for (const char* disabled : kKeys) {
+    auto options = OrtSessionOptions::Create();
+    options->AddConfigEntry(disabled, "0");
+    ApplyQwen4CudaPrefillDefaults(*options);
+    for (const char* key : kKeys) {
+      EXPECT_EQ(entry(*options, key), std::string_view{key} == disabled ? "0" : "1") << key;
+    }
+  }
+}
+
 TEST(Qwen4MultiSlotConfigTest, ARingBankTargetFileIsRefusedForSeveralSlotsBeforeAnyWeightIsUploaded) {
   const auto dir = MakeScratchDir("onnx_ring_target");
   const std::vector<std::string> compact = {"logits", "next_tokens", "present.0.key", "state_update.1.conv_value"};
@@ -1566,6 +1662,33 @@ TEST(Qwen4ContextSyncTest, TheCapacityFollowsEveryGraphWhateverTheLimit) {
   const int64_t kv_cap = ResolveQwen4GraphKvCapacity(padded);
   EXPECT_EQ(kv_cap, 33028);
   EXPECT_NO_THROW(ValidateQwen4CacheShapes(padded, static_cast<int>(kv_cap), "target"));
+}
+
+TEST(Qwen4ContextSyncTest, MaxRequestLengthCapsToRotaryPositionsMinusVerifyRows) {
+  Qwen4GraphLimits exact_256k{};
+  exact_256k.rotary_positions = 262144;
+  // Unpadded 262,144-row rotary table leaves 8 verify rows of headroom for DFlash2 (block_size = 8).
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, exact_256k, 8), 262136u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, exact_256k, 2), 262142u);
+  // A smaller kv_limit or context_length still wins.
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(131072, 262144, exact_256k, 8), 131072u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 65536, exact_256k, 8), 65536u);
+
+  // Padded rotary tables (>= 262,144 + verify_rows) preserve the full 262,144 ceiling.
+  Qwen4GraphLimits padded_256k{};
+  padded_256k.rotary_positions = 262160;
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, padded_256k, 8), 262144u);
+
+  // Undeclared rotary limits leave the KV / context limit unchanged.
+  Qwen4GraphLimits undeclared{};
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, std::nullopt, 8), 262144u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, undeclared, 8), 262144u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 0, std::nullopt, 8), 262144u);
+
+  // Degenerate rotary_positions <= verify_rows clamps to 1 rather than 0 (unlimited).
+  Qwen4GraphLimits tiny{};
+  tiny.rotary_positions = 8;
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, tiny, 8), 1u);
 }
 
 // The DFlash drafter's prompt-feature buffer gives every slot Qwen4DflashPromptSlotRows rows. The warm-up of the drafter views
@@ -2701,6 +2824,7 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 256}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key", {-1, 2, -1, 128}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 128}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 64}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.index_key", {-1, -1, 128}}}, 33028, "target"));
@@ -2714,7 +2838,8 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"past_key_values.0.value", {-1, 2, 32768, 256}});
   rejects({"past_key_values.0.key", {-1, 2, 33028}});
   rejects({"past_key_values.0.key", {-1, 4, 33028, 256}});
-  rejects({"past_key_values.0.value", {-1, 2, 33028, 64}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 32}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 512}});
   rejects({"past_key_values.0.key_side", {-1, 2, 33028, 0}});
   rejects({"past_key_values.0.index_key", {-1, 8000, 128}});
   rejects({"past_key_values.0.index_key", {-1, 0, 128}});
@@ -2724,6 +2849,601 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"head.past_key_values.0.key", {-1, 2, 16384, 256}}, "fold head");
   rejects({"past_key_values.0.key", {-1, 2, 16384, 256}}, "head (S=2)");
   rejects({"past_key_values.0.value", {-1, 2, 16384, 256}}, "head_r2");
+}
+
+TEST(Qwen4CacheShapeTest, KvFormatFeaturesAndMultiSlotGuards) {
+  // The formats a config declares classify a graph that cannot be read.
+  auto make_cfg = [](const std::string& preset, int max_batch) {
+    Config cfg;
+    cfg.model.qwen4_graph.fold.enabled = true;
+    cfg.model.qwen4_graph.prefill.enabled = true;
+    cfg.model.qwen4_graph.max_batch_size = max_batch;
+    cfg.model.decoder.num_hidden_layers = 2;
+    if (!preset.empty()) cfg.model.decoder.kv_cache.emplace().format.preset = preset;
+    return cfg;
+  };
+
+  // Auto, native fp16/bf16, and static per-channel int8 keep host-mapped QSA streaming eligible.
+  {
+    const auto f_auto = ResolveQwen4KvFormatFeatures(make_cfg("auto", 1));
+    EXPECT_FALSE(f_auto.disables_host_streaming);
+    EXPECT_FALSE(f_auto.uses_cptc_or_window);
+
+    const auto f_fp16 = ResolveQwen4KvFormatFeatures(make_cfg("fp16", 1));
+    EXPECT_FALSE(f_fp16.disables_host_streaming);
+    EXPECT_FALSE(f_fp16.uses_cptc_or_window);
+    EXPECT_EQ(f_fp16.resolved_elem_bytes, 2);
+
+    Config cfg_int8 = make_cfg(
+        "k=linear;elem=int8;scale=channel;st=f32|v=linear;elem=int8;scale=channel;st=f32", 1);
+    const auto f_int8 = ResolveQwen4KvFormatFeatures(cfg_int8);
+    EXPECT_FALSE(f_int8.disables_host_streaming);
+    EXPECT_FALSE(f_int8.uses_cptc_or_window);
+    EXPECT_EQ(f_int8.resolved_elem_bytes, 1);
+  }
+
+  // Stateless dynamic KV formats disable host streaming but allow multi-slot batching.
+  for (const char* p : {"k8v4", "nvfp4_g16"}) {
+    SCOPED_TRACE(p);
+    const auto cfg = make_cfg(p, 4);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_FALSE(f.uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg));
+  }
+
+  // SealKV CPTC formats disable host streaming, flag kernel-private window state, and reject max_batch_size > 1.
+  for (const char* p : {"k4v4_cptc", "k4v2_cptc", "k2v2_cptc"}) {
+    SCOPED_TRACE(p);
+    const auto cfg1 = make_cfg(p, 1);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg1);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg1));
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(make_cfg(p, 2)), std::runtime_error);
+  }
+
+  // The canonical CPTC pair keeps the CPTC encoding and its recent window.
+  {
+    namespace kvc = onnxruntime::kv_cache;
+    kvc::KvCacheFormatPair cptc;
+    std::string err;
+    ASSERT_TRUE(kvc::ParseKvFormatPair("k4v4_cptc", cptc, err)) << err;
+    const Config cfg = make_cfg(kvc::KvFormatPairToString(cptc), 2);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg), std::runtime_error);
+  }
+}
+
+// ORT runs the k_cache_format / v_cache_format a graph stores, so a CPTC graph keeps kernel-private sink/ring state
+// whatever its config declares.
+TEST(Qwen4CacheShapeTest, CptcGraphFormatsCountWhateverTheConfigDeclares) {
+  namespace kvc = onnxruntime::kv_cache;
+  kvc::KvCacheFormatPair cptc;
+  std::string err;
+  ASSERT_TRUE(kvc::ParseKvFormatPair("k4v4_cptc", cptc, err)) << err;
+  const auto attr = [](const std::string& name, const std::string& value) {
+    return ProtoBytes(1, name) + ProtoBytes(4, value) + ProtoVarintField(20, 3);
+  };
+  const std::string cptc_node = ProtoBytes(1, "query") + ProtoBytes(1, "past_key_values.3.key") +
+                                ProtoBytes(1, "past_key_values.3.value") + ProtoBytes(4, "DynamicSparseAttention") +
+                                ProtoBytes(5, attr("k_cache_format", kvc::KvFormatToString(cptc.k))) +
+                                ProtoBytes(5, attr("v_cache_format", kvc::KvFormatToString(cptc.v)));
+  const std::string plain_node = ProtoBytes(1, "past_key_values.7.key") + ProtoBytes(1, "past_key_values.7.value") +
+                                 ProtoBytes(4, "DynamicSparseAttention");
+  const std::string graph = ProtoBytes(1, cptc_node) + ProtoBytes(1, plain_node) + ProtoBytes(12, ProtoValueInfo("logits"));
+  const auto dir = MakeScratchDir("onnx_kv_formats");
+  const auto file = WriteFile(dir / "cptc.onnx", ProtoVarintField(1, 9) + ProtoBytes(7, graph));
+  const auto layers = ReadQwen4OnnxKvCacheLayerFormats(file);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  ASSERT_TRUE(layers.has_value());
+  ASSERT_EQ(layers->size(), 2u);
+  EXPECT_EQ((*layers)[0].key_input, "past_key_values.3.key");
+  EXPECT_EQ((*layers)[0].k_cache_format, kvc::KvFormatToString(cptc.k));
+  EXPECT_EQ((*layers)[0].v_cache_format, kvc::KvFormatToString(cptc.v));
+  EXPECT_EQ((*layers)[1].key_input, "past_key_values.7.key");
+  EXPECT_TRUE((*layers)[1].k_cache_format.empty());
+
+  for (const char* declared : {"", "auto", "fp16"}) {
+    SCOPED_TRACE(declared);
+    Config cfg;
+    cfg.model.qwen4_graph.fold.enabled = true;
+    cfg.model.qwen4_graph.prefill.enabled = true;
+    cfg.model.qwen4_graph.max_batch_size = 2;
+    cfg.model.decoder.num_hidden_layers = 8;
+    if (*declared) cfg.model.decoder.kv_cache.emplace().format.preset = declared;
+    const auto f = ResolveQwen4KvFormatFeatures(cfg, *layers);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers), std::runtime_error);
+
+    // A graph without format attributes stores a native or legacy static cache of its own.
+    const std::vector<Qwen4KvCacheLayerFormat> plain = {(*layers)[1]};
+    EXPECT_FALSE(ResolveQwen4KvFormatFeatures(cfg, plain).uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, plain));
+  }
+}
+
+// The storage width replaces the constructor's estimate only when every cache layer resolves one: a layer without a
+// format keeps the element type it was exported with.
+TEST(Qwen4CacheShapeTest, KvElementWidthNeedsEveryLayerResolved) {
+  const std::string int8_side = "linear;elem=int8;scale=channel;st=f32";
+  std::vector<Qwen4KvCacheLayerFormat> layers = {{"past_key_values.3.key", int8_side, int8_side},
+                                                 {"past_key_values.7.key", "", ""}};
+  Config cfg;
+  const auto partial = ResolveQwen4KvFormatFeatures(cfg, layers);
+  EXPECT_FALSE(partial.disables_host_streaming);
+  EXPECT_EQ(partial.resolved_elem_bytes, 0);
+  layers[1].k_cache_format = layers[1].v_cache_format = int8_side;
+  EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg, layers).resolved_elem_bytes, 1);
+
+  // An unread graph: the declared formats, which leave the layers without an override on auto.
+  cfg.model.decoder.num_hidden_layers = 8;
+  auto& fmt = cfg.model.decoder.kv_cache.emplace().format;
+  Config::Model::Decoder::KvCache::FormatOverride int8;
+  int8.layers = {3};
+  int8.preset = "k=" + int8_side + "|v=" + int8_side;
+  fmt.overrides.push_back(int8);
+  EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg).resolved_elem_bytes, 0);
+  fmt.preset = int8.preset;
+  EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg).resolved_elem_bytes, 1);
+}
+
+// A relaxed declaration need not match a graph that cannot be read, which may keep CPTC state, so it fails closed.
+TEST(Qwen4CacheShapeTest, RelaxedDeclarationOfAnUnreadGraphFailsClosed) {
+  Config cfg;
+  cfg.model.qwen4_graph.fold.enabled = true;
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  cfg.model.qwen4_graph.max_batch_size = 2;
+  cfg.model.decoder.num_hidden_layers = 8;
+  auto& fmt = cfg.model.decoder.kv_cache.emplace().format;
+  fmt.preset = "fp16";
+  EXPECT_FALSE(ResolveQwen4KvFormatFeatures(cfg).uses_cptc_or_window);
+  EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg));
+
+  fmt.strict = false;
+  const auto f = ResolveQwen4KvFormatFeatures(cfg);
+  EXPECT_TRUE(f.uses_cptc_or_window);
+  EXPECT_TRUE(f.disables_host_streaming);
+  EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg), std::runtime_error);
+
+  // A graph that was read and has no KV cache layer keeps no kernel-private cache state, whatever the declaration.
+  const std::vector<Qwen4KvCacheLayerFormat> no_cache_layers;
+  const auto read = ResolveQwen4KvFormatFeatures(cfg, no_cache_layers);
+  EXPECT_FALSE(read.uses_cptc_or_window);
+  EXPECT_FALSE(read.disables_host_streaming);
+  EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, no_cache_layers));
+}
+
+Qwen4KvCacheLayerFormat StoredLayer(const std::string& key_input, int elem_type, const std::string& format = {}) {
+  Qwen4KvCacheLayerFormat layer{key_input, format, format, {}, {}};
+  layer.k_storage.elem_type = layer.v_storage.elem_type = elem_type;
+  layer.k_storage.head_extent = layer.v_storage.head_extent = 256;
+  return layer;
+}
+
+// A graph run in place of the decoder graph (a context tier, an MTP draft count, an offload target) must store the
+// decoder graph's KV cache formats when it stores a non-native one, a format is declared, or it cannot be read.
+TEST(Qwen4CacheShapeTest, TargetGraphChoiceKeepsTheDecoderKvFormats) {
+  using Layers = std::vector<Qwen4KvCacheLayerFormat>;
+  const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  const Layers native = {StoredLayer("past_key_values.3.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+                         StoredLayer("past_key_values.7.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)};
+  const Layers legacy_int8 = {StoredLayer("past_key_values.3.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8),
+                              StoredLayer("past_key_values.7.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8)};
+  const Layers variant = {StoredLayer("past_key_values.3.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, rotated),
+                          StoredLayer("past_key_values.7.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, rotated)};
+  EXPECT_FALSE(Qwen4GraphChoiceKeepsKvFormats(native, /*format_declared=*/false));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(native, /*format_declared=*/true));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(variant, /*format_declared=*/false));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(legacy_int8, /*format_declared=*/false));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(std::nullopt, /*format_declared=*/false));
+
+  EXPECT_TRUE(SameQwen4KvFormats(variant, Layers(variant.rbegin(), variant.rend())));
+  EXPECT_FALSE(SameQwen4KvFormats(native, Layers{native[0]}));
+  // Neither graph has a format attribute: only the storage type tells them apart.
+  EXPECT_FALSE(SameQwen4KvFormats(legacy_int8, native));
+  EXPECT_FALSE(SameQwen4KvFormats(legacy_int8, variant));
+  // Static per-channel INT8 written as a format attribute is what an INT8 graph without one stores.
+  const std::string static_int8 = "linear;elem=int8;scale=channel;st=f32";
+  auto declared_int8 = legacy_int8;
+  for (auto& layer : declared_int8) layer.k_cache_format = layer.v_cache_format = static_int8;
+  EXPECT_TRUE(SameQwen4KvFormats(legacy_int8, declared_int8));
+  auto per_token = legacy_int8;
+  per_token[1].v_storage.quant_type = "PER_TOKEN_HEAD";
+  EXPECT_FALSE(SameQwen4KvFormats(legacy_int8, per_token));
+  // A format that cannot be determined is never confirmed.
+  const Layers unknown = {{"past_key_values.3.key", "", "", {}, {}}};
+  EXPECT_FALSE(SameQwen4KvFormats(unknown, unknown));
+}
+
+// The storage type and the attributes of a graph without cache formats come from its inputs and attention nodes.
+TEST(Qwen4CacheShapeTest, KvCacheLayerReaderReportsHowTheCachesAreStored) {
+  const auto attr = [](const std::string& name, const std::string& value) {
+    return ProtoBytes(1, name) + ProtoBytes(4, value) + ProtoVarintField(20, 3);
+  };
+  const std::string node = ProtoBytes(1, "query") + ProtoBytes(1, "head.past_key_values.0.key") +
+                           ProtoBytes(1, "head.past_key_values.0.value") + ProtoBytes(4, "PagedAttention") +
+                           ProtoBytes(5, attr("k_quant_type", "PER_CHANNEL")) +
+                           ProtoBytes(5, attr("v_cache_dtype", "float4e2m1"));
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const auto uint8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  const std::string graph =
+      ProtoBytes(1, node) + ProtoBytes(11, ProtoValueInfo("input_ids")) +
+      ProtoBytes(11, ProtoTensorValueInfo("head.past_key_values.0.key", {-1, 2, -1, 256}, int8)) +
+      ProtoBytes(11, ProtoTensorValueInfo("head.past_key_values.0.value", {-1, 2, -1, 128}, uint8));
+  const std::string model = ProtoVarintField(1, 9) + ProtoBytes(7, graph);
+  const std::span<const char> bytes(model.data(), model.size());
+  const auto layers = ReadQwen4OnnxKvCacheLayerFormats(std::as_bytes(bytes));
+  ASSERT_TRUE(layers.has_value());
+  ASSERT_EQ(layers->size(), 1u);
+  const auto& layer = layers->front();
+  EXPECT_EQ(layer.k_storage.elem_type, int8);
+  EXPECT_EQ(layer.k_storage.head_extent, 256);
+  EXPECT_EQ(layer.k_storage.quant_type, "PER_CHANNEL");
+  EXPECT_EQ(layer.v_storage.elem_type, uint8);
+  EXPECT_EQ(layer.v_storage.head_extent, 128);
+  EXPECT_EQ(layer.v_storage.cache_dtype, "float4e2m1");
+}
+
+// Rotated and unrotated INT8 have the same tensors, so only the graphs' formats show that they cannot share a cache.
+TEST(Qwen4CacheShapeTest, HeadGraphsThatShareACacheMustStoreOneFormat) {
+  using Layers = std::vector<Qwen4KvCacheLayerFormat>;
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  const std::string unrotated = "linear;elem=int8;scale=g64;st=f16";
+  const auto error = [](std::optional<Layers> fold, std::optional<Layers> head) {
+    try {
+      ValidateQwen4SharedHeadKvFormats({"fold.onnx", std::move(fold)}, {"head_r2.onnx", std::move(head)});
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  const Layers fold = {StoredLayer("head.past_key_values.0.key", int8, rotated)};
+  EXPECT_EQ(error(fold, Layers{StoredLayer("past_key_values.0.key", int8, rotated)}), "");
+  const std::string mismatch = error(fold, Layers{StoredLayer("past_key_values.0.key", int8, unrotated)});
+  EXPECT_NE(mismatch.find("fold.onnx and head_r2.onnx"), std::string::npos) << mismatch;
+  EXPECT_NE(mismatch.find("different formats"), std::string::npos) << mismatch;
+  EXPECT_NE(error(fold, std::nullopt).find("format of head_r2.onnx cannot be read"), std::string::npos);
+  EXPECT_EQ(error(std::nullopt, std::nullopt), "");
+}
+
+std::string FloatBytes(const std::vector<float>& values) {
+  return {reinterpret_cast<const char*>(values.data()), values.size() * sizeof(float)};
+}
+
+// The onnx.TensorProto fields that describe the scales `name`; the caller appends their data.
+std::string ProtoScaleHeader(const std::string& name, int64_t count, int elem_type = 1) {
+  return ProtoVarintField(1, static_cast<uint64_t>(count)) + ProtoVarintField(2, static_cast<uint64_t>(elem_type)) +
+         ProtoBytes(8, name);
+}
+
+std::string InlineScales(const std::string& name, const std::vector<float>& values) {
+  return ProtoScaleHeader(name, static_cast<int64_t>(values.size())) + ProtoBytes(9, FloatBytes(values));
+}
+
+std::string ExternalScales(const std::string& name, int64_t count, const std::string& file, size_t offset) {
+  const auto entry = [](const std::string& key, const std::string& value) {
+    return ProtoBytes(13, ProtoBytes(1, key) + ProtoBytes(2, value));
+  };
+  return ProtoScaleHeader(name, count) + entry("location", file) + entry("offset", std::to_string(offset)) +
+         entry("length", std::to_string(static_cast<size_t>(count) * sizeof(float))) + ProtoVarintField(14, 1);
+}
+
+struct ScaledAttention {
+  std::string op_type = "DynamicSparseAttention";
+  size_t k_scale_input = 18;
+  size_t v_scale_input = 19;
+};
+
+// A model whose attention node reads an INT8 cache with the scale inputs "ks" and "vs", which `initializers` define.
+std::string Int8CacheModel(const std::string& cache, const std::vector<std::string>& initializers,
+                           const ScaledAttention& attention = {}, const std::string& format = {}) {
+  std::vector<std::string> inputs(std::max(attention.k_scale_input, attention.v_scale_input) + 1);
+  inputs[3] = cache + ".key";
+  inputs[4] = cache + ".value";
+  inputs[attention.k_scale_input] = "ks";
+  inputs[attention.v_scale_input] = "vs";
+  std::string node;
+  for (const auto& input : inputs) node += ProtoBytes(1, input);
+  node += ProtoBytes(4, attention.op_type);
+  for (const std::string name : {"k_cache_format", "v_cache_format"}) {
+    if (!format.empty()) node += ProtoBytes(5, ProtoBytes(1, name) + ProtoBytes(4, format) + ProtoVarintField(20, 3));
+  }
+  std::string graph = ProtoBytes(1, node);
+  for (const auto& initializer : initializers) graph += ProtoBytes(5, initializer);
+  for (const char* side : {".key", ".value"}) {
+    graph += ProtoBytes(11, ProtoTensorValueInfo(cache + side, {1, 2, -1, 256}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8));
+  }
+  return ProtoVarintField(1, 9) + ProtoBytes(7, graph);
+}
+
+// Two INT8 graphs of one layout read each other's bytes with their own scales, so graphs that share the head cache need
+// equal key scales and equal value scales, wherever each graph stores them.
+TEST(Qwen4CacheShapeTest, HeadGraphsThatShareACacheMustUseTheSameStaticScales) {
+  const auto dir = MakeScratchDir("onnx_kv_scales");
+  std::vector<float> k(512), v(512);
+  for (size_t i = 0; i < k.size(); ++i) {
+    k[i] = 0.01f + static_cast<float>(i) * 1e-4f;
+    v[i] = 0.02f + static_cast<float>(i) * 1e-4f;
+  }
+  auto other_k = k;
+  auto other_v = v;
+  other_k.back() *= 2.0f;
+  other_v.back() *= 2.0f;
+  WriteFile(dir / "scales.data", std::string(64, '\x7f') + FloatBytes(k) + FloatBytes(v));
+
+  const std::string fold = Int8CacheModel("head.past_key_values.0", {InlineScales("ks", k), InlineScales("vs", v)});
+  const auto error = [&](const std::string& fold_model, const std::vector<std::string>& head_initializers,
+                         const std::string& format = {}) {
+    const auto fold_file = WriteFile(dir / "fold.onnx", fold_model);
+    const auto head_file =
+        WriteFile(dir / "head_r2.onnx", Int8CacheModel("past_key_values.0", head_initializers, {}, format));
+    try {
+      ValidateQwen4SharedHeadKvFormats({"fold.onnx", ReadQwen4OnnxKvCacheLayerFormats(fold_file)},
+                                       {"head_r2.onnx", ReadQwen4OnnxKvCacheLayerFormats(head_file)});
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  const auto expect_error = [](const std::string& message, const std::vector<std::string>& parts) {
+    for (const auto& part : parts) EXPECT_NE(message.find(part), std::string::npos) << part << " in: " << message;
+  };
+
+  EXPECT_EQ(error(fold, {InlineScales("ks", k), InlineScales("vs", v)}), "");
+  EXPECT_EQ(error(fold, {ExternalScales("ks", 512, "scales.data", 64), ExternalScales("vs", 512, "scales.data", 2112)}),
+            "");
+  EXPECT_EQ(error(fold, {ProtoScaleHeader("ks", 512) + ProtoBytes(4, FloatBytes(k)), InlineScales("vs", v)}), "");
+  // The per-channel format written as an attribute is the one the INT8 graph without attributes stores.
+  EXPECT_EQ(error(fold, {InlineScales("ks", k), InlineScales("vs", v)}, "linear;elem=int8;scale=channel;st=f32"), "");
+
+  expect_error(error(fold, {InlineScales("ks", other_k), InlineScales("vs", v)}),
+               {"fold.onnx and head_r2.onnx", "static key scales for 'past_key_values.0.key' differ"});
+  expect_error(error(fold, {InlineScales("ks", k), InlineScales("vs", other_v)}),
+               {"fold.onnx and head_r2.onnx", "static value scales for 'past_key_values.0.value' differ"});
+  // The external bytes at this offset are the value scales.
+  expect_error(error(fold, {ExternalScales("ks", 512, "scales.data", 2112), InlineScales("vs", v)}),
+               {"static key scales", "differ"});
+
+  // Scales that cannot be verified are refused.
+  const std::string unverified = "static key scales of head_r2.onnx for 'past_key_values.0.key' cannot be verified";
+  expect_error(error(fold, {InlineScales("vs", v)}), {unverified, "'ks' is not an initializer"});
+  expect_error(error(fold, {ExternalScales("ks", 512, "missing.data", 0), InlineScales("vs", v)}),
+               {unverified, "external data in 'missing.data' cannot be read"});
+  expect_error(error(fold, {ExternalScales("ks", 512, "scales.data", 2116), InlineScales("vs", v)}),
+               {unverified, "external data in 'scales.data' cannot be read"});
+  expect_error(error(fold, {ExternalScales("ks", 512, "../scales.data", 64), InlineScales("vs", v)}),
+               {unverified, "cannot be read"});
+  expect_error(error(fold, {ProtoScaleHeader("ks", 512, 10) + ProtoBytes(9, std::string(1024, '\1')),
+                            InlineScales("vs", v)}),
+               {unverified, "not an FP32 tensor"});
+  expect_error(error(fold, {ProtoScaleHeader("ks", 256) + ProtoBytes(9, FloatBytes(k)), InlineScales("vs", v)}),
+               {unverified, "malformed"});
+  // Also when both graphs lack them.
+  expect_error(error(Int8CacheModel("head.past_key_values.0", {InlineScales("ks", k)}), {InlineScales("ks", k)}),
+               {"static value scales of fold.onnx for 'past_key_values.0.value' cannot be verified"});
+
+  // The scales of a dynamic format are a side plane that the sessions share, not a property of each graph.
+  const std::string dynamic = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  EXPECT_EQ(error(Int8CacheModel("head.past_key_values.0", {}, {}, dynamic), {}, dynamic), "");
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// Each attention operator takes its scales at other input positions.
+TEST(Qwen4CacheShapeTest, KvCacheLayerReaderFindsTheScalesOfEachAttentionOperator) {
+  const std::vector<float> k{0.5f, 0.25f}, v{0.125f, 2.0f};
+  for (const ScaledAttention& attention : {ScaledAttention{"DynamicSparseAttention", 18, 19},
+                                           ScaledAttention{"SparsePagedAttention", 19, 20},
+                                           ScaledAttention{"PagedAttention", 14, 15},
+                                           ScaledAttention{"GroupQueryAttention", 12, 13}}) {
+    SCOPED_TRACE(attention.op_type);
+    const std::string model =
+        Int8CacheModel("past_key_values.3", {InlineScales("ks", k), InlineScales("vs", v)}, attention);
+    const auto layers = ReadQwen4OnnxKvCacheLayerFormats(std::as_bytes(std::span<const char>(model)));
+    ASSERT_TRUE(layers.has_value());
+    ASSERT_EQ(layers->size(), 1u);
+    EXPECT_EQ(layers->front().k_storage.static_scales, k);
+    EXPECT_EQ(layers->front().v_storage.static_scales, v);
+  }
+  // Without a reader the external data of a graph in memory is unknown.
+  const std::string external =
+      Int8CacheModel("past_key_values.3", {ExternalScales("ks", 2, "scales.data", 8), InlineScales("vs", v)});
+  const auto bytes = std::as_bytes(std::span<const char>(external));
+  EXPECT_TRUE(ReadQwen4OnnxKvCacheLayerFormats(bytes)->front().k_storage.static_scales.empty());
+  const auto read = ReadQwen4OnnxKvCacheLayerFormats(
+      bytes, [&](const std::string& location, uint64_t offset, std::span<std::byte> data) {
+        EXPECT_EQ(location, "scales.data");
+        EXPECT_EQ(offset, 8u);
+        std::memcpy(data.data(), k.data(), data.size());
+        return true;
+      });
+  EXPECT_EQ(read->front().k_storage.static_scales, k);
+}
+
+// The separate prefill quantizes the rows it hands off with the scales of its constants file.
+TEST(Qwen4CacheShapeTest, SeparatePrefillMustQuantizeWithTheScalesOfTheGraph) {
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const std::vector<float> k(512, 0.5f), v(512, 0.25f);
+  std::vector<Qwen4KvCacheLayerFormat> layers = {StoredLayer("past_key_values.3.key", int8),
+                                                 StoredLayer("head.past_key_values.0.key", int8)};
+  for (auto& layer : layers) {
+    layer.k_storage.static_scales = k;
+    layer.v_storage.static_scales = v;
+  }
+  Qwen4QsaConstants::Set target, head;
+  target.host_kscale[3] = head.host_kscale[0] = k;
+  target.host_vscale[3] = head.host_vscale[0] = v;
+  const auto error = [&] {
+    try {
+      ValidateQwen4PrefillKvScales("model_64k.onnx", layers, target, head);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  EXPECT_EQ(error(), "");
+  target.host_vscale[3].back() = 1.0f;
+  EXPECT_NE(error().find("static value scales for 'past_key_values.3.value' differ"), std::string::npos) << error();
+  target.host_vscale[3] = v;
+  head.host_kscale[0].front() = 1.0f;
+  EXPECT_NE(error().find("static key scales for 'head.past_key_values.0.key' differ"), std::string::npos) << error();
+  head.host_kscale[0] = k;
+  layers[0].k_storage.static_scales = {0.5f};  // PER_TENSOR
+  EXPECT_EQ(error(), "");
+  layers[0].k_storage.static_scales.clear();
+  layers[0].k_storage.scale_error = "no scales";
+  EXPECT_NE(error().find("cannot be verified: no scales"), std::string::npos) << error();
+}
+
+// Two graphs that cannot be read pass the format comparison; their sessions show whether the cache has static scales.
+TEST(Qwen4CacheShapeTest, SharedQuantizedCachesNeedAReadableGraph) {
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const auto fp16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  Qwen4KvCacheContract contract;
+  contract.tensors = {{"past_key_values.0.key", {1, 2, 32, 256}, fp16}, {"present.0.key", {1, 2, 32, 256}, fp16}};
+  EXPECT_NO_THROW(RequireReadableQwen4SharedKvScales("head_s1.onnx", contract));
+  contract.tensors[0].elem_type = int8;
+  EXPECT_THROW(RequireReadableQwen4SharedKvScales("head_s1.onnx", contract), std::runtime_error);
+  contract.tensors.push_back({"past_key_values.0.key_side", {1, 2, 32, 4}, fp16});
+  EXPECT_NO_THROW(RequireReadableQwen4SharedKvScales("head_s1.onnx", contract));
+}
+
+// The other graphs of a shared cache were checked against the static scales of the original graph.
+TEST(Qwen4CacheShapeTest, ReopenedGraphMustKeepTheOriginalStaticScales) {
+  const auto contract = [](std::vector<float> k, std::vector<float> v) {
+    auto layer = StoredLayer("past_key_values.0.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8);
+    for (auto [side, scales] : {std::pair(&layer.k_storage, &k), std::pair(&layer.v_storage, &v)}) {
+      if (scales->empty()) side->scale_error = "no scales";
+      side->static_scales = std::move(*scales);
+    }
+    return Qwen4KvCacheContract{std::vector<Qwen4KvCacheLayerFormat>{std::move(layer)}, {}};
+  };
+  const auto error = [](const Qwen4KvCacheContract& original, const Qwen4KvCacheContract& reopened) {
+    try {
+      RequireSameQwen4KvCacheContract("head_s2.onnx", original, reopened);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  const auto original = contract({0.5f, 1.0f}, {2.0f, 4.0f});
+  EXPECT_EQ(error(original, contract({0.5f, 1.0f}, {2.0f, 4.0f})), "");
+  const std::string key = error(original, contract({0.5f, 1.5f}, {2.0f, 4.0f}));
+  EXPECT_NE(key.find("other static key scales for 'past_key_values.0.key'"), std::string::npos) << key;
+  const std::string value = error(original, contract({0.5f, 1.0f}, {2.0f, 3.0f}));
+  EXPECT_NE(value.find("other static value scales for 'past_key_values.0.value'"), std::string::npos) << value;
+  const std::string unknown = error(original, contract({}, {2.0f, 4.0f}));
+  EXPECT_NE(unknown.find("of the reopened graph for 'past_key_values.0.key' cannot be verified: no scales"),
+            std::string::npos)
+      << unknown;
+  // A cache that nothing else writes: model creation refuses unknown scales for a shared one.
+  EXPECT_EQ(error(contract({}, {}), contract({}, {})), "");
+}
+
+TEST(Qwen4CacheShapeTest, ReopenedGraphMustKeepTheOriginalCacheContract) {
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  const Qwen4KvCacheContract original{
+      std::vector<Qwen4KvCacheLayerFormat>{StoredLayer("past_key_values.3.key", int8, rotated)},
+      {{"past_key_values.3.key", {-1, 2, 32, 256}, int8}, {"present.3.key", {-1, 2, 32, 256}, int8}}};
+  const auto error = [&](const Qwen4KvCacheContract& reopened) {
+    try {
+      RequireSameQwen4KvCacheContract("model.onnx", original, reopened);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  EXPECT_EQ(error(original), "");
+  auto codec = original;
+  codec.layers->front().v_cache_format = "linear;elem=int8;scale=g64;st=f16";
+  EXPECT_NE(error(codec).find("other KV cache formats"), std::string::npos) << error(codec);
+  auto unread = original;
+  unread.layers.reset();
+  EXPECT_NE(error(unread).find("cannot be compared"), std::string::npos) << error(unread);
+  auto capacity = original;
+  capacity.tensors[0].shape[2] = 64;
+  EXPECT_NE(error(capacity).find("another type or shape"), std::string::npos) << error(capacity);
+  auto missing = original;
+  missing.tensors.pop_back();
+  EXPECT_NE(error(missing).find("it has no 'present.3.key'"), std::string::npos) << error(missing);
+  auto added = original;
+  added.tensors.push_back({"past_key_values.3.key_side", {-1, 2, 32, 4}, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16});
+  EXPECT_NE(error(added).find("it adds 'past_key_values.3.key_side'"), std::string::npos) << error(added);
+}
+
+// For a graph that cannot be read, a declared global CPTC preset counts only on the paged layers the overrides leave to
+// it.
+TEST(Qwen4CacheShapeTest, DeclaredGlobalCptcPresetCountsOnlyOnTheLayersThatInheritIt) {
+  Config cfg;
+  cfg.model.qwen4_graph.fold.enabled = true;
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  cfg.model.qwen4_graph.max_batch_size = 2;
+  cfg.model.dflash2.filename = "dflash2.onnx";
+  cfg.model.decoder.num_hidden_layers = 8;
+  Config::Model::Decoder::StateGroup paged;
+  paged.kind = Config::Model::Decoder::StateGroupKind::PagedKeyValue;
+  paged.layer_ids = {3, 7};
+  cfg.model.decoder.state_groups = std::vector<Config::Model::Decoder::StateGroup>{paged};
+  cfg.model.decoder.kv_cache.emplace();
+  auto& fmt = cfg.model.decoder.kv_cache->format;
+  fmt.preset = "k4v4_cptc";
+  Config::Model::Decoder::KvCache::FormatOverride bf16;
+  bf16.layers = {3, 7};
+  bf16.preset = "bf16";
+  fmt.overrides.push_back(bf16);
+
+  const auto f = ResolveQwen4KvFormatFeatures(cfg);
+  EXPECT_FALSE(f.uses_cptc_or_window);
+  EXPECT_FALSE(f.disables_host_streaming);
+  EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg));
+
+  // A paged layer the overrides leave out inherits the global CPTC preset.
+  (*cfg.model.decoder.state_groups)[0].layer_ids = {3, 5, 7};
+  EXPECT_TRUE(ResolveQwen4KvFormatFeatures(cfg).uses_cptc_or_window);
+  EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg), std::runtime_error);
+}
+
+// Each ORT session keeps the sink/ring state of a CPTC cache privately, so a CPTC MTP head cache cannot be shared by
+// several sessions.
+TEST(Qwen4CacheShapeTest, CptcMtpHeadCacheIsRefusedWhenSeveralSessionsShareIt) {
+  Config cfg;
+  cfg.model.qwen4_graph.mtp.enabled = false;
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 0);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true));
+
+  cfg.model.qwen4_graph.mtp.enabled = true;  // the S=1 and S=2 head sessions
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  EXPECT_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true), std::runtime_error);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, false));
+
+  cfg.model.qwen4_graph.fold.enabled = true;  // the fold target alone binds the head state
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 1);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true));
+
+  cfg.model.qwen4_graph.fold.head_r2.filename = "mtp.onnx";
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  try {
+    ValidateQwen4MtpHeadKvFormat(cfg, true);
+    ADD_FAILURE() << "a CPTC head cache shared with fold.head_r2 was accepted";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("sink/ring state"), std::string::npos) << e.what();
+  }
+  cfg.model.dflash2.filename = "dflash2.onnx";  // the DFlash2 drafter replaces head_r2
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 1);
+
+  cfg.model.decoder.filename = "model.onnx";
+  cfg.model.qwen4_graph.prefill.dense.filename = "dense.onnx";
+  cfg.model.qwen4_graph.prefill.head_kv.filename = "head_kv.onnx";
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  EXPECT_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true), std::runtime_error);
 }
 
 TEST(Qwen4CacheShapeTest, DenseHandoffRejectsPackedAndSidePlaneStoresAtLoadTime) {
@@ -2756,6 +3476,35 @@ TEST(Qwen4CacheShapeTest, DenseHandoffRejectsPackedAndSidePlaneStoresAtLoadTime)
   rejects("past_key_values.3.key_side", f16, {1, 2, 33028, 1}, f16, {1, 2, -1, 1}, "no side-plane path");
   rejects("past_key_values.3.value", u8, {1, 2, 33028, 128}, bf16, dense, "decode rows only");
   rejects("past_key_values.3.key", bf16, {1, 2, 33028, 256}, u8, {1, 2, -1, 128}, "bfloat16 dense rows only");
+}
+
+// FastHeadKvPrefill strides K and V by one element width, so a head cache it was not written for must fail to load.
+TEST(Qwen4CacheShapeTest, SeparateHeadPrefillRejectsUnsupportedHeadStoresAtLoadTime) {
+  const auto bf16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+  const auto f16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const auto fp8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
+  const auto u8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  const std::vector<int64_t> wide{1, 2, 33028, 256}, packed{1, 2, 33028, 128};
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({bf16, bf16, wide, wide, false, bf16, bf16}));
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({f16, f16, wide, wide, false, f16, f16}));
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({int8, int8, wide, wide, false, bf16, bf16}));
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({fp8, fp8, wide, wide, false, bf16, bf16}));
+
+  const auto error = [](const Qwen4HeadPrefillStore& store) {
+    try {
+      RequireQwen4HeadPrefillStore(store);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  EXPECT_NE(error({fp8, u8, wide, packed, true, bf16, bf16}).find("no side-plane path"), std::string::npos);  // k8v4
+  EXPECT_NE(error({bf16, int8, wide, wide, false, bf16, bf16}).find("one storage type"), std::string::npos);
+  EXPECT_NE(error({u8, u8, packed, packed, false, bf16, bf16}).find("256 channels only"), std::string::npos);
+  EXPECT_NE(error({u8, u8, wide, wide, false, bf16, bf16}).find("rows only"), std::string::npos);
+  EXPECT_NE(error({f16, f16, wide, wide, false, bf16, bf16}).find("outputs another type"), std::string::npos);
+  EXPECT_NE(error({int8, int8, wide, wide, false, f16, f16}).find("quantizes bfloat16"), std::string::npos);
 }
 
 TEST(Qwen4CacheShapeTest, TransformedAttentionLayerStatesAreInPlaceStoresOnEveryStage) {
@@ -3675,6 +4424,253 @@ TEST(Qwen4ActiveVerifyRowsTest, FeedbackUsesSelectedRowCountAndCommittedTokens) 
 
 namespace {
 
+Qwen4ActiveVerifyRowsInputs FullGpuActiveRowsInputs() {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  inputs.placement = Qwen4ExpertPlacement::kFullGpu;
+  inputs.supports_rule_mode = true;
+  inputs.selector_is_top16 = true;
+  inputs.has_select_req = true;
+  inputs.verify_rows = 8;
+  inputs.configured_margin = 1;
+  return inputs;
+}
+
+}  // namespace
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ResolvedPlacementChoosesTheDefaultRuleAndCost) {
+  auto inputs = FullGpuActiveRowsInputs();
+  // A package that configures offload but whose session resolved to the full GPU takes the full-GPU default.
+  inputs.package_offload_enabled = true;
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(policy.enabled);
+  EXPECT_FALSE(policy.explicit_request);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalRate);
+  EXPECT_EQ(policy.param_milli, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  EXPECT_EQ(policy.floor_rows, 2);
+  EXPECT_EQ(policy.margin, 0);  // the configured margin is an offload setting
+  EXPECT_EQ(policy.initial_rows, 8);
+
+  inputs.placement = Qwen4ExpertPlacement::kOffload;
+  inputs.package_offload_enabled = false;
+  policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+  EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+  EXPECT_EQ(policy.margin, 1);
+
+  // Without the rule-mode capability or with another top-k, the full GPU keeps raw_rate.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.supports_rule_mode = false;
+  policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+  EXPECT_EQ(policy.param_milli, kQwen4FullGpuVerifyRowCostMilli);
+  inputs = FullGpuActiveRowsInputs();
+  inputs.selector_is_top16 = false;
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, SingleGpuPlacementFollowsTheOffloadModeTheSessionWasCreatedWith) {
+  const auto placement = [](const std::vector<Config::NamedString>& entries) {
+    return ResolveQwen4SingleGpuExpertPlacement(ParseQwen4MoeOffloadSettings(entries));
+  };
+  EXPECT_EQ(placement({}), Qwen4ExpertPlacement::kFullGpu);
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "disabled"}}), Qwen4ExpertPlacement::kFullGpu);
+  for (const char* mode : {"required", "1", "on"}) {
+    EXPECT_EQ(placement({{"session.moe.offload.mode", mode}}), Qwen4ExpertPlacement::kOffload) << mode;
+  }
+  // "auto" keeps every expert on the GPU when they fit and offloads otherwise; the CUDA EP decides at session
+  // creation and does not report which, so the placement stays unresolved. An explicit expert budget constrains it.
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "auto"}}), Qwen4ExpertPlacement::kAutoOffload);
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "auto"}, {"session.moe.offload.device_expert_bytes", "auto"}}),
+            Qwen4ExpertPlacement::kAutoOffload);
+  EXPECT_EQ(
+      placement({{"session.moe.offload.mode", "auto"}, {"session.moe.offload.device_expert_bytes", "8589934592"}}),
+      Qwen4ExpertPlacement::kOffload);
+}
+
+// Both outcomes of an unconstrained "auto" offload (every expert resident, or some offloaded) resolve to the same
+// kAutoOffload placement, so neither may take the calibrated full-GPU default: the session keeps the package rule
+// (raw_rate at the offload cost). A session known to keep every expert resident can request the full-GPU rule.
+TEST(Qwen4ActiveVerifyRowsPolicyTest, AutoOffloadKeepsThePackageRuleForEitherOutcome) {
+  for (const bool experts_fit : {true, false}) {
+    SCOPED_TRACE(experts_fit ? "all experts resident" : "experts offloaded");
+    auto inputs = FullGpuActiveRowsInputs();
+    inputs.placement = ResolveQwen4SingleGpuExpertPlacement(
+        ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "auto"}}));
+    inputs.package_offload_enabled = true;
+    auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 1);
+    inputs.rule = "cal_rate";
+    inputs.row_cost = "0.03";
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalRate);
+    EXPECT_EQ(policy.param_milli, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, PeerSplitAutoAndUnknownPlacementsKeepThePackageRule) {
+  for (const auto placement : {Qwen4ExpertPlacement::kPeer, Qwen4ExpertPlacement::kSplit,
+                               Qwen4ExpertPlacement::kAutoOffload, Qwen4ExpertPlacement::kUnknown}) {
+    SCOPED_TRACE(Qwen4ExpertPlacementName(placement));
+    auto inputs = FullGpuActiveRowsInputs();
+    inputs.placement = placement;
+    auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4FullGpuVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 0);
+    inputs.package_offload_enabled = true;
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 1);
+    // An explicit rule still applies.
+    inputs.rule = "cal_curve";
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalCurve);
+    EXPECT_EQ(policy.param_milli, kQwen4DefaultCurveScaleMilli);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, RejectsUnknownRulesAndRowFloors) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* rule : {"cal-rate", "calrate", "raw", "1"}) {
+    SCOPED_TRACE(rule);
+    inputs.rule = rule;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.rule = "AUTO";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kCalRate);
+  inputs.rule = "Raw_Rate";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
+  inputs.rule.clear();
+  for (const char* rows : {"1", "8", "x", "4x", "-3", " 4"}) {
+    SCOPED_TRACE(rows);
+    inputs.active_rows = rows;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.active_rows = "4";
+  const auto fixed = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(fixed.explicit_request);
+  EXPECT_EQ(fixed.floor_rows, 4);
+  EXPECT_EQ(fixed.margin, 2);
+  EXPECT_EQ(fixed.initial_rows, 8);
+  inputs.margin = "0";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).initial_rows, 4);
+  inputs.margin = "-1";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.margin = "99";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).margin, 8);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, OffRejectsRulesAndCostsItCannotApply) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* off : {"0", "off", "FALSE"}) {
+    SCOPED_TRACE(off);
+    inputs.active_rows = off;
+    EXPECT_FALSE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+    inputs.rule = "raw_rate";
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+    inputs.rule.clear();
+    inputs.row_cost = "0.05";
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+    inputs.row_cost.clear();
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, CostAndCurveScaleHaveSeparateValidatedUnits) {
+  auto inputs = FullGpuActiveRowsInputs();
+  inputs.row_cost = "0.001";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 1);
+  inputs.row_cost = "4.095";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 4095);
+  inputs.row_cost = "0.0656";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 66);
+  // Zero and values that round to zero would select the device selector's built-in default, so they are rejected.
+  for (const char* bad : {"0", "0.0", "0.0004", "-0.05", "4.1", "abc", "0.05x", "nan", "inf", "1e999"}) {
+    SCOPED_TRACE(bad);
+    inputs.row_cost = bad;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.row_cost = "0.05";
+  inputs.rule = "cal_curve";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.row_cost.clear();
+  inputs.curve_scale = "0.25";
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalCurve);
+  EXPECT_EQ(policy.param_milli, 250);
+  inputs.curve_scale = "0";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.curve_scale = "1.5";
+  for (const char* rule : {"", "raw_rate", "cal_rate"}) {
+    SCOPED_TRACE(rule);
+    inputs.rule = rule;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ExplicitCalibratedRulesRequireTheirSelector) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* rule : {"cal_rate", "cal_curve"}) {
+    SCOPED_TRACE(rule);
+    inputs = FullGpuActiveRowsInputs();
+    inputs.rule = rule;
+    inputs.supports_rule_mode = false;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::runtime_error);
+    inputs.supports_rule_mode = true;
+    inputs.selector_is_top16 = false;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::runtime_error);
+  }
+  // raw_rate runs on any selector.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.rule = "raw_rate";
+  inputs.supports_rule_mode = false;
+  inputs.selector_is_top16 = false;
+  EXPECT_TRUE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, AutomaticFullGpuTrimmingNeedsTheRequestSelector) {
+  auto inputs = FullGpuActiveRowsInputs();
+  inputs.has_select_req = false;
+  const auto automatic = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_FALSE(automatic.enabled);
+  EXPECT_FALSE(automatic.explicit_request);
+  inputs.row_cost = "0.05";
+  const auto requested = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(requested.enabled);
+  EXPECT_TRUE(requested.explicit_request);
+  EXPECT_EQ(requested.param_milli, 50);
+  // Offload trims without it.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.has_select_req = false;
+  inputs.placement = Qwen4ExpertPlacement::kOffload;
+  EXPECT_TRUE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ExplicitRequestsAreTheSettingsThatMustRun) {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "auto";
+  inputs.rule = "Auto";
+  inputs.margin = "3";
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "off";
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "4";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows.clear();
+  inputs.rule = "raw_rate";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.rule.clear();
+  inputs.curve_scale = "1";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+}
+
+namespace {
+
 using OffloadEntries = std::vector<Config::NamedString>;
 
 constexpr const char* kMode = "session.moe.offload.mode";
@@ -4508,6 +5504,12 @@ TEST(Qwen4SplitModelDumpTest, DumpingIsAnExplicitAbsoluteHostSideDiagnostic) {
   EXPECT_THROW(ResolveQwen4SplitModelDumpDir("dump"), std::invalid_argument);
   const auto absolute = std::filesystem::temp_directory_path() / "genai_qwen4_split_dump";
   EXPECT_EQ(ResolveQwen4SplitModelDumpDir(absolute.string()), absolute);
+}
+
+TEST(Qwen4SplitModelDumpTest, SplitSessionsResolveExternalDataFromTheSelectedGraphsDirectory) {
+  const auto root = std::filesystem::temp_directory_path() / "genai_qwen4_pkg";
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "model.onnx"), std::filesystem::absolute(root));
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "decoder/model.onnx"), std::filesystem::absolute(root / "decoder"));
 }
 
 TEST(Qwen4SplitModelDumpTest, ConcurrentWritersCreateEachFileExclusively) {
@@ -5377,6 +6379,118 @@ TEST(Qwen4BackwardCompatTest, GetQwen4EnvPrefersQwen4AndFallsBackToQwen38) {
   set_var("ORT_QWEN38_COMPAT_TEST_KEY", nullptr);
   set_var("ORT_QWEN4_COMPAT_TEST_BOOL", nullptr);
   set_var("ORT_QWEN38_COMPAT_TEST_BOOL", nullptr);
+}
+
+TEST(PagedCacheGraphTest, LeavesSymlinkedGraphAndWeightsOnTheFileLoader) {
+  const auto dir = MakeScratchDir("paged_cache_symlink");
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{dir};
+  const auto blobs = dir / "blobs";
+  const auto snapshot = dir / "snapshots" / "revision";
+  std::filesystem::create_directories(blobs);
+  std::filesystem::create_directories(snapshot);
+  auto options = OrtSessionOptions::Create();
+  options->SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  const auto graph = blobs / "model";
+  options->SetOptimizedModelFilePath(graph.c_str());
+  options->AddConfigEntry("session.optimized_model_external_initializers_file_name", "weights.bin");
+  options->AddConfigEntry("session.optimized_model_external_initializers_min_size_in_bytes", "0");
+  const fs::path source{MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32/past.onnx"};
+  OrtSession::Create(GetOrtEnv(), source.c_str(), options.get());
+  const auto weights = blobs / "weights.bin";
+  ASSERT_GT(std::filesystem::file_size(weights), 0u);
+
+  const auto linked_graph = snapshot / "model.onnx";
+  for (const auto& [target, link] :
+       {std::pair{graph, linked_graph}, std::pair{weights, snapshot / "weights.bin"}}) {
+    std::error_code ec;
+    std::filesystem::create_symlink(target, link, ec);
+#ifdef _WIN32
+    if (ec == std::error_code{ERROR_PRIVILEGE_NOT_HELD, std::system_category()})
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+#endif
+    if (ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied ||
+        ec == std::errc::operation_not_supported)
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+    ASSERT_FALSE(ec) << link << ": " << ec.message();
+  }
+
+  EXPECT_FALSE(ReadPagedCacheGraphFile(graph).empty());
+  EXPECT_TRUE(ReadPagedCacheGraphFile(linked_graph).empty());
+  auto file_options = OrtSessionOptions::Create();
+  EXPECT_NO_THROW(OrtSession::Create(GetOrtEnv(), linked_graph.c_str(), file_options.get()));
+}
+
+TEST(PagedCacheGraphTest, RequiresIsolatedPagedAttentionBindingsAndDirectBlockTable) {
+  const std::array keys{std::pair{std::string{"past.key"}, std::string{"present.key"}}};
+  const std::array values{std::pair{std::string{"past.value"}, std::string{"present.value"}}};
+  const auto node = [](const std::string& table, const std::string& slot_map, const std::string& extra,
+                       const std::string& key = "past.key", const std::string& value = "past.value",
+                       const std::string& present_key = "present.key", const std::string& present_value = "present.value",
+                       const std::string& key_scale = "", const std::string& value_scale = "") {
+    std::string bytes = ProtoBytes(4, "PagedAttention") + ProtoBytes(7, "com.microsoft");
+    for (const std::string& input : std::vector<std::string>{
+             "q", "k", "v", key, value, "cumulative", "past_length", table,
+             "", "", slot_map, "", "", "", key_scale, value_scale, "metadata"}) {
+      bytes += ProtoBytes(1, input);
+    }
+    return bytes + ProtoBytes(2, "attention") + ProtoBytes(2, present_key) +
+           ProtoBytes(2, present_value) + extra;
+  };
+  const auto model = [&](const std::string& main_node, const std::string& extra_node = {},
+                         const std::vector<std::string>& initializers = {},
+                         const std::vector<std::string>& extra_inputs = {},
+                         const std::vector<std::string>& extra_outputs = {}) {
+    std::string graph = ProtoBytes(1, main_node);
+    for (const std::string& init : initializers)
+      graph += ProtoBytes(5, ProtoBytes(8, init));
+    for (const std::string input : {"past.key", "past.value", "block_table", "other_table"})
+      graph += ProtoBytes(11, ProtoValueInfo(input));
+    for (const std::string& input : extra_inputs)
+      graph += ProtoBytes(11, ProtoValueInfo(input));
+    for (const std::string output : {"attention", "present.key", "present.value"})
+      graph += ProtoBytes(12, ProtoValueInfo(output));
+    for (const std::string& output : extra_outputs)
+      graph += ProtoBytes(12, ProtoValueInfo(output));
+    if (!extra_node.empty()) graph += ProtoBytes(1, extra_node);
+    return ProtoBytes(7, graph);
+  };
+  const auto accepts = [&](const std::string& bytes) {
+    return HasIsolatedPagedCacheBindings(bytes, "block_table", keys, values);
+  };
+  const auto good = node("block_table", "", "");
+  const auto valid = model(good);
+  EXPECT_TRUE(accepts(valid));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "past.key") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "present.value") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(node("other_table", "", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "slots", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", ProtoBytes(5, ProtoBytes(6, ""))))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.value", "past.key"))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.key", "other.value", "present.key", "other.present"),
+                             node("block_table", "", "", "other.key", "past.value", "other.present", "present.value"))));
+  EXPECT_FALSE(accepts(model(good, good)));
+  EXPECT_FALSE(accepts(valid + valid));
+  EXPECT_FALSE(accepts({}));
+  EXPECT_FALSE(accepts(valid.substr(0, valid.size() - 1)));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(20, "")));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(25, "")));
+  EXPECT_FALSE(accepts(valid + "\x08" + std::string(9, '\x80') + "\x02"));
+
+  // Static per-tensor INT8 KV scale initializers on inputs 14/15 are accepted only when they are
+  // pure graph initializers (not inputs, outputs, or node-produced tensors).
+  const auto scaled = node("block_table", "", "", "past.key", "past.value", "present.key", "present.value",
+                           "k_scale", "v_scale");
+  EXPECT_TRUE(accepts(model(scaled, "", {"k_scale", "v_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale", "v_scale"}, {"k_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale", "v_scale"}, {}, {"v_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, ProtoBytes(4, "Constant") + ProtoBytes(2, "k_scale"), {"k_scale", "v_scale"})));
 }
 
 }  // namespace Generators::test

@@ -140,11 +140,22 @@ class HFCheckpointReader:
                 raise
             key = scale_key
 
-        if f"{key}_scale_inv" in self.weight_map:
+        scale_key = f"{key}_scale_inv"
+        if scale_key in self.weight_map:
             dtype_w, shape_w, raw_w = self.read_raw_tensor(key)
-            dtype_s, shape_s, raw_s = self.read_raw_tensor(f"{key}_scale_inv")
             if dtype_w != "F8_E4M3":
                 raise ValueError(f"Expected F8_E4M3 for {key}, got {dtype_w}")
+            dtype_s, shape_s, raw_s = self.read_raw_tensor(scale_key)
+            if dtype_s not in {"BF16", "F32"}:
+                raise ValueError(f"Unsupported safetensors dtype {dtype_s!r} for {scale_key}")
+            if (
+                len(shape_w) not in (2, 3)
+                or len(shape_s) != len(shape_w)
+                or any(dim == 0 for dim in (*shape_w, *shape_s))
+                or (len(shape_w) == 3 and shape_s[0] not in (1, shape_w[0]))
+                or any(size % blocks for size, blocks in zip(shape_w[-2:], shape_s[-2:], strict=True))
+            ):
+                raise ValueError(f"Incompatible FP8 weight/scale geometry for {key}: {shape_w} and {shape_s}")
             w_u8 = torch.from_numpy(np.frombuffer(raw_w, dtype=np.uint8).copy()).reshape(shape_w).to(device)
             w_f32 = w_u8.view(torch.float8_e4m3fn).float()
             s_dtype = np.float32 if dtype_s == "F32" else np.uint16
@@ -158,12 +169,10 @@ class HFCheckpointReader:
                 sn, sk = s_f32.shape
                 s_exp = s_f32.repeat_interleave(rows // sn, dim=0).repeat_interleave(cols // sk, dim=1)
                 return (w_f32 * s_exp).to(torch.bfloat16)
-            if w_f32.dim() == 3:
-                _num_experts, rows, cols = w_f32.shape
-                _, sn, sk = s_f32.shape
-                s_exp = s_f32.repeat_interleave(rows // sn, dim=1).repeat_interleave(cols // sk, dim=2)
-                return (w_f32 * s_exp).to(torch.bfloat16)
-            raise ValueError(f"Unsupported rank {w_f32.dim()} for F8_E4M3 tensor {key}")
+            _, rows, cols = w_f32.shape
+            _, sn, sk = s_f32.shape
+            s_exp = s_f32.repeat_interleave(rows // sn, dim=1).repeat_interleave(cols // sk, dim=2)
+            return (w_f32 * s_exp).to(torch.bfloat16)
 
         dtype_str, shape, raw = self.read_raw_tensor(key)
         if dtype_str == "BF16":
@@ -175,6 +184,8 @@ class HFCheckpointReader:
         elif dtype_str == "I64":
             arr = np.frombuffer(raw, dtype=np.int64).copy()
             t = torch.from_numpy(arr).reshape(shape)
+        elif dtype_str == "F8_E4M3":
+            raise ValueError(f"F8_E4M3 tensor {key} has no indexed {scale_key}")
         else:
             raise ValueError(f"Unsupported safetensors dtype {dtype_str!r} for {key}")
         return t.to(device=device, non_blocking=False) if str(device) != "cpu" else t

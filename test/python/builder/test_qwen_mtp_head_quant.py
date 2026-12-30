@@ -97,6 +97,7 @@ def test_qwen4_exp_builds_standalone_lookup_only_for_a_consumer(
         "make_preprocessing_nodes",
         "make_aux_hidden_states",
         "make_postprocessing_nodes",
+        "validate_tree_parent_ids_bindings",
     ):
         monkeypatch.setattr(decoder, method, lambda: None, raising=False)
     monkeypatch.setattr(decoder, "load_weights", lambda path: weights, raising=False)

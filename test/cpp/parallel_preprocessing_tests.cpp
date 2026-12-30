@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "models/preprocessing/florence2_processor.h"
 #include "models/preprocessing/nemotron_streaming_processor.h"
 #include "models/preprocessing/qwen2_5_vl_image_processor.h"
 #include "models/preprocessing/videochat_flash_processor.h"
@@ -25,6 +26,15 @@
 #include "scoped-environment-variable.h"
 
 namespace Generators {
+
+TEST(Florence2PreprocessingTests, ExpandsTaskPromptsAndPreservesLocationTokens) {
+  EXPECT_EQ(Florence2Processor::ExpandPrompt("<OD>"), "Locate the objects with category name in the image.");
+  EXPECT_EQ(Florence2Processor::ExpandPrompt("<REGION_TO_OCR><loc_0><loc_20><loc_999><loc_980>"),
+            "What text is in the region <loc_0><loc_20><loc_999><loc_980>?");
+  EXPECT_EQ(Florence2Processor::ExpandPrompt("Describe the car."), "Describe the car.");
+  EXPECT_THROW(Florence2Processor::ExpandPrompt("<CAPTION>car"), std::runtime_error);
+  EXPECT_THROW(Florence2Processor::ExpandPrompt("<CAPTION_TO_PHRASE_GROUNDING>"), std::runtime_error);
+}
 
 // Keep the pre-pool loops independent of the new implementation and in a
 // separate translation unit from timing call sites to retain runtime dimensions.
