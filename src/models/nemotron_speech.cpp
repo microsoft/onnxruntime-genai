@@ -13,6 +13,11 @@
 
 namespace Generators {
 
+void ValidateNemotronInt64Type(std::string_view name, ONNXTensorElementDataType type) {
+  if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+    throw std::runtime_error(std::string{name} + " input must be int64");
+}
+
 namespace {
 // Picks the DeviceInterface that matches the OrtValue's actual memory location.
 // Required because ORT may place outputs on CPU even when the EP is on a device
@@ -132,6 +137,7 @@ void NemotronEncoderCache::Initialize(const NemotronConfig& cfg, const SessionIn
   auto cache_channel_type = session_info.GetInputDataType(cfg.enc_in_cache_channel);
   auto cache_time_type = session_info.GetInputDataType(cfg.enc_in_cache_time);
   auto cache_channel_len_type = session_info.GetInputDataType(cfg.enc_in_cache_channel_len);
+  ValidateNemotronInt64Type("Encoder cache_last_channel_len", cache_channel_len_type);
 
   // cache_last_channel: [batch, num_layers, left_context, hidden_dim] (device memory)
   auto ch_shape = std::array<int64_t, 4>{1, cfg.num_encoder_layers, cfg.left_context, cfg.hidden_dim};
@@ -264,6 +270,7 @@ NemotronEncoderSubState::NemotronEncoderSubState(const NemotronSpeechModel& mode
 
   if (has_length_input_) {
     auto len_type = model_.session_info_.GetInputDataType(cfg.enc_in_length);
+    ValidateNemotronInt64Type("Encoder input_lengths", len_type);
     auto len_shape = std::array<int64_t, 1>{1};
     signal_length_ = OrtValue::CreateTensor(cpu_alloc, len_shape, len_type);
   }
@@ -297,8 +304,7 @@ NemotronEncoderSubState::NemotronEncoderSubState(const NemotronSpeechModel& mode
   has_lang_id_input_ = !cfg.enc_in_lang_id.empty() && model_.session_info_.HasInput(cfg.enc_in_lang_id);
   if (has_lang_id_input_) {
     auto lang_id_type = model_.session_info_.GetInputDataType(cfg.enc_in_lang_id);
-    if (lang_id_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
-      throw std::runtime_error("Encoder lang_id input must be int64");
+    ValidateNemotronInt64Type("Encoder lang_id", lang_id_type);
     auto lang_id_shape = std::array<int64_t, 1>{1};
     lang_id_tensor_ = OrtValue::CreateTensor(cpu_alloc, lang_id_shape, lang_id_type);
     // Default to language index 0; callers can change it per-generator at runtime
@@ -363,6 +369,7 @@ NemotronPredictionSubState::NemotronPredictionSubState(const NemotronSpeechModel
   lstm_state_.Initialize(cfg, model_.session_info_, cpu_alloc, cpu_dev);
 
   auto targets_type = model_.session_info_.GetInputDataType(cfg.dec_in_targets);
+  ValidateNemotronInt64Type("Decoder targets", targets_type);
   auto targets_shape = std::array<int64_t, 2>{1, 1};
   targets_ = OrtValue::CreateTensor(cpu_alloc, targets_shape, targets_type);
 
@@ -572,29 +579,34 @@ void NemotronSpeechState::RunEncoder() {
   // Grab encoder outputs. Each session.Run allocates a fresh OrtValue per output slot,
   // so the State owns them and must release every slot it doesn't otherwise move out
   // (otherwise the next Run overwrites the pointer and leaks the previous tensor).
-  encoded_output_.reset(encoder_state_->outputs_[0]);
-  encoder_state_->outputs_[0] = nullptr;
+  std::array<std::unique_ptr<OrtValue>, 5> outputs;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    outputs[i].reset(encoder_state_->outputs_[i]);
+    encoder_state_->outputs_[i] = nullptr;
+  }
 
-  // encoded_len is int64[1]. ORT may place output on device; copy to CPU before reading.
-  std::unique_ptr<OrtValue> encoded_len_owner{encoder_state_->outputs_[1]};
-  encoder_state_->outputs_[1] = nullptr;
+  auto& encoded_len = outputs[1];
+  if (!encoded_len || !encoded_len->IsTensor())
+    throw std::runtime_error("Encoder output_lengths must be a tensor containing exactly one int64.");
+  auto len_info = encoded_len->GetTensorTypeAndShapeInfo();
+  ValidateNemotronInt64Type("Encoder output_lengths", len_info->GetElementType());
+  if (len_info->GetElementCount() != 1)
+    throw std::runtime_error("Encoder output_lengths must contain exactly one int64.");
+
+  // ORT may place output on device; copy to CPU before reading.
   auto& cpu_dev = *GetDeviceInterface(DeviceType::CPU);
   auto& cpu_alloc = cpu_dev.GetAllocator();
   auto len_shape = std::array<int64_t, 1>{1};
   auto encoded_len_cpu = OrtValue::CreateTensor(cpu_alloc, len_shape,
                                                 ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
   ByteWrapTensor(cpu_dev, *encoded_len_cpu)
-      .CopyFrom(ByteWrapTensor(DeviceFor(*encoded_len_owner, *model_.p_device_inputs_), *encoded_len_owner));
+      .CopyFrom(ByteWrapTensor(DeviceFor(*encoded_len, *model_.p_device_inputs_), *encoded_len));
   encoded_len_ = *encoded_len_cpu->GetTensorData<int64_t>();
 
-  encoder_state_->cache_.cache_last_channel.reset(encoder_state_->outputs_[2]);
-  encoder_state_->outputs_[2] = nullptr;
-  encoder_state_->cache_.cache_last_time.reset(encoder_state_->outputs_[3]);
-  encoder_state_->outputs_[3] = nullptr;
-
-  // cache_last_channel_len is a tiny int64[1] scalar; let ORT manage it.
-  encoder_state_->cache_.cache_last_channel_len.reset(encoder_state_->outputs_[4]);
-  encoder_state_->outputs_[4] = nullptr;
+  encoded_output_ = std::move(outputs[0]);
+  encoder_state_->cache_.cache_last_channel = std::move(outputs[2]);
+  encoder_state_->cache_.cache_last_time = std::move(outputs[3]);
+  encoder_state_->cache_.cache_last_channel_len = std::move(outputs[4]);
 
   current_mel_.reset();
 }

@@ -43,7 +43,7 @@ class LFM3AudioEncoder(LFM2Model):
             )
 
     def resolve_model_loader(self):
-        return self.resolve_transformers_class(LFM3Model.MULTIMODAL[self.model_type][0])
+        return self.resolve_transformers_class(LFM3Model.MULTIMODAL[self.model_type])
 
     def make_inputs_and_outputs(self):
         self.input_names = {"input_features": "input_features"}

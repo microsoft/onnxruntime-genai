@@ -237,7 +237,7 @@ struct CudaBuffer {
   void* data{};
 };
 
-// The multi-slot qwen38_flash_graph engine drafts slot after slot without draining the stream. The proposal of the second slot
+// The multi-slot qwen4_graph engine drafts slot after slot without draining the stream. The proposal of the second slot
 // fills the host mirror of the block table while the upload of the first one's may not have run: a table past the 4032 bytes a
 // launch can carry is read from its mirror when the device gets to it, so the run of the first slot would see the block ids of
 // the second one.

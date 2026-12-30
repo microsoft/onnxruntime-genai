@@ -2,11 +2,13 @@
 // Licensed under the MIT License.
 
 #include "backend_factory.h"
+#include "../ep/cuda/state_update_replay_desc.h"
 #include "../logging.h"
-#include "../models/qwen38_graph.h"
+#include "../models/env_utils.h"
+#include "../models/qwen4_graph.h"
 #include "../models/nemotron_bolt.h"
 #include "nemotron_bolt_executor.h"
-#include "qwen38_graph_executor.h"
+#include "qwen4_graph_executor.h"
 #include "decoders/varlen_decoder_io.h"
 
 #include <algorithm>
@@ -82,6 +84,41 @@ size_t IndexShareScratchBytes(const DecoderOnly_Model& model, size_t max_batch) 
   return CheckedMtpAdd(bytes, CheckedMtpMultiply(stages, state_bytes));
 }
 
+}  // namespace
+
+size_t TreeCompactionReservedBytes(const Model& model) {
+  if ((model.config_->model.dflash2.tree_budget <= 0 &&
+       model.config_->model.decoder.inputs.tree_parent_ids.empty()) ||
+      !model.p_device_kvcache_ ||
+      model.p_device_kvcache_->GetType() != DeviceType::CUDA) {
+    return 0;
+  }
+  // One commit compacts the key, value, key-scale and value-scale rows of every paged layer plus
+  // the packed auxiliary hidden states. CUDA lazily allocates that descriptor array on the first
+  // commit, after automatic sizing has handed free memory to the KV pool, so the largest array is
+  // reserved up front, rounded up to the 2 MiB driver allocation granularity.
+  constexpr size_t kDriverAllocationGranularity = size_t{2} << 20;
+  const size_t layers = static_cast<size_t>(std::max(0, model.config_->model.decoder.num_hidden_layers));
+  const size_t descriptor_bytes =
+      CheckedMtpMultiply(CheckedMtpAdd(CheckedMtpMultiply(4, layers), 1), sizeof(TableRowCompactionDesc));
+  const auto rounded_allocation = [](size_t bytes) {
+    return CheckedMtpMultiply(
+        CheckedMtpAdd(bytes, kDriverAllocationGranularity - 1) / kDriverAllocationGranularity,
+        kDriverAllocationGranularity);
+  };
+  const auto& batching = model.config_->engine.dynamic_batching;
+  const size_t replay_bytes = batching
+                                  ? CheckedMtpMultiply(
+                                        CheckedMtpMultiply(batching->max_batch_size,
+                                                           FixedStatePool::MaxReplayDescriptorsPerRequest(model)),
+                                        sizeof(cuda::StateUpdateReplayDescGpu))
+                                  : 0;
+  // Replay and compaction retain separate arrays, but growth releases the previous array first.
+  return CheckedMtpAdd(rounded_allocation(descriptor_bytes), rounded_allocation(replay_bytes));
+}
+
+namespace {
+
 EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
   const auto* decoder = dynamic_cast<const DecoderOnly_Model*>(model.get());
   if (decoder && !decoder->rope_context_input_.empty()) {
@@ -150,14 +187,32 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
     const size_t paged_block_size = static_cast<size_t>(batching.block_size);
     dflash2_max_batch_size = static_cast<size_t>(batching.max_batch_size);
     auto decoder_model = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
+    auto dflash2_config = CreateDflash2Config(*model->config_);
+    // A windowed DFlash 2 drafter builds well-formed ring metadata, so it skips the PagedAttention
+    // input sanitizer by default: logical row counts are preserved, which lets multi-slot decode
+    // steps pad to one captured graph. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 or an explicit session
+    // entry overrides this; full-attention and DSpark drafters keep ONNX Runtime's default.
+    if (Ort::runtime_api_version >= 32 && dflash2_cache.layout == DraftCacheLayout::Ring &&
+        !dflash2.is_dspark) {
+      bool skip_sanitizer = true;
+      GetEnv("ORT_PAGED_ATTENTION_SKIP_SANITIZER", skip_sanitizer);
+      auto& entries = dflash2_config->model.decoder.session_options.config_entries;
+      constexpr std::string_view kLengthPolicy = "session.paged_attention.skip_input_sanitizer";
+      if (skip_sanitizer &&
+          std::none_of(entries.begin(), entries.end(),
+                       [&](const auto& option) { return option.first == kLengthPolicy; })) {
+        entries.emplace_back(std::string{kLengthPolicy}, "1");
+      }
+    }
     dflash2_model = std::make_shared<Dflash2Model>(
-        CreateDflash2Config(*model->config_), GetOrtEnv(),
+        std::move(dflash2_config), GetOrtEnv(),
         decoder_model ? decoder_model->cpu_embedding_ : nullptr);
     const auto dflash2_cache_type = ValidateDflash2ModelCompatibility(
         *model->config_, model->session_info_, dflash2_model->session_info_, paged_block_size);
     model->config_->engine.aux_hidden_states_output_required = true;
+    const bool uses_amdgpu_kv_cache = dflash2_model->UsesAmdgpuKvCache();
     dflash2_pool_blocks = Dflash2Drafter::PoolBlocks(
-        *model->config_, paged_block_size, dflash2_max_batch_size);
+        *model->config_, paged_block_size, dflash2_max_batch_size, uses_amdgpu_kv_cache);
     if (dflash2_cache.layout == DraftCacheLayout::Ring) {
       if (batching.num_blocks.has_value()) {
         // Explicit num_blocks bypasses the free-memory probe. CacheManager validates and deducts
@@ -192,7 +247,7 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
         ModelStateManifest{model->config_->model.decoder}.HasFixedStateGroups() &&
         ResolvePrefixCachingEnabled(model, /*auxiliary_bytes_per_block=*/0)) {
       dflash2_prefix_checkpoint_bytes = Dflash2Drafter::PrefixCheckpointBytes(
-          *model->config_, paged_block_size, dflash2_cache_type);
+          *model->config_, paged_block_size, dflash2_cache_type, uses_amdgpu_kv_cache);
     }
   }
 
@@ -212,8 +267,10 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
       if (!decoder || !IsGraphCaptureEnabled(decoder->config_->model.decoder.session_options)) {
         return 0;
       }
+      const bool tree_mode = decoder->config_->model.dflash2.tree_budget > 0 ||
+                             !decoder->config_->model.decoder.inputs.tree_parent_ids.empty();
       return VarlenGraphBufferBytes(*decoder, PackedPositionIdPlanes(*decoder),
-                                    kMaxDraftTokensPerStep + 1);
+                                    MaxDraftTokensPerStepCeiling(tree_mode) + 1);
     };
     graph_buffer_reserved_bytes = reserve_for(model) + reserve_for(mtp_model);
     if (mtp_model) {
@@ -222,6 +279,23 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
                                        ? IndexShareScratchBytes(*mtp_model, max_batch)
                                        : CheckedMtpMultiply(2, FixedStatePool::StateBankBytes(*mtp_model, max_batch));
       graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, scratch_bytes);
+    }
+    graph_buffer_reserved_bytes =
+        CheckedMtpAdd(graph_buffer_reserved_bytes, TreeCompactionReservedBytes(*model));
+    if (const auto packed = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
+        packed && packed->cpu_embedding_ && model->p_device_ &&
+        model->p_device_->GetType() == DeviceType::CUDA) {
+      const size_t target_max_tokens = std::max<size_t>(
+          256, model->config_->engine.dynamic_batching->max_scheduled_tokens);
+      size_t embed_ids_bytes = CheckedMtpMultiply(target_max_tokens, sizeof(int64_t));
+      if (dflash2_model && dflash2_model->cpu_embedding_) {
+        const size_t drafter_rows = std::max<size_t>(
+            256, CheckedMtpMultiply(dflash2_max_batch_size,
+                                    static_cast<size_t>(model->config_->model.dflash2.block_size)));
+        embed_ids_bytes = CheckedMtpAdd(embed_ids_bytes,
+                                        CheckedMtpMultiply(drafter_rows, sizeof(int64_t)));
+      }
+      graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, embed_ids_bytes);
     }
   }
   if (model->config_->engine.dynamic_batching &&
@@ -289,10 +363,14 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
           dflash2_max_batch_size);
     }
   }
+  if (dflash2_drafter) {
+    dflash2_drafter->SetElasticSessionKey(model.get());
+  }
   cache_manager->InitializeSnapshotCache(snapshot_cache);
   if (dflash2_drafter && dflash2_cache.prefix_reuse == DraftPrefixReuse::TargetBlocks &&
       cache_manager->PrefixCachingEnabled()) {
-    dflash2_drafter->UseTargetBlockTables(cache_manager->Snapshot().total_blocks);
+    dflash2_drafter->UseTargetBlockTables(
+        cache_manager->Snapshot().total_blocks, cache_manager->TargetCachePoolKey());
     dflash2_prefix_checkpoints_enabled = true;
   }
   auto scheduler = Scheduler::Create(model, cache_manager);
@@ -342,10 +420,11 @@ BackendCapabilities ResolveBackendCapabilities(
   if (own_tokens) {
     resolved.additional_state = BackendAdditionalState::PrivateBanks;
     resolved.continuation = BackendContinuation::ReplayHistory;
-    resolved.supports_sampling = false;
+    resolved.supports_sampling = executor.SupportsSampling();
     resolved.supports_penalties = false;
     resolved.supports_min_generated_tokens = false;
     resolved.supports_guidance = false;
+    resolved.supports_greedy_whole_turn_guidance = executor.SupportsGreedyWholeTurnGuidance();
   } else if (ModelStateManifest{model.config_->model.decoder}.HasFixedStateGroups()) {
     resolved.additional_state = BackendAdditionalState::FixedPools;
   }
@@ -412,6 +491,7 @@ BackendCapabilities ResolveBackendCapabilities(
   if ((explicit_capabilities.supports_per_turn_seed && !resolved.supports_per_turn_seed) ||
       (explicit_capabilities.supports_stop_strings && !resolved.supports_stop_strings) ||
       (explicit_capabilities.supports_delimited_guidance && !resolved.supports_delimited_guidance) ||
+      (explicit_capabilities.supports_greedy_whole_turn_guidance && !resolved.supports_greedy_whole_turn_guidance) ||
       (explicit_capabilities.prefix_reuse && !resolved.prefix_reuse) ||
       (!transactions && explicit_capabilities.recovery == BackendRecovery::TransactionalRollback) ||
       // Zero declares no limit of its own (the model's search limit applies), which a finite cache cannot honor.
@@ -427,7 +507,7 @@ EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model) {
   if (!model) throw std::invalid_argument("Engine backend construction requires a model.");
   auto& batching = model->config_->engine.dynamic_batching;
   if (batching && batching->device_memory_budget_bytes &&
-      !std::dynamic_pointer_cast<Qwen38GraphModel>(model) &&
+      !std::dynamic_pointer_cast<Qwen4GraphModel>(model) &&
       !std::dynamic_pointer_cast<NemotronBoltModel>(model)) {
     if (model->p_device_kvcache_->GetType() != DeviceType::CUDA ||
         !std::dynamic_pointer_cast<DecoderOnly_Model>(model)) {
@@ -448,9 +528,9 @@ EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model) {
   }
   EngineDependencies dependencies;
   std::optional<BackendCapabilities> declared;
-  if (auto graph_model = std::dynamic_pointer_cast<Qwen38GraphModel>(model)) {
+  if (auto graph_model = std::dynamic_pointer_cast<Qwen4GraphModel>(model)) {
     declared = graph_model->ResolvedBackendCapabilities();
-    dependencies = CreateQwen38GraphDependencies(std::move(graph_model));
+    dependencies = CreateQwen4GraphDependencies(std::move(graph_model));
   } else if (auto bolt_model = std::dynamic_pointer_cast<NemotronBoltModel>(model)) {
     dependencies = CreateNemotronBoltDependencies(std::move(bolt_model));
   } else {

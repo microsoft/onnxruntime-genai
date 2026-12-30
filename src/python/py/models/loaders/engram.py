@@ -39,7 +39,7 @@ class EngramWeights:
         return quantized_weight, scale.reshape(1)
 
 
-class Qwen38EngramLoader:
+class Qwen4EngramLoader:
     get_engram_pad_id = EngramWeights.get_engram_pad_id
 
     def make_ple(self, prefix):

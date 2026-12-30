@@ -60,6 +60,13 @@ def graph_attrs(tmp_path):
     return {**_builder(tmp_path).graph_attrs, "ai.onnx": TENSOR_SCATTER_OPSET}
 
 
+def test_constant_shape_matches_tensor_value(tmp_path):
+    model = _builder(tmp_path)
+    name = "/model/constants/INT64/[1, 2]"
+    model.make_node("Identity", inputs=[name], outputs=["out"], name="use_constant")
+    assert tuple(model.values[name].shape) == (2,)
+
+
 @pytest.mark.parametrize("make_builder, opset", [(_builder, 22), (lambda _: BlockDrafterBuilder(), 21)])
 def test_graph_builders_keep_their_default_opsets(tmp_path, make_builder, opset):
     builder = make_builder(tmp_path)

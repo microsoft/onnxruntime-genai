@@ -36,7 +36,7 @@
 #if USE_CUDA
 #include "ep/cuda/session_options.h"  // Generators::CUDAExecutionProvider::ResolveStreamBindingOptions
 #include "models/session_options.h"
-#include "models/qwen38_graph_plane.h"  // Generators::Qwen38Plane: the plane that pins the CUDA add-on
+#include "models/qwen4_graph_plane.h"  // Generators::Qwen4Plane: the plane that pins the CUDA add-on
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -481,19 +481,19 @@ TEST_F(CudaAdjacentPluginTest, HardwareFilterExcludesGpuZeroBeforeStreamCreation
 }
 #endif
 
-// The CUDA add-on keeps its stream, its allocator pointer and its device interface in file-scope state. The qwen38 plane built
+// The CUDA add-on keeps its stream, its allocator pointer and its device interface in file-scope state. The qwen4 plane built
 // into the add-on is never unloaded (a library that has launched kernels must not be unloaded and loaded again, see
-// Qwen38Plane), so a process that has loaded a qwen38_flash_graph model keeps the add-on mapped across OgaShutdown() and the
+// Qwen4Plane), so a process that has loaded a qwen4_graph model keeps the add-on mapped across OgaShutdown() and the
 // next init enters it again with the interface of the previous init still in it. The add-on has to release that state before it
 // builds the new interface: a Debug build otherwise aborts on the asserts that guard it, a Release build leaks the stream of
 // the previous init, and an interface that is destroyed after the new one was built releases the stream of the new one.
 // A leaked stream cannot be seen from the outside (the streams of a process cannot be counted, and a destroyed one must not be
 // queried), so a Release build catches the last case only, as the null stream checked below.
-TEST(ReInitTests, TheCudaAddOnIsEnteredAgainWhenTheBuiltInQwen38PlaneKeepsItMapped) {
+TEST(ReInitTests, TheCudaAddOnIsEnteredAgainWhenTheBuiltInQwen4PlaneKeepsItMapped) {
   // Without a usable GPU the first device operation (the stream) throws outside the setup guards below, so probe it up front.
   if (const std::string reason = CudaUnavailableReason(1); !reason.empty()) GTEST_SKIP() << reason;
 
-  // A round is what loading a qwen38_flash_graph model and unloading it again does to the add-on. Only the first round may
+  // A round is what loading a qwen4_graph model and unloading it again does to the add-on. Only the first round may
   // find the setup unusable and skip: a later round that cannot enter the add-on again, or finds it unmapped, is the failure
   // this test is about.
   for (int round = 0; round < 3; ++round) {
@@ -510,11 +510,11 @@ TEST(ReInitTests, TheCudaAddOnIsEnteredAgainWhenTheBuiltInQwen38PlaneKeepsItMapp
     EXPECT_NO_THROW(device->Synchronize()) << "round " << round;
 
     try {
-      Generators::Qwen38Plane plane{std::filesystem::path{}};  // what a qwen38_flash_graph model loads
+      Generators::Qwen4Plane plane{std::filesystem::path{}};  // what a qwen4_graph model loads
     } catch (const std::exception& e) {
       OgaShutdown();
-      if (round == 0) GTEST_SKIP() << "the CUDA add-on has no qwen38 plane: " << e.what();
-      FAIL() << "the qwen38 plane could not be loaded again in round " << round << ": " << e.what();
+      if (round == 0) GTEST_SKIP() << "the CUDA add-on has no qwen4 plane: " << e.what();
+      FAIL() << "the qwen4 plane could not be loaded again in round " << round << ": " << e.what();
     }
 
     OgaShutdown();

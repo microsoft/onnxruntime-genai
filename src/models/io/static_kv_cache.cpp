@@ -212,8 +212,8 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     }
   }
 
-  // Derive the KV data type from the first KV input
   type_ = model_.session_info_.GetInputDataType(input_name_strings_[0]);
+  (void)Ort::SizeOf(type_);
 
   // Detect KV cache quantization configuration from the active provider's options.
   const int kv_cache_quantization_bits = Device().GetKeyValueCacheQuantizationBits(model_.config_->model.decoder.session_options);
@@ -307,6 +307,10 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
   const int max_length = state_.params_->search.max_length;
   const int windowed_cache_size =
       GetWindowedKeyValueCacheSize(model_, state_.params_->search, max_length);
+  const int64_t aligned_max_length =
+      past_present_share_buffer_
+          ? AlignKeyValueCacheCapacity(model_, max_length, input_name_strings_, output_name_strings_)
+          : max_length;
 
   if (windowed_cache_size > 0 &&
       // Beam reordering across a compacted cache is correct in principle but untested.
@@ -328,9 +332,9 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         }
       }
 
-      // Set all layers to max_length (sequence dim only)
+      // Set all layers to aligned_max_length (sequence dim only)
       for (int layer_idx = 0; layer_idx < layer_count_; ++layer_idx) {
-        layer_shapes_[layer_idx][2] = max_length;
+        layer_shapes_[layer_idx][2] = aligned_max_length;
       }
 
       // Build model-layer-index to cache-slot-index mapping for sparse KV layouts
@@ -348,7 +352,7 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         }
       }
       // Set shape_[2] to max of all layer shapes for RewindTo bounds checking
-      shape_[2] = std::max(max_length, windowed_cache_size);
+      shape_[2] = std::max(aligned_max_length, static_cast<int64_t>(windowed_cache_size));
     } else {
       // Uniform sliding window allocation (backward compatibility)
       shape_[2] = windowed_cache_size;
@@ -361,7 +365,7 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     // not from max_length — see the auto-detection block earlier in this ctor.
     const int64_t cache_seq_len = fixed_kv_seq_len > 0
                                       ? fixed_kv_seq_len
-                                      : static_cast<int64_t>(state_.params_->search.max_length);
+                                      : aligned_max_length;
     shape_[2] = cache_seq_len;
 
     // If per-layer shapes exist (from head_dim auto-detection), update their sequence dim too
@@ -433,7 +437,6 @@ void DefaultKeyValueCacheBase::Add() {
 }
 
 // Copy present state to past state reordered by the beam_indices
-template <typename ScoreType>
 void DefaultKeyValueCacheBase::PickPastState(DeviceSpan<int32_t> beam_indices_device, int index) {
   std::span<int32_t> beam_indices = beam_indices_device.CopyDeviceToCpu();
 
@@ -447,34 +450,20 @@ void DefaultKeyValueCacheBase::PickPastState(DeviceSpan<int32_t> beam_indices_de
     tensor_shape = shape_;
   }
 
-  auto block_size_per_beam = tensor_shape[1] * tensor_shape[2] * tensor_shape[3];
+  const size_t block_size_per_beam =
+      static_cast<size_t>(tensor_shape[1]) * static_cast<size_t>(tensor_shape[2]) *
+      static_cast<size_t>(tensor_shape[3]) * Ort::SizeOf(type_);
 
   OrtValue& present_value = *presents_[index];
   std::unique_ptr<OrtValue> past_value = OrtValue::CreateTensor(Allocator(), tensor_shape, type_);
 
-  auto past_span = KeyValueCacheDetail::WrapKvCacheTensor<ScoreType>(Device(), *past_value, type_);
-  auto present_span = KeyValueCacheDetail::WrapKvCacheTensor<ScoreType>(Device(), present_value, type_);
+  auto past_span = ByteWrapTensor(Device(), *past_value);
+  auto present_span = ByteWrapTensor(Device(), present_value);
 
-  for (size_t j = 0; j < beam_indices.size(); j++) {
-    int32_t beam_index = beam_indices[j];
-    auto present = present_span.subspan(beam_index * block_size_per_beam, block_size_per_beam);
-    auto past = past_span.subspan(j * block_size_per_beam, block_size_per_beam);
-    past.CopyFrom(present);
-  }
+  KeyValueCacheDetail::CopyReorderedBlocks(past_span, present_span, beam_indices,
+                                           block_size_per_beam);
 
   pasts_[index] = std::move(past_value);
-}
-
-void DefaultKeyValueCacheBase::PickPastState(DeviceSpan<int32_t> beam_indices, int index) {
-  if (type_ == Ort::TypeToTensorType<float>) {
-    PickPastState<float>(beam_indices, index);
-  } else if (type_ == Ort::TypeToTensorType<int8_t>) {
-    PickPastState<int8_t>(beam_indices, index);
-  } else if (type_ == Ort::TypeToTensorType<uint8_t> || type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN) {
-    PickPastState<uint8_t>(beam_indices, index);
-  } else {
-    PickPastState<Ort::Float16_t>(beam_indices, index);
-  }
 }
 
 }  // namespace Generators

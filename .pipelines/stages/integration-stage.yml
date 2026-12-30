@@ -62,6 +62,9 @@ stages:
 - stage: integration_engine_benchmark_linux_x64
   displayName: 'Engine Benchmark'
   dependsOn: []
+  # A custom stage condition replaces the default succeeded() check, so every fork guard keeps it
+  # explicitly; otherwise a failed validation or build would no longer stop downstream stages.
+  condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
   jobs:
   - template: jobs/integration-engine-benchmark-job.yml
     parameters:
@@ -71,6 +74,7 @@ stages:
   - stage: build_win_x64
     displayName: 'Build · Windows x64'
     dependsOn: validate_pipeline_in_sync
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
     jobs:
     - template: jobs/integration-build-job.yml
       parameters:
@@ -81,6 +85,7 @@ stages:
   - stage: integration_test_win_x64
     displayName: 'Test · Windows x64'
     dependsOn: build_win_x64
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
     jobs:
     - ${{ each model in parameters.models }}:
       - ${{ if eq(parameters.windows_x64_cpu, true) }}:
@@ -111,6 +116,7 @@ stages:
   - stage: build_linux_x64
     displayName: 'Build · Linux x64'
     dependsOn: validate_pipeline_in_sync
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
     jobs:
     - template: jobs/integration-build-job.yml
       parameters:
@@ -121,6 +127,7 @@ stages:
   - stage: integration_test_linux_x64
     displayName: 'Test · Linux x64'
     dependsOn: build_linux_x64
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
     jobs:
     - ${{ each model in parameters.models }}:
       - ${{ if eq(parameters.linux_x64_cpu, true) }}:
@@ -143,6 +150,7 @@ stages:
   - stage: integration_engine_test_linux_x64
     displayName: 'Test · Continuous Batching · Linux x64'
     dependsOn: build_linux_x64
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
     jobs:
     - template: jobs/integration-engine-test-job.yml
       parameters:
@@ -156,6 +164,7 @@ stages:
   - stage: build_osx_arm64
     displayName: 'Build · macOS arm64'
     dependsOn: validate_pipeline_in_sync
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
     jobs:
     - template: jobs/integration-build-job.yml
       parameters:
@@ -165,6 +174,7 @@ stages:
   - stage: integration_test_osx_arm64
     displayName: 'Test · macOS arm64'
     dependsOn: build_osx_arm64
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
     jobs:
     - ${{ each model in parameters.models }}:
       - ${{ if eq(parameters.macos_arm64_cpu, true) }}:

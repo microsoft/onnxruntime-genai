@@ -215,6 +215,18 @@ struct SampledCategorical {
   std::vector<int32_t> scratch;
 };
 
+// Throws unless a token can be drawn from `probs`: invalid logits must not select a token.
+inline void RequireSampleableProbabilities(std::span<const float> probs) {
+  double total = 0.0;
+  for (float probability : probs) {
+    if (!std::isfinite(probability) || probability < 0.0f)
+      throw std::runtime_error("Categorical sampling requires finite, non-negative probabilities.");
+    total += probability;
+  }
+  if (!(total > 0.0) || !std::isfinite(total))
+    throw std::runtime_error("Categorical sampling requires a finite, positive probability total.");
+}
+
 inline int32_t SampleCategoricalToken(std::span<const int32_t> indices,
                                       std::span<const float> probs,
                                       std::mt19937& rng) {
@@ -222,6 +234,7 @@ inline int32_t SampleCategoricalToken(std::span<const int32_t> indices,
     throw std::invalid_argument(
         "Categorical sampling requires equally sized, non-empty token and probability arrays.");
 
+  RequireSampleableProbabilities(probs);
   std::discrete_distribution<int> distribution(probs.begin(), probs.end());
   return indices[static_cast<size_t>(distribution(rng))];
 }

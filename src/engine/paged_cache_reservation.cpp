@@ -395,6 +395,36 @@ size_t PagedCacheReservation::RequiredBlockTableColumns() const {
   return columns;
 }
 
+size_t PagedCacheReservation::MaxStepTouchedBlockEnd(
+    std::span<const void* const> request_ids) const {
+  if (state_ != PagedCacheReservationState::Reserved || !block_pool_) {
+    return 0;
+  }
+  const uint64_t visit_generation = BeginDeltaResolution();
+  size_t max_end = 0;
+  for (size_t row = 0; row < request_ids.size(); ++row) {
+    const auto& delta = ResolveDelta(request_ids[row], visit_generation);
+    const auto* table = FindCommittedTable(request_ids[row]);
+    const size_t touched_blocks = block_pool_->BlocksNeeded(delta.target_slots);
+    const size_t prefix_blocks = table ? table->blocks_.size() : delta.adopted_block_count;
+    const size_t total_blocks = prefix_blocks + delta.reserved_block_count;
+    const size_t limit = std::min(touched_blocks, total_blocks);
+    for (size_t i = 0; i < limit; ++i) {
+      const Block* blk = nullptr;
+      if (i < prefix_blocks) {
+        blk = table ? table->blocks_[i].get()
+                    : adopted_blocks_[delta.adopted_block_offset + i].get();
+      } else {
+        blk = reserved_blocks_[delta.reserved_block_offset + (i - prefix_blocks)].get();
+      }
+      if (blk) {
+        max_end = std::max(max_end, blk->Id() + 1);
+      }
+    }
+  }
+  return max_end;
+}
+
 void PagedCacheReservation::FillBlockTable(std::span<const void* const> request_ids,
                                            size_t columns,
                                            std::span<int32_t> output) const {

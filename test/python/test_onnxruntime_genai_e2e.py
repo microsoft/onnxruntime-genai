@@ -142,7 +142,8 @@ def run_tool_calling():
     tool_call_models = [("qwen-2.5-0.5b", "<tool_call>", "</tool_call>")]
 
     # Runtime settings
-    max_length = 256
+    # The Qwen prompt with the system message and weather tool schemas is ~300 tokens.
+    max_length = 512
     user_prompt = "What is the weather in Redmond, WA?"
     response_format = "lark_grammar"
 

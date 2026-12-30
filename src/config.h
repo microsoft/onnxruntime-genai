@@ -561,6 +561,9 @@ struct Config {
       // Compact per-token state transitions a forward captures so a partial accept can be replayed
       // without rerunning the model. 0 means the model does not export the state-update bindings.
       int state_update_capacity{};
+      // True only when the exported selected-logits decoder graph is verified to accept zero rows
+      // on `logits_indices` without altering state/KV updates or failing shape checks.
+      bool allow_zero_selected_logits{false};
 
       // Hybrid SSM+Attention (LFM2) parameters
       std::vector<std::string> layer_types;  // Per-layer type: "conv", "full_attention" or "sliding_attention"
@@ -584,6 +587,32 @@ struct Config {
       };
       std::optional<SlidingWindow> sliding_window;
 
+      struct KvCache {
+        struct SideFormat {
+          std::string dtype;        // auto|fp16|bf16|fp8_e4m3|int8|int4|nvfp4
+          std::string granularity;  // auto|none|per_tensor|per_channel|per_token_head|per_group:<N>
+          std::string spec;         // optional full canonical KvFormat spec string
+        };
+        struct FormatOverride {
+          std::vector<int> layers;
+          std::string kind;  // "full" | "sliding"
+          std::string preset;
+          SideFormat k;
+          SideFormat v;
+        };
+        struct Format {
+          // preset (int8_g64|fp8_token_head|nvfp4_g16|k8v4|k4v4_cptc|k4v2_cptc|k2v2_cptc|fp8_tensor), shorthand
+          // (int8|fp8|bf16|...), or a pair spec "k=<spec>|v=<spec>"
+          std::string preset;
+          SideFormat k;
+          SideFormat v;
+          bool strict{true};
+          std::vector<FormatOverride> overrides;
+        };
+        Format format;
+      };
+      std::optional<KvCache> kv_cache;
+
       enum class StateGroupKind {
         Invalid,
         PagedKeyValue,
@@ -601,7 +630,7 @@ struct Config {
         Indexer,
       };
 
-      static constexpr int MaxStateUpdateCapacity = 8;
+      static constexpr int MaxStateUpdateCapacity = 32;
 
       struct StateUpdate {
         int capacity{};
@@ -660,6 +689,11 @@ struct Config {
         std::string past_indexer_state_lengths_names;
         std::string state_update_capture_count{Defaults::StateUpdateCaptureCountName};  // Per-sequence capture count
         std::string state_update_active{Defaults::StateUpdateActiveName};               // Capture enable flag
+        // Deferred state updates (optional): per-sequence pending transition count, plus per-layer
+        // inputs that feed back the previous step's captured conv values / recurrent capsules.
+        std::string state_update_pending_count;
+        std::string past_state_update_conv_value_names;
+        std::string past_state_update_recurrent_capsule_names;
 
         // Last hidden-state input (e.g. the MTP head consumes the main model's hidden state).
         // Empty unless the model graph takes a hidden_states input.
@@ -675,6 +709,7 @@ struct Config {
 
         // Parakeet TDT decoder (prediction network) extra inputs
         std::string targets_length;
+        std::string tree_parent_ids;
       } inputs;
 
       struct Outputs {
@@ -797,29 +832,42 @@ struct Config {
     } mtp;
 
     // Qwen3.8-Flash CUDA-graph decode stack with a built-in MTP(1) self-speculative loop
-    // (model.type "qwen38_flash_graph", served by the Engine). The target session is model.decoder; the head sessions,
+    // (model.type "qwen4_graph", served by the Engine). The target session is model.decoder; the head sessions,
     // the CUDA data-plane library and the PLE table are described here. All paths are relative to the model folder.
-    struct Qwen38Graph {
+    struct Qwen4Graph {
       struct Head {
         std::string filename_s1;  // S=1 draft graph
         std::string filename_s2;  // S=2 refeed graph
         std::optional<SessionOptions> session_options;
       } head;
 
-      std::string plane_library;  // optional libqwen38_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
+      std::string plane_library;  // optional libqwen4_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
       std::string ple_table;      // description of the host-registered FP8 PLE shards
+
+      // Optional two-GPU pipeline execution: "d0,d1" (e.g. "1,0" runs stage 0 on GPU 1 and stage 1 on GPU 0) or "auto".
+      std::string pipeline_devices;
+      // Optional multi-GPU parallel execution (2..8 GPUs): "d0,d1[,d2,...]" (e.g. "0,1" or "0,1,2,3") or "auto".
+      // `d0` hosts the dense backbone + KV/GDN + lm_head + dflash2 + Tier-0 MoE; `d1..dN` co-execute disjoint
+      // Tier-1..N MoE experts and parallel prefill wave streaming simultaneously across all layers.
+      std::string parallel_devices;
+      int split_layer{0};  // 0 selects dynamic VRAM-proportional / profile-guided split; 1..L-1 forces a cut
 
       int kv_capacity{33028};
 
       bool warmup{true};  // Capture graphs at model creation and before use on a new Engine thread
 
+      // With expert offload, the acceptance feedback caps the verify rows of the next decode cycle at the accepted length
+      // plus this margin (two more when the cycle accepted every row it computed); 0 turns the feedback off. Unset:
+      // ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN, else off with the automatic row floor and 2 with a fixed one.
+      std::optional<int> verify_active_rows_margin;
+
       // Concurrent request slots of the Engine-hosted decode device, in [1, kMaxBatchSize]. Values above 1 need the fold
-      // stack with unified fast prefill (see ValidateQwen38MultiSlotConfig).
+      // stack with unified fast prefill (see ValidateQwen4MultiSlotConfig).
       static constexpr int kMaxBatchSize{8};
       int max_batch_size{1};
       // Set when engine.dynamic_batching resolved to one slot and was cleared for the static Engine path, so
-      // ResolveQwen38MaxBatchSize preserves that authoritative single-slot choice over model.qwen38_graph.max_batch_size,
-      // search.batch_size, and ORT_QWEN38_MAX_BATCH_SIZE.
+      // ResolveQwen4MaxBatchSize preserves that authoritative single-slot choice over model.qwen4_graph.max_batch_size,
+      // search.batch_size, and ORT_QWEN4_MAX_BATCH_SIZE.
       std::optional<int> resolved_max_batch_size;
 
       struct Mtp {
@@ -844,13 +892,17 @@ struct Config {
       // Engine step (an even number, so S=2 pairs stay aligned). With `enabled` it is ingested by the dense chunked
       // prefill session, `chunk` tokens per call, and its state is handed over to the packed decode state + a batched
       // KV-only head prefill. The dense/head_kv/decode sessions share one device copy of every identical initializer
-      // (weights_pool, written by the package builders in tools/qwen38_graph/, e.g. build_package_engine_v12b.py).
+      // (weights_pool, written by the package builders in tools/qwen4_graph/, e.g. build_package_engine_v12b.py).
       // `chunk` 0 selects the default of the path in use: 2048 tokens per step, 8192 per dense chunk.
       struct Prefill {
         bool enabled{false};
         int chunk{0};
-        std::string weights_pool;  // text manifest of the shared initializers (qwen38_weights_pool 1)
-        std::string constants;     // text index + binary of the QSA hand-off constants (qwen38_qsa_consts 1)
+        // Optional upper bound on the fast-prefill chunk (unified or separate dense/head-KV sessions). When unset, unified
+        // prefill defaults to 2048 under elastic MoE offload, 4096 when kv_capacity > 65536, and 8192 otherwise, and
+        // separate prefill is bounded only by kv_capacity. Can be overridden per runtime profile.
+        std::optional<int> max_chunk;
+        std::string weights_pool;  // text manifest of the shared initializers (qwen4_weights_pool 1)
+        std::string constants;     // text index + binary of the QSA hand-off constants (qwen4_qsa_consts 1)
         struct Model {
           std::string filename;
           std::optional<SessionOptions> session_options;
@@ -861,7 +913,7 @@ struct Config {
       bool IsConfigured() const noexcept {
         return !head.filename_s1.empty() || !fold.head_r2.filename.empty() || fold.enabled;
       }
-    } qwen38_graph;
+    } qwen4_graph;
 
     // DFlash 2/DSpark block-drafter metadata. Unlike MTP the drafter is not decoder-shaped: it
     // reads the main model's auxiliary hidden states, predicts a whole block of tokens at once,
@@ -870,6 +922,7 @@ struct Config {
     struct Dflash2 {
       std::string filename;  // e.g. "dflash2.onnx"
       bool is_dspark{};      // True when parsed from the model.dspark alias.
+      bool is_ubtree{};      // True when parsed from the model.ubtree alias or tree_budget > 0.
       std::optional<bool> configured_alias_is_dspark;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
@@ -880,10 +933,24 @@ struct Config {
       int num_key_value_heads{};
       int head_size{};
       int block_size{};        // Query rows per request.
-      int num_draft_tokens{};  // DFlash 2: block_size - 1; DSpark: block_size.
+      int num_draft_tokens{};  // DFlash 2 / UBTree: block_size - 1; DSpark: block_size.
       int selector_top_k{};
       int mask_token_id{};
       int sliding_window{-1};
+      int tree_budget{0};               // Non-root UBTree verification nodes (0 = linear lattice walk).
+      int tree_budget_multibatch{0};    // Optional smaller tree_budget when active batch > 1.
+      int tree_budget_long_context{0};  // Optional tree_budget cap at long context (>= 16K); 0 = auto.
+      int supertree_width{12};          // UBTree beam width per depth.
+      float tree_depth_bonus{0.0f};     // Non-positive UBTree depth bonus.
+      float tree_temperature{1.0f};     // Divides the edge scores that rank UBTree paths (> 1 widens the tree).
+      // A sampled UBTree node's last child is drawn from the tail of its row at the turn's temperature times this.
+      float tree_tail_temperature{1.0f};
+      // Adaptive UBTree size (0 = off): a single request verifies its tree_budget-node tree only when the drafter
+      // expects it to yield more tokens per round than its best adaptive_tree_budget nodes by more than
+      // adaptive_tree_cost_ratio (> 0), the round cost of the full tree relative to the smaller one, times a margin;
+      // otherwise the smaller tree.
+      int adaptive_tree_budget{0};
+      float adaptive_tree_cost_ratio{0.0f};
       // How a sampled (non-greedy) turn drafts. Greedy turns always walk the lattice greedily.
       enum class SampledProposal {
         None,         // Sampled turns decode without block drafts.
@@ -961,6 +1028,9 @@ struct Config {
   } search;
 
   struct Speculative {
+    static constexpr int kMaxDraftTokens = 31;
+    // Standalone draft-model and n-gram strategies verify at most this many drafts per round.
+    static constexpr int kMaxStandaloneDraftTokens = 16;
     // Fixed proposal width when min_adaptive_k is 0. Four conservatively amortizes target
     // verification without excessive draft work; the best value depends on acceptance and EP cost.
     int max_draft_tokens{4};
@@ -1030,7 +1100,14 @@ struct Config {
     struct Overlay {
       struct Model {
         std::optional<std::string> decoder_filename;
+        std::optional<std::string> embedding_filename;
+        std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
+        std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
+        struct Qwen4GraphPrefill {
+          std::optional<int> chunk;
+          std::optional<int> max_chunk;
+        } qwen4_graph_prefill;
       } model;
 
       struct DynamicBatching {
@@ -1084,6 +1161,7 @@ void SetSearchNumber(Config::Search& search, std::string_view name, double value
 void SetSearchBool(Config::Search& search, std::string_view name, bool value);
 void SetSpeculativeNumber(Config::Speculative& speculative, std::string_view name, double value);
 void SetSpeculativeBool(Config::Speculative& speculative, std::string_view name, bool value);
+void ValidateStandaloneSpeculativeWidths(const Config::Model& model, const Config::Speculative& speculative);
 // Build the decoder-model view used to run model.mtp as an internal session. The projection keeps
 // the main model's device, batching and paged-attention contract, but replaces model-specific
 // decoder state with the single MTP attention layer.
@@ -1122,6 +1200,14 @@ void WarnOnClampedDraftWidth(const Config& config);
 // "CUDAExecutionProvider") to the canonical dispatch-table name; unknown names pass through.
 std::string_view NormalizeProviderName(std::string_view name);
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options);
+// A conservative count of successful runs per annotation to exclude from steady-state timing.
+size_t GraphTimingWarmupRuns(const Config::SessionOptions& session_options);
+// Makes the cuda provider option enable_cuda_graph follow the last ep.cuda.enable_cuda_graph config entry, the value
+// IsGraphCaptureEnabled honors. The provider-bridge CUDA EP reads only the provider option, and only when it is
+// appended. Returns true if an option changed.
+bool SyncCudaGraphProviderOption(Config::SessionOptions& session_options);
+// The cuda provider option enable_cuda_graph, or nullopt when no cuda provider options set it.
+std::optional<std::string> GetCudaGraphProviderOption(const Config::SessionOptions& session_options);
 bool IsMultiProfileEnabled(const Config::SessionOptions& session_options);
 
 void SetDecoderProviderOptionsHardwareDeviceType(Config& config, std::string_view provider_name, std::string_view hardware_device_type);

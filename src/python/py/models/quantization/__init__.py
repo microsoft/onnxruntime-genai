@@ -8,6 +8,7 @@ from .quant_config import (
     QuantConfig,
     default_io_dtype,
     desugar_algo_config,
+    kv_cache_calibration_factor,
     resolve_dtype,
 )
 
@@ -18,5 +19,6 @@ __all__ = [
     "QuantConfig",
     "default_io_dtype",
     "desugar_algo_config",
+    "kv_cache_calibration_factor",
     "resolve_dtype",
 ]

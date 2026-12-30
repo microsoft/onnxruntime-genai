@@ -14,7 +14,7 @@ The runtime computes the log-mel input itself (128 mel bands, a 400-sample windo
 
 ## 1. Set up
 
-onnxruntime-genai 0.19.0 and earlier cannot load `lfm3_audio` models. Until the next release, build the Python package from this repository ([build instructions](https://onnxruntime.ai/docs/genai/howto/build-from-source.html)) and install the wheel it writes.
+onnxruntime-genai 0.20.0 and earlier cannot load `lfm3_audio` models. Until the next release, build the Python package from this repository ([build instructions](https://onnxruntime.ai/docs/genai/howto/build-from-source.html)) and install the wheel it writes.
 
 ```bash
 python3 -m venv lfm3-audio-venv
@@ -101,6 +101,7 @@ Audio files are decoded by onnxruntime-extensions (WAV, FLAC, MP3), mixed down t
 - MP3 files that start with an ID3 tag. The audio decoder does not recognize them; remove the tag or convert the file.
 - Execution providers other than CPU, CUDA and WebGPU, `use_paged_attention=true` and `adapter_path`. The builder refuses them.
 - Graph capture on WebGPU. ONNX Runtime refuses it for the LFM3 decoder, which keeps 6 attention-mask nodes and `/model/last_real_token/Cast` on the CPU.
-- Window-sized caches. Every attention layer, the sliding-window ones included, keeps a KV cache of `search.max_length` tokens, so set `search.max_length` to the length you need.
+- Window-sized caches on WebGPU. There every attention layer keeps a KV cache of `search.max_length` tokens. On CPU and CUDA the 5 sliding-window layers keep only their 256-token window. On every provider the 6 full-attention layers keep `search.max_length` tokens, so set `search.max_length` to the length you need.
+- CUDA graph capture with window-sized caches. Turning on the CUDA provider's `enable_cuda_graph` option for a default export fails when the generator is created. Export with `enable_cuda_graph=true` instead: every attention layer then keeps `search.max_length` tokens.
 
 On WebGPU, fp16 decoders drift from PyTorch: on 10 prompts, 8 or 9 greedy answers matched PyTorch's with fp16, depending on the torch version that built the export, and all 10 with fp32. LFM3 text models drift the same way.

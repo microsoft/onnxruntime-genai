@@ -34,12 +34,7 @@ struct DefaultKeyValueCacheBase : KeyValueCache {
   auto& GetPresents() { return presents_; }
 
  protected:
-  template <typename ScoreType>
   void PickPastState(DeviceSpan<int32_t> beam_indices, int index);
-  void PickPastState(DeviceSpan<int32_t> beam_indices, int index);
-
-  template <typename T>
-  void RewindPastTensorsTo(size_t index);
 
   DeviceInterface& Device() { return *model_.p_device_kvcache_; }
   Ort::Allocator& Allocator() { return model_.p_device_kvcache_->GetAllocator(); }
@@ -65,7 +60,7 @@ struct DefaultKeyValueCacheBase : KeyValueCache {
   // Only the most recent windowed_cache_size_ positions of those layers are retained, which bounds
   // how far RewindTo can go back.
   int windowed_cache_size_{0};
-  int current_length_{0};  // Total sequence length seen by the most recent Update()
+  int current_length_{0};  // Current logical sequence length.
 
   std::unique_ptr<OrtValue> empty_past_;
   std::vector<std::unique_ptr<OrtValue>> empty_pasts_;  // Per-layer empty past tensors (for varying head_dim)

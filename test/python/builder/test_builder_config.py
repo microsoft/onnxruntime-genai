@@ -1649,6 +1649,118 @@ def test_runtime_adds_config_only_profile():
     assert updated["engine"]["dynamic_batching"]["num_blocks"] == 800
 
 
+@pytest.mark.parametrize("component", ["embedding", "dflash2"])
+def test_runtime_profile_accepts_component_filename_only(component):
+    generated = {"model": {component: {"filename": "base.onnx"}}}
+    profile = {
+        "id": "precision",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": "variant.onnx"}}},
+    }
+    updated = apply_runtime_config(generated, {"runtime_profiles": [profile]})
+    assert updated["runtime_profiles"] == [profile]
+    assert updated["model"][component]["filename"] == "base.onnx"
+
+
+@pytest.mark.parametrize("component", ["embedding", "dflash2"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"filename": ""},
+        {"filename": None},
+        {"filename": 1},
+        {"filename": "variant.onnx", "num_hidden_layers": 5},
+    ],
+)
+def test_runtime_profile_rejects_invalid_component_filename_override(component, options):
+    profile = {
+        "id": "precision",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: options}},
+    }
+    with pytest.raises(ValueError):
+        apply_runtime_config({"model": {}}, {"runtime_profiles": [profile]})
+
+
+@pytest.mark.parametrize("component", ["decoder", "embedding", "dflash2"])
+def test_runtime_profile_rejects_filename_for_absent_component(component):
+    profile = {
+        "id": "missing",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": "variant.onnx"}}},
+    }
+    with pytest.raises(ValueError, match="absent model component"):
+        apply_runtime_config({"model": {}}, {"runtime_profiles": [profile]})
+
+
+@pytest.mark.parametrize("component", ["decoder", "embedding", "dflash2"])
+@pytest.mark.parametrize("filename", ["../outside.onnx", "sub/../outside.onnx", "/absolute.onnx",
+                                       r"..\outside.onnx", r"C:\absolute.onnx", r"C:relative.onnx",
+                                       r"\\server\share\model.onnx"])
+def test_runtime_profile_rejects_non_package_relative_filename(component, filename):
+    generated = {"model": {component: {"filename": "base.onnx"}}}
+    profile = {
+        "id": "bad-path",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": filename}}},
+    }
+    with pytest.raises(ValueError, match="package-relative"):
+        apply_runtime_config(generated, {"runtime_profiles": [profile]})
+
+
+@pytest.mark.parametrize("component", ["decoder", "embedding", "dflash2"])
+@pytest.mark.parametrize("filename", ["variants/model.onnx", r"variants\model.onnx"])
+def test_runtime_profile_accepts_package_subdirectories(component, filename):
+    generated = {"model": {component: {"filename": "base.onnx"}}}
+    profile = {
+        "id": "subdir",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": filename}}},
+    }
+    assert apply_runtime_config(generated, {"runtime_profiles": [profile]})["runtime_profiles"] == [profile]
+
+
+def _qwen38_prefill_profile(prefill):
+    return {
+        "id": "consumer-gpu-32gb",
+        "eligibility": {"minimum_total_device_memory_bytes": 30000000000},
+        "overlay": {"model": {"qwen38_graph": {"prefill": prefill}}},
+    }
+
+
+@pytest.mark.parametrize("prefill", [{"chunk": 4096, "max_chunk": 4096}, {"chunk": 0, "max_chunk": 2**31 - 1}])
+def test_runtime_profile_accepts_qwen38_prefill_chunk_overlay(prefill):
+    generated = {"model": {"type": "qwen38_flash_graph"}}
+    profile = _qwen38_prefill_profile(prefill)
+    assert apply_runtime_config(generated, {"runtime_profiles": [profile]})["runtime_profiles"] == [profile]
+
+
+@pytest.mark.parametrize(
+    ("prefill", "field"),
+    [
+        ({"max_chunk": 0}, "max_chunk"),
+        ({"max_chunk": -1}, "max_chunk"),
+        ({"max_chunk": 2**31}, "max_chunk"),
+        ({"max_chunk": True}, "max_chunk"),
+        ({"max_chunk": 4096.0}, "max_chunk"),
+        ({"chunk": -1}, "chunk"),
+        ({"chunk": 2**31}, "chunk"),
+        ({"min_chunk": 1}, "min_chunk"),
+    ],
+)
+def test_runtime_profile_rejects_qwen38_prefill_chunk_outside_int32(prefill, field):
+    with pytest.raises(ValueError, match=field):
+        apply_runtime_config(
+            {"model": {"type": "qwen38_flash_graph"}}, {"runtime_profiles": [_qwen38_prefill_profile(prefill)]}
+        )
+
+
+@pytest.mark.parametrize("model", [{"type": "qwen3"}, {"type": "llama"}, {}])
+def test_runtime_profile_rejects_qwen38_overlay_for_other_model_types(model):
+    with pytest.raises(ValueError, match="applies only to model.type 'qwen4_graph'"):
+        apply_runtime_config({"model": model}, {"runtime_profiles": [_qwen38_prefill_profile({"max_chunk": 4096})]})
+
+
 def test_runtime_profiles_accept_disjoint_integrated_and_discrete_conditions():
     generated = {"model": {"decoder": {}}, "engine": {"dynamic_batching": {"num_blocks": 32}}}
     profiles = [
@@ -1988,6 +2100,17 @@ def test_runtime_rejects_invalid_snapshot_byte_limits(in_profile, tier, invalid)
         ({"decoder": {}, "dflash2": {"num_draft_tokens": 4}}, 4, None),
         ({"decoder": {"state_update_capacity": 3}, "dspark": {"num_draft_tokens": 7}}, 3, None),
         ({"decoder": {}, "mtp": {}}, 16, None),
+        ({"decoder": {"state_update_capacity": 32}, "dflash2": {"num_draft_tokens": 7, "tree_budget": 31}}, 31, None),
+        (
+            {"decoder": {"state_update_capacity": 31}, "ubtree": {"num_draft_tokens": 7, "tree_budget": 31}},
+            31,
+            "exported drafter/state capacity",
+        ),
+        (
+            {"decoder": {}, "ubtree": {"num_draft_tokens": 7, "tree_budget": 15}},
+            16,
+            "exported drafter/state capacity",
+        ),
     ],
 )
 def test_runtime_draft_capacity_validation_is_shared_with_profiles(in_profile, model, max_draft_tokens, error):
@@ -2061,10 +2184,10 @@ def test_runtime_adds_speculative_config_for_exported_drafter():
     assert updated["speculative"] == {"max_draft_tokens": 7}
 
 
-@pytest.mark.parametrize("value", [True, 0, 17, 1.5, "4"])
+@pytest.mark.parametrize("value", [True, 0, 32, 1.5, "4"])
 def test_runtime_rejects_invalid_max_draft_tokens(value):
     generated = {"model": {"decoder": {}}, "speculative": {"max_draft_tokens": 4}}
-    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 16"):
+    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 31"):
         apply_runtime_config(generated, {"speculative": {"max_draft_tokens": value}})
 
 

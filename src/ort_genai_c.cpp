@@ -12,6 +12,7 @@
 #include "ort_genai_c.h"
 #include "generator/generators.h"
 #include "models/model.h"
+#include "models/session_options.h"
 #include "constrained_logits_processor.h"
 #include "runtime_settings.h"
 #include "search.h"
@@ -319,6 +320,24 @@ OgaResult* OGA_API_CALL OgaLoadImages(const OgaStringArray* image_paths, OgaImag
 OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const size_t* image_data_sizes, size_t count, OgaImages** images) {
   OGA_TRY
   *images = ReturnUnique<OgaImages>(Generators::LoadImagesFromBuffers(std::span<const void*>(image_data, count), std::span<const size_t>(image_data_sizes, count)));
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                const uint32_t* widths, const uint32_t* heights,
+                                                const size_t* row_strides, size_t count, const char* pixel_format,
+                                                OgaImages** images) {
+  OGA_TRY
+  if (!images)
+    throw std::invalid_argument("images must not be null");
+  *images = nullptr;
+  if (!pixel_data || !pixel_data_sizes || !widths || !heights || !row_strides)
+    throw std::invalid_argument("Pixel data, sizes, widths, heights and row strides must not be null");
+  // Extensions checks the format name with the rest of the input.
+  *images = ReturnUnique<OgaImages>(Generators::LoadImagesFromPixels(
+      {pixel_data, count}, {pixel_data_sizes, count}, {widths, count}, {heights, count}, {row_strides, count},
+      pixel_format));
   return nullptr;
   OGA_CATCH
 }
@@ -786,19 +805,46 @@ OgaResult* OGA_API_CALL OgaGenerator_SetInputs(OgaGenerator* generator, const Og
 
 OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequences(OgaGenerator* generator, const OgaSequences* sequences) {
   OGA_TRY
-
-  if (sequences->empty()) {
+  if (!generator) {
+    throw std::runtime_error("generator is null");
+  }
+  if (!sequences || sequences->empty()) {
     throw std::runtime_error("input sequences are empty");
-  } else if (sequences->size() != generator->state_->params_->search.batch_size) {
+  } else if (sequences->size() != static_cast<size_t>(generator->state_->params_->search.batch_size)) {
     throw std::runtime_error("input sequences count does not match batch size");
   }
   std::vector<std::span<const int32_t>> span_sequences;
+  span_sequences.reserve(sequences->size());
   for (size_t i = 0; i < sequences->size(); i++) {
     span_sequences.emplace_back((*sequences)[i]);
   }
 
-  auto input_ids = Generators::PadInputs(span_sequences, generator->model_->config_->model.pad_token_id);
-  generator->AppendTokens(input_ids);
+  generator->AppendTokenSequences(span_sequences);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequencesWithLengths(
+    OgaGenerator* generator, const OgaSequences* sequences,
+    const size_t* valid_lengths, size_t valid_lengths_count) {
+  OGA_TRY
+  if (!generator) {
+    throw std::runtime_error("generator is null");
+  }
+  if (!sequences || sequences->empty()) {
+    throw std::runtime_error("input sequences are empty");
+  }
+  if (valid_lengths_count != 0 && !valid_lengths) {
+    throw std::runtime_error("valid_lengths is null");
+  }
+  std::vector<std::span<const int32_t>> span_sequences;
+  span_sequences.reserve(sequences->size());
+  for (size_t i = 0; i < sequences->size(); i++) {
+    span_sequences.emplace_back((*sequences)[i]);
+  }
+
+  generator->AppendTokenSequences(
+      span_sequences, std::span<const size_t>{valid_lengths, valid_lengths_count});
   return nullptr;
   OGA_CATCH
 }
@@ -1011,6 +1057,12 @@ OgaResult* OGA_API_CALL OgaSpeculativeStatsGetCount(
     *value = stats->dflash2_disables;
   else if (key == "dflash2_admission_misses")
     *value = stats->dflash2_admission_misses;
+  else if (key == "dflash2_adaptive_width_2")
+    *value = stats->dflash2_adaptive_width_2;
+  else if (key == "dflash2_adaptive_width_4")
+    *value = stats->dflash2_adaptive_width_4;
+  else if (key == "dflash2_adaptive_width_7")
+    *value = stats->dflash2_adaptive_width_7;
   else if (key == "full_accept_rounds")
     *value = stats->full_accept_rounds;
   else if (key == "partial_accept_rounds")
@@ -1739,9 +1791,10 @@ OgaResult* OgaEngineRun(
     throw std::runtime_error(
         "Cannot use an Engine event Buffer after its Engine has been destroyed.");
   }
-  bound_engine->ValidateOwnerThread();
+  bound_engine->ValidateRunAllowed();
   buffer->Invalidate();
-  buffer->count = bound_engine->Run(buffer->events);
+  // Run publishes the count before it logs deferred warnings, so log callbacks can read the events.
+  bound_engine->Run(buffer->events, &buffer->count);
   return nullptr;
   OGA_CATCH
 }
@@ -2161,6 +2214,7 @@ OGA_TURN_SCALAR_SETTER(
 OGA_TURN_SCALAR_SETTER(
     OgaTurnOptionsSetNoRepeatNgramSize, int32_t, no_repeat_ngram_size)
 OGA_TURN_SCALAR_SETTER(OgaTurnOptionsSetSeed, uint64_t, seed)
+OGA_TURN_SCALAR_SETTER(OgaTurnOptionsSetGuidanceFastForward, bool, guidance_fast_forward)
 
 #undef OGA_TURN_SCALAR_SETTER
 
@@ -2247,6 +2301,7 @@ OgaResult* OgaTurnOptionsClearGuidance(OgaTurnOptions* options) {
   options->guidance_type.clear();
   options->guidance_data.clear();
   options->delimited_guidance.reset();
+  options->guidance_fast_forward = false;
   return nullptr;
   OGA_CATCH
 }
@@ -2443,7 +2498,9 @@ void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_n
 #endif
 
 void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name) {
-  Ort::UnregisterExecutionProviderLibrary(&(Generators::GetOrtEnv()), registration_name);
+  // ONNX Runtime requires every session on a library to be gone before it is unregistered, so the provider that keeps
+  // sessions on it first releases them (or throws, leaving the library registered, while they are still in use).
+  Generators::UnregisterExecutionProviderLibrary(registration_name);
 }
 
 OgaResult* OGA_API_CALL OgaCreateStreamingProcessor(OgaModel* model, OgaStreamingProcessor** out) {

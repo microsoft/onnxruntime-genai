@@ -23,11 +23,19 @@ void CheckWindowedKvCacheRewind(int windowed_cache_size, int current_length, siz
 struct WindowedKeyValueCache : KeyValueCache {
   WindowedKeyValueCache(State& state);
 
+  static void ValidateModel(const Model& model);
+
   void Add() override;
 
   void Update(DeviceSpan<int32_t> beam_indices, int current_length) override;
 
   bool IsPartialUpdateSupported() const override { return true; }
+
+  void Prepare(DeviceSpan<int32_t> beam_indices, int total_length, size_t next_kv_width) override;
+
+  void OnRunComplete() override;
+
+  void CommitLayers(std::span<const size_t> layer_indices, size_t next_kv_width) override;
 
   void PartialUpdate(DeviceSpan<int32_t> beam_indices, int total_length,
                      std::span<const size_t> layer_indices_to_update) override;
@@ -40,10 +48,8 @@ struct WindowedKeyValueCache : KeyValueCache {
   using CacheTensorShape = std::array<int64_t, 4>;
 
   struct LayerState {
-    size_t window_index{0};
     size_t window_size{};
-    size_t num_windows{};
-    bool is_first_update{true};
+    bool has_uncommitted_output{false};
 
     CacheTensorShape key_cache_shape_in{}, key_cache_shape_out{};
     CacheTensorShape value_cache_shape_in{}, value_cache_shape_out{};
@@ -56,9 +62,7 @@ struct WindowedKeyValueCache : KeyValueCache {
                                                            const CacheTensorShape& initial_value_cache_shape_in,
                                                            const CacheTensorShape& initial_value_cache_shape_out);
 
-  void SlideLayer(size_t layer_idx);
-  void TransitionLayerToTokenGeneration(size_t layer_idx);
-  void UpdateLayer(DeviceSpan<int32_t> beam_indices, int total_length, size_t layer_idx);
+  void PrepareLayer(size_t layer_idx, size_t next_kv_width);
 
   DeviceInterface& Device() { return *model_.p_device_kvcache_; }
   Ort::Allocator& Allocator() { return model_.p_device_kvcache_->GetAllocator(); }
@@ -70,10 +74,12 @@ struct WindowedKeyValueCache : KeyValueCache {
   State& state_;
   const Model& model_{state_.model_};
   const size_t layer_count_;
+  size_t configured_window_size_{};
 
   std::vector<LayerState> per_layer_states_;
 
   size_t input_index_{~0U}, output_index_{~0U};
+  int last_legacy_update_length_{0};
 
   ONNXTensorElementDataType type_;
 

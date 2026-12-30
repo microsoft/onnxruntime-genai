@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -46,6 +47,7 @@ enum class PyEngineErrorCode : uint32_t {
   RequestUnserviceable = OgaErrorCode_RequestUnserviceable,
   EngineContractFailure = OgaErrorCode_EngineContractFailure,
   EngineExecutionFailure = OgaErrorCode_EngineExecutionFailure,
+  GuidanceDeadEnd = OgaErrorCode_GuidanceDeadEnd,
 };
 
 // If a parameter to a C++ function is an array of float16, this type will let pybind11::array_t<Ort::Float16_t> map to numpy's float16 format
@@ -88,6 +90,14 @@ pybind11::array_t<T> ToPython(std::span<T> v) {
 }
 
 ONNXTensorElementDataType ToTensorType(const pybind11::dtype& type) {
+  // NumPy's int, long, and long long can have distinct type numbers despite sharing a width.
+  const char kind = type.kind();
+  if (kind == 'i' || kind == 'u') {
+    if (type.itemsize() == sizeof(int32_t))
+      return kind == 'i' ? Ort::TypeToTensorType<int32_t> : Ort::TypeToTensorType<uint32_t>;
+    if (type.itemsize() == sizeof(int64_t))
+      return kind == 'i' ? Ort::TypeToTensorType<int64_t> : Ort::TypeToTensorType<uint64_t>;
+  }
   switch (type.num()) {
     case pybind11::detail::npy_api::NPY_BOOL_:
       return Ort::TypeToTensorType<bool>;
@@ -99,14 +109,6 @@ ONNXTensorElementDataType ToTensorType(const pybind11::dtype& type) {
       return Ort::TypeToTensorType<uint16_t>;
     case pybind11::detail::npy_api::NPY_INT16_:
       return Ort::TypeToTensorType<int16_t>;
-    case pybind11::detail::npy_api::NPY_UINT32_:
-      return Ort::TypeToTensorType<uint32_t>;
-    case pybind11::detail::npy_api::NPY_INT32_:
-      return Ort::TypeToTensorType<int32_t>;
-    case pybind11::detail::npy_api::NPY_UINT64_:
-      return Ort::TypeToTensorType<uint64_t>;
-    case pybind11::detail::npy_api::NPY_INT64_:
-      return Ort::TypeToTensorType<int64_t>;
     case 23 /*NPY_FLOAT16*/:
       return Ort::TypeToTensorType<Ort::Float16_t>;
     case pybind11::detail::npy_api::NPY_FLOAT_:
@@ -294,6 +296,7 @@ pybind11::dict ToSpeculativeStatsDict(const OgaSpeculativeStats& stats) {
                           "adaptive_k_probes", "cooldown_entries", "cooldown_steps",
                           "cooldown_remaining", "standard_fallback_steps", "mtp_failures",
                           "dflash2_failures", "dflash2_disables", "dflash2_admission_misses",
+                          "dflash2_adaptive_width_2", "dflash2_adaptive_width_4", "dflash2_adaptive_width_7",
                           "full_accept_rounds", "partial_accept_rounds", "zero_accept_rounds",
                           "target_verify_forward_passes", "target_reanchor_forward_passes",
                           "target_reconciliation_forward_passes", "ngram_lookup_hits",
@@ -519,6 +522,71 @@ void SetLogCallback(std::optional<const pybind11::function> callback) {
   } else {
     Oga::SetLogCallback(nullptr);
   }
+}
+
+std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arguments, const std::string& format) {
+  // The limits OgaLoadImagesFromPixels documents. They're checked here as well, for every array, before any view
+  // is copied: a broadcast view can describe far more pixels than it stores.
+  constexpr size_t kMaxSide = 16384;
+  constexpr size_t kMaxPixels = 100'000'000;
+  constexpr size_t kMaxBatchBytes = size_t{512} * 1024 * 1024;  // of RGB
+
+  // The channel count shapes are checked against; OgaLoadImagesFromPixels takes the name itself.
+  size_t channels = 4;
+  if (format == "RGB8") {
+    channels = 3;
+  } else if (format != "RGBA8" && format != "BGRA8") {
+    throw std::invalid_argument("format must be RGB8, RGBA8 or BGRA8.");
+  }
+  if (arguments.size() == 0)
+    throw std::invalid_argument("No images provided.");
+
+  std::vector<pybind11::array> arrays;
+  arrays.reserve(arguments.size());
+  size_t batch_bytes = 0;
+  for (auto object : arguments) {
+    if (!pybind11::isinstance<pybind11::array>(object))
+      throw pybind11::type_error("Pixels must be NumPy arrays.");
+    auto array = pybind11::reinterpret_borrow<pybind11::array>(object);
+    if (array.dtype().kind() != 'u' || array.dtype().itemsize() != 1)
+      throw pybind11::type_error("Pixels must have dtype uint8.");
+    if (array.ndim() != 3 || array.shape(2) != static_cast<pybind11::ssize_t>(channels))
+      throw std::invalid_argument("Pixels must have shape (height, width, " + std::to_string(channels) + ") for " +
+                                  format + ".");
+    const auto height = static_cast<size_t>(array.shape(0));
+    const auto width = static_cast<size_t>(array.shape(1));
+    if (height == 0 || width == 0 || height > kMaxSide || width > kMaxSide || height * width > kMaxPixels)
+      throw std::invalid_argument("Each image must be 1 to 16384 pixels per side, with at most 100 million pixels.");
+    batch_bytes += height * width * 3;
+    if (batch_bytes > kMaxBatchBytes)
+      throw std::invalid_argument("The images exceed 512 MiB of RGB pixels.");
+    arrays.push_back(std::move(array));
+  }
+
+  std::vector<const void*> data;
+  std::vector<size_t> sizes, row_strides;
+  std::vector<uint32_t> widths, heights;
+  for (auto& array : arrays) {
+    const auto height = static_cast<size_t>(array.shape(0));
+    const auto width = static_cast<size_t>(array.shape(1));
+    const size_t row_bytes = width * channels;
+    // Pixels and channels must be packed, rows can be padded. Strides of size 1 axes don't matter.
+    const bool packed = array.strides(2) == 1 &&
+                        (width == 1 || array.strides(1) == static_cast<pybind11::ssize_t>(channels)) &&
+                        (height == 1 || array.strides(0) >= static_cast<pybind11::ssize_t>(row_bytes));
+    if (!packed && !(array = pybind11::array::ensure(array, pybind11::array::c_style)))
+      throw std::invalid_argument("Pixels can't be copied to a C contiguous array.");
+    const size_t row_stride = height == 1 ? row_bytes : static_cast<size_t>(array.strides(0));
+    if (height > 1 && row_stride > (std::numeric_limits<size_t>::max() - row_bytes) / (height - 1))
+      throw std::invalid_argument("Pixel buffer size overflows size_t.");
+    data.push_back(array.data());
+    sizes.push_back((height - 1) * row_stride + row_bytes);
+    widths.push_back(static_cast<uint32_t>(width));
+    heights.push_back(static_cast<uint32_t>(height));
+    row_strides.push_back(row_stride);
+  }
+  return OgaImages::LoadFromPixels(data.data(), sizes.data(), widths.data(), heights.data(), row_strides.data(),
+                                   data.size(), format.c_str());
 }
 
 PYBIND11_MODULE(onnxruntime_genai, m) {
@@ -813,7 +881,11 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
         }
 
         return OgaImages::Load(image_raw_data.data(), image_sizes.data(), image_raw_data.size());
-      });
+      })
+      .def_static("from_pixels", &ImagesFromPixels, pybind11::arg("format") = "RGB8",
+                  "Copy decoded images from uint8 NumPy arrays of shape (height, width, channels), top row first.\n"
+                  "format is RGB8, RGBA8 or BGRA8 for every array. Alpha is dropped, so pass straight or opaque\n"
+                  "pixels. Rows can be padded; other layouts are copied to C order first.");
 
   pybind11::class_<OgaAudios>(m, "Audios")
       .def_static("open", [](pybind11::args audio_paths) {
@@ -912,7 +984,8 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .value("RETRYABLE_EXECUTION", PyEngineErrorCode::RetryableExecution)
       .value("REQUEST_UNSERVICEABLE", PyEngineErrorCode::RequestUnserviceable)
       .value("ENGINE_CONTRACT_FAILURE", PyEngineErrorCode::EngineContractFailure)
-      .value("ENGINE_EXECUTION_FAILURE", PyEngineErrorCode::EngineExecutionFailure);
+      .value("ENGINE_EXECUTION_FAILURE", PyEngineErrorCode::EngineExecutionFailure)
+      .value("GUIDANCE_DEAD_END", PyEngineErrorCode::GuidanceDeadEnd);
 
   pybind11::enum_<PyEngineEventFlags>(m, "EngineEventFlags", pybind11::arithmetic())
       .value("NONE", PyEngineEventFlags::None)
@@ -1004,7 +1077,14 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
            "Constrains this turn's output to a grammar ('json_schema', 'regex', or "
            "'lark_grammar'), copying both strings immediately. Guidance is strictly turn-scoped: a "
            "following turn that sets none is unguided.")
-      .def("clear_guidance", &OgaTurnOptions::ClearGuidance, "Removes the configured grammar, so the turn is unguided.")
+      .def("set_guidance_fast_forward", &OgaTurnOptions::SetGuidanceFastForward,
+           "Lets the whole-turn grammar append the tokens it forces instead of sampling them. Off "
+           "by default: token IDs, random-number use and later values inside and after the grammar "
+           "may differ, and other requests' token gaps may grow. Only an EOS finish means the "
+           "grammar accepted the output; check the finish reason and validate the result.")
+      .def("clear_guidance", &OgaTurnOptions::ClearGuidance,
+           "Removes the configured grammar, so the turn is unguided, and turns off guidance "
+           "fast-forward.")
       .def("reset", &OgaTurnOptions::Reset, "Restores every turn option to its unset state.");
 
   pybind11::class_<OgaRequest>(m, "Request")

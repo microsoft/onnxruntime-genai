@@ -115,7 +115,7 @@ def check_node_shapes(model):
 
     A whole-graph onnx.shape_inference pass stops reporting errors after the first op it does not know, and
     builder graphs use onnxruntime-only ops from the start, so it misses shape errors onnxruntime rejects at load.
-    Constant nodes (make_constant declares them with shape []) are skipped; a node that reads a Constant is
+    Constant nodes are skipped; a node that reads a Constant is
     checked together with it. Any other input without a declared shape is an error. onnx has no schema for
     onnxruntime-only ops, so their output shapes are not checked.
     """

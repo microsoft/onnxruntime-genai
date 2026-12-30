@@ -13,8 +13,8 @@ from _builder_test_utils import load_builder_module, ort_runs_causal_conv_with_s
 from transformers import LlamaConfig
 
 base = load_builder_module("base")
-qwen = load_builder_module("qwen3_8")
-graph_module = load_builder_module("qwen3_8.graph")
+qwen = load_builder_module("qwen4")
+graph_module = load_builder_module("qwen4.graph")
 
 
 @pytest.mark.parametrize(
@@ -165,7 +165,7 @@ def test_recurrent_window_rejects_overflow_or_conflicting_capacity(window, capac
         model.validate_gated_delta_net_options(window, "cuda")
 
 
-def test_qwen38_mtp_requantization_is_rejected_before_loading():
+def test_qwen4_mtp_requantization_is_rejected_before_loading():
     from loaders.mtp import Qwen4ExpMTPModel  # noqa: PLC0415
 
     with pytest.raises(ValueError, match="checkpoint_policy=requantize"):
@@ -175,9 +175,9 @@ def test_qwen38_mtp_requantization_is_rejected_before_loading():
 @pytest.mark.parametrize("dense", [True, False])
 def test_modelopt_gate_exclusions_are_specific_to_model_family(dense):
     from models.loaders.modelopt import ModeloptModel  # noqa: PLC0415
-    from models.loaders.qwen3_8 import Qwen38ModeloptModel  # noqa: PLC0415
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
 
-    for loader, expected in ((ModeloptModel, True), (Qwen38ModeloptModel, False)):
+    for loader, expected in ((ModeloptModel, True), (Qwen4ModeloptModel, False)):
         model = loader.__new__(loader)
         model.make_dense_linear_module = lambda _: SimpleNamespace()
         model.make_tensor_module = lambda _: SimpleNamespace()
@@ -185,7 +185,7 @@ def test_modelopt_gate_exclusions_are_specific_to_model_family(dense):
         assert gate.exclude_from_quantization is expected
 
 
-def test_multimodal_qwen38_builds_decoder_and_mtp_without_blanket_restriction():
+def test_multimodal_qwen4_builds_decoder_and_mtp_without_blanket_restriction():
     model = qwen.Qwen4ExpModel.__new__(qwen.Qwen4ExpModel)
     model.text_only = False
     model.extra_options = {}
@@ -335,7 +335,7 @@ def test_sparse_mrope_only_skips_unregistered_operator(monkeypatch, missing_oper
             test_sparse_attention_mrope_keeps_height_and_width(False)
 
 
-def test_qwen38_qkv_fusion_honors_projection_packability(monkeypatch):
+def test_qwen4_qkv_fusion_honors_projection_packability(monkeypatch):
     model = qwen.Qwen4ExpTextModel.__new__(qwen.Qwen4ExpTextModel)
     model.attention_attrs = {"use_packed_matmul": True}
     calls = []

@@ -126,7 +126,7 @@ def test_qwen35_vision_export_matches_source_features(tmp_path, grid, source_mod
     config._attn_implementation = "eager"
     torch.manual_seed(7)
     visual = getattr(source, model_name)(config).eval()
-    builder = load_builder_module("qwen3_8.vision").Qwen4ExpVisionModel(config, visual, ir.DataType.FLOAT)
+    builder = load_builder_module("qwen4.vision").Qwen4ExpVisionModel(config, visual, ir.DataType.FLOAT)
     builder.save_model(str(tmp_path))
 
     patches = torch.randn(np.prod(grid), 3 * 2 * 2 * 2)
@@ -140,7 +140,7 @@ def test_qwen35_vision_export_matches_source_features(tmp_path, grid, source_mod
 
 
 def test_vision_rotary_preserves_float32_intermediates_with_float16_io():
-    vision = load_builder_module("qwen3_8.vision")
+    vision = load_builder_module("qwen4.vision")
     builder = vision.Qwen4ExpVisionModel.__new__(vision.Qwen4ExpVisionModel)
     vision.Qwen4ExpGraphModel.__init__(builder, ir.DataType.FLOAT16, "vision.onnx", "vision_rotary")
     builder.num_heads, builder.head_size = 2, 8
@@ -313,9 +313,11 @@ def test_qwen35_packed_vision_emits_pure_lookup_without_drafter(monkeypatch, tmp
         assert len(recurrent.inputs) == 11
 
 
-@pytest.mark.parametrize("exclude_embeds", [False, True])
+@pytest.mark.parametrize(("text_only", "exclude_embeds"), [(False, False), (False, True), (True, True)])
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
-def test_qwen35_export_type_distinguishes_text_from_complete_vision(monkeypatch, tmp_path, exclude_embeds, model_type):
+def test_qwen35_export_type_distinguishes_text_from_complete_vision(
+    monkeypatch, tmp_path, text_only, exclude_embeds, model_type
+):
     from models import builder as builder_module  # noqa: PLC0415
 
     config = tiny_qwen35_config()
@@ -342,35 +344,25 @@ def test_qwen35_export_type_distinguishes_text_from_complete_vision(monkeypatch,
         config_only=True,
         use_paged_attention=True,
         exclude_embeds=exclude_embeds,
+        text_only=text_only,
         hf_details={"extra_kwargs": {}, "hf_name": str(source_path), "hf_config": config},
     )
     metadata = json.loads((output_path / "genai_config.json").read_text())["model"]
-    assert metadata["type"] == (model_type if exclude_embeds else model_type + "_text")
-    assert ("vision" in metadata) == exclude_embeds
+    vision = exclude_embeds and not text_only
+    assert metadata["type"] == (model_type if vision else model_type + "_text")
+    assert ("vision" in metadata) == vision
     assert ("embedding" in metadata) == exclude_embeds
 
 
-def test_qwen35_text_only_cannot_export_packed_vision(tmp_path):
-    owner = load_builder_module("qwen3_5")
-    with pytest.raises(ValueError, match="cannot use text_only"):
-        owner.Qwen35Model(
-            tiny_qwen35_config(),
-            ir.DataType.FLOAT16,
-            ir.DataType.FLOAT16,
-            "cuda",
-            str(tmp_path),
-            {"use_paged_attention": True, "exclude_embeds": True, "text_only": True},
-        )
-
-
-@pytest.mark.parametrize("exclude_embeds", [False, True])
-def test_qwen35_mtp_remains_text_only(tmp_path, exclude_embeds):
+@pytest.mark.parametrize(("text_only", "exclude_embeds"), [(True, False), (False, True), (True, True)])
+def test_qwen35_mtp_remains_text_only(tmp_path, text_only, exclude_embeds):
     config = tiny_qwen35_config()
     config.text_config.mtp_num_hidden_layers = 1
     builder_class = load_builder_module("qwen3_5").Qwen35Model
-    options = {"use_paged_attention": True, "exclude_embeds": exclude_embeds}
+    options = {"use_paged_attention": True, "exclude_embeds": exclude_embeds, "text_only": text_only}
     if exclude_embeds:
-        with pytest.raises(ValueError, match="vision does not support MTP"):
+        mode = "with separate text embeddings" if text_only else "vision"
+        with pytest.raises(ValueError, match=f"{mode} does not support MTP"):
             builder_class(config, ir.DataType.FLOAT16, ir.DataType.FLOAT16, "cuda", str(tmp_path), options)
     else:
         builder = builder_class(config, ir.DataType.FLOAT16, ir.DataType.FLOAT16, "cuda", str(tmp_path), options)
@@ -378,7 +370,7 @@ def test_qwen35_mtp_remains_text_only(tmp_path, exclude_embeds):
 
 
 def test_qwen35_processor_download_honors_source_revision(monkeypatch, tmp_path):
-    owner = load_builder_module("qwen3_8.vision")
+    owner = load_builder_module("qwen4.vision")
     metadata = tmp_path / "preprocessor.json"
     metadata.write_text(
         json.dumps(

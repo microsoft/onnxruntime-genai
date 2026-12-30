@@ -8,10 +8,13 @@
 #include "model_type.h"
 #include "generator/generators.h"
 #include "engine/graph_annotation_ids.h"
+#include "paged_cache_graph.h"
 #include "utils.h"
 #include <map>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include "models/io/adapters.h"
 #include "models/io/extra_outputs.h"
 
@@ -25,6 +28,8 @@ void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& d
 void CheckResult(extError_t error);
 void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config);
 void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* value);
+ValidTokenRange InferPrefillValidTokenRangeFromPadId(const Model& model,
+                                                     DeviceSpan<int32_t>& next_tokens);
 void ApplySessionOptionsFromConfig(
     const Config& config,
     const Config::SessionOptions& config_session_options,
@@ -93,11 +98,25 @@ struct State {
   virtual void SetRunOption(const char* key, const char* value);
   void SetRunOptions(const Config::RunOptions& config_run_options);
   virtual void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {}
+  // Return true when the state binds named inputs instead of using SetExtraInputs.
+  // On failure, do not retain pointers to the new inputs.
+  virtual bool BindNamedInputs(const Tensor*, const std::vector<ExtraInput>&) { return false; }
 
   // Generator::AppendTokens calls DiscardNextLogits before it runs the last generated token only to bring
   // the state up to date, and StartTurn before it runs the appended tokens. Default no-op.
   virtual void DiscardNextLogits() {}
   virtual void StartTurn() {}
+  virtual bool SupportsExplicitPrefillLengths() const { return false; }
+  virtual void PreparePrefill(std::optional<ValidTokenRange> valid_range = std::nullopt) {
+    prefill_pending_ = true;
+    prefill_valid_range_ = valid_range;
+    prefill_row_valid_lengths_.clear();
+  }
+  virtual void PreparePrefillBatch(std::vector<size_t> row_valid_lengths) {
+    prefill_pending_ = true;
+    prefill_valid_range_.reset();
+    prefill_row_valid_lengths_ = std::move(row_valid_lengths);
+  }
 
   void DumpInputs();
   void DumpOutputs();
@@ -124,6 +143,9 @@ struct State {
            int graph_capture_variant = 0, OrtIoBinding* binding = nullptr);
   int GraphIdForLength(int graph_capture_length, int graph_capture_variant);
   bool first_run_{true};
+  bool prefill_pending_{false};
+  std::optional<ValidTokenRange> prefill_valid_range_{};
+  std::vector<size_t> prefill_row_valid_lengths_{};
 
   std::unique_ptr<OrtRunOptions> run_options_;
 
@@ -184,6 +206,15 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
                                             OrtSessionOptions* session_options, bool is_session_recreation = false);
 
   bool IsPruned() const;
+  bool RequestedPagedHostViews() const { return paged_host_view_config_.enabled; }
+  PagedHostViewMode RequestedPagedHostViewMode() const { return paged_host_view_config_.mode; }
+  bool HasCertifiedPagedHostViews() const { return certified_paged_host_views_; }
+  const std::string& PagedHostViewFallbackReason() const { return paged_host_view_fallback_reason_; }
+
+  // What the providers of this model's sessions keep alive for them (SetProviderSessionOptions), added as each
+  // session's options are set up. Declared first, so they are released after every other member and after a derived
+  // model's sessions and options, including when construction fails.
+  std::vector<std::shared_ptr<void>> provider_lifetimes_;
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
@@ -239,9 +270,16 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // `device`, shared by every session (of any model in the process) that names the same file range.
   void AddSharedInitializers(const std::vector<Config::Model::SharedInitializer>& initializers,
                              OrtSessionOptions& session_options, DeviceInterface& device);
-  void AddGgufInitializers(OrtSessionOptions& session_options);
+  void AddGgufInitializers(OrtSessionOptions& session_options,
+                           const std::unordered_set<std::string>* filter_onnx_names = nullptr);
+  std::unordered_map<std::string, uint64_t> GetGgufInitializerByteSizes() const;
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
+
+ private:
+  PagedHostViewConfig paged_host_view_config_{};
+  bool certified_paged_host_views_{};
+  std::string paged_host_view_fallback_reason_;
 };
 
 }  // namespace Generators

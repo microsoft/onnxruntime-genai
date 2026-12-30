@@ -24,9 +24,12 @@ struct Gpt_State : State {
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
 
   void RewindTo(size_t index) override;
+  bool SupportsExplicitPrefillLengths() const override { return true; }
 
  private:
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int current_length);
+  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int current_length,
+                           std::optional<ValidTokenRange> valid_range = std::nullopt,
+                           std::span<const size_t> row_valid_lengths = {});
 
   const Gpt_Model& model_;
 

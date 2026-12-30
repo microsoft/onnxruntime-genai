@@ -4,7 +4,7 @@ VERS_1.0 {
     GetInterface;
     GetInterfaceVersion;
     ShutdownInterface;
-    qwen38_plane_*;
+    qwen4_plane_*;
 
   # Hide everything else.
   local:

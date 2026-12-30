@@ -84,6 +84,7 @@ struct MarianState : State {
   MarianState& operator=(const MarianState&) = delete;
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
   OrtValue* GetOutput(const char* name) override;
+  bool SupportsRewind() const override { return false; }
 
  private:
   const MarianModel& model_;
@@ -113,6 +114,8 @@ struct MarianState : State {
   const MarianShortlistEntry* active_shortlist_{nullptr};
   OrtSession* active_shortlist_session_{nullptr};
   std::vector<int32_t> extra_source_token_ids_;
+  std::vector<size_t> extra_source_row_offsets_;
+  MarianShortlistEvalScratch shortlist_eval_scratch_;
   std::unique_ptr<Tensor> decoder_hidden_out_;
   std::unique_ptr<Tensor> shortlist_logits_raw_;
   std::unique_ptr<Tensor> full_logits_buffer_;

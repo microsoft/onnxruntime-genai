@@ -135,6 +135,10 @@ OgaResult* OgaTurnOptionsSetGuidance(
     const char* guidance_type,
     const char* guidance_data);
 
+OgaResult* OgaTurnOptionsSetGuidanceFastForward(
+    OgaTurnOptions* options,
+    bool enable);
+
 OgaResult* OgaTurnOptionsSetDelimitedGuidance(
     OgaTurnOptions* options,
     int32_t opening_token,
@@ -254,6 +258,34 @@ rolled-back step restores it.
 
 A turn with whole-turn guidance does not accept speculative drafts; the next unguided turn is
 draft-eligible again. Guidance and stop strings can be enabled together.
+
+The Qwen graph backend accepts `OgaTurnOptionsSetGuidance` in guidance-enabled builds with
+greedy decoding and no stop strings, delimited guidance, fast-forward, or per-turn seed.
+An unsupported combination is rejected at turn admission. The guided slot selects from target logits only and waits for
+each token to commit before continuing; other slots remain eligible to draft. If no finite
+grammar-allowed candidate exists or mask computation fails, the turn fails with
+`OgaErrorCode_GuidanceDeadEnd`. Matcher computation errors also emit a diagnostic when warning
+logging is enabled. The Engine and other requests remain usable, but a Request whose admitted turn
+failed cannot be continued or rewound. To recover, create a new Request and replay the retained
+history. Unlike a runtime failure, rejection at admission does not invalidate the Request.
+Only an EOS finish confirms grammar acceptance.
+
+The commit barrier can reduce guided decode cadence and interrupt peer lookahead in a mixed
+batch. Turns that select from dense logits (sampled or guided) do not adopt Qwen prefix snapshots:
+the snapshots do not retain the logits needed to select the first token.
+
+`OgaTurnOptionsSetGuidanceFastForward` lets whole-turn guidance append the tokens the grammar forces
+after a sampled token, at most `kMaxGeneratedTokensPerStep` per step including the sampled token;
+the rest are published, instead of sampling, on later steps. It is off by default: forced token IDs
+follow the grammar's tokenization and draw no random numbers, so token IDs, random-number
+consumption, and later values inside and after the grammar can differ from a turn without it. It
+requires whole-turn guidance and dynamic batching, admission rejects a nonzero resolved
+`no_repeat_ngram_size` (forced tokens would bypass it), and `OgaTurnOptionsClearGuidance` turns it
+off. Other requests see scheduling and delivery effects: a step that reads several unread tokens
+runs without CUDA graph replay; while a peer verifies drafts the turn reads one unread token per
+step; otherwise its unread tokens share the step's spare token budget with prefill chunks. The cap
+is per turn, so N fast-forward turns can place up to N × `kMaxGeneratedTokensPerStep` events ahead
+of a peer's token. Enable it per workload after checking peer latency targets.
 
 `OgaTurnOptionsSetDelimitedGuidance` instead copies a Lark grammar for the body after a committed
 opening token and before a closing token. Admission checks that the distinct marker IDs are
@@ -396,6 +428,7 @@ typedef uint32_t OgaErrorCode;
 #define OgaErrorCode_RequestUnserviceable ((OgaErrorCode)4)
 #define OgaErrorCode_EngineContractFailure ((OgaErrorCode)5)
 #define OgaErrorCode_EngineExecutionFailure ((OgaErrorCode)6)
+#define OgaErrorCode_GuidanceDeadEnd ((OgaErrorCode)7)
 
 OgaResult* OgaEngineEventGetFlags(
     const OgaEngineEvent* event, OgaEngineEventFlags* out);
@@ -566,8 +599,8 @@ destruction are serialized; getters may read immutable views but must not race a
 Request creation takes no generation parameters. The Engine derives each Request's private search
 configuration from its own model and forces the single-sequence invariants the Engine depends on:
 `batch_size` and `num_beams` are one, the search length limit is the Request's `max_session_tokens`,
-and guidance is off (guidance is per Turn, and fast-forward tokens are never enabled). Nothing about
-sampling, guidance, or stop strings is fixed at creation.
+and guidance is off (guidance, including fast-forward, is per Turn). Nothing about sampling,
+guidance, or stop strings is fixed at creation.
 
 Creation validates the model configuration it is about to derive from, before minting a Request:
 
@@ -590,17 +623,18 @@ nonzero `max_request_length`.
 
 `OgaEngineGetCapabilities` returns a caller-owned opaque snapshot. The snapshot reports the
 effective configured maximum batch size and dynamic scheduler token budget after runtime-profile
-selection. For static batching, the maximum batch size is the configured value, or the default of
-four when no `static_batching` entry exists; it does not account for any lower operational limit in
-the current static scheduler. The snapshot also reports the maximum Request length after
-runtime-profile selection and cache construction. The call follows the Engine owner-thread rule.
+selection. For static batching, the maximum batch size is the static cache limit when the cache
+fixes one (such as batch size one for windowed KV caches), or otherwise the configured value (default
+four when no `static_batching` entry exists). The snapshot also reports the maximum Request length
+after runtime-profile selection and cache construction. The call follows the Engine owner-thread rule.
 
 `max_request_length` is the maximum logical token length one Request can reach when it has exclusive
 use of the target paged cache. It includes the final sampled token that has not yet been written to
 the KV cache and is capped by the model context length. Auxiliary MTP and DFlash cache allocations
 are reflected in the resolved target pool. Draft width may narrow near this boundary. The value is
 not current free capacity and does not guarantee immediate admission while other Requests are
-resident. Static Engines report zero.
+resident. Static Engines without a fixed cache ceiling report zero; static Engines backed by a
+fixed-capacity windowed KV cache report the model context length.
 Zero means the cache-backed ceiling is unavailable, so Request options retain the existing
 `search.max_length` default and ceiling.
 
@@ -903,6 +937,7 @@ The required mapping is:
 | `ExecutionCapacityExceeded` | `CapacityBlocked` | `ExecutionCapacityExceeded` | Yes | Yes |
 | `RetryableBatchAbort` | `Retryable` | `RetryableExecution` | Yes | Yes |
 | `UnserviceableRequest` | `TurnFinished \| Failed` | `RequestUnserviceable` | Yes | No current-Turn progress |
+| Guided Qwen row cannot select a token | `TurnFinished \| Failed` | `GuidanceDeadEnd` | Yes | No |
 | `ExecutionContractFailure` | `TurnFinished \| Failed` per affected Turn | `EngineContractFailure` | No | No further execution |
 | `FatalExecutionFailure` | `TurnFinished \| Failed` per affected Turn | `EngineExecutionFailure` | No | No further execution |
 
@@ -957,7 +992,7 @@ comparison. No separate Request ID or lookup API is planned.
 - `TurnOptions` mirrors the C setters: `set_max_generated_tokens`, `set_min_generated_tokens`,
   `set_do_sample`, `set_temperature`, `set_top_p`, `set_top_k`, `set_repetition_penalty`,
   `set_no_repeat_ngram_size`, `set_seed`, `clear_seed`, `set_stop_strings`, `set_guidance`,
-  `clear_guidance`, and `reset`.
+  `set_guidance_fast_forward`, `clear_guidance`, and `reset`.
 - `TurnOptions.set_stop_strings(strings)` converts a Python list of `str` to a temporary
   `OgaStringArray` and rejects (raises `ValueError`) any entry containing an embedded NUL byte
   before conversion, since the C string-array surface cannot represent bytes after one. An empty

@@ -26,6 +26,8 @@ struct ModelStateMetadata {
 // symbolic `past` dimension and a shape-inferred concrete `present` dimension still pair up.
 bool StateShapesCompatible(const std::vector<int64_t>& left, const std::vector<int64_t>& right);
 
+Config::Model::Decoder::StateGroup ResolvePagedKeyValueGroup(const Config::Model::Decoder& decoder);
+
 class ModelStateManifest {
  public:
   explicit ModelStateManifest(const Config::Model::Decoder& decoder);
@@ -48,6 +50,7 @@ class ModelStateManifest {
   std::vector<Config::Model::Decoder::StateGroup> state_groups_;
   Config::Model::Decoder::Inputs inputs_;
   Config::Model::Decoder::Outputs outputs_;
+  bool runtime_kv_formats_{false};
 };
 
 }  // namespace Generators

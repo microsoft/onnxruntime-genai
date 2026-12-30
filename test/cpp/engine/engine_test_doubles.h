@@ -21,6 +21,7 @@
 #include "engine/scheduler.h"
 #include "engine/engine.h"
 #include "engine/decoders/decoder.h"
+#include "models/utils.h"
 
 namespace Generators {
 namespace test {
@@ -123,6 +124,9 @@ struct RecordingCacheManager : CacheManager {
   size_t MaxQueryTokensPerRequest() const override { return max_query_tokens_per_request_; }
 
   size_t MaxDraftTokensPerStep() const override { return max_draft_tokens_per_step_; }
+  size_t MaxDraftTreeTokensPerStep() const override {
+    return max_tree_draft_tokens_per_step_.value_or(max_draft_tokens_per_step_);
+  }
 
   bool PrefixCachingEnabled() const override {
     return model_->config_->engine.dynamic_batching &&
@@ -156,6 +160,10 @@ struct RecordingCacheManager : CacheManager {
     size_t selected_requests = 0;
     size_t selected_new_requests = 0;
     bool capacity_deferred = false;
+    const bool defer_drafted =
+        std::any_of(plan.requests.begin(), plan.requests.end(),
+                    [](const RequestStepPlan& entry) { return entry.draft_token_count != 0; }) &&
+        std::exchange(defer_drafted_requests_once_, false);
     const void* unserviceable_request_id = nullptr;
     std::vector<const void*> request_ids;
     request_ids.reserve(plan.requests.size());
@@ -176,6 +184,7 @@ struct RecordingCacheManager : CacheManager {
         continue;
       }
       if (entry.request_id == capacity_deferred_request_id_ ||
+          (defer_drafted && entry.draft_token_count != 0) ||
           selected_requests >= request_limit ||
           (entry.newly_admitted &&
            (!can_allocate_verdict_ ||
@@ -279,6 +288,19 @@ struct RecordingCacheManager : CacheManager {
         cache_.prefix_commits.push_back({row, request_id, step_tokens, kept_tokens});
       }
 
+      void CommitTreePath(size_t row, const void* request_id,
+                          size_t past_slots, size_t step_tokens,
+                          std::span<const int32_t> accepted_nodes,
+                          Tensor* /*aux_hidden_states*/,
+                          size_t /*aux_packed_offset*/) override {
+        if (committed_) {
+          throw std::logic_error("Recording cache reservation is already committed.");
+        }
+        cache_.tree_commits.push_back(
+            {row, request_id, past_slots, step_tokens,
+             std::vector<int32_t>(accepted_nodes.begin(), accepted_nodes.end())});
+      }
+
       void Commit() override {
         if (committed_) {
           throw std::logic_error("Recording cache reservation can only commit once.");
@@ -351,6 +373,9 @@ struct RecordingCacheManager : CacheManager {
   void SetMaxDraftTokensPerStep(size_t token_count) {
     max_draft_tokens_per_step_ = token_count;
   }
+  void SetMaxDraftTreeTokensPerStep(size_t token_count) {
+    max_tree_draft_tokens_per_step_ = token_count;
+  }
   void SetFixedStateBindings(std::vector<FixedStateBinding> bindings) {
     scripted_fixed_bindings_ = std::move(bindings);
   }
@@ -362,6 +387,9 @@ struct RecordingCacheManager : CacheManager {
   void OverselectPlanningOnce() {
     overselect_planning_once_ = true;
   }
+  // The next planning pass that carries drafts defers every row that has them, as a paged cache
+  // short of blocks for the drafts would.
+  void DeferDraftedRequestsOnce() { defer_drafted_requests_once_ = true; }
   void ThrowPrepareFailureOnce() { throw_prepare_failure_ = true; }
   void ThrowDeallocateFailureOnce() { throw_deallocate_failure_ = true; }
   void ThrowDeallocateInvariantFailureOnce() {
@@ -396,6 +424,15 @@ struct RecordingCacheManager : CacheManager {
   };
   std::vector<PrefixCommit> prefix_commits;
 
+  struct TreeCommit {
+    size_t row{};
+    const void* request_id{};
+    size_t past_slots{};
+    size_t step_tokens{};
+    std::vector<int32_t> accepted_nodes;
+  };
+  std::vector<TreeCommit> tree_commits;
+
   // Recorded call counts.
   mutable int can_allocate_calls{0};
   mutable int plan_step_resources_calls{0};
@@ -411,10 +448,12 @@ struct RecordingCacheManager : CacheManager {
   size_t capacity_;
   size_t max_query_tokens_per_request_{};
   size_t max_draft_tokens_per_step_{};
+  std::optional<size_t> max_tree_draft_tokens_per_step_;
   mutable bool throw_planning_bad_alloc_{};
   mutable bool always_throw_planning_bad_alloc_{};
   mutable bool throw_planning_consistency_{};
   mutable bool overselect_planning_once_{};
+  mutable bool defer_drafted_requests_once_{};
   bool throw_prepare_failure_{};
   bool throw_deallocate_failure_{};
   bool throw_deallocate_invariant_failure_{};
@@ -449,10 +488,14 @@ struct ScriptedDecoderIO : DecoderIO {
                     std::span<const int32_t> sampling_candidate_tokens = {},
                     std::span<const std::vector<float>> verify_row_logits = {},
                     int64_t hidden_size = 0,
-                    ONNXTensorElementDataType hidden_type = Ort::TypeToTensorType<float>)
+                    ONNXTensorElementDataType hidden_type = Ort::TypeToTensorType<float>,
+                    bool expose_cpu_fp16_logits = false,
+                    int* process_logits_counter = nullptr)
       : DecoderIO(model, scheduled_requests, cache_manager),
         vocab_size_{static_cast<int64_t>(model->config_->model.vocab_size)},
-        fail_process_logits_{fail_process_logits} {
+        fail_process_logits_{fail_process_logits},
+        expose_cpu_fp16_logits_{expose_cpu_fp16_logits},
+        process_logits_counter_{process_logits_counter} {
     if (forced_token < 0 || forced_token >= vocab_size_) {
       throw std::runtime_error("ScriptedDecoderIO: forced_token out of vocabulary range");
     }
@@ -507,6 +550,10 @@ struct ScriptedDecoderIO : DecoderIO {
       cpu_span[static_cast<int64_t>(row) * vocab_size_ + token] = 100.0f;
     }
     device_span.CopyCpuToDevice();
+    if (expose_cpu_fp16_logits_) {
+      fp16_logits_.resize(rows * static_cast<size_t>(vocab_size_));
+      ConvertFloat32ToFloat16(cpu_span.data(), fp16_logits_.data(), fp16_logits_.size());
+    }
 
     if (hidden_size > 0) {
       hidden_states_ = std::make_unique<Tensor>(model->p_device_inputs_, hidden_type);
@@ -519,6 +566,9 @@ struct ScriptedDecoderIO : DecoderIO {
   }
 
   std::vector<DeviceSpan<float>> ProcessLogits() override {
+    if (process_logits_counter_ != nullptr) {
+      ++(*process_logits_counter_);
+    }
     if (fail_process_logits_) {
       throw std::runtime_error("Injected post-processing failure.");
     }
@@ -530,12 +580,28 @@ struct ScriptedDecoderIO : DecoderIO {
     return rows;
   }
 
+  bool TryGetCpuFp16LogitsRows(std::vector<std::span<const uint16_t>>& rows) const override {
+    if (!expose_cpu_fp16_logits_ || fail_process_logits_) {
+      return false;
+    }
+    rows.clear();
+    rows.reserve(row_count_);
+    const auto width = static_cast<size_t>(vocab_size_);
+    for (size_t i = 0; i < row_count_; ++i) {
+      rows.emplace_back(fp16_logits_.data() + i * width, width);
+    }
+    return true;
+  }
+
   Tensor* HiddenStates() const override { return hidden_states_.get(); }
 
  private:
   int64_t vocab_size_;
   size_t row_count_{};
   bool fail_process_logits_{};
+  bool expose_cpu_fp16_logits_{};
+  int* process_logits_counter_{};
+  std::vector<uint16_t> fp16_logits_;
   std::unique_ptr<Tensor> hidden_states_;
 };
 
@@ -605,7 +671,8 @@ struct RecordingModelExecutor : ModelExecutor {
             model_, scheduled_requests, cache_manager_, forced_token_,
             failure == ScriptedExecutionFailure::PostProcessing,
             context.plan, verify_row_tokens_, sampling_candidate_tokens_,
-            verify_row_logits_, hidden_size_, hidden_type_));
+            verify_row_logits_, hidden_size_, hidden_type_,
+            expose_cpu_fp16_logits_, &process_logits_calls));
     static_cast<void>(context);
   }
 
@@ -623,7 +690,12 @@ struct RecordingModelExecutor : ModelExecutor {
   void SetVerifyRowLogits(std::vector<std::vector<float>> logits) {
     verify_row_logits_ = std::move(logits);
   }
+  void EnableCpuFp16Logits(bool enable) { expose_cpu_fp16_logits_ = enable; }
   bool SupportsDraftVerification() const override {
+    return supports_draft_verification_;
+  }
+  // The recording executor fabricates verify rows, so it accepts trees whenever it verifies drafts.
+  bool SupportsDraftTreeVerification() const override {
     return supports_draft_verification_;
   }
   void SetSupportsDraftVerification(bool supported) {
@@ -637,6 +709,7 @@ struct RecordingModelExecutor : ModelExecutor {
   }
 
   int decode_calls{0};
+  int process_logits_calls{0};
   std::vector<size_t> decoded_batch_sizes;
   std::vector<size_t> decoded_token_counts;
   std::vector<std::vector<const void*>> decoded_request_ids;
@@ -654,8 +727,63 @@ struct RecordingModelExecutor : ModelExecutor {
   std::vector<int32_t> sampling_candidate_tokens_;
   std::vector<std::vector<float>> verify_row_logits_;
   bool supports_draft_verification_{true};
+  bool expose_cpu_fp16_logits_{false};
   int64_t hidden_size_{};
   ONNXTensorElementDataType hidden_type_{Ort::TypeToTensorType<float>};
+};
+
+// Exercises CUDA's shared next-token-slot lifetime with real CPU EOS/search semantics: like
+// GreedySearch_Cuda, every token this search selects or commits is written into its bound slot.
+class SharedSlotSearch final : public GreedySearch_Cpu {
+ public:
+  SharedSlotSearch(const GeneratorParams& params, bool reports_batched_sampling)
+      : GreedySearch_Cpu{params}, reports_batched_sampling_{reports_batched_sampling} {}
+  bool BindNextTokensSlot(DeviceSpan<int32_t> slot) override {
+    if (params_->BatchBeamSize() != 1 || slot.size() != 1)
+      return false;
+    next_tokens_ptr_ = slot;
+    next_tokens_ = cpu_span<int32_t>(slot.Span());
+    return true;
+  }
+  bool SupportsBatchedSampling() const override { return reports_batched_sampling_; }
+
+ private:
+  bool reports_batched_sampling_;
+};
+
+class SharedSlotDevice final : public DeviceInterface {
+ public:
+  explicit SharedSlotDevice(DeviceInterface& inner, bool reports_batched_sampling = false)
+      : inner_{inner}, reports_batched_sampling_{reports_batched_sampling} {}
+  DeviceType GetType() const override { return inner_.GetType(); }
+  void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override {
+    inner_.InitOrt(api, allocator);
+  }
+  Ort::Allocator& GetAllocator() override { return inner_.GetAllocator(); }
+  std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
+    return inner_.GetMemoryInfo();
+  }
+  std::string GetExecutionProviderName() const override {
+    return inner_.GetExecutionProviderName();
+  }
+  std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
+    return inner_.AllocateBase(size);
+  }
+  std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+    return inner_.WrapMemoryBase(memory, size);
+  }
+  std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override {
+    return std::make_unique<SharedSlotSearch>(params, reports_batched_sampling_);
+  }
+  std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override {
+    return inner_.CreateBeam(params);
+  }
+  std::unique_ptr<KeyValueCache> CreateKeyValueCache(State&) override { return {}; }
+  void Synchronize() override { inner_.Synchronize(); }
+
+ private:
+  DeviceInterface& inner_;
+  bool reports_batched_sampling_;
 };
 
 struct CountingCudaDeviceState {
@@ -670,9 +798,11 @@ struct CountingCudaDeviceState {
   size_t device_id_queries{};
   size_t total_memory_bytes{};
   std::optional<size_t> free_memory_bytes;
+  std::optional<DedicatedDeviceMemory> dedicated_memory;
   std::optional<bool> is_integrated{false};
   int device_id{};
   bool fail_memory_query{};
+  size_t host_argmax_calls{};
   std::vector<int> argmax_rows;
 };
 
@@ -761,12 +891,18 @@ struct CountingCudaDevice final : DeviceInterface {
     free_bytes = state->free_memory_bytes.value_or(state->total_memory_bytes);
     total_bytes = state->total_memory_bytes;
   }
+  std::optional<DedicatedDeviceMemory> GetDedicatedMemoryInfo() noexcept override { return state->dedicated_memory; }
   std::optional<bool> GetIsIntegrated(std::string& error) override {
     ++state->integrated_queries;
     if (!state->is_integrated) {
       error = "test integrated-device query failed";
     }
     return state->is_integrated;
+  }
+
+  bool ArgMax(const void*, ONNXTensorElementDataType, int, int, int32_t*) override {
+    ++state->host_argmax_calls;
+    return false;
   }
 
   bool ArgMaxDevice(const void* logits, ONNXTensorElementDataType logits_type,

@@ -60,6 +60,7 @@ def test_get_hf_details_reads_config_from_the_resolved_directory(
     fake_pull, monkeypatch, tmp_path, model_name, input_path, resolved_input
 ):
     builder = pytest.importorskip("builder")
+    tokenizer = pytest.importorskip("transformers").AutoTokenizer
     seen = []
 
     def from_pretrained(name, **kwargs):
@@ -67,7 +68,7 @@ def test_get_hf_details_reads_config_from_the_resolved_directory(
         return object()
 
     monkeypatch.setattr(builder.AutoConfig, "from_pretrained", from_pretrained)
-    monkeypatch.setattr(builder.AutoTokenizer, "from_pretrained", from_pretrained)
+    monkeypatch.setattr(tokenizer, "from_pretrained", from_pretrained)
     monkeypatch.setattr(builder, "add_special_token_ids", lambda config, tokenizer: None)
     monkeypatch.setattr(builder.os.path, "isdir", lambda path: path.startswith("/models/"))
 

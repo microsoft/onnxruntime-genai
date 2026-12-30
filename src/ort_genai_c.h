@@ -157,6 +157,7 @@ typedef uint32_t OgaErrorCode;
 #define OgaErrorCode_RequestUnserviceable ((OgaErrorCode)4)
 #define OgaErrorCode_EngineContractFailure ((OgaErrorCode)5)
 #define OgaErrorCode_EngineExecutionFailure ((OgaErrorCode)6)
+#define OgaErrorCode_GuidanceDeadEnd ((OgaErrorCode)7)
 
 //! @}
 
@@ -182,7 +183,7 @@ typedef uint32_t OgaErrorCode;
  * \note Re-initialization: OgaShutdown() is a full teardown -- it destroys GenAI's ONNX Runtime environment and unloads
  *       GenAI's add-on libraries. GenAI may be used again after OgaShutdown(); the next GenAI call re-initializes with a
  *       fresh environment. The one add-on that is not unloaded is the CUDA add-on of a process that has loaded a
- *       qwen38_flash_graph model with the plane built into it: that plane is never unloaded, so the add-on stays mapped
+ *       qwen4_graph model with the plane built into it: that plane is never unloaded, so the add-on stays mapped
  *       (the next call enters it again). A host that has to replace the add-on file has to restart the process.
  *
  * \note If a host registered execution provider libraries directly on its own OrtEnv reference, it should unregister
@@ -316,6 +317,37 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImages(const OgaStringArray* image_pat
  * \return OgaResult containing the error message if the loading of the images failed.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const size_t* image_data_sizes, size_t count, OgaImages** images);
+
+/**
+ * \brief Load images from decoded pixels in memory, so they don't need encoding as PNG or JPEG first.
+ *
+ * Image i is a top-down buffer of interleaved 8-bit pixels, widths[i] pixels wide and heights[i] rows high.
+ * pixel_format names the byte order of every pixel in the batch: "RGB8" (R, G, B), "RGBA8" (R, G, B, A) or
+ * "BGRA8" (B, G, R, A, as in Skia's kBGRA_8888 or Windows' 32 bit DIBs). row_strides[i] is the distance
+ * between rows in bytes, at least widths[i] * 3 for RGB8 or widths[i] * 4 otherwise, so rows can be padded.
+ * pixel_data_sizes[i] must cover (heights[i] - 1) * row_strides[i] plus one row of pixels; the last row's
+ * padding isn't read. Images can be up to 16384 pixels per side and 100 million pixels, the decoders'
+ * limits, and the batch up to 512 MiB of RGB.
+ *
+ * Alpha is dropped without compositing, as the libpng decoder does, so pixels must be straight (not
+ * premultiplied) or opaque: convert premultiplied pixels first. No color management, orientation or
+ * resizing is applied. The pixels are copied, so the caller can free them on return. The images are
+ * then processed like encoded ones, by OgaProcessorProcessImages and the other processor functions.
+ *
+ * \param[in] pixel_data Array of count pixel buffers.
+ * \param[in] pixel_data_sizes Array of count buffer sizes in bytes.
+ * \param[in] widths Array of count widths in pixels.
+ * \param[in] heights Array of count heights in pixels.
+ * \param[in] row_strides Array of count row strides in bytes.
+ * \param[in] count Number of images, at least one.
+ * \param[in] pixel_format "RGB8", "RGBA8" or "BGRA8", for every image.
+ * \param[out] images The loaded images, or null on failure. Destroy with OgaDestroyImages.
+ * \return OgaResult containing the error message if the images are invalid.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                           const uint32_t* widths, const uint32_t* heights,
+                                                           const size_t* row_strides, size_t count,
+                                                           const char* pixel_format, OgaImages** images);
 
 OGA_EXPORT void OGA_API_CALL OgaDestroyImages(OgaImages* images);
 
@@ -747,6 +779,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetModelInput(OgaGenerator* gene
 /**
  * \brief For additional model inputs that genai does not handle, this lets the user set their values.
  * Images or audio with a num_image_tokens or audio_sizes count are refused after a SetInputs or AppendTokens call.
+ * If supplied, input_ids must be an int32 tensor in CPU memory.
  * \param[in] generator The generator to add the inputs to.
  * \param[in] named_tensors The named tensors to set the inputs as.
  */
@@ -754,11 +787,43 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetInputs(OgaGenerator* generato
 
 /**
  * \brief Adds the input ids to the generator. The input ids are used to seed the generation.
+ *
+ * Padding in p_sequences is inferred from pad_token_id (leading pad_token_id tokens on a single
+ * right-aligned sliding-window sequence, and trailing pad_token_id tokens otherwise). To pass
+ * exact per-sequence token counts when real BOS/EOS tokens share pad_token_id, use
+ * OgaGenerator_AppendTokenSequencesWithLengths in C or
+ * OgaGenerator::AppendTokenSequences(sequences, valid_lengths, count) in C++. Python, C#, Java,
+ * and Objective-C bindings currently expose only the default append APIs and infer padding from
+ * pad_token_id.
+ *
  * \param[in] generator The generator to add the input ids to.
  * \param[in] p_sequences The input id sequences.
  * \return OgaResult containing the error message if the setting of the input ids failed.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequences(OgaGenerator* generator, const OgaSequences* p_sequences);
+
+/**
+ * \brief Adds input id sequences to the generator with explicit per-sequence valid token counts.
+ *
+ * Treats the first valid_lengths[i] tokens of sequence i as real tokens (including BOS/EOS tokens
+ * that share pad_token_id) and ignores any trailing caller padding in sequence i. Calls where all
+ * supplied sequences are empty or where a single non-sliding sequence has valid_lengths[0] == 0
+ * return an error without modifying the generator; zero-length batch rows and single-sequence
+ * slide_inputs calls with valid_lengths[0] == 0 are accepted and substitute pad_token_id
+ * placeholders when all valid lengths are zero. Supported for text decoder, decoder-pipeline, GPT,
+ * speculative-decoding, and single-sequence Nemotron-Bolt generators. Explicit valid lengths are
+ * supported in C via this function and in C++ via OgaGenerator::AppendTokenSequences; Python, C#,
+ * Java, and Objective-C bindings do not pass explicit lengths and infer padding from pad_token_id.
+ *
+ * \param[in] generator The generator to add the input ids to.
+ * \param[in] p_sequences The input id sequences (must match batch_size).
+ * \param[in] valid_lengths Valid token count for each sequence in p_sequences.
+ * \param[in] valid_lengths_count Number of entries in valid_lengths (must match sequence count).
+ * \return OgaResult containing the error message if the setting of the input ids failed.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequencesWithLengths(
+    OgaGenerator* generator, const OgaSequences* p_sequences,
+    const size_t* valid_lengths, size_t valid_lengths_count);
 
 /**
  * \brief Adds the input ids to the generator. The input ids are used to seed the generation.
@@ -1458,8 +1523,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTurnId(
     const OgaEngineEvent* event, uint64_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetToken(
     const OgaEngineEvent* event, int32_t* out);
-/** \brief Returns the sampled EOS token that ended the turn, or -1 for other events.
- * This is completion metadata, not an appended sequence token. */
+/** \brief Returns the EOS token that ended the turn, sampled or forced by guidance
+ * fast-forward, or -1 for other events. This is completion metadata, not an appended sequence token. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTerminalTokenId(
     const OgaEngineEvent* event, int32_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetFinishReason(
@@ -1638,11 +1703,46 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsSetStopStrings(
  * validated before the Turn mutates the Request, so an invalid grammar leaves the Request exactly
  * as it was. Guidance is strictly Turn-scoped: a following Turn that sets none is unguided. A
  * guided Turn does not accept speculative drafts; the next unguided Turn does again.
+ *
+ * Only an OgaFinishReason_Eos finish means the grammar accepted the output. A Turn that finished
+ * for any other reason (MaxGeneratedTokens, MaxSessionTokens, StopString, Cancelled, or Failed) can
+ * hold incomplete JSON or tool arguments, so check the finish reason, parse, and validate the
+ * result before acting on it.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsSetGuidance(
     OgaTurnOptions* options, const char* guidance_type,
     const char* guidance_data);
-/** \brief Removes either whole-turn or delimited guidance, so the Turn is unguided. */
+/**
+ * \brief Lets this Turn's whole-turn grammar append the tokens it forces instead of sampling them.
+ *
+ * When the grammar allows only one continuation, its tokens are committed without sampling, at most
+ * eight per step counting the sampled token, and the model reads them on later steps rather than in
+ * one decode step each. Off by default because it changes what the Turn generates: forced token
+ * IDs follow the grammar's tokenization rather than the model's choice, and forced tokens draw no
+ * random numbers, so token IDs, random-number consumption, and later values both inside and after
+ * the grammar can differ from a Turn without fast-forward.
+ *
+ * Admission rejects a Turn that enables it without whole-turn guidance (OgaTurnOptionsSetGuidance;
+ * delimited guidance is not supported), with a nonzero no_repeat_ngram_size, or on an Engine
+ * without dynamic batching.
+ *
+ * Other requests on the Engine see scheduling and delivery effects: a step in which this Turn
+ * reads several unread tokens runs the whole batch without CUDA graph replay; while another request
+ * verifies speculative drafts this Turn reads one unread token per step; otherwise its unread
+ * tokens share the step's spare token budget with other requests' prefill chunks, longest-waiting
+ * first. The publication cap is per Turn, so N fast-forward Turns can place up to 8 * N events
+ * ahead of another request's token. This trades fewer model steps for possibly longer gaps between
+ * other requests' tokens, so check it against the workload's latency targets before enabling it.
+ *
+ * As for any guided Turn, check the finish reason before trusting the output (see
+ * OgaTurnOptionsSetGuidance).
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsSetGuidanceFastForward(
+    OgaTurnOptions* options, bool enable);
+/**
+ * \brief Removes either whole-turn or delimited guidance, so the Turn is unguided, and turns off
+ * guidance fast-forward.
+ */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsClearGuidance(
     OgaTurnOptions* options);
 /** \brief Restores every Turn option to its unset state. */
@@ -1794,6 +1894,10 @@ OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* reg
  * \brief Unregisters an execution provider library with ONNXRuntime API.
  * \param registration_name name for registration.
  *
+ * GenAI first releases what it keeps from the library. For the Vitis AI EP in RyzenAI mode (provider option
+ * enable_rmm=1) that is the RMM allocator and its session. While a model with a session in RyzenAI mode (its primary
+ * session or a pipeline stage, from when its setup starts using the NPU), or a tensor in its memory, is alive, this
+ * throws instead and the library stays registered: destroy them, then unregister it again.
  */
 OGA_EXPORT void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name);
 

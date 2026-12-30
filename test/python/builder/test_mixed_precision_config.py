@@ -148,9 +148,14 @@ def test_make_config_mixed_layers_upgrades_sensitive_matmuls():
     assert cfg  # non-empty
     # Every upgraded node targets int8, and only the expected projection types are touched.
     assert all(entry == {"bits": 8} for entry in cfg.values())
-    assert all(node.endswith(("/attn/qkv_proj/MatMul", "/attn/v_proj/MatMul", "/mlp/down_proj/MatMul")) for node in cfg)
-    # Layer 0 is in the first eighth, so it must be upgraded.
+    sensitive = ("/attn/qkv_proj/MatMul", "/attn/v_proj/MatMul", "/mlp/down_proj/MatMul")
+    conv = ("/conv/in_proj/MatMul", "/conv/out_proj/MatMul")
+    assert all(node.endswith(sensitive + conv) for node in cfg)
+    # Layer 0 is in the first eighth, so it must be upgraded, including LFM2/LFM3 conv projections.
     assert "/model/layers.0/attn/qkv_proj/MatMul" in cfg
+    assert "/model/layers.0/conv/in_proj/MatMul" in cfg
+    assert "/model/layers.0/conv/out_proj/MatMul" in cfg
+    assert not any(node.startswith("/model/layers.1/") for node in cfg)
 
 
 def test_make_config_linear_attn_upgrades_linear_layers_only():

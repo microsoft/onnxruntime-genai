@@ -8,10 +8,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <string>
 #include <utility>
 
 #include "models/nemotron_speech.h"
+#include "models/moonshine_streaming.h"
 #include "models/parakeet.h"
 #include "models/preprocessing/genai_tokenizer.h"
 #include "models/postprocessing/asr_post_processor.h"
@@ -67,6 +69,20 @@ TEST(AudioSpeechValidationTests, NemotronEncoderOutputRankValidation) {
     Generators::ValidateNemotronEncoderOutputRank({1, 64});
   });
   EXPECT_NE(rank_error.find("rank 3"), std::string::npos);
+}
+
+TEST(AudioSpeechValidationTests, NemotronInt64ControlInputValidation) {
+  for (const char* name : {
+           "Encoder cache_last_channel_len",
+           "Encoder input_lengths",
+           "Decoder targets",
+       }) {
+    EXPECT_NO_THROW(Generators::ValidateNemotronInt64Type(
+        name, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64));
+    EXPECT_THROW(Generators::ValidateNemotronInt64Type(
+                     name, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
+                 std::runtime_error);
+  }
 }
 
 TEST(AudioSpeechValidationTests, NemotronTimestampConfiguration) {
@@ -788,6 +804,22 @@ TEST(AudioSpeechValidationTests, ParakeetEncoderChannelDimensionValidation) {
   EXPECT_NE(dim_error.find("hidden_dim"), std::string::npos);
 }
 
+TEST(AudioSpeechValidationTests, ParakeetEncoderOutputBoundsValidation) {
+  EXPECT_THROW(Generators::ValidateParakeetEncoderOutputShape({0, 512, 64}, 512), std::runtime_error);
+  EXPECT_THROW(Generators::ValidateParakeetEncoderOutputShape({1, 512, -1}, 512), std::runtime_error);
+
+  EXPECT_NO_THROW(Generators::ValidateParakeetEncoderLength(64, 64));
+  EXPECT_THROW(Generators::ValidateParakeetEncoderLength(-1, 64), std::runtime_error);
+  EXPECT_THROW(Generators::ValidateParakeetEncoderLength(65, 64), std::runtime_error);
+}
+
+TEST(AudioSpeechValidationTests, ParakeetJoinerOutputSizeValidation) {
+  EXPECT_NO_THROW(Generators::ValidateParakeetJoinerOutputSize(15, 10, 5));
+  EXPECT_THROW(Generators::ValidateParakeetJoinerOutputSize(14, 10, 5), std::runtime_error);
+  EXPECT_THROW(Generators::ValidateParakeetJoinerOutputSize(15, 0, 5), std::runtime_error);
+  EXPECT_THROW(Generators::ValidateParakeetJoinerOutputSize(10, 10, 0), std::runtime_error);
+}
+
 TEST(AudioSpeechValidationTests, ParakeetDecoderDimensionValidation) {
   EXPECT_NO_THROW(Generators::ValidateParakeetDecoderOutputShape({1, 1024, 1}, 1024));
 
@@ -795,6 +827,62 @@ TEST(AudioSpeechValidationTests, ParakeetDecoderDimensionValidation) {
     Generators::ValidateParakeetDecoderOutputShape({1, 1024, 2}, 1024);
   });
   EXPECT_NE(shape_error.find("must have shape"), std::string::npos);
+}
+
+TEST(AudioSpeechValidationTests, ParakeetBlankDurationAdvances) {
+  const std::array durations{2, 0, 4};
+  const std::array logits{1.0f, 3.0f, 0.0f};
+  EXPECT_EQ(Generators::SelectParakeetDuration(durations, logits, true), 2);
+  EXPECT_EQ(Generators::SelectParakeetDuration(durations, logits, false), 0);
+
+  constexpr auto masked = -std::numeric_limits<float>::infinity();
+  EXPECT_EQ(Generators::SelectParakeetDuration(std::array{0, 4}, std::array{0.0f, masked}, true), 4);
+  EXPECT_THROW(Generators::SelectParakeetDuration(std::array{0, -1}, std::array{1.0f, 2.0f}, true),
+               std::runtime_error);
+}
+
+TEST(AudioSpeechValidationTests, MoonshineDecoderLogitsLastRowValidation) {
+  using Generators::GetMoonshineLastLogitsRowOffset;
+  EXPECT_EQ(GetMoonshineLastLogitsRowOffset(std::array<int64_t, 2>{1, 8}, 8), 0U);
+  EXPECT_EQ(GetMoonshineLastLogitsRowOffset(std::array<int64_t, 3>{1, 3, 8}, 24), 16U);
+
+  EXPECT_THROW(GetMoonshineLastLogitsRowOffset({}, 0), std::runtime_error);
+  EXPECT_THROW(GetMoonshineLastLogitsRowOffset(std::array<int64_t, 3>{1, 0, 8}, 0), std::runtime_error);
+  EXPECT_THROW(GetMoonshineLastLogitsRowOffset(std::array<int64_t, 3>{1, 3, 0}, 0), std::runtime_error);
+  EXPECT_THROW(GetMoonshineLastLogitsRowOffset(std::array<int64_t, 3>{2, 3, 8}, 48), std::runtime_error);
+  EXPECT_THROW(GetMoonshineLastLogitsRowOffset(std::array<int64_t, 3>{1, 3, 8}, 16), std::runtime_error);
+}
+
+TEST(AudioSpeechValidationTests, MoonshineSequenceOutputShapeValidation) {
+  EXPECT_EQ(Generators::ValidateMoonshineSequenceOutputShape(
+                "frontend", {1, 8, 64}, 512, 64),
+            8);
+  EXPECT_EQ(Generators::ValidateMoonshineSequenceOutputShape(
+                "frontend", {1, 0, 64}, 0, 64),
+            0);
+  EXPECT_THROW(Generators::ValidateMoonshineSequenceOutputShape(
+                   "frontend", {8, 64}, 512, 64),
+               std::runtime_error);
+  EXPECT_THROW(Generators::ValidateMoonshineSequenceOutputShape(
+                   "frontend", {0, 8, 64}, 0, 64),
+               std::runtime_error);
+  EXPECT_THROW(Generators::ValidateMoonshineSequenceOutputShape(
+                   "frontend", {1, 8, 63}, 504, 64),
+               std::runtime_error);
+  EXPECT_THROW(Generators::ValidateMoonshineSequenceOutputShape(
+                   "frontend", {1, 8, 64}, 511, 64),
+               std::runtime_error);
+}
+
+TEST(AudioSpeechValidationTests, MoonshineCrossKvOutputShapeValidation) {
+  EXPECT_NO_THROW(Generators::ValidateMoonshineCrossKvOutputShape(
+      "cross-KV", {2, 1, 4, 8, 16}, 1024, 2, 4, 8, 16));
+  EXPECT_THROW(Generators::ValidateMoonshineCrossKvOutputShape(
+                   "cross-KV", {1, 1, 4, 8, 16}, 512, 2, 4, 8, 16),
+               std::runtime_error);
+  EXPECT_THROW(Generators::ValidateMoonshineCrossKvOutputShape(
+                   "cross-KV", {2, 1, 4, 8, 16}, 1023, 2, 4, 8, 16),
+               std::runtime_error);
 }
 
 TEST(AudioSpeechValidationTests, Rank1TensorsRejected) {

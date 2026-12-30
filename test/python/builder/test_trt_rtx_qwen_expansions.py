@@ -11,7 +11,7 @@ import torch
 
 from models.builders.base import Model
 from models.builders.expansions.standard import Standard
-from models.builders.qwen3_8.text import Qwen4ExpTextModel
+from models.builders.qwen4.text import Qwen4ExpTextModel
 
 
 def _model(ep, dtype, model_class=Model):

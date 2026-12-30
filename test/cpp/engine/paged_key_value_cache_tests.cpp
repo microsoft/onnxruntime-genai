@@ -3,10 +3,17 @@
 
 #include <array>
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <optional>
 #include <random>
+#include <string>
 #include <utility>
+#include <variant>
 
 #include <gtest/gtest.h>
 
@@ -15,10 +22,16 @@
 #include "engine/paged_key_value_cache.h"
 #include "engine_test_doubles.h"
 #include "engine_test_helpers.h"
+#include "models/decoder_only.h"
 #include "models/io/kv_cache.h"
+#include "models/decoder_only_pipeline.h"
 #include "models/model_state_manifest.h"
+#include "models/cpu_embedding.h"
+#include "models/session_options.h"
+#include "models/utils.h"
 #include "logging.h"
 #include "dflash2_drafter.h"
+#include "scoped-environment-variable.h"
 
 namespace Generators {
 namespace test {
@@ -468,6 +481,757 @@ TEST(PagedKeyValueCacheManifestTest, AllocationUsesPhysicalHeadWidth) {
   }
 }
 
+TEST(CpuEmbeddingTest, ActualFreeMemoryMustHaveThreeGiBHeadroom) {
+  constexpr size_t gib = size_t{1} << 30;
+  EXPECT_FALSE(HasGpuEmbeddingHeadroom(0));
+  EXPECT_FALSE(HasGpuEmbeddingHeadroom(3 * gib - 1));
+  EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib));
+  EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib + 1));
+  EXPECT_FALSE(HasGpuEmbeddingHeadroom(8 * gib, /*device_budgeted=*/true));
+}
+
+#if USE_CUDA
+// Serializes a minimal ONNX graph `embeds = Gather(table, input_ids)` with a float [vocab, hidden] table.
+std::string EmbeddingGatherGraph(const std::vector<float>& table, int64_t vocab, int64_t hidden) {
+  const auto varint = [](uint64_t value) {
+    std::string out;
+    while (value >= 0x80u) {
+      out.push_back(static_cast<char>((value & 0x7fu) | 0x80u));
+      value >>= 7;
+    }
+    out.push_back(static_cast<char>(value));
+    return out;
+  };
+  const auto number = [&](uint32_t field, uint64_t value) { return varint(uint64_t{field} << 3) + varint(value); };
+  const auto bytes = [&](uint32_t field, std::string_view value) {
+    return varint((uint64_t{field} << 3) | 2u) + varint(value.size()) + std::string{value};
+  };
+  const auto value_info = [&](std::string_view name, uint64_t elem_type, bool with_hidden) {
+    std::string shape = bytes(1, bytes(2, "num_tokens"));
+    if (with_hidden) shape += bytes(1, number(1, static_cast<uint64_t>(hidden)));
+    return bytes(1, name) + bytes(2, bytes(1, number(1, elem_type) + bytes(2, shape)));
+  };
+  const std::string raw(reinterpret_cast<const char*>(table.data()), table.size() * sizeof(float));
+  const std::string initializer = number(1, static_cast<uint64_t>(vocab)) + number(1, static_cast<uint64_t>(hidden)) +
+                                  number(2, 1) + bytes(8, "table") + bytes(9, raw);
+  const std::string node = bytes(1, "table") + bytes(1, "input_ids") + bytes(2, "embeds") + bytes(4, "Gather");
+  const std::string graph = bytes(1, node) + bytes(2, "embedding") + bytes(5, initializer) +
+                            bytes(11, value_info("input_ids", 7, false)) + bytes(12, value_info("embeds", 1, true));
+  return number(1, 8) + bytes(8, number(2, 17)) + bytes(7, graph);
+}
+
+class ScopedGpuEmbeddingOverride {
+ public:
+  ScopedGpuEmbeddingOverride() {
+    if (const char* value = std::getenv("ORTGENAI_GPU_EMBEDDING")) previous_ = value;
+  }
+  ~ScopedGpuEmbeddingOverride() { Set(previous_ ? previous_->c_str() : ""); }
+  static void Set(const char* value) {
+#ifdef _WIN32
+    _putenv_s("ORTGENAI_GPU_EMBEDDING", value);
+#else
+    setenv("ORTGENAI_GPU_EMBEDDING", value, 1);
+#endif
+  }
+
+ private:
+  std::optional<std::string> previous_;
+};
+
+TEST(CpuEmbeddingTest, DeferredPromotionKeepsTheInMemoryGraphInsteadOfReloadingThePackageFile) {
+  std::shared_ptr<Model> model;
+  try {
+    model = LoadSyntheticPagedCudaModel();
+  } catch (const std::exception& error) {
+    GTEST_SKIP() << "CUDA EP unavailable: " << error.what();
+  }
+  constexpr int64_t vocab = 8;
+  constexpr int64_t hidden = 2;
+  std::vector<float> disk_table(vocab * hidden);
+  std::vector<float> memory_table(vocab * hidden);
+  for (int64_t i = 0; i < vocab * hidden; ++i) {
+    disk_table[i] = 100.0f + static_cast<float>(i);
+    memory_table[i] = static_cast<float>(i);
+  }
+  const auto dir = std::filesystem::temp_directory_path() / "ortgenai_embedding_promotion";
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream out(dir / "embedding.onnx", std::ios::binary);
+    out << EmbeddingGatherGraph(disk_table, vocab, hidden);
+  }
+  const std::string memory_graph = EmbeddingGatherGraph(memory_table, vocab, hidden);
+
+  auto& config = *model->config_;
+  config.config_path = fs::path{dir.string()};
+  config.model.decoder.hidden_size = static_cast<int>(hidden);
+  config.model.embedding.filename = "embedding.onnx";
+  config.model.embedding.inputs.input_ids = "input_ids";
+  config.model.embedding.outputs.embeddings = "embeds";
+  config.model.embedding.prefault = false;
+  config.model_data_spans_["embedding.onnx"] =
+      std::span<const std::byte>{reinterpret_cast<const std::byte*>(memory_graph.data()), memory_graph.size()};
+
+  ScopedGpuEmbeddingOverride restore_override;
+  ScopedGpuEmbeddingOverride::Set("0");
+  CpuEmbedding embedding{*model, GetOrtEnv()};
+  // Promotion is requested after construction, when caller-owned graph bytes may be gone.
+  ScopedGpuEmbeddingOverride::Set("1");
+  embedding.InitializeGpuPlacement(*model, GetOrtEnv());
+
+  Tensor output{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
+  const std::array<int64_t, 2> shape{3, hidden};
+  output.CreateTensor(shape);
+  CpuEmbedding::Workspace workspace;
+  const std::array<int64_t, 3> ids{1, 4, 7};
+  embedding.Run(ids, output, workspace);
+  const float* values = output.GetData<float>();
+  EXPECT_EQ(std::vector<float>(values, values + 3 * hidden), (std::vector<float>{2, 3, 8, 9, 14, 15}));
+
+  config.model_data_spans_.erase("embedding.onnx");
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+}
+#endif
+
+TEST_F(PagedKeyValueCacheTest, HostPayloadViewsBucketBothSidesAndAliasTheBacking) {
+  constexpr int64_t capacity = 10;
+  const std::array<int64_t, 4> key_shape{capacity, 4, 2, 3};
+  const std::array<int64_t, 4> value_shape{capacity, 4, 2, 2};
+  auto& allocator = model_->allocator_cpu_;
+  auto key = OrtValue::CreateTensor(allocator, key_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  auto value = OrtValue::CreateTensor(allocator, value_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  const std::array full{std::pair{key.get(), value.get()}};
+  const std::array<int64_t, 2> table_shape{2, 2};
+  auto table = OrtValue::CreateTensor(allocator, table_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+  PagedHostPayloadViews views;
+  const auto bind = [&](int32_t highest, int64_t expected) {
+    const std::array<int32_t, 4> ids{0, -1, highest, -1};
+    std::copy(ids.begin(), ids.end(), table->GetTensorMutableData<int32_t>());
+    auto bound = full;
+    views.Bind(bound, *table, capacity);
+    auto [k, v] = bound[0];
+    EXPECT_EQ(k->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{expected, 4, 2, 3}));
+    EXPECT_EQ(v->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{expected, 4, 2, 2}));
+    EXPECT_EQ(k->GetTensorRawData(), key->GetTensorRawData());
+    EXPECT_EQ(v->GetTensorRawData(), value->GetTensorRawData());
+    if (expected == capacity) EXPECT_EQ(bound, full);
+    return bound[0];
+  };
+  const auto small = bind(2, 4);
+  small.first->GetTensorMutableData<float>()[2 * 24] = 37.0f;
+  small.second->GetTensorMutableData<float>()[2 * 16] = 23.0f;
+  EXPECT_EQ(bind(3, 4), small);
+  EXPECT_EQ(bind(10, 10), full[0]);  // Out-of-capacity IDs must never use a stale view.
+  EXPECT_EQ(bind(2, 4), small);
+  const auto grown = bind(5, 8);
+  EXPECT_EQ(grown.first->GetTensorData<float>()[2 * 24], 37.0f);
+  EXPECT_EQ(grown.second->GetTensorData<float>()[2 * 16], 23.0f);
+  EXPECT_EQ(bind(8, 10), full[0]);  // A partial final bucket binds the full cache.
+  EXPECT_EQ(bind(2, 4).first->GetTensorData<float>()[2 * 24], 37.0f);
+}
+
+TEST(PagedKeyValueCacheManifestTest, HostPayloadOptInKeepsFullCacheOnCpu) {
+  ScopedEnvironmentVariable setting{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
+  config->model.decoder.filename = "decoder-per-token.onnx";
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.num_blocks = 16;
+  batching.prefix_caching = false;
+  const auto engine = MakeDoublesEngine(model, /*capacity=*/2, EosToken(*model)).engine;
+  auto cache = MakePagedCache(model);
+  const std::array<int32_t, 4> prompt{2, 3, 4, 5};
+  auto first = CreateRequestWithPrompt(engine, prompt);
+  auto second = CreateRequestWithPrompt(engine, prompt);
+  for (const auto& request : {first, second}) {
+    cache->Add(request);
+    cache->AppendTokens(request);
+  }
+  cache->Remove(first);
+  auto params = CreateGeneratorParams(*model);
+  ModelIO state(*params, *model);
+  auto* backing = cache->Cache()[0].first;
+  ASSERT_EQ(backing->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+
+  cache->UpdateState(state, {second});
+  ASSERT_EQ(state.inputs_[0], backing);
+  EXPECT_EQ(state.inputs_[0], state.outputs_[0]);
+  EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+  EXPECT_EQ(state.inputs_.back()->GetTensorData<int32_t>()[0], 1);
+  EXPECT_EQ(state.outputs_[0]->GetTensorRawData(), backing->GetTensorRawData());
+  state.outputs_[0]->GetTensorMutableData<float>()[4] = 37.0f;
+
+  {
+    const std::array requests{PagedCacheReservationRequest{second.get(), 9, false}};
+    auto reservation = cache->Reserve(requests);
+    cache->UpdateState(state, {second}, reservation, 4);
+    EXPECT_EQ(state.inputs_[0], state.outputs_[0]);
+    EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+    EXPECT_EQ(state.inputs_[0]->GetTensorData<float>()[4], 37.0f);
+    EXPECT_EQ(state.inputs_.back()->GetTensorData<int32_t>()[3], -1);
+  }
+  cache->UpdateState(state, {second});
+  EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+  EXPECT_EQ(state.inputs_[0]->GetTensorData<float>()[4], 37.0f);
+  EXPECT_EQ(backing->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+}
+
+TEST(PagedKeyValueCacheManifestTest, HostPayloadOptInKeepsFullFixedAxisCpuCache) {
+  ScopedEnvironmentVariable setting{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+  auto model = LoadSyntheticCompositeModel();
+  model->config_->engine.dynamic_batching->prefix_caching = false;
+  auto cache = MakePagedCache(model);
+  auto params = CreateGeneratorParams(*model);
+  ModelIO state(*params, *model);
+  cache->UpdateState(state, {});
+  EXPECT_EQ(state.inputs_[0], cache->Cache()[0].first);
+  EXPECT_EQ(state.outputs_[0], state.inputs_[0]);
+}
+
+TEST_F(PagedKeyValueCacheTest, HostPayloadViewsSupportTight32AndExactModes) {
+  constexpr int64_t capacity = 120;
+  const std::array<int64_t, 4> shape{capacity, 2, 1, 2};
+  auto& allocator = model_->allocator_cpu_;
+  auto key = OrtValue::CreateTensor(allocator, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  auto value = OrtValue::CreateTensor(allocator, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  const std::array full{std::pair{key.get(), value.get()}};
+  const std::array<int64_t, 2> table_shape{1, 2};
+  auto table = OrtValue::CreateTensor(allocator, table_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+
+  PagedHostPayloadViews tight_views;
+  const auto bind_mode = [&](PagedHostPayloadViews& views, PagedHostViewMode mode, int32_t highest, int64_t expected) {
+    const std::array<int32_t, 2> ids{0, highest};
+    std::copy(ids.begin(), ids.end(), table->GetTensorMutableData<int32_t>());
+    auto bound = full;
+    views.Bind(bound, *table, static_cast<size_t>(capacity), mode);
+    EXPECT_EQ(bound[0].first->GetTensorTypeAndShapeInfo()->GetShape()[0], expected);
+    EXPECT_EQ(bound[0].second->GetTensorTypeAndShapeInfo()->GetShape()[0], expected);
+    EXPECT_EQ(bound[0].first->GetTensorData<float>(), key->GetTensorData<float>());
+    if (expected == capacity) {
+      EXPECT_EQ(bound[0].first, key.get());
+    }
+  };
+
+  // Tight32 uses power-of-two up to 32 blocks, then 32-block steps clamped to capacity.
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 4, 8);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 31, 32);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 32, 64);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 64, 96);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 96, 120);
+
+  // Exact exposes the exact highest referenced block count without rounding.
+  PagedHostPayloadViews exact_views;
+  bind_mode(exact_views, PagedHostViewMode::Exact, 4, 5);
+  bind_mode(exact_views, PagedHostViewMode::Exact, 64, 65);
+  bind_mode(exact_views, PagedHostViewMode::Exact, 119, 120);
+}
+
+std::string EncodeTestProtoVarint(uint64_t value) {
+  std::string out;
+  do {
+    uint8_t byte = static_cast<uint8_t>(value & 0x7fu);
+    value >>= 7;
+    if (value != 0) byte |= 0x80u;
+    out.push_back(static_cast<char>(byte));
+  } while (value != 0);
+  return out;
+}
+
+std::string EncodeTestProtoVarintField(uint32_t field, uint64_t value) {
+  return EncodeTestProtoVarint(uint64_t{field} << 3) + EncodeTestProtoVarint(value);
+}
+
+std::string EncodeTestProtoBytesField(uint32_t field, const std::string& payload) {
+  return EncodeTestProtoVarint((uint64_t{field} << 3) | 2u) +
+         EncodeTestProtoVarint(payload.size()) + payload;
+}
+
+std::string EncodeTestTensorValueInfo(const std::string& name, int32_t elem_type,
+                                      const std::vector<std::variant<int64_t, std::string>>& dims) {
+  std::string shape;
+  for (const auto& dim : dims) {
+    std::string dim_proto;
+    if (const auto* value = std::get_if<int64_t>(&dim)) {
+      dim_proto = EncodeTestProtoVarintField(1, static_cast<uint64_t>(*value));
+    } else {
+      dim_proto = EncodeTestProtoBytesField(2, std::get<std::string>(dim));
+    }
+    shape += EncodeTestProtoBytesField(1, dim_proto);
+  }
+  const std::string tensor_type = EncodeTestProtoVarintField(1, static_cast<uint64_t>(elem_type)) +
+                                  EncodeTestProtoBytesField(2, shape);
+  return EncodeTestProtoBytesField(1, name) +
+         EncodeTestProtoBytesField(2, EncodeTestProtoBytesField(1, tensor_type));
+}
+
+std::string EncodeTestIntAttr(const std::string& name, int64_t value) {
+  return EncodeTestProtoBytesField(1, name) +
+         EncodeTestProtoVarintField(3, static_cast<uint64_t>(value)) +
+         EncodeTestProtoVarintField(20, 2);
+}
+
+std::string BuildTestFp16Bytes(int64_t rows, int64_t cols, float scale, float bias) {
+  std::string raw(static_cast<size_t>(rows * cols) * sizeof(uint16_t), '\0');
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t c = 0; c < cols; ++c) {
+      const float v = bias + scale * static_cast<float>((r + 1) * (c + 1) - 3 * c);
+      const uint16_t bits = FastFloat32ToFloat16(v);
+      std::memcpy(raw.data() + static_cast<size_t>(r * cols + c) * sizeof(uint16_t), &bits,
+                  sizeof(uint16_t));
+    }
+  }
+  return raw;
+}
+
+std::string EncodeTestFp16Initializer(const std::string& name, int64_t rows, int64_t cols,
+                                      float scale, float bias) {
+  const std::string raw = BuildTestFp16Bytes(rows, cols, scale, bias);
+  return EncodeTestProtoVarintField(1, static_cast<uint64_t>(rows)) +
+         EncodeTestProtoVarintField(1, static_cast<uint64_t>(cols)) +
+         EncodeTestProtoVarintField(2, 10) +  // ONNX FLOAT16
+         EncodeTestProtoBytesField(8, name) +
+         EncodeTestProtoBytesField(9, raw);
+}
+
+std::string EncodeTestExternalFp16Initializer(const std::string& name, int64_t rows, int64_t cols,
+                                              const std::string& location, size_t offset,
+                                              size_t length) {
+  const auto kv = [](const std::string& key, const std::string& value) {
+    return EncodeTestProtoBytesField(13, EncodeTestProtoBytesField(1, key) +
+                                             EncodeTestProtoBytesField(2, value));
+  };
+  return EncodeTestProtoVarintField(1, static_cast<uint64_t>(rows)) +
+         EncodeTestProtoVarintField(1, static_cast<uint64_t>(cols)) +
+         EncodeTestProtoVarintField(2, 10) +  // ONNX FLOAT16
+         EncodeTestProtoBytesField(8, name) +
+         kv("location", location) +
+         kv("offset", std::to_string(offset)) +
+         kv("length", std::to_string(length)) +
+         EncodeTestProtoVarintField(14, 1);  // TensorProto::EXTERNAL
+}
+
+struct IsolatedMlxModelArtifacts {
+  std::string onnx_bytes;
+  std::string external_data_bytes;
+};
+
+IsolatedMlxModelArtifacts BuildIsolatedMlxPagedAttentionModelBytes() {
+  constexpr int32_t kInt32 = 6;
+  constexpr int32_t kInt64 = 7;
+  constexpr int32_t kFloat16 = 10;
+  constexpr int64_t kVocabSize = 8;
+  constexpr int64_t kBlockSize = 4;
+  constexpr int64_t kKvHeads = 1;
+  constexpr int64_t kHeadSize = 8;
+  constexpr size_t kExternalPrefixBytes = 64;
+
+  const auto make_gather = [](const std::string& node_name, const std::string& table,
+                              const std::string& out) {
+    return EncodeTestProtoBytesField(1, table) +
+           EncodeTestProtoBytesField(1, "input_ids") +
+           EncodeTestProtoBytesField(2, out) +
+           EncodeTestProtoBytesField(3, node_name) +
+           EncodeTestProtoBytesField(4, "Gather") +
+           EncodeTestProtoBytesField(5, EncodeTestIntAttr("axis", 0));
+  };
+
+  std::string paged_attn;
+  for (const char* input : {"q", "k", "v", "past_key_values.0.key", "past_key_values.0.value",
+                            "cumulative_sequence_lengths", "past_sequence_lengths",
+                            "block_table"}) {
+    paged_attn += EncodeTestProtoBytesField(1, input);
+  }
+  for (const char* output : {"logits", "present.0.key", "present.0.value"}) {
+    paged_attn += EncodeTestProtoBytesField(2, output);
+  }
+  paged_attn += EncodeTestProtoBytesField(3, "paged_attention_0");
+  paged_attn += EncodeTestProtoBytesField(4, "PagedAttention");
+  paged_attn += EncodeTestProtoBytesField(5, EncodeTestIntAttr("num_heads", 1));
+  paged_attn += EncodeTestProtoBytesField(5, EncodeTestIntAttr("kv_num_heads", kKvHeads));
+  paged_attn += EncodeTestProtoBytesField(5, EncodeTestIntAttr("is_causal", 1));
+  paged_attn += EncodeTestProtoBytesField(7, "com.microsoft");
+
+  // Store embed_q in an external weights file at a non-zero offset so loading the certified
+  // in-memory ModelProto bytes exercises external initializer path resolution.
+  const std::string embed_q_raw = BuildTestFp16Bytes(kVocabSize, kHeadSize, 0.03f, 0.15f);
+  std::string external_data(kExternalPrefixBytes, '\x5A');
+  external_data += embed_q_raw;
+
+  std::string graph;
+  graph += EncodeTestProtoBytesField(1, make_gather("gather_q", "embed_q", "q"));
+  graph += EncodeTestProtoBytesField(1, make_gather("gather_k", "embed_k", "k"));
+  graph += EncodeTestProtoBytesField(1, make_gather("gather_v", "embed_v", "v"));
+  graph += EncodeTestProtoBytesField(1, paged_attn);
+  graph += EncodeTestProtoBytesField(2, "mlx_isolated_paged_attention");
+  graph += EncodeTestProtoBytesField(
+      5, EncodeTestExternalFp16Initializer("embed_q", kVocabSize, kHeadSize,
+                                           "decoder.onnx.data", kExternalPrefixBytes,
+                                           embed_q_raw.size()));
+  graph += EncodeTestProtoBytesField(
+      5, EncodeTestFp16Initializer("embed_k", kVocabSize, kHeadSize, 0.025f, -0.10f));
+  graph += EncodeTestProtoBytesField(
+      5, EncodeTestFp16Initializer("embed_v", kVocabSize, kHeadSize, 0.04f, 0.05f));
+
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("input_ids", kInt64, {std::string{"num_tokens"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("cumulative_sequence_lengths", kInt32,
+                                    {std::string{"batch_plus_1"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("past_sequence_lengths", kInt32, {std::string{"batch"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("block_table", kInt32,
+                                    {std::string{"batch"}, std::string{"max_blocks"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("past_key_values.0.key", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("past_key_values.0.value", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+
+  graph += EncodeTestProtoBytesField(
+      12, EncodeTestTensorValueInfo("logits", kFloat16, {std::string{"num_tokens"}, kHeadSize}));
+  graph += EncodeTestProtoBytesField(
+      12, EncodeTestTensorValueInfo("present.0.key", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+  graph += EncodeTestProtoBytesField(
+      12, EncodeTestTensorValueInfo("present.0.value", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+
+  const std::string onnx_opset =
+      EncodeTestProtoBytesField(1, "") + EncodeTestProtoVarintField(2, 21);
+  const std::string ms_opset =
+      EncodeTestProtoBytesField(1, "com.microsoft") + EncodeTestProtoVarintField(2, 1);
+  std::string onnx_bytes = EncodeTestProtoVarintField(1, 9) +
+                           EncodeTestProtoBytesField(7, graph) +
+                           EncodeTestProtoBytesField(8, onnx_opset) +
+                           EncodeTestProtoBytesField(8, ms_opset);
+  return {std::move(onnx_bytes), std::move(external_data)};
+}
+
+struct ScopedTempModelDir {
+  std::filesystem::path path;
+  explicit ScopedTempModelDir(std::filesystem::path dir) : path(std::move(dir)) {}
+  ~ScopedTempModelDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+TEST(PagedKeyValueCacheManifestTest, PagedHostViewConfigAndFallbackReasonsAreValidatedEagerly) {
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "0"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "invalid"};
+    EXPECT_THROW(ReadPagedHostViewConfigFromEnv(), std::invalid_argument);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "0"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "2"};
+    EXPECT_THROW(ReadPagedHostViewConfigFromEnv(), std::invalid_argument);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "0"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "1"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "1"};
+    EXPECT_THROW(ReadPagedHostViewConfigFromEnv(), std::invalid_argument);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "1"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "0"};
+    const auto cfg = ReadPagedHostViewConfigFromEnv();
+    EXPECT_TRUE(cfg.enabled);
+    EXPECT_EQ(cfg.mode, PagedHostViewMode::Tight32);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "0"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "1"};
+    const auto cfg = ReadPagedHostViewConfigFromEnv();
+    EXPECT_TRUE(cfg.enabled);
+    EXPECT_EQ(cfg.mode, PagedHostViewMode::Exact);
+  }
+  {
+    std::string reason;
+    EXPECT_TRUE(ReadPagedCacheGraphFile("/nonexistent/ortgenai_missing_graph.onnx", &reason).empty());
+    EXPECT_FALSE(reason.empty());
+  }
+  {
+    std::string reason;
+    const std::vector<std::pair<std::string, std::string>> keys{{"past_k", "present_k"}};
+    const std::vector<std::pair<std::string, std::string>> values{{"past_v", "present_v"}};
+    EXPECT_FALSE(HasIsolatedPagedCacheBindings("", "block_table", keys, values, &reason));
+    EXPECT_FALSE(reason.empty());
+  }
+}
+
+// Exercises the real MLX certification path (Model::CreateSession -> ReadPagedHostViewGraph ->
+// HasCertifiedPagedHostViews() == true) including external weight resolution from certified
+// in-memory graph bytes, PagedKeyValueCache::UpdateState reduced aliased KV bindings, and
+// numerical equivalence against the full-cache baseline across bucket growth and shrinkage on
+// MLXExecutionProvider.
+TEST(PagedKeyValueCacheManifestTest,
+     MlxCertifiedHostViewsReduceAliasedBindingsAndMatchFullCacheAcrossBucketResize) {
+  if (FindRegisteredEpDevices("MLXExecutionProvider").empty()) {
+    GTEST_SKIP() << "MLXExecutionProvider is not registered (pass --ep_dir containing "
+                    "libonnxruntime_mlx_ep.dylib).";
+  }
+
+  constexpr int64_t kCapacity = 16;
+  constexpr int64_t kBlockSize = 4;
+  constexpr int64_t kHeadSize = 8;
+
+  const auto temp_root = std::filesystem::temp_directory_path() /
+                         ("ortgenai_mlx_paged_host_views_" + std::to_string(std::random_device{}()));
+  std::filesystem::create_directories(temp_root);
+  ScopedTempModelDir cleanup{temp_root};
+
+  {
+    const auto artifacts = BuildIsolatedMlxPagedAttentionModelBytes();
+    std::ofstream onnx_out(temp_root / "decoder.onnx", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(onnx_out.is_open());
+    onnx_out.write(artifacts.onnx_bytes.data(),
+                   static_cast<std::streamsize>(artifacts.onnx_bytes.size()));
+    ASSERT_TRUE(onnx_out.good());
+
+    std::ofstream data_out(temp_root / "decoder.onnx.data", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(data_out.is_open());
+    data_out.write(artifacts.external_data_bytes.data(),
+                   static_cast<std::streamsize>(artifacts.external_data_bytes.size()));
+    ASSERT_TRUE(data_out.good());
+  }
+  {
+    std::ofstream cfg_out(temp_root / "genai_config.json", std::ios::trunc);
+    ASSERT_TRUE(cfg_out.is_open());
+    cfg_out << R"({
+  "model": {
+    "type": "decoder",
+    "bos_token_id": 0,
+    "eos_token_id": 0,
+    "pad_token_id": 0,
+    "vocab_size": 8,
+    "context_length": 64,
+    "decoder": {
+      "session_options": {
+        "log_id": "onnxruntime-genai",
+        "session.disable_cpu_ep_fallback": "1",
+        "provider_options": [
+          {
+            "MLXExecutionProvider": {}
+          }
+        ]
+      },
+      "filename": "decoder.onnx",
+      "num_attention_heads": 1,
+      "num_key_value_heads": 1,
+      "head_size": 8,
+      "hidden_size": 8,
+      "num_hidden_layers": 1,
+      "inputs": {
+        "input_ids": "input_ids",
+        "block_table": "block_table",
+        "cumulative_sequence_lengths": "cumulative_sequence_lengths",
+        "past_sequence_lengths": "past_sequence_lengths",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      }
+    }
+  },
+  "search": {
+    "max_length": 64,
+    "do_sample": false
+  },
+  "engine": {
+    "dynamic_batching": {
+      "block_size": 4,
+      "num_blocks": 16,
+      "max_batch_size": 4,
+      "prefix_caching": false
+    }
+  }
+})";
+    ASSERT_TRUE(cfg_out.good());
+  }
+
+  ScopedEnvironmentVariable load_config_from_model{"ORT_LOAD_CONFIG_FROM_MODEL", "0"};
+
+  struct MlxFixture {
+    std::shared_ptr<Model> model;
+    DecoderOnly_Model* decoder{};
+    std::shared_ptr<Engine> owner;
+    std::unique_ptr<PagedKeyValueCache> cache;
+    std::shared_ptr<GeneratorParams> params;
+    std::unique_ptr<ModelIO> state;
+  };
+
+  const auto make_fixture = [&](const char* opt_in_value, bool expect_certified) {
+    ScopedEnvironmentVariable host_views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", opt_in_value};
+    auto config = CreateConfig(GetOrtEnv(), temp_root.string().c_str());
+    MlxFixture fixture;
+    fixture.model = CreateModel(GetOrtEnv(), std::move(config));
+    EXPECT_EQ(fixture.model->HasCertifiedPagedHostViews(), expect_certified);
+    fixture.decoder = dynamic_cast<DecoderOnly_Model*>(fixture.model.get());
+    EXPECT_NE(fixture.decoder, nullptr);
+    fixture.owner = MakeDoublesEngine(fixture.model, /*capacity=*/4, EosToken(*fixture.model)).engine;
+    fixture.cache = MakePagedCache(fixture.model);
+    fixture.params = CreateGeneratorParams(*fixture.model);
+    fixture.state = std::make_unique<ModelIO>(*fixture.params, *fixture.model);
+    return fixture;
+  };
+
+  auto baseline = make_fixture("0", false);
+  auto candidate = make_fixture("1", true);
+  ASSERT_NE(baseline.decoder, nullptr);
+  ASSERT_NE(candidate.decoder, nullptr);
+  ASSERT_TRUE(candidate.model->HasCertifiedPagedHostViews());
+
+  const auto run_step = [&](MlxFixture& fixture,
+                            const std::vector<std::shared_ptr<Request>>& requests,
+                            const std::vector<int64_t>& token_ids,
+                            const std::vector<int32_t>& cum_seqlens,
+                            const std::vector<int32_t>& past_seqlens,
+                            int64_t expected_bound_blocks) -> std::vector<float> {
+    auto& state = *fixture.state;
+    fixture.cache->UpdateState(state, requests);
+    auto* backing_k = fixture.cache->Cache()[0].first;
+    auto* backing_v = fixture.cache->Cache()[0].second;
+
+    EXPECT_EQ(state.inputs_.size(), 3u);
+    EXPECT_EQ(state.outputs_.size(), 2u);
+    EXPECT_EQ(state.inputs_[0], state.outputs_[0]);
+    EXPECT_EQ(state.inputs_[1], state.outputs_[1]);
+    EXPECT_EQ(state.inputs_[0]->GetTensorRawData(), backing_k->GetTensorRawData());
+    EXPECT_EQ(state.inputs_[1]->GetTensorRawData(), backing_v->GetTensorRawData());
+    EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{expected_bound_blocks, kBlockSize, 1, kHeadSize}));
+    EXPECT_EQ(state.inputs_[1]->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{expected_bound_blocks, kBlockSize, 1, kHeadSize}));
+
+    auto& allocator = fixture.model->allocator_cpu_;
+    const std::array<int64_t, 1> ids_shape{static_cast<int64_t>(token_ids.size())};
+    auto ids_tensor = OrtValue::CreateTensor<int64_t>(allocator, ids_shape);
+    std::copy(token_ids.begin(), token_ids.end(), ids_tensor->GetTensorMutableData<int64_t>());
+
+    const std::array<int64_t, 1> cum_shape{static_cast<int64_t>(cum_seqlens.size())};
+    auto cum_tensor = OrtValue::CreateTensor<int32_t>(allocator, cum_shape);
+    std::copy(cum_seqlens.begin(), cum_seqlens.end(), cum_tensor->GetTensorMutableData<int32_t>());
+
+    const std::array<int64_t, 1> past_shape{static_cast<int64_t>(past_seqlens.size())};
+    auto past_tensor = OrtValue::CreateTensor<int32_t>(allocator, past_shape);
+    std::copy(past_seqlens.begin(), past_seqlens.end(), past_tensor->GetTensorMutableData<int32_t>());
+
+    const std::array<int64_t, 2> logits_shape{static_cast<int64_t>(token_ids.size()), kHeadSize};
+    auto logits_tensor = OrtValue::CreateTensor<Ort::Float16_t>(allocator, logits_shape);
+
+    const std::array<const char*, 6> input_names{
+        "input_ids",
+        "cumulative_sequence_lengths",
+        "past_sequence_lengths",
+        state.input_names_[0],
+        state.input_names_[1],
+        state.input_names_[2],
+    };
+    const std::array<const OrtValue*, 6> inputs{
+        ids_tensor.get(),
+        cum_tensor.get(),
+        past_tensor.get(),
+        state.inputs_[0],
+        state.inputs_[1],
+        state.inputs_[2],
+    };
+    const std::array<const char*, 3> output_names{
+        "logits",
+        state.output_names_[0],
+        state.output_names_[1],
+    };
+    std::array<OrtValue*, 3> outputs{
+        logits_tensor.get(),
+        state.outputs_[0],
+        state.outputs_[1],
+    };
+
+    fixture.decoder->session_decoder_->Run(nullptr, input_names.data(), inputs.data(),
+                                           input_names.size(), output_names.data(), outputs.data(),
+                                           output_names.size());
+
+    const auto* half_logits = logits_tensor->GetTensorData<Ort::Float16_t>();
+    std::vector<float> result(token_ids.size() * static_cast<size_t>(kHeadSize));
+    for (size_t i = 0; i < result.size(); ++i) {
+      result[i] = Float16ToFloat32(half_logits[i].value);
+      EXPECT_TRUE(std::isfinite(result[i])) << "index " << i;
+    }
+    return result;
+  };
+
+  const auto expect_logits_close = [](const std::vector<float>& actual,
+                                      const std::vector<float>& expected, const char* phase) {
+    ASSERT_EQ(actual.size(), expected.size()) << phase;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_NEAR(actual[i], expected[i], 1e-3f) << phase << " index " << i;
+    }
+  };
+
+  // Step 1: initial small bucket (request A prefills 2 tokens -> physical block 0 -> bucket 1).
+  const std::array<int32_t, 2> prompt_a{1, 2};
+  auto base_a = CreateRequestWithPrompt(baseline.owner, prompt_a);
+  auto view_a = CreateRequestWithPrompt(candidate.owner, prompt_a);
+  baseline.cache->Add(base_a);
+  baseline.cache->AppendTokens(base_a);
+  candidate.cache->Add(view_a);
+  candidate.cache->AppendTokens(view_a);
+
+  const auto step1_base = run_step(baseline, {base_a}, {1, 2}, {0, 2}, {0}, kCapacity);
+  const auto step1_view = run_step(candidate, {view_a}, {1, 2}, {0, 2}, {0}, /*expected_bound_blocks=*/1);
+  expect_logits_close(step1_view, step1_base, "step1_initial_small_bucket");
+
+  // Step 2: bucket growth (request B prefills 16 tokens -> physical blocks 1..4 -> bucket 8)
+  // while request A decodes a 3rd token attending to its cached block-0 KV.
+  const std::array<int32_t, 16> prompt_b{2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3};
+  auto base_b = CreateRequestWithPrompt(baseline.owner, prompt_b);
+  auto view_b = CreateRequestWithPrompt(candidate.owner, prompt_b);
+  baseline.cache->Add(base_b);
+  baseline.cache->AppendTokens(base_b);
+  candidate.cache->Add(view_b);
+  candidate.cache->AppendTokens(view_b);
+
+  std::vector<int64_t> step2_ids{3};
+  step2_ids.insert(step2_ids.end(), prompt_b.begin(), prompt_b.end());
+  const auto step2_base = run_step(baseline, {base_a, base_b}, step2_ids, {0, 1, 17}, {2, 0}, kCapacity);
+  const auto step2_view = run_step(candidate, {view_a, view_b}, step2_ids, {0, 1, 17}, {2, 0},
+                                   /*expected_bound_blocks=*/8);
+  expect_logits_close(step2_view, step2_base, "step2_bucket_growth");
+
+  // Step 3: bucket shrinkage (remove request B so only request A on block 0 remains -> bucket 1)
+  // and decode request A's 4th token attending to all 3 cached tokens written across steps 1 and 2.
+  baseline.cache->Remove(base_b);
+  candidate.cache->Remove(view_b);
+
+  const auto step3_base = run_step(baseline, {base_a}, {4}, {0, 1}, {3}, kCapacity);
+  const auto step3_view = run_step(candidate, {view_a}, {4}, {0, 1}, {3}, /*expected_bound_blocks=*/1);
+  expect_logits_close(step3_view, step3_base, "step3_bucket_shrinkage");
+
+  // Step 4: verify reservation-driven growth and release-driven shrinkage through UpdateState.
+  {
+    const std::array requests{PagedCacheReservationRequest{view_a.get(), 21, false}};
+    auto reservation = candidate.cache->Reserve(requests);
+    candidate.cache->UpdateState(*candidate.state, {view_a}, reservation, 6);
+    EXPECT_EQ(candidate.state->inputs_[0], candidate.state->outputs_[0]);
+    EXPECT_EQ(candidate.state->inputs_[0]->GetTensorRawData(),
+              candidate.cache->Cache()[0].first->GetTensorRawData());
+    EXPECT_EQ(candidate.state->inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 8);
+  }
+  candidate.cache->UpdateState(*candidate.state, {view_a});
+  EXPECT_EQ(candidate.state->inputs_[0], candidate.state->outputs_[0]);
+  EXPECT_EQ(candidate.state->inputs_[0]->GetTensorRawData(),
+            candidate.cache->Cache()[0].first->GetTensorRawData());
+  EXPECT_EQ(candidate.state->inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 1);
+}
+
 TEST(PagedKeyValueCacheManifestTest, PackedScaleCapacityUsesExactBytes) {
   constexpr size_t payload = 16 * 2 * 256 * 4 * 128;
   constexpr size_t scales = 16 * 2 * 256 * 4 * 2;
@@ -793,6 +1557,120 @@ TEST(PagedKeyValueCacheManifestTest, RejectsScaleBlockCountMismatch) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
   model->config_->engine.dynamic_batching->num_blocks = 64;
   EXPECT_THROW(MakePagedCache(model), std::runtime_error);
+}
+
+// A configured scale template whose expanded input the session lacks must fail while the cache is built, not leave the
+// scale cache unbound until the first model run.
+TEST(PagedKeyValueCacheManifestTest, RejectsConfiguredScaleCacheMissingFromTheSession) {
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
+  model->config_->model.decoder.inputs.past_key_scale_names = "past_key_values.%d.missing_scale";
+  try {
+    static_cast<void>(MakePagedCache(model));
+    FAIL() << "Expected a configured scale cache without a session input to be rejected";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("Paged scale cache input was not found: past_key_values.1.missing_scale"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
+// The synthetic graph stores float32 caches: a strict int8 declaration must reject that layout when the model loads
+// rather than size and bind int8 caches the graph does not declare. A relaxed declaration accepts the graph's layout.
+TEST(PagedKeyValueCacheManifestTest, StrictKvFormatRejectsALayoutTheGraphDoesNotStore) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  config->model.decoder.kv_cache.emplace();
+  config->model.decoder.kv_cache->format.preset = "int8";
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+    FAIL() << "Expected the float32 session layout to be rejected";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("'past_key_values.1.key', but the session declares float32 storage "
+                                             "instead of int8"),
+              std::string::npos)
+        << error.what();
+  }
+
+  config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  config->model.decoder.kv_cache.emplace();
+  config->model.decoder.kv_cache->format.preset = "int8";
+  config->model.decoder.kv_cache->format.strict = false;
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  EXPECT_NO_THROW(static_cast<void>(MakePagedCache(model)));
+
+  // The declaration is relaxed only through kv_cache.format.strict: the ORT session entry is rejected, not ignored.
+  config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  config->model.decoder.kv_cache.emplace();
+  config->model.decoder.kv_cache->format.preset = "int8";
+  config->model.decoder.session_options.config_entries.emplace_back("session.kv_cache.strict", "0");
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+    FAIL() << "session.kv_cache.strict was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("'session.kv_cache.strict' is not supported"), std::string::npos)
+        << error.what();
+  }
+}
+
+TEST(PagedKeyValueCacheManifestTest, StrictKvFormatValidatesPipelineStagesRegardlessOfFilename) {
+  const auto make_pipeline_config = [](const std::string& preset, bool strict) {
+    auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+    const std::string stage_filename = config->model.decoder.filename;
+    config->model.type = "decoder-pipeline";
+    // Use a different top-level decoder filename so validation cannot rely on filename matching.
+    config->model.decoder.filename = "unused-top-level-decoder.onnx";
+    config->model.decoder.kv_cache.emplace();
+    config->model.decoder.kv_cache->format.preset = preset;
+    config->model.decoder.kv_cache->format.strict = strict;
+    auto& stage = config->model.decoder.pipeline.emplace_back();
+    stage.model_id = "stage0";
+    stage.filename = stage_filename;
+    return config;
+  };
+
+  // A strict declaration rejects a stage graph that stores float32 caches.
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), make_pipeline_config("int8", true)));
+    FAIL() << "Expected strict pipeline stage to reject the float32 layout";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("'past_key_values.1.key', but the session declares float32 storage "
+                                             "instead of int8"),
+              std::string::npos)
+        << error.what();
+  }
+
+  // The declaration covers every stage graph, whatever session options the stage uses.
+  {
+    auto config = make_pipeline_config("int8", true);
+    config->model.decoder.pipeline[0].session_options.emplace();
+    config->model.decoder.pipeline[0].inherit_session_options = false;
+    EXPECT_THROW(static_cast<void>(CreateModel(GetOrtEnv(), std::move(config))), std::runtime_error);
+  }
+
+  // A relaxed declaration accepts the stage graph's own layout.
+  EXPECT_NO_THROW(static_cast<void>(CreateModel(GetOrtEnv(), make_pipeline_config("int8", false))));
+
+  // Recreating a reset pipeline stage re-validates its effective KV layout.
+  {
+    auto config = make_pipeline_config("int8", false);
+    auto model = CreateModel(GetOrtEnv(), std::move(config));
+    auto* pipeline_model = dynamic_cast<DecoderOnlyPipelineModel*>(model.get());
+    ASSERT_NE(pipeline_model, nullptr);
+    pipeline_model->config_->model.decoder.kv_cache->format.strict = true;
+    pipeline_model->sessions_[0].reset();
+
+    auto params = CreateGeneratorParams(*model);
+    IntermediatePipelineState stage_state{*pipeline_model, *params, 0};
+    DeviceSpan<int32_t> empty_tokens;
+    DeviceSpan<int32_t> empty_indices;
+    try {
+      static_cast<void>(stage_state.Run(0, empty_tokens, empty_indices));
+      FAIL() << "Expected pipeline stage recreation to reject the float32 layout";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string{error.what()}.find("declares float32 storage instead of int8"), std::string::npos)
+          << error.what();
+    }
+    EXPECT_EQ(pipeline_model->sessions_[0], nullptr);
+  }
 }
 
 TEST(PagedKeyValueCacheManifestTest, RejectsMalformedAndDuplicateScaleTemplates) {
@@ -1789,6 +2667,70 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
 
 INSTANTIATE_TEST_SUITE_P(SnapshotLimits, Dflash2SnapshotEngineTest, ::testing::Values(0u, 1u, 2u, 3u));
 
+TEST_F(Dflash2SnapshotEngineTest, SkipsDeadWindowedPrefillChunksWithoutPrefixCaching) {
+  // sliding_window=8 and block_size=4 give context_window=12, and every step prefills 4 tokens.
+  // A 20-token prompt skips [0, 4) and [4, 8), which end at window_start = 8. An 18-token prompt
+  // skips [0, 4) and trims [4, 8) to the window tail [6, 8).
+  struct Case {
+    size_t prompt_length;
+    size_t skipped_chunks;
+  };
+  const std::array<int32_t, 20> tokens{
+      5, 9, 13, 7, 8, 7, 2, 20, 4, 6, 3, 8, 2, 15, 6, 11, 12, 13, 14, 15};
+  for (const Case c : {Case{20, 2}, Case{18, 1}}) {
+    SCOPED_TRACE(c.prompt_length);
+    const std::span<const int32_t> prompt{tokens.data(), c.prompt_length};
+    // Drafter prefix checkpoints need every prefill row, so a prefix-caching run is the reference
+    // that ingests every chunk.
+    auto run = [&](bool prefix_caching, std::vector<int32_t>& output, SpeculativeStats& stats) {
+      auto model = LoadModel(true);
+      model->config_->engine.dynamic_batching->prefix_caching = prefix_caching;
+      model->config_->engine.dynamic_batching->max_scheduled_tokens = 4;
+      auto dependencies = Engine::CreateDependencies(model);
+      ASSERT_NE(dependencies.dflash2_drafter, nullptr);
+      ASSERT_EQ(dependencies.dflash2_drafter->ContextWindow(), 12u);
+      ASSERT_EQ(dependencies.dflash2_prefix_checkpoints_enabled, prefix_caching);
+      auto* drafter = dependencies.dflash2_drafter.get();
+      auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+      auto request = Submit(engine, prompt);
+      if (!prefix_caching) {
+        std::array<EngineEvent, 32> events;
+        for (size_t chunk = 0; chunk < c.skipped_chunks; ++chunk) {
+          EXPECT_EQ(engine->Run(events), 0u);
+          EXPECT_EQ(engine->GetSpeculativeStats().draft_forward_passes, 0u);
+        }
+      }
+      std::vector<std::vector<int32_t>> outputs;
+      std::vector<GenerationFinishReason> reasons;
+      Drain(*engine, {request}, outputs, reasons);
+      ASSERT_FALSE(HasFatalFailure());
+      output = outputs[0];
+      stats = engine->GetSpeculativeStats();
+      EXPECT_EQ(drafter->AdmissionMisses(), 0u);
+      request->Close();
+    };
+
+    std::vector<int32_t> reference_output;
+    SpeculativeStats reference;
+    run(/*prefix_caching=*/true, reference_output, reference);
+    ASSERT_FALSE(HasFatalFailure());
+    std::vector<int32_t> output;
+    SpeculativeStats stats;
+    run(/*prefix_caching=*/false, output, stats);
+    ASSERT_FALSE(HasFatalFailure());
+
+    ASSERT_FALSE(output.empty());
+    EXPECT_EQ(output, reference_output);
+    // The drafter still holds the whole window it reads, so it proposes exactly as the reference
+    // does, from the first decode step on; only the skipped chunks' forward passes disappear.
+    EXPECT_GT(stats.draft_tokens_proposed, 0u);
+    EXPECT_EQ(stats.draft_tokens_proposed, reference.draft_tokens_proposed);
+    EXPECT_EQ(stats.draft_tokens_accepted, reference.draft_tokens_accepted);
+    EXPECT_EQ(stats.draft_forward_passes + c.skipped_chunks, reference.draft_forward_passes);
+    EXPECT_EQ(stats.dflash2_failures, 0u);
+  }
+}
+
 class Dflash2MappedPrefixTestBase : public ::testing::Test {
  protected:
   static std::shared_ptr<Model> LoadModel(bool windowed) {
@@ -2319,6 +3261,256 @@ TEST(PagedKeyValueCacheManifestTest, MappedDflashReservesOnlyWholeWindowSnapshot
     batching.snapshot_cache.vram_bytes = bytes + bytes / 2;
     cache = CacheManager::Create(model, 1);
     EXPECT_EQ(cache->DraftCheckpointVramBytes(), bytes);
+  }
+}
+
+struct ScopedAllocatorHooks {
+  struct Record {
+    std::vector<std::pair<void*, size_t>> reserve_calls;
+    std::vector<std::pair<void*, size_t>> alloc_calls;
+    std::vector<void*> free_calls;
+    size_t fail_reserve_at_call = 0;
+  };
+
+  explicit ScopedAllocatorHooks(Ort::Allocator& target)
+      : allocator(target),
+        original_alloc(allocator.Alloc),
+        original_free(allocator.Free),
+        original_reserve(allocator.Reserve) {
+    active = this;
+    allocator.Alloc = &ScopedAllocatorHooks::HookAlloc;
+    allocator.Free = &ScopedAllocatorHooks::HookFree;
+    allocator.Reserve = &ScopedAllocatorHooks::HookReserve;
+  }
+
+  ScopedAllocatorHooks(const ScopedAllocatorHooks&) = delete;
+  ScopedAllocatorHooks& operator=(const ScopedAllocatorHooks&) = delete;
+
+  ~ScopedAllocatorHooks() {
+    allocator.Alloc = original_alloc;
+    allocator.Free = original_free;
+    allocator.Reserve = original_reserve;
+    active = nullptr;
+  }
+
+  static void* ORT_API_CALL HookAlloc(OrtAllocator* alloc, size_t size) {
+    void* ptr = active->original_alloc(alloc, size);
+    active->record.alloc_calls.emplace_back(ptr, size);
+    return ptr;
+  }
+
+  static void* ORT_API_CALL HookReserve(OrtAllocator* alloc, size_t size) {
+    const size_t call_index = active->record.reserve_calls.size() + 1;
+    if (active->record.fail_reserve_at_call != 0 &&
+        call_index >= active->record.fail_reserve_at_call) {
+      active->record.reserve_calls.emplace_back(nullptr, size);
+      return nullptr;
+    }
+    void* ptr = active->original_reserve
+                    ? active->original_reserve(alloc, size)
+                    : active->original_alloc(alloc, size);
+    active->record.reserve_calls.emplace_back(ptr, size);
+    return ptr;
+  }
+
+  static void ORT_API_CALL HookFree(OrtAllocator* alloc, void* ptr) {
+    if (ptr != nullptr) {
+      active->record.free_calls.push_back(ptr);
+    }
+    active->original_free(alloc, ptr);
+  }
+
+  OrtAllocator& allocator;
+  decltype(OrtAllocator::Alloc) original_alloc;
+  decltype(OrtAllocator::Free) original_free;
+  decltype(OrtAllocator::Reserve) original_reserve;
+  Record record;
+  static inline thread_local ScopedAllocatorHooks* active = nullptr;
+};
+
+TEST(PagedKeyValueCacheAllocationTest, UnbudgetedCacheReservesStaticKeyValueSlabsAndFreesOnDestruction) {
+  auto model = LoadSyntheticPagedModel();
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.device_memory_budget_bytes.reset();
+  batching.block_size = 4;
+  batching.num_blocks = 5;
+
+  const size_t total_kv_bytes = *batching.num_blocks * PagedKeyValueCacheBytesPerBlock(model);
+  ASSERT_GT(total_kv_bytes, 0u);
+  ASSERT_EQ(total_kv_bytes % 4, 0u);
+  const size_t expected_slab_bytes = total_kv_bytes / 4;
+
+  ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+  auto cache = MakePagedCache(model);
+
+  EXPECT_TRUE(hooks.record.alloc_calls.empty());
+  ASSERT_EQ(hooks.record.reserve_calls.size(), 4u);
+  std::vector<void*> reserved_ptrs;
+  for (const auto& [ptr, bytes] : hooks.record.reserve_calls) {
+    EXPECT_NE(ptr, nullptr);
+    EXPECT_EQ(bytes, expected_slab_bytes);
+    reserved_ptrs.push_back(ptr);
+  }
+
+  const auto layers = cache->Cache();
+  ASSERT_EQ(layers.size(), 2u);
+  EXPECT_EQ(layers[0].first->GetTensorRawData(), hooks.record.reserve_calls[0].first);
+  EXPECT_EQ(layers[0].second->GetTensorRawData(), hooks.record.reserve_calls[1].first);
+  EXPECT_EQ(layers[1].first->GetTensorRawData(), hooks.record.reserve_calls[2].first);
+  EXPECT_EQ(layers[1].second->GetTensorRawData(), hooks.record.reserve_calls[3].first);
+  EXPECT_TRUE(hooks.record.free_calls.empty());
+
+  cache.reset();
+  ASSERT_EQ(hooks.record.free_calls.size(), 4u);
+  auto freed_ptrs = hooks.record.free_calls;
+  std::sort(reserved_ptrs.begin(), reserved_ptrs.end());
+  std::sort(freed_ptrs.begin(), freed_ptrs.end());
+  EXPECT_EQ(freed_ptrs, reserved_ptrs);
+}
+
+TEST(PagedKeyValueCacheAllocationTest, UnbudgetedCacheFallsBackToAllocWhenReserveIsNull) {
+  auto model = LoadSyntheticPagedModel();
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.device_memory_budget_bytes.reset();
+  batching.block_size = 4;
+  batching.num_blocks = 5;
+
+  const size_t total_kv_bytes = *batching.num_blocks * PagedKeyValueCacheBytesPerBlock(model);
+  ASSERT_GT(total_kv_bytes, 0u);
+  const size_t expected_slab_bytes = total_kv_bytes / 4;
+
+  ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+  hooks.allocator.Reserve = nullptr;
+  auto cache = MakePagedCache(model);
+
+  EXPECT_TRUE(hooks.record.reserve_calls.empty());
+  ASSERT_EQ(hooks.record.alloc_calls.size(), 4u);
+  std::vector<void*> allocated_ptrs;
+  for (const auto& [ptr, bytes] : hooks.record.alloc_calls) {
+    EXPECT_NE(ptr, nullptr);
+    EXPECT_EQ(bytes, expected_slab_bytes);
+    allocated_ptrs.push_back(ptr);
+  }
+
+  const auto layers = cache->Cache();
+  ASSERT_EQ(layers.size(), 2u);
+  EXPECT_EQ(layers[0].first->GetTensorRawData(), hooks.record.alloc_calls[0].first);
+  EXPECT_EQ(layers[0].second->GetTensorRawData(), hooks.record.alloc_calls[1].first);
+  EXPECT_EQ(layers[1].first->GetTensorRawData(), hooks.record.alloc_calls[2].first);
+  EXPECT_EQ(layers[1].second->GetTensorRawData(), hooks.record.alloc_calls[3].first);
+  EXPECT_TRUE(hooks.record.free_calls.empty());
+
+  cache.reset();
+  ASSERT_EQ(hooks.record.free_calls.size(), 4u);
+  auto freed_ptrs = hooks.record.free_calls;
+  std::sort(allocated_ptrs.begin(), allocated_ptrs.end());
+  std::sort(freed_ptrs.begin(), freed_ptrs.end());
+  EXPECT_EQ(freed_ptrs, allocated_ptrs);
+}
+
+TEST(PagedKeyValueCacheAllocationTest, BudgetedCacheRequiresAllocatorReserveSupport) {
+  auto model = LoadSyntheticPagedModel();
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.block_size = 4;
+  batching.num_blocks = 5;
+  batching.device_memory_budget_bytes = 64 * 1024 * 1024;
+
+  ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+  hooks.allocator.Reserve = nullptr;
+  EXPECT_THROW(
+      {
+        try {
+          auto cache = MakePagedCache(model);
+        } catch (const std::runtime_error& error) {
+          EXPECT_NE(std::string{error.what()}.find(
+                        "device_memory_budget_bytes requires allocator Reserve support."),
+                    std::string::npos)
+              << error.what();
+          throw;
+        }
+      },
+      std::runtime_error);
+  EXPECT_TRUE(hooks.record.reserve_calls.empty());
+  EXPECT_TRUE(hooks.record.alloc_calls.empty());
+}
+
+TEST(PagedKeyValueCacheAllocationTest, ThrowsBadAllocAndReleasesPriorSlabsWhenReserveReturnsNull) {
+  for (const size_t fail_call : {size_t{1}, size_t{3}}) {
+    SCOPED_TRACE(fail_call);
+    auto model = LoadSyntheticPagedModel();
+    auto& batching = *model->config_->engine.dynamic_batching;
+    batching.device_memory_budget_bytes.reset();
+    batching.block_size = 4;
+    batching.num_blocks = 5;
+
+    ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+    hooks.record.fail_reserve_at_call = fail_call;
+    EXPECT_THROW(MakePagedCache(model), std::bad_alloc);
+    EXPECT_TRUE(hooks.record.alloc_calls.empty());
+    ASSERT_EQ(hooks.record.reserve_calls.size(), fail_call);
+    EXPECT_EQ(hooks.record.reserve_calls.back().first, nullptr);
+    ASSERT_EQ(hooks.record.free_calls.size(), fail_call - 1);
+  }
+}
+
+TEST(PagedKeyValueCacheManifestTest, TreeCompactionUsesWindowRingBlockIdsForSlidingKvAndScales) {
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.prefix_caching = false;
+  // synthetic-paged-scales declares 128 blocks on both full and windowed scale inputs (64 two-block rings).
+  batching.max_batch_size = 64;
+  auto& decoder = model->config_->model.decoder;
+  decoder.sliding_window.emplace();
+  decoder.sliding_window->window_size = 4;
+  decoder.sliding_window->layers = {4};
+  decoder.inputs.block_table_windowed = decoder.inputs.block_table;
+  model->config_->search.chunk_size = 4;
+
+  auto assign_target = MakeDoublesEngine(model, /*capacity=*/2, EosToken(*model)).engine;
+  auto cache = MakePagedCache(model);
+
+  // Commit 8 prompt tokens across two 4-token blocks so past_slots = 8 wraps the 2-block
+  // sliding-window ring (column 2 -> ring column 0, while full-attention column 2 -> block 2).
+  auto request = CreateRequestWithPrompt(
+      assign_target, std::array<int32_t, 8>{2, 3, 4, 5, 6, 7, 8, 9});
+  cache->Add(request);
+  cache->AppendTokens(request);
+
+  const void* req_id = request.get();
+  std::array<PagedCacheReservationRequest, 1> reqs{
+      PagedCacheReservationRequest{req_id, /*target_slots=*/11, /*newly_admitted=*/false, /*whole_sequence_slots=*/11}};
+  auto reservation = cache->Reserve(reqs);
+  const size_t cols = reservation.RequiredBlockTableColumns();
+  ASSERT_EQ(cols, 3u);
+
+  std::vector<int32_t> full_blocks(cols, -1);
+  std::vector<int32_t> win_blocks(cols, -1);
+  reservation.FillBlockTable(std::span<const void* const>{&req_id, 1}, cols, full_blocks);
+  reservation.FillWindowBlockTable(std::span<const void* const>{&req_id, 1}, cols, win_blocks);
+  ASSERT_NE(full_blocks[2], win_blocks[2]);
+
+  std::vector<TableRowCompactionDesc> descs;
+  const std::array<int32_t, 2> accepted_nodes{0, 2};
+  cache->AppendTreeCompactionDescs(req_id, /*past_slots=*/8, accepted_nodes, reservation, descs);
+
+  // 2 layers * (K + V) + 2 layers * (K_scale + V_scale) = 8 descriptors:
+  //   [0, 1] = layer 1 full K/V, [2, 3] = layer 4 window K/V,
+  //   [4, 5] = layer 1 full K/V scales, [6, 7] = layer 4 window K/V scales.
+  ASSERT_EQ(descs.size(), 8u);
+  const uint32_t expected_full_dst = static_cast<uint32_t>(full_blocks[2] * 4 + 1);
+  const uint32_t expected_full_src = static_cast<uint32_t>(full_blocks[2] * 4 + 2);
+  const uint32_t expected_win_dst = static_cast<uint32_t>(win_blocks[2] * 4 + 1);
+  const uint32_t expected_win_src = static_cast<uint32_t>(win_blocks[2] * 4 + 2);
+
+  for (const size_t idx : {size_t{0}, size_t{1}, size_t{4}, size_t{5}}) {
+    EXPECT_EQ(descs[idx].pair_count, 1u);
+    EXPECT_EQ(descs[idx].dst_rows[0], expected_full_dst) << "idx=" << idx;
+    EXPECT_EQ(descs[idx].src_rows[0], expected_full_src) << "idx=" << idx;
+  }
+  for (const size_t idx : {size_t{2}, size_t{3}, size_t{6}, size_t{7}}) {
+    EXPECT_EQ(descs[idx].pair_count, 1u);
+    EXPECT_EQ(descs[idx].dst_rows[0], expected_win_dst) << "idx=" << idx;
+    EXPECT_EQ(descs[idx].src_rows[0], expected_win_src) << "idx=" << idx;
   }
 }
 

@@ -10,6 +10,59 @@ The `Engine` can use either static batching or dynamic batching. This document f
 
 The dynamic path manages paged KV decoder state together with per-request search and sampler state. When the decoder manifest also declares `fixed_conv` or `fixed_recurrent` state groups, `PagedCacheManager` owns a `FixedStatePool` and reserves, stages, and commits its per-request slots inside the same transaction as the paged blocks. `HybridDecoderIO` binds those fixed tensors alongside the existing packed variable-length contract. Execution is selected from manifest capabilities rather than model names, and every Engine-owned mutable state participates in the same transaction boundary.
 
+`model.decoder.kv_cache.format` declares the KV cache format the decoder graph stores. The
+format is part of the model (the attention nodes' `k_cache_format` / `v_cache_format` attributes,
+the cache storage types, and the side planes); ONNX Runtime does not change it when it creates a
+session, and GenAI rejects `session.kv_cache.*` session options. A package ships each format as a
+graph variant written by `python -m onnxruntime.tools.kv_cache_format_variant` next to the shared
+weights, and a runtime profile selects a variant and declares its format together
+(`overlay.model.decoder.filename` and `overlay.model.decoder.kv_cache`). Writing a variant needs an
+ONNX Runtime Python package built from `main` at or after commit `048b64ed7f13`; the 1.32 wheels do
+not include the tool. Running one needs the CUDA plugin execution provider from the same revision or
+later, built with the format's kernels.
+
+Profiles do not switch the graphs of a decoder pipeline: each `model.decoder.pipeline` stage names
+its own file, so a pipeline needs a separate `genai_config.json` for each set of stage variants.
+Selecting a profile that sets `decoder.filename` or `decoder.kv_cache` for a pipeline fails. When
+`qwen4_graph.prefill.dense.filename` names the base decoder graph (unified prefill), it follows the
+profile's decoder graph, so prefill stays unified.
+
+The declaration is resolved after automatic runtime-profile selection. With `strict=true` (the
+default), session creation checks it against the session's tensor storage types, packed head
+extents, and side-plane types and extents. The side plane it checks is the one the paged cache
+binds: `<cache>_side`, or the configured scale cache, which a variant can keep under its original
+name and in rank 3. Qwen4 checks the selected target graph, including both dual-GPU partitions and
+recreated sessions, against each partition's own paged layers. Qwen4 runs another graph of the
+package in place of the decoder graph (a context tier, an MTP draft count, or an offload target)
+only when that graph is known to store the decoder graph's KV cache formats, so a variant a profile
+selected stays in effect. The comparison covers storage types and legacy quantization as well as the
+format attributes, so an INT8 graph exported without them is kept too. It does not compare the
+values of static scales, because the chosen graph writes and reads its caches with its own. Only an
+undeclared native decoder graph can be replaced by a graph with another format. Graphs whose
+sessions share the MTP head cache (the fold target and `fold.head_r2`, or the S=1 and S=2 heads)
+must store it in the same format and, for a format with static scales (`PER_TENSOR` or
+`PER_CHANNEL`), with equal key scales and equal value scales. The scales are read from the FP32
+initializers of the graphs, inline or external; a shared cache whose scales cannot be read, or whose
+scale initializer the weight pool or a GGUF mapping replaces, is refused. The scales in
+`prefill.constants` must likewise equal those of the target graph, whose caches the separate prefill
+quantizes. When an Engine on another thread takes over a model, the sessions are recreated from the
+package files, which must keep the formats, static scales and cache tensors of the graphs the model
+was created with, including graphs the caller supplied from memory. The strict declaration checks
+are **layout checks, not codec attestation**: ORT's session tensor metadata does not expose the
+effective attention codec or rotation, so equal-layout codecs such as rotated and unrotated INT8
+cannot be distinguished. `strict=false` accepts a graph whose layout differs from the declaration;
+Qwen4 then treats a graph it cannot read as possibly CPTC.
+Preset names that the shared grammar parks (`bf16k_fp16v`, `int8_token_head`, `int4_token_head`,
+`sealkv_*`) still declare their formats.
+
+Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
+dual-GPU target. Each side-plane output shares its corresponding input allocation
+across ring phases and subsequent decode calls; it does not rotate with recurrent
+state banks. Separate dense prefill (`FastHandoff`) does not support packed or
+side-plane KV caches and rejects them at load time, for the target's caches and
+for the MTP head cache that `prefill.head_kv` fills; use unified prefill or set
+`prefill.enabled=false` instead.
+
 > **Experimental low-level API:** An Engine creates model-bound Requests. `BeginTurn()` queues both
 > initial input and later continuation input and snapshots an opaque `TurnOptions` object. Request
 > creation can also snapshot a prompt-plus-generated session-token limit. Successful Turns receive
@@ -107,6 +160,24 @@ sampling continues from the Request's current CPU or device stream.
 
 The paged KV cache makes this practical. A request does not need one large contiguous cache allocation sized for its maximum sequence length. It owns a block table that points to smaller physical KV-cache blocks. Blocks are added as the sequence grows and returned to the pool when the request leaves the engine.
 
+CUDA VMM demand-paged pools fail closed after an incomplete trim, including when a later
+request fits below the previously mapped block count. Target and DSpark pools both check health
+before reusing that count. Failed mapping cleanup is fatal, not retryable capacity pressure:
+the pool retains each allocation's handle and mapped/unmapped cleanup phase until release
+succeeds. Teardown can retry a handle release without unmapping its address twice.
+When cleanup fails, the Engine stops using that pool: later growth, tail pins, and resets
+throw instead of mapping more pages, so the Engine must be closed. Closing the Engine retries
+the release; any pages the driver still refuses to unmap keep the elastic reclaim target in
+effect for the lifetime of the device's coordinator, because that VRAM is still in use.
+A pool's pinned reclaim requirement and the floor retained for abandoned pages can cover
+different allocations, so while both exist the coordinator keeps the current reclaim target
+instead of lowering it to the larger of the two.
+
+Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
+so expert memory cannot expand into memory another pool is still mapping. Target-empty
+notifications identify the Engine's cache pool, not its shared Model. Drafter teardown detaches
+its notification and waits for in-flight callbacks before destroying callback-accessible state.
+
 At a high level, one dynamic engine step is:
 
 ```text
@@ -157,6 +228,46 @@ When `model->config_->engine.dynamic_batching` is present:
 Dynamic batching limits scheduled rows with `max_batch_size` and limits the total
 query tokens in one model run with `max_scheduled_tokens`. The token limit defaults
 to 2048. Both limits are positive and independent.
+
+For standalone MLX sessions, set `ORTGENAI_MLX_PAGED_HOST_VIEWS=1` before loading the model to opt in to
+binding a smaller view of host KV storage. It does not resize the allocation
+or change physical block IDs. The view covers the highest referenced block
+and grows in power-of-two buckets by default, up to the full pool. To refine
+the growth step when `ORTGENAI_MLX_PAGED_HOST_VIEWS=1` is active, set either
+`ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS=1` (32-block steps above 32 blocks) or
+`ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS=1` (exact highest-referenced block count);
+the two options are mutually exclusive. This is limited to
+file-backed primary decoder ONNX graphs up to 16 MiB that consume each KV pair exclusively
+through validated PagedAttention bindings with a dynamic block axis (including static
+per-tensor INT8 KV scale initializers). External
+weight files are not subject to the graph-size limit. Decoder `session_options`
+must also disable CPU EP fallback by setting `"session.disable_cpu_ep_fallback": "1"`
+(and `ORT_LOAD_CONFIG_FROM_MODEL` must not be `"1"`). Prefix
+caching, windowed caches, symlinked graphs, and unsupported graphs retain full bindings. When
+GenAI warnings are enabled, an unsupported opt-in is logged at engine creation along with
+the specific fallback reason.
+All three `ORTGENAI_MLX_PAGED_HOST_*` flags are validated eagerly at model load when dynamic batching is configured; invalid or mutually exclusive values throw `std::invalid_argument`.
+
+### macOS direct-disk Engram fast path
+
+On Apple platforms, dynamic-batching decoders with a file-backed CPU Engram
+submodel (`NGramHashMapping` + `GatherBlockQuantized` + `Cast` on an external
+2D `FLOAT8E4M3FN` table, producing `FLOAT16` embeddings) default to a direct
+`F_NOCACHE` `pread` fast path instead of loading an ONNX Runtime Engram session:
+
+- `ORTGENAI_FAST_ENGRAM`: Boolean environment variable (default `true`; accepts
+  case-sensitive `"1"`, `"true"`, `"0"`, or `"false"`). Set to `0` or `false` to
+  force the ONNX Runtime Engram session; any other non-empty value throws
+  `std::invalid_argument`.
+- `ORTGENAI_ENGRAM_CACHE_ROWS`: Optional non-negative integer overriding the
+  2-way set-associative hot-row cache capacity in rows. When unset, the cache
+  targets a 32 MiB byte budget (`32 MiB / row_width_bytes`), capped at the
+  table's row count, 4,194,304 rows, and 512 MiB. Set to `0` to disable caching;
+  malformed non-empty values throw `std::invalid_argument`.
+
+Models that use in-memory assets, non-CPU providers, custom ops, explicit run
+options, or unsupported graph wiring fall back to the ONNX Runtime Engram
+session and log the fallback reason when GenAI warning logging is enabled.
 
 ### Device-memory budget and conservative headroom
 
@@ -627,7 +738,7 @@ Configuration loading rejects unknown kinds, malformed decoder templates, duplic
 
 When an explicit manifest is present, model loading resolves each group's decoder templates, expands every name, and verifies that its decoder input and output exist with compatible dtype and shape. Paged tensors must also have compatible rank-four geometry throughout their group.
 
-The dynamic Engine requires exactly one `paged_kv` group. It allocates cache tensors only for that group's logical layer IDs, expands their exact binding names without renumbering, and sizes an automatic block pool using the number of participating full-attention layers after reserving storage for participating sliding-window layers. The cache element type is resolved by requiring every key/value binding of every participating layer — past input and present output alike — to report the same type; a disagreement is rejected at construction. This is checked in the cache itself rather than delegated to manifest validation, because byte accounting reads the type per layer while allocation commits to one type for the whole pool, and a mismatch would silently size the pool for one element width and allocate another. Every configured sliding-window layer must belong to the paged group. Multiple paged groups are rejected because the Engine currently owns one shared paged pool. The synthesized legacy group preserves dense sequential behavior when no explicit manifest exists.
+The dynamic Engine requires exactly one `paged_kv` group. It allocates cache tensors only for that group's logical layer IDs, expands their exact binding names without renumbering, and sizes an automatic block pool using the number of participating full-attention layers after reserving storage for participating sliding-window layers. Key and value caches are sized and allocated independently per layer and side, so K and V (and layers with per-layer format overrides) may use different element types and physical head widths (for example, BF16 K / FP16 V or INT8 K / packed NVFP4 V). Within each layer and side, the past input and its corresponding present output must still report the same element type so in-place binding aliases them safely; a past/present disagreement on either side is rejected at construction, and side-plane or scale caches likewise require matching past/present pairs. Every configured sliding-window layer must belong to the paged group. Multiple paged groups are rejected because the Engine currently owns one shared paged pool. The synthesized legacy group preserves dense sequential behavior when no explicit manifest exists.
 
 `fixed_conv` and `fixed_recurrent` groups may accompany the required `paged_kv` group. `ValidateDynamicEngineCompatibility` accepts them (it still rejects any configuration without exactly one `paged_kv` group), and `PagedCacheManager` constructs a `FixedStatePool` with `max_batch_size` slots when at least one fixed group is present. The composite manager reserves and commits fixed slots together with the paged blocks (see "Fixed request-state pools" below), while `HybridDecoderIO` binds either direct bank views or gathered/staged fallback tensors alongside the packed variable-length inputs. Expanded fixed bindings must resolve to real session inputs and outputs; the pool rejects absent or incompatible bindings.
 
@@ -1025,7 +1136,9 @@ must process all returned events before reusing the buffer.
 Draft rows are optional scheduler work. Admission first reserves one mandatory token for every
 selected request, then distributes remaining `max_scheduled_tokens` and cache capacity to drafts.
 If the optimistic draft width does not fit, the scheduler shortens or removes draft work without
-dropping another selected request's mandatory decode. Prefill never verifies drafts.
+dropping another selected request's mandatory decode, and gives the tokens it releases to chunk
+work. Prefill never verifies drafts. On a model with fixed recurrent state, a step with a selected
+prefill plans no drafts at all, and the tokens they would have used go to chunk work instead.
 
 A committed decode consumes the complete proposal, including drafts omitted by budgeting. A
 retryable rollback restores the request and leaves the proposal pending for retry. During commit,
@@ -1037,6 +1150,124 @@ at every terminal boundary -- normal completion, stop match, cancellation, and a
 alongside that turn's stop controller, guidance cursor, and pending reseed. Eligibility is per turn,
 so a proposal produced under one turn's guidance, minimum, repetition penalty, and n-gram blocking
 can never be verified under a later turn that resolved a different policy.
+
+### Irregular draft trees (UBTree)
+
+In addition to linear draft chains, a decode-ready request can verify an irregular rooted draft
+tree in a single target pass. UBTree verification is enabled either when `Request::SetDraftTree`
+stages an explicit tree (`tokens`, topological `parent_ids` with root `-1` at node `0`, positive
+child `depths`, and optional per-node `TargetTokenSelection` distributions for sampled ratio
+verification) or automatically when `model.dflash2.tree_budget > 0` builds a top-scoring supertree
+from the DFlash 2 candidate lattice. The tree ranks paths by accumulating conditional log
+probabilities, normalizing each predecessor's selector row before scoring. Greedy turns and sampled
+turns in `greedy_path` mode use a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
+`SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
+These are tree proposal modes, distinct from the linear DFlash 2 paths below.
+Intermediate prefill can use the CUDA append-only drafter attention path only in eager runs,
+not in runs that capture or replay a CUDA graph.
+
+Tree settings in `model.dflash2` (or `model.ubtree`) besides `tree_budget`:
+- `tree_temperature` (default 1) divides the selector scores before each predecessor's
+  log-softmax ranks the paths. Above 1 it spends more of the budget on siblings near the root;
+  Muse Glimmer's DFlash 2 chain selector verifies its best trees at 1.5.
+- `tree_tail_temperature` (default 1): in a sampled tree, a node's last child is drawn from the
+  rest of the node's row at the turn's temperature times this factor, and verification tests it
+  against that distribution, so the output keeps the target's sampling distribution.
+- The beam search keeps `supertree_width` paths per depth but drops a path once `tree_budget`
+  nodes outscore it, since none of its descendants can then be selected. This changes only the
+  work (about 7 us instead of 80 us for 15 nodes from a 16-candidate, 15-step lattice), not the
+  tree.
+- `adaptive_tree_budget` (default 0, off) with `adaptive_tree_cost_ratio`: a single request
+  verifies its `tree_budget`-node tree only when the drafter expects it to yield more tokens per
+  round than the tree's best `adaptive_tree_budget` nodes by more than `adaptive_tree_cost_ratio`
+  (the round cost of the full tree relative to the smaller one) times a margin of 1.25
+  (`ORTGENAI_UBTREE_ADAPTIVE_MARGIN`) for the drafter's overconfidence; otherwise it verifies the
+  smaller tree. The expected tokens are one plus the drafts' path probabilities at temperature 1.
+  The deterministic tree decides, so a sampled tree is drawn only after its size is fixed, and the
+  smaller tree's steps replay a captured graph like the full ones. `ORTGENAI_UBTREE_ADAPTIVE=0`
+  disables the choice.
+
+On H200, Muse Glimmer 1.5 30B with `tree_budget` 15 verifies 16 rows per round. Its DFlash 2
+drafter with `tree_temperature` 1.5, `adaptive_tree_budget` 7 and `adaptive_tree_cost_ratio` 1.22
+raises the SPEED-Bench c1 (greedy) output throughput to 314.1 tok/s from 297.4 for adaptive-width
+linear drafting (geometric mean over the eight cells). The UBTree drafter accepts 20-27% more
+tokens per round with the full tree, but 16-row rounds cost as much more than the mostly 8-row
+rounds of the adaptive drafters (299.5 tok/s); with the adaptive size it reaches 313.4 tok/s.
+
+Any prefill in a batch reduces tree verification in that batch to the mandatory token only.
+Commit consumes the pending tree even when no draft nodes were scheduled; a retryable
+rollback still preserves it. Engine-hosted UBTree does not support prefix caching:
+it defaults to disabled and explicitly enabling it is rejected.
+Tree verification is also disabled for engines with an MTP head: MTP requires contiguous target
+hidden states and cannot consume an accepted path containing noncontiguous tree nodes.
+
+Target verification requires transactional Engine execution and a decoder that provides
+per-token logits. The decoder graph must also expose the `int32[total_tokens]`
+`model.decoder.inputs.tree_parent_ids` tensor (`-1` at a tree root, `0..W-2` for intra-request
+parent offsets, and `-2` for non-tree requests in the same packed batch). Scheduling a draft tree
+against a target model that omits `tree_parent_ids` is rejected before execution rather than
+falling back to linear prefix semantics. Each request's verification tree is bounded to at most
+**32 packed nodes** (`kMaxDraftTokensPerStep + 1`: the request's mandatory anchor token at node `0`
+plus up to 31 draft nodes), matching the 32-bit ancestor-mask capacity of the CUDA tree attention,
+causal-conv, and GatedDeltaNet kernels.
+The effective draft limit is also at most `state_update_capacity - 1` for fixed-state targets
+and at most the paged KV per-request query limit minus one when that limit is nonzero. Both
+limits count the mandatory anchor in the target query.
+
+To qualify greedy parity on a Qwen3.8-27B INT4 UBTree export, set
+`ORTGENAI_UBTREE_CUDA_MODEL` to the package directory and run
+`python -m pytest test/python/test_onnxruntime_genai_hybrid_engine.py -k ubtree_cuda`.
+The test uses the same decoder with and without the drafter, for one and four
+requests and with CUDA graph capture off and on. If it diverges, rerun with
+`ORT_GENAI_TRACE_SPECULATIVE=1` and `pytest -s`. Compare `ubtree_target_row`
+records at the same absolute `position` after the matching prefix. `node=-1`
+denotes a linear row; `node>=0` is the packed verifier node. The logits and
+`past` fields show whether the difference appears within a verification step
+or on the next step after committing the accepted path.
+
+Report same-weight prefill separately from decode throughput. Run the Engine
+benchmark's `long_prefill` scenario at `prompt_length_k=32`, `concurrency=1`
+and `generation_tokens=1` for exports from the same target checkpoint, with
+identical quantization and session settings, differing only in the tree
+input. Disable the drafter and `engine.dynamic_batching.prefix_caching` in
+both benchmark configurations. Compare the actual prompt lengths, generated
+token IDs, and median TTFT rather than comparing full request times. The
+tree-enabled graph still feeds `tree_parent_ids` on linear steps; CUDA builds
+of ORT that select GatedDeltaNet's tree kernel by input presence will use that
+kernel even for prefill-only batches in this comparison.
+
+With CUDA GatedDeltaNet kernels that select tree mode whenever `tree_parent_ids` is bound,
+tree-enabled hybrid targets use sequential recurrence even for linear prefill rows and do not
+use the chunked GatedDeltaNet prefill path.
+
+Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
+matching greedy children or performing multi-draft residual rejection sampling across sibling
+proposals until a mismatch, stop token, or turn token budget is reached. For full-vocabulary
+target distributions, verification indexes the target row once so each rejection subtracts only
+the proposal's support before renormalizing. It emits the accepted
+tokens and, on a mismatch or leaf with no stop condition and budget remaining, a target
+correction or bonus token. Acceptance statistics count the siblings examined for each retained
+output token; a leaf bonus evaluates no proposal. Because the accepted root-to-node path
+`accepted_nodes = [0, n_1, n_2, ...]` need not occupy contiguous packed indices `0, 1, 2, ...`,
+`CacheStepReservation::CommitTreePath` compacts state in place before narrowing the reservation to
+`accepted_nodes.size()` slots:
+
+- **Fixed state (`FixedStatePool`)**: replays only the compact convolution and recurrent state
+  transitions at `accepted_nodes` in root-to-leaf order into the request's committed slot.
+  Tree verification requires nonzero state-update capacity and causal-convolution or GatedDeltaNet
+  replay support for every fixed-state tensor. Targets with fixed PLE or indexer state are unsupported.
+- **Paged KV and scale caches (`PagedKeyValueCache`)**: `DeviceInterface::CompactTableRows` copies
+  each non-identity accepted node `accepted_nodes[j]` (`j >= 1`) from `past_slots + accepted_nodes[j]`
+  into `past_slots + j`, resolving full-attention layers through the primary block table and
+  sliding-window KV/scale layers through `FillWindowBlockTable` ring addressing, and similarly
+  compacts `aux_hidden_states` rows for subsequent block-drafter conditioning, followed by
+  `CommitPrefix(request_id, step_tokens, accepted_nodes.size())`.
+
+On CUDA, the compaction and fixed-state replay descriptor arrays are allocated after the KV pool
+has been sized. Automatic sizing reserves both arrays before choosing the block count: up to four
+compaction descriptors per decoder layer plus one for `aux_hidden_states`, and one replay descriptor
+per fixed-state tensor per active request. Each allocation is rounded up separately to 2 MiB.
+An explicit `num_blocks` pins the pool and must leave that headroom itself.
 
 ### Engine-hosted MTP head: operational contract
 
@@ -1173,11 +1404,16 @@ If at least one request fits, the step is executable even when other requests we
 
 ### 4. Finalize the packed token layout
 
-After cache planning selects the batch, each decode keeps its one-token
-contribution. Every selected prefill also keeps its provisional token, then
-prefills expand in stable order while tokens remain. A prefill contribution is
-bounded by its remaining prompt, the model-configured `search.chunk_size` when present, and
-`max_scheduled_tokens`.
+After cache planning selects the batch, every selected request keeps its one-token contribution and
+decode rows add their drafts. The remaining tokens go to chunk work (prefill chunks and decode rows
+with unread guidance fast-forward tokens) in plan order, so earlier prompts finish prefill first.
+In a step with a fast-forward catch-up row, the row that has waited longest for spare tokens goes
+first instead: starting a turn counts as service, so new prompts queue behind waiting ones, and only
+the first row served and rows that read their whole chunk count as served; a row cut short keeps
+its place. A prefill chunk is bounded by its remaining prompt, the model-configured
+`search.chunk_size` when present, the cache's per-request query cap, and `max_scheduled_tokens`; a
+fast-forward row by its unread tokens and the same query cap and budget. In a step that verifies
+drafts, a fast-forward row reads one unread token.
 
 The scheduler recomputes cache targets and assigns each request:
 
@@ -1199,7 +1435,7 @@ Only the logits for the last input token of each request are used to sample its 
 the request's remaining tokens, then binds those counts before decoder input or
 chunk-completion logic reads the request.
 
-The scheduler also marks whether the step is eligible for CUDA graph capture. A capturable step must be past prefill and must give every request the same number of tokens. Prefill, chunked prefill, mixed prefill/decode, and steps whose requests carry different draft widths all run eagerly.
+The scheduler also marks whether the step is eligible for CUDA graph capture. A capturable step must be past prefill and give every request the same number of tokens: one, or one plus its drafts. Prefill, chunked prefill, mixed prefill/decode, rows reading several guidance fast-forward tokens, and steps whose requests carry different draft widths all run eagerly.
 
 ### 5. Reserve the complete cache transaction
 
@@ -1215,6 +1451,11 @@ The paged sub-reservation:
 Reservation is all-or-nothing. If all planned blocks cannot be reserved, the engine treats that as an execution contract failure because planning had already declared the step executable.
 
 The fixed sub-reservation, when present, admits the same rows in the same order. A request that already owns a committed fixed slot keeps it; every other request is admitted provisionally into a free slot. After resource selection and token-budget assignment, an all-resident batch is ordered by fixed slot before packed offsets are calculated. When those slots form a contiguous interval, the pool normalizes any minority bank rows to a canonical active bank, then binds that bank interval directly as model input and the corresponding inactive-bank interval as model output. New admissions and fragmented intervals retain the gather/output staging fallback. Free slots have no visible bank, so admission aligns their bank selector with a coherent resident cohort; this prevents stale parity from a previous owner from unnecessarily disabling the next direct reservation.
+
+AMDGPU uses the staged fixed-state path with synchronous ORT tensor copies and
+synchronous Engine runs. It does not enable offset tensor views or compact
+state-update replay. AMDGPU logits are bound to CPU memory for conversion and
+sampling, rather than to the host-accessible input allocator.
 
 Physical execution ordering does not change event ordering. Each row retains its logical scheduler
 rank, and the Engine restores that order when it publishes the transaction's events after commit.
@@ -1303,7 +1544,7 @@ For eligible decode shapes, the decoder may capture or replay a CUDA graph. Pref
 
 ### 10. Select logits and stage next tokens
 
-`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request.
+`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request. When `model.decoder.allow_zero_selected_logits` is enabled for a single-request eager intermediate prefill chunk (see [Prefill](#prefill)), it binds zero `logits_indices` rows and returns an empty placeholder span because incomplete prefill chunks are never sampled.
 
 `ScheduledRequests::GenerateNextTokensForTransaction()` then:
 
@@ -1407,9 +1648,29 @@ A guided turn does not accept speculative drafts, because a draft's proposals ar
 the grammar; the next unguided turn is draft-eligible again. Guidance and stop strings can be
 enabled together.
 
-Guidance fast-forward tokens are not supported by the Engine: each forced token would also need a
-corresponding model execution and paged KV-cache advancement inside the transaction. The Engine
-never enables them for a Request.
+`OgaTurnOptionsSetGuidanceFastForward` lets whole-turn guidance append the tokens its grammar forces
+after a sampled token. They pass the same stop-string, EOS, and length checks as sampled tokens; a
+forced EOS is not emitted, and `OgaEngineEventGetTerminalTokenId` reports it as for a sampled EOS. A
+step publishes at most `kMaxGeneratedTokensPerStep` tokens per Request, counting the sampled token;
+the rest of the forced span stays private to the Request, which publishes up to that many more of
+it, instead of sampling, on each later step that reads to its tail. The cap does not bound
+discovery: llguidance computes the whole span while committing the sampled token, limited only by
+its per-commit parser budget (`step_max_items`). The model reads published tokens on later steps
+(see [step 4](#4-finalize-the-packed-token-layout)), so the row plans no drafts; while a peer
+verifies drafts it reads one published token per step, so peers keep theirs. Rollback restores the
+private span together with the grammar cursor; a finished or canceled turn drops it and keeps
+everything already published. Fast-forward is off by default because forced token IDs follow the
+grammar's tokenization and draw no random numbers, and admission rejects it without whole-turn
+guidance or dynamic batching, or with a nonzero `no_repeat_ngram_size`, which forced tokens would
+bypass.
+
+Keeping peers' drafts does not make fast-forward latency-neutral for peers. The publication cap is
+per Request, not per batch: with N fast-forward turns in one step, their events, up to
+N × `kMaxGeneratedTokensPerStep`, can precede a peer's token, and a caller whose event buffer is
+smaller than that needs several `Run` calls to reach it (no model step runs while they drain). Steps
+that read several tokens also run eagerly. Fast-forward trades fewer model steps for that bounded
+extra delivery work and step cost, so enable it per workload after checking it against that
+workload's latency targets.
 
 ## Per-turn generation policy
 
@@ -1973,7 +2234,7 @@ dynamic or mismatched non-batch axes, and dtype mismatches. Every dtype and
 per-request row size is derived from that validated geometry, and state is
 allocated with the model state-device allocator. Devices are admitted only when
 they provide the allocation, fill, ranged-copy, tensor-binding, and synchronization
-semantics needed to publish state transactionally. CPU, CUDA, and WebGPU satisfy
+semantics needed to publish state transactionally. CPU, CUDA, WebGPU, and AMDGPU satisfy
 that contract. CPU and CUDA bind offset tensor views directly; WebGPU uses staging
 bindings. Compact partial-acceptance replay is device-native on CUDA. WebGPU's
 `ReplayStateUpdates` processes descriptors in their supplied order: FP32
@@ -1988,6 +2249,23 @@ propagate without retrying on CPU. Consecutive CPU-fallback descriptors share on
 host mirror per backing, observe earlier writes, and upload each modified backing
 once, preserving untouched rows and bytes. Those mirrors are uploaded before a GPU
 descriptor runs and refreshed after it, so mixed replay preserves device ordering.
+
+AMDGPU compact capture/replay supports FP32 GatedDeltaNet state with key/value
+width 128 and capture capacity up to 7. Its private helper session invokes
+HIP EP's `com.amd::GatedDeltaNetStateReplay`; convolution, snapshot and indexer
+descriptors share the ordered CPU-staging helper. The GPU operator validates
+metadata before writing and preserves untouched destination backing elements.
+The helper reuses the actual allocator memory information and retains its
+allocator-initialization provider options. ORT 1.31's Model Editor path does not
+load the plugin schema, so this helper uses an embedded one-node serialized
+ONNX graph through the ordinary session-loading API. Errors propagate rather
+than silently retrying on CPU.
+
+AMDGPU's DFlash2 ring also reserves history for the discarded ingest-query rows
+computed by the HIP attention kernel, not just the trailing query block.
+Pool sizing and per-request ring sizing use the same calculation, including
+prefix-checkpoint accounting. For window 2048, query block 8 and page size 256,
+this requires 18 pages per request instead of the trailing-query-only 10.
 
 The replay invocation remains private to the WebGPU device interface.
 The device owns its lazily created helper session, cloned from the fully configured
@@ -2147,6 +2425,34 @@ Admitting a new prefill still reserves blocks for its whole prompt. Only the
 executed contribution advances committed slots. This prevents another request
 from taking the capacity needed to finish an admitted partial prefill.
 
+**Zero-row intermediate prefill logits (`model.decoder.allow_zero_selected_logits`).**
+`model.decoder.allow_zero_selected_logits` defaults to `false` (and is always
+cleared to `false` on projected MTP heads). Dynamic ONNX dimensions on
+`model.decoder.inputs.logits_indices` (`[num_selected]`) and `logits`
+(`[num_selected, vocab_size]`) do not by themselves prove that an exported graph
+and its target execution provider support a zero-row LM head: downstream gather,
+normalization, matmul, or EP lowering paths can reject zero-sized tensors or
+alter side-effecting state updates. When explicitly set to `true`,
+`VarlenDecoderIO` binds zero rows on `logits_indices` — skipping the vocabulary
+projection while still updating KV and fixed states — only when all of the
+following hold:
+
+- The decoder graph uses selected logits (`model.decoder.inputs.logits_indices`)
+  with a dynamic 1D `logits_indices` shape and a dynamic 2D `logits` row
+  dimension.
+- The step executes eagerly (not CUDA graph capture/replay) with CPU model
+  inputs (`DeviceType::CPU`).
+- The batch contains a single non-speculative request running an incomplete
+  prefill chunk (`is_prefill`, `draft_token_count == 0`, and `!IsChunkComplete()`).
+  Final prefill chunks, decode steps, and multi-request/mixed batches still
+  project selected logits normally.
+
+Before enabling `allow_zero_selected_logits` in a model package, packagers
+should run a multi-chunk prefill on the target execution provider(s) with the
+flag set to `false` and `true` and verify that both the final prefill chunk's
+logits and the resulting committed KV and fixed/recurrent state match without
+shape or kernel errors.
+
 ### Decode
 
 An active request normally contributes one token: the token sampled by its previous committed step.
@@ -2187,6 +2493,8 @@ A dynamic step is graph-capture eligible only when every selected request:
 
 - Is past prefill.
 - Contributes the same number of tokens as every other request in the step.
+- Reads one committed token, plus its drafts on a verify step: a row reading several guidance
+  fast-forward tokens needs one logits row, not one per token.
 
 That second condition is what a single captured graph can describe: one token per request for plain
 decode, or `1 + drafts` for a speculative verify step whose requests all carry the same draft width.
@@ -2248,7 +2556,7 @@ are what allow ONNX Runtime to replay the captured graph.
 
 ### Cost
 
-The first sighting of a shape runs eagerly and the second captures, so a new shape pays a one-time
+The provider warms up a new shape eagerly before capturing it, so a new shape pays a one-time
 capture stall before it starts replaying. A workload that keeps producing new shapes therefore pays
 that stall repeatedly, and the persistent buffers are a fixed memory cost whether or not any step is
 ever captured.
@@ -2264,6 +2572,39 @@ named by `model.dflash2.main_aux_hidden_states` or `model.dspark.main_aux_hidden
 `model.dspark` is a configuration alias for the shared DFlash 2 runtime, and both sections cannot
 appear in one configuration. DFlash 2 uses `block_size - 1` draft rows because its first row is an
 anchor; DSpark predicts from all `block_size` rows.
+
+For a single greedy Engine request whose next proposal may use all seven configured draft
+tokens, adaptive drafting selects two, four, or seven proposals; DFlash 2 additionally
+requires `selector_top_k >= 8`. Requests limited to fewer drafts, sampled requests
+(including `sampled_proposal: "greedy_path"`), and batches keep the full-width proposal.
+The Engine opts each proposal in explicitly, so other block-drafter hosts, such as the
+Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
+The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
+graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
+before process startup to disable the respective controller. DFlash 2 confidence calibration
+uses exponent 1.25 below 16K context and 1.0 at or above 16K; `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`
+overrides the exponent at every context length. If the override cannot be read, DFlash 2
+uses the default exponents and attempts to emit one warning per process when warning logging
+is enabled. The Engine whose adaptive proposal observed the failure logs it at the end of
+`Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
+never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all
+of the step's events, the warning waits for the later `Run` that drains the last queued event.
+While the callback runs, a `Run` on the Engine that is logging the warning is rejected. The
+guard is per Engine, so the callback can still run a different Engine.
+Callback log streams are isolated per thread, but callbacks can run concurrently on different
+Engine threads. Synchronize any shared state used by the callback, and configure logging before
+starting those threads.
+DFlash 2 keeps separate online verification costs for each width below and at or above 16K,
+using the same context length as confidence calibration: processed tokens plus the anchor,
+before any drafted rows. Unseen widths use the priors, scaled only by a measured width in
+the same context class. A timing sample covers an untruncated, single-request adaptive
+verification and its next adaptive proposal after the target step commits. The Engine
+excludes steps crossing 16K and the eager warmup and capture runs for each target or drafter
+CUDA graph ID. Backend prewarm calls do not record Engine timing samples. DSpark keeps its
+existing context-independent calibration and shared per-width cost estimates. Sampled and
+batched partial steps do not gain adaptive-bucket graph eligibility merely because the model
+enables it. The Engine's `dflash2_adaptive_width_{2,4,7}` counters count published DFlash 2
+choices, separately from timing samples.
 
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only
@@ -2306,6 +2647,9 @@ in how many drafts the target accepts.
 | `greedy_path` | The same greedy lattice path a greedy turn drafts. | Sample the target row and accept while it matches the draft. |
 | `independent` | Each slot samples independently from its own sparse top-k distribution. | $\min(1, p(x) / q(x))$, residual on rejection. |
 | `none` | Sampled turns do not draft. | - |
+
+Sampled-only draft verification computes target top-k scores without a separate argmax
+or its host readback. Mixed batches still compute argmax when a greedy turn has drafts.
 
 With `none`, a request joins on its position-zero step only when the current turn is greedy; with
 any other mode, a sampled turn also joins, provided its top-k is positive (draft validation rejects
@@ -2393,9 +2737,12 @@ The current ordering policy is:
 
 1. Consider decodes first, preserving their resident order.
 2. Consider prefills afterward, preserving resident order and then scheduler-pool order.
-3. Give every feasible selected row one token before expanding selected prefills in stable order.
+3. Give every feasible selected row one token, then decode rows their drafts.
+4. Share the remaining tokens among selected prefills in selection order. In a step with a
+   fast-forward catch-up row, prefills and catch-up rows share them instead, the one that has
+   waited longest since its turn started or it was last served first.
 
-Requests skipped because of token, row, or temporary cache capacity remain pending for a later step. Phase 1 does not rotate service or promote waiting prefills, so sustained decode demand can starve prefill work.
+Requests skipped because of token, row, or temporary cache capacity remain pending for a later step. Selection does not rotate or promote waiting prefills, so sustained decode demand can keep a prefill from being selected. In a step without a catch-up row, prompts take spare tokens in selection order: each reads one token per step until the prompts selected before it finish their prefill, so earlier prompts reach their first token sooner. Beside a catch-up row, a chunk-work row is served before every row that was served or started a turn after it last was, so neither new prompts nor fast-forward work can keep it waiting.
 
 If no request can run because of temporary capacity, `RunDynamic()` reports `CapacityDeferred` instead of returning `nullptr`. Returning `nullptr` would incorrectly tell the caller that no work remains.
 
@@ -2560,7 +2907,7 @@ A static backend may select and verify tokens internally rather than return logi
 
 Such a backend owns its fixed-state, replay and device-lifetime contracts; it does not inherit dynamic paging or transactional rollback. Capabilities determine supported policies and request limits. Known device failures must be reported before a slot is reset or reused, and an unsafe failure poisons the shared execution context.
 
-See the [backend-specific documentation](../src/python/py/models/docs/qwen3_8.md#static-backend-that-selects-its-own-tokens) for concrete graph, slot and deployment requirements.
+See the [backend-specific documentation](../src/python/py/models/docs/qwen4.md#static-backend-that-selects-its-own-tokens) for concrete graph, slot and deployment requirements.
 
 ## Experimental low-level public API shape
 
@@ -2583,7 +2930,10 @@ while engine.has_pending_requests():
         if event.flags & og.EngineEventFlags.FAILED:
             if (
                 event.request is None
-                or event.error_code != og.EngineErrorCode.REQUEST_UNSERVICEABLE
+                or event.error_code not in (
+                    og.EngineErrorCode.REQUEST_UNSERVICEABLE,
+                    og.EngineErrorCode.GUIDANCE_DEAD_END,
+                )
             ):
                 raise RuntimeError(
                     f"Engine failure: flags={event.flags}, error_code={event.error_code}"

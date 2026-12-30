@@ -16,4 +16,10 @@ namespace Generators {
 int GetKvCacheQuantizationBits(const Config::SessionOptions& session_options,
                                std::string_view provider_name);
 
+// Returns the KV cache sequence-length block alignment (0 = disabled) configured for the
+// given provider via the "kv_cache_block_size" provider option. Values must be 0 or a power of two.
+// When several entries name the provider, the first one is used, as in session setup.
+size_t GetKvCacheBlockSize(const Config::SessionOptions& session_options,
+                           std::string_view provider_name);
+
 }  // namespace Generators

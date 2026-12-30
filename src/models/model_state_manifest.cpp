@@ -175,7 +175,8 @@ void ValidateCompatiblePair(std::string_view group_label,
 
 void ValidatePagedGeometry(std::string_view group_label,
                            const TensorMetadata& tensor,
-                           std::optional<TensorMetadata>& reference) {
+                           std::optional<TensorMetadata>& reference,
+                           bool runtime_kv_formats) {
   if (tensor.shape.size() != 4) {
     throw std::runtime_error(
         std::string{group_label} + " paged binding '" + tensor.name +
@@ -185,8 +186,14 @@ void ValidatePagedGeometry(std::string_view group_label,
     reference = tensor;
     return;
   }
-  if (tensor.data_type != reference->data_type ||
-      !StateShapesCompatible(tensor.shape, reference->shape)) {
+  // Runtime formats may vary storage dtype and packed head extent by side/layer.
+  // Each input/output alias pair was already checked in full by ValidateCompatiblePair.
+  const bool compatible = runtime_kv_formats
+                              ? StateShapesCompatible({tensor.shape.begin(), tensor.shape.begin() + 3},
+                                                      {reference->shape.begin(), reference->shape.begin() + 3})
+                              : tensor.data_type == reference->data_type &&
+                                    StateShapesCompatible(tensor.shape, reference->shape);
+  if (!compatible) {
     throw std::runtime_error(
         std::string{group_label} + " has incompatible paged geometry between '" +
         reference->name + "' " + ShapeString(reference->shape) +
@@ -383,6 +390,37 @@ void ValidateStateUpdateSession(std::string_view group_label,
 
 }  // namespace
 
+Config::Model::Decoder::StateGroup ResolvePagedKeyValueGroup(const Config::Model::Decoder& decoder) {
+  if (!decoder.state_groups) {
+    StateGroup group;
+    group.kind = StateGroupKind::PagedKeyValue;
+    group.layer_ids.reserve(decoder.num_hidden_layers);
+    for (int layer_id = 0; layer_id < decoder.num_hidden_layers; ++layer_id) {
+      group.layer_ids.push_back(layer_id);
+    }
+    if (group.layer_ids.empty()) {
+      throw std::runtime_error("Dynamic batching requires at least one paged_kv decoder layer");
+    }
+    return group;
+  }
+
+  const StateGroup* paged_group = nullptr;
+  for (const auto& group : *decoder.state_groups) {
+    if (group.kind != StateGroupKind::PagedKeyValue) continue;
+    if (paged_group) {
+      throw std::runtime_error("Dynamic batching supports only one paged_kv decoder state group");
+    }
+    paged_group = &group;
+  }
+  if (!paged_group) {
+    throw std::runtime_error("Dynamic batching requires one paged_kv decoder state group");
+  }
+  if (paged_group->layer_ids.empty()) {
+    throw std::runtime_error("Dynamic batching requires a non-empty paged_kv decoder state group");
+  }
+  return *paged_group;
+}
+
 bool StateShapesCompatible(const std::vector<int64_t>& left,
                            const std::vector<int64_t>& right) {
   if (left.size() != right.size()) {
@@ -399,7 +437,8 @@ bool StateShapesCompatible(const std::vector<int64_t>& left,
 ModelStateManifest::ModelStateManifest(const Decoder& decoder)
     : state_groups_{decoder.state_groups.value_or(std::vector<StateGroup>{})},
       inputs_{decoder.inputs},
-      outputs_{decoder.outputs} {
+      outputs_{decoder.outputs},
+      runtime_kv_formats_{decoder.kv_cache.has_value()} {
   ValidateConfig(decoder);
 }
 
@@ -661,8 +700,8 @@ void ModelStateManifest::ValidateSession(const ModelStateMetadata& metadata) con
         ValidateCompatiblePair(group_label, binding.semantic, input, output);
 
         if (group.kind == StateGroupKind::PagedKeyValue) {
-          ValidatePagedGeometry(group_label, input, paged_reference);
-          ValidatePagedGeometry(group_label, output, paged_reference);
+          ValidatePagedGeometry(group_label, input, paged_reference, runtime_kv_formats_);
+          ValidatePagedGeometry(group_label, output, paged_reference, runtime_kv_formats_);
         }
       }
     };

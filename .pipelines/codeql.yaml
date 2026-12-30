@@ -24,6 +24,8 @@ pr:
 stages:
 - stage: x64_debug
   dependsOn: []
+  # Fork pull requests must not run on the self-hosted Windows pool; main and rel-* still run this scan.
+  condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
   jobs:
   - job: win
     variables:

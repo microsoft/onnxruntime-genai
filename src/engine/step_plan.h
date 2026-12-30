@@ -23,11 +23,26 @@ struct StepPlanningConsistencyError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// Upper bound on the speculative drafts a single request may attach to one decode step. The
-// packed recurrent-state operators checkpoint at most eight tokens, so no cache can roll back
-// further than a step of that length.
-inline constexpr size_t kMaxDraftTokensPerStep = 7;
+// Thrown while preparing a step when the device memory backing the step's cache pages could not be
+// obtained and every provisional mapping has been rolled back. No committed state changed, so the
+// Engine rolls back the transaction and defers the step instead of failing.
+struct StepCapacityDeferredError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+// Upper bound on the speculative drafts a single request may attach to one decode step. Tree
+// verification (UBTree) may verify up to 31 drafts because the tree-aware recurrent operators
+// capture up to 32 tokens; linear speculative paths keep the historical ceiling of 7.
+inline constexpr size_t kMaxDraftTokensPerStep = 31;
+inline constexpr size_t kMaxLinearDraftTokensPerStep = 7;
 inline constexpr size_t kMaxGeneratedTokensPerStep = kMaxDraftTokensPerStep + 1;
+inline constexpr size_t kMaxGrammarCommitTokensPerStep = kMaxLinearDraftTokensPerStep + 1;
+
+// Model-specific verification ceiling used to size persistent per-step buffers and reservations,
+// so models without tree verification do not pay for the 32-token tree ceiling.
+inline constexpr size_t MaxDraftTokensPerStepCeiling(bool tree_verification) {
+  return tree_verification ? kMaxDraftTokensPerStep : kMaxLinearDraftTokensPerStep;
+}
 
 enum class StepOutcomeKind {
   NoWork,
@@ -66,7 +81,7 @@ struct RequestStepPlan {
   std::shared_ptr<Request> request;
   const void* request_id{};
   int64_t sequence_length_before{};     // Search length before this transaction appends a token.
-  size_t unprocessed_token_count{};     // Prompt chunk or single decode token sent to the model.
+  size_t unprocessed_token_count{};     // Prompt chunk, or a decode row's unread tokens plus drafts.
   size_t draft_token_count{};           // Trailing speculative tokens of that count, verified this step.
   size_t packed_token_offset{};         // First row for this request in the flat varlen input.
   size_t logits_row_index{};            // Last packed row; its logits produce this request's next token.
@@ -75,7 +90,15 @@ struct RequestStepPlan {
   bool is_prefill{};
   bool newly_admitted{};
   size_t scheduling_order{};  // Logical scheduler order before physical execution ordering.
+  // Nonzero when this row starts a turn or counts as served for spare chunk tokens; CommitStep()
+  // records it.
+  uint64_t chunk_service_stamp{};
   std::shared_ptr<const PrefixCacheMatch> prefix_match;
+
+  // Reads more than one token plus its drafts: a prefill chunk, or a decode row reading committed
+  // tokens (guidance fast-forward) it has not read yet. Such a row selects one logits row, not one
+  // per token.
+  bool ReadsSeveralCommittedTokens() const { return unprocessed_token_count > draft_token_count + 1; }
 };
 
 // Fixed decoder-state demand for a step, planned atomically with the paged-block demand so the

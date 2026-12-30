@@ -60,7 +60,23 @@ struct DecoderIO : ModelIO {
   // the model was not exported with aux_hidden_state_layers. Row order matches HiddenStates().
   virtual Tensor* AuxHiddenStates() const { return nullptr; }
 
+  // Optional zero-copy view of CPU-resident FP16 verification logits rows in ProcessLogits() order.
+  virtual bool TryGetCpuFp16LogitsRows(std::vector<std::span<const uint16_t>>& /*rows*/) const {
+    return false;
+  }
+
  protected:
+  // A device that cannot perform the cast must fail: continuing would feed an uninitialized
+  // destination buffer to sampling or to the model.
+  static void CastOrThrow(DeviceInterface& device, void* input, void* output,
+                          ONNXTensorElementDataType input_type, ONNXTensorElementDataType output_type,
+                          size_t element_count) {
+    if (!device.Cast(input, output, input_type, output_type, element_count)) {
+      throw std::runtime_error("The model device cannot cast tensor data from element type " +
+                               std::to_string(input_type) + " to " + std::to_string(output_type) + ".");
+    }
+  }
+
   ScheduledRequests& scheduled_requests_;
   std::shared_ptr<CacheManager> cache_manager_;
   std::unique_ptr<Tensor> logits_;

@@ -227,6 +227,7 @@ void BeamSearch_Cuda::SelectTop() {
   beam_scorer_->Process(sequences_, next_scores, next_tokens, next_indices);
   auto next_tokens_device = beam_scorer_->GetNextTokens();
   next_tokens_ = gpu_span<int32_t>(next_tokens_device.Span());
+  sequences_.MarkGenerationStarted();
   sequences_.AfterAppendNextTokens(next_tokens_device, params_->BatchBeamSize());
 }
 
@@ -302,6 +303,7 @@ void GreedySearch_Cuda::CompleteGeneration() {
   completion_pending_ = false;
   done_pending_ = false;
 
+  sequences_.MarkGenerationStarted();
   if (!*done_cpu_) {
     sequences_.AfterAppendNextTokens(next_tokens_buffer_, params_->BatchBeamSize());
   }
@@ -324,6 +326,46 @@ void GreedySearch_Cuda::MarkDoneAtMaxLength() {
   }
 }
 
+void GreedySearch_Cuda::CommitTokens(std::span<const int32_t> tokens) {
+  if (tokens.empty()) return;
+  if (tokens.size() == 1) {
+    CommitToken(tokens[0]);
+    return;
+  }
+  const auto& eos_token_ids = params_->config.model.eos_token_id;
+  const size_t n = tokens.size();
+  const int cur_len = sequences_.GetSequenceLength();
+  bool any_eos = false;
+  for (int32_t tok : tokens) {
+    if (std::find(eos_token_ids.begin(), eos_token_ids.end(), tok) != eos_token_ids.end()) {
+      any_eos = true;
+      break;
+    }
+  }
+  // append_next_tokens tracing reads each appended token back from the device slot, which the bulk
+  // store only fills with the last token, so traced commits use the per-token path instead.
+  const bool trace_appends = GetLogItems().enabled && GetLogItems().append_next_tokens;
+  if (params_->BatchBeamSize() == 1 && !completion_pending_ && !IsDone() && !any_eos && !trace_appends &&
+      n * sizeof(int32_t) <= cuda::kMaxStoreBytes &&
+      cur_len + static_cast<int>(n) <= params_->search.max_length &&
+      cur_len + static_cast<int>(n) <= sequences_.max_length_) {
+    const int32_t last = tokens.back();
+    cuda::LaunchStoreBytes(next_tokens_.data(), &last, sizeof(int32_t), GetStream());
+    int32_t* destination = sequences_.GetSequences().Span().data() + cur_len;
+    cuda::LaunchStoreBytes(destination, tokens.data(), n * sizeof(int32_t), GetStream());
+    sequences_.MarkGenerationStarted();
+    for (int32_t tok : tokens) {
+      next_tokens_buffer_.CpuSpan()[0] = tok;
+      sequences_.AfterAppendNextTokens(next_tokens_buffer_, params_->BatchBeamSize());
+    }
+    MarkDoneAtMaxLength();
+    return;
+  }
+  for (int32_t tok : tokens) {
+    CommitToken(tok);
+  }
+}
+
 void GreedySearch_Cuda::CommitToken(int32_t token) {
   // The caller already selected this generated token, so skip sampling but retain generated-token
   // EOS, padding, and max-length behavior. Speculative decoding only calls this with batch_size 1.
@@ -340,6 +382,7 @@ void GreedySearch_Cuda::CommitToken(int32_t token) {
       cuda::LaunchStoreBytes(destination, &token, sizeof(int32_t), GetStream());
     }
     next_tokens_buffer_.CpuSpan()[0] = token;
+    sequences_.MarkGenerationStarted();
     sequences_.AfterAppendNextTokens(next_tokens_buffer_, params_->BatchBeamSize());
     MarkDoneAtMaxLength();
     return;
@@ -396,6 +439,7 @@ void GreedySearch_Cuda::AppendTokens(DeviceSpan<int32_t>& next_tokens) {
   // not run generated-token EOS/padding handling, and done state is reset when capacity remains.
   ResetDone();
   AppendTokensToSequences(next_tokens);
+  sequences_.RecordPromptLength(params_->HasEncoderPromptTokens());
   MarkDoneAtMaxLength();
   if (*done_cpu_)
     return;
@@ -405,9 +449,14 @@ void GreedySearch_Cuda::AppendTokens(DeviceSpan<int32_t>& next_tokens) {
 
 void BeamSearch_Cuda::AppendTokens(DeviceSpan<int32_t>& next_tokens) {
   auto next_tokens_gpu = next_tokens.Span();
-  cuda::Launch_ExpandInputSequences(next_tokens_gpu, sequences_.GetNextSequences().Span(), params_->search.batch_size, params_->search.num_beams, sequences_.max_length_, GetStream());
-  cuda::Launch_ExpandInputSequences(next_tokens_gpu, sequences_.GetSequences().Span(), params_->search.batch_size, params_->search.num_beams, sequences_.max_length_, GetStream());
+  const int current_length = sequences_.GetSequenceLength();
+  if (next_tokens.size() / params_->search.batch_size > static_cast<size_t>(sequences_.max_length_ - current_length))
+    throw std::runtime_error("User-defined tokens exceed max_length.");
+  cuda::Launch_ExpandInputSequences(next_tokens_gpu, sequences_.GetSequences().Span(), sequences_.GetNextSequences().Span(),
+                                    params_->search.batch_size, params_->search.num_beams, current_length,
+                                    sequences_.max_length_, GetStream());
   sequences_.AfterAppendNextTokens(next_tokens, params_->search.batch_size);  // next_tokens is batch_size
+  sequences_.RecordPromptLength(params_->HasEncoderPromptTokens());
   CUDA_CHECK(cudaStreamSynchronize(GetStream()));
 }
 

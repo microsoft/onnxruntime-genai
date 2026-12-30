@@ -9,12 +9,12 @@ import onnx_ir as ir
 import onnxruntime as ort
 import pytest
 import torch
-from test_qwen38_contrib_ops import emitted_nodes, make_attention, make_sparse_model
+from test_qwen4_contrib_ops import emitted_nodes, make_attention, make_sparse_model
 from transformers import LlamaConfig
 
 from models.builders.base import Model
 from models.builders.mtp import MTPModel
-from models.builders.qwen3_8 import Qwen4ExpModel, Qwen4ExpMTPTextModel
+from models.builders.qwen4 import Qwen4ExpModel, Qwen4ExpMTPTextModel
 
 
 def make_native_model(draft_count):

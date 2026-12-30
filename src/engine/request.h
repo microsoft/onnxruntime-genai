@@ -67,6 +67,10 @@ struct TurnOptions {
   // inherited from a previous turn or from model/Request state.
   std::string guidance_type;
   std::string guidance_data;
+  // Appends the forced span the whole-turn grammar produces instead of sampling it one token per
+  // step. Opt-in because the grammar tokenizes forced text itself, so token IDs, and therefore later
+  // output, may differ from a turn without it.
+  bool guidance_fast_forward{};
   // The marker-scoped grammar is owned by these options and is mutually exclusive with
   // whole-turn guidance. Keeping all three values together prevents partial configurations.
   struct DelimitedGuidance {
@@ -94,6 +98,9 @@ struct RequestStepResult {
   // Internal commit feedback, independent of stop buffering and caller event-drain rate.
   size_t candidates_consumed{};
   size_t tokens_appended{};
+  // A grammar-forced EOS that ended the turn. `token` cannot carry it: the step may already have
+  // appended its sampled token there.
+  std::optional<int32_t> forced_eos_token;
 };
 
 struct RequestTurnAdmission {
@@ -249,6 +256,30 @@ struct Request : std::enable_shared_from_this<Request>,
    * @brief The generation policy the currently admitted turn resolved to.
    */
   const EffectiveTurnPolicy& TurnPolicy() const noexcept { return turn_policy_; }
+  int32_t SampleExternalLogits(std::span<const float> logits);
+
+  struct ExternalDraftVerification {
+    int32_t token{};
+    bool accepted{};
+    bool is_stop{};
+  };
+  void SampleExternalDraftLattice(size_t top_k, std::span<const int32_t> candidate_ids,
+                                  std::span<const float> scores, size_t steps,
+                                  std::vector<int32_t>& out_tokens,
+                                  std::vector<std::vector<int32_t>>& out_dist_indices,
+                                  std::vector<std::vector<float>>& out_dist_probs);
+  int32_t SampleExternalDraftDistribution(std::span<const int32_t> indices,
+                                          std::span<const float> probs);
+  ExternalDraftVerification VerifyExternalSampledDraftRow(
+      std::span<const float> logits, int32_t draft_token,
+      std::span<const int32_t> draft_indices, std::span<const float> draft_probs);
+  // The turn's sampled distribution of one vocabulary-sized logits row (temperature, top-k, top-p), sparse.
+  void ExternalTargetDistribution(std::span<const float> logits, std::vector<int32_t>& indices,
+                                  std::vector<float>& probs);
+  // A uniform draw in [0, 1) from the turn's sampling generator.
+  float SampleExternalUniform();
+  // The request's draft generator, for draft proposals an executor samples itself (an active sampled turn only).
+  std::mt19937& ExternalDraftRng();
 
   /**
    * @brief Model/Engine-configured prefill chunk size, or nothing when chunking is disabled.
@@ -273,7 +304,7 @@ struct Request : std::enable_shared_from_this<Request>,
    * StopStringController in exactly the same committed order as the ordinary one-token path, so a
    * stop-enabled turn drafts and verifies normally.
    */
-  const char* DraftTokenValidationError() const noexcept;
+  const char* DraftTokenValidationError(bool allow_unbounded_top_k = false) const noexcept;
 
   /**
    * @brief Returns a span of unprocessed tokens on the device.
@@ -345,6 +376,20 @@ struct Request : std::enable_shared_from_this<Request>,
   // probability-ratio verification.
   void SetSampledDraftTokens(std::span<const int32_t> tokens,
                              std::span<const TargetTokenSelection> distributions);
+  void SetDraftTree(std::span<const int32_t> tokens,
+                    std::span<const int32_t> parent_ids,
+                    std::span<const int32_t> depths,
+                    std::span<const TargetTokenSelection> distributions = {});
+  bool HasDraftTree() const noexcept { return !draft_tree_parent_ids_.empty(); }
+  std::span<const int32_t> DraftTreeParentIds() const noexcept { return draft_tree_parent_ids_; }
+  std::span<const int32_t> DraftTreeDepths() const noexcept { return draft_tree_depths_; }
+  void StageAcceptedTreePath(std::span<const int32_t> accepted_draft_tokens,
+                             std::span<const int32_t> accepted_nodes);
+  bool WasTreeVerified() const noexcept { return !accepted_tree_nodes_.empty(); }
+  std::span<const int32_t> AcceptedTreeNodes() const noexcept {
+    const size_t n = std::min(accepted_tree_nodes_.size(), accepted_draft_count_ + 1);
+    return std::span<const int32_t>{accepted_tree_nodes_.data(), n};
+  }
 
   /**
    * @brief Draft tokens proposed for the next step but not yet sent through the model.
@@ -359,9 +404,9 @@ struct Request : std::enable_shared_from_this<Request>,
   /**
    * @brief Proposed draft positions logically resolved before this step's terminal boundary.
    *
-   * This is the confirmed prefix plus, when applicable, one non-accepted proposal that ended
-   * verification through rejection or EOS. It never counts a trailing replacement/bonus token,
-   * which is not one of the proposed drafts. Always >= AcceptedDraftTokenCount().
+   * For a linear draft, this is the confirmed prefix plus at most one non-accepted proposal.
+   * For a tree, it counts each sibling examined for a retained output token. A bonus token
+   * is not a proposal. Always >= AcceptedDraftTokenCount().
    */
   size_t EvaluatedDraftTokenCount() const noexcept { return evaluated_draft_count_; }
 
@@ -373,7 +418,8 @@ struct Request : std::enable_shared_from_this<Request>,
   void AppendDraftsForTransaction(size_t draft_count);
   std::span<const int32_t> StagedDraftTokens() const;
   std::span<const TargetTokenSelection> StagedDraftTokenDistributions() const;
-  void CommitAcceptedDraftsForTransaction(size_t accepted_count);
+  void CommitAcceptedDraftsForTransaction(size_t accepted_count,
+                                          std::span<const size_t> tree_evaluated = {});
   bool DraftVerificationCompletedGeneration() const noexcept {
     return draft_verification_.completed_generation;
   }
@@ -418,6 +464,9 @@ struct Request : std::enable_shared_from_this<Request>,
   RequestStepResult StageGenerationForTransaction(
       const RequestStepPlan& plan);
   RequestStepResult StageDraftCompletionForTransaction();
+  // Stages up to kMaxGrammarCommitTokensPerStep more of the forced span instead of sampling.
+  // Only valid when PublishesForcedTokens() holds for this step.
+  RequestStepResult StageForcedTokensForTransaction();
   void RestoreStateForTransaction();
   void QueueStateRestoreForTransaction();
   void CompleteStateRestoreForTransaction();
@@ -444,6 +493,12 @@ struct Request : std::enable_shared_from_this<Request>,
    * appended tokens only.
    */
   RequestStepResult CommitExternalTokens(std::span<const int32_t> tokens);
+  // Whether `token`, the next one that an executor selected for this turn, ends it: a stop token, or one that completes a
+  // stop string. An executor that selects several tokens per step on the host asks for each of them, in order, so that it
+  // draws none past the end of the turn: the next turn continues the random stream. CommitExternalTokens() does not decode
+  // the tokens again that were asked about.
+  bool ExternalTokenEndsTurn(int32_t token);
+  int32_t SelectGuidedExternalToken(std::span<const float> logits);
 
   /**
    * @brief Checks if the current generation turn reached a stopping condition.
@@ -525,13 +580,24 @@ struct Request : std::enable_shared_from_this<Request>,
    */
   size_t ScheduledTokenCount() const;
 
+  // The scheduler clock value at which this request started its turn or last counted as served for
+  // spare chunk tokens.
+  uint64_t ChunkServiceStamp() const noexcept { return chunk_service_stamp_; }
+
   /**
-   * @brief True when this step's tokens run to the end of the sequence.
+   * @brief True when this step's tokens run to the end of the sequence and the Request samples.
    *
    * Only then does the last logits row of this request predict a new token. A partial prefill chunk
-   * ends in the middle of the prompt, so its logits are discarded.
+   * ends in the middle of the prompt, so its logits are discarded, and so does a row still holding
+   * forced tokens it has not published (see PublishesForcedTokens()).
    */
   bool IsChunkComplete() const;
+
+  /**
+   * @brief True when this step reads to the end of the sequence while part of the forced span is
+   * not yet published, so the step publishes more of it instead of sampling.
+   */
+  bool PublishesForcedTokens() const;
 
   /**
    * @brief Moves the cursor past the tokens this step processed.
@@ -667,6 +733,7 @@ struct Request : std::enable_shared_from_this<Request>,
   // request is still prefilling while processed_sequence_length_ has not caught up with it.
   int64_t prompt_sequence_length_{};
   size_t scheduled_token_count_{};
+  uint64_t chunk_service_stamp_{};
   // The committed turn's resolved policy. The constructor resolves it from the model's own search
   // defaults so an unadmitted Request already has a complete one.
   EffectiveTurnPolicy turn_policy_;
@@ -687,6 +754,10 @@ struct Request : std::enable_shared_from_this<Request>,
   // the leading part of those the target model accepted.
   std::vector<int32_t> draft_tokens_;
   std::vector<TargetTokenSelection> draft_token_distributions_;
+  std::vector<int32_t> draft_tree_parent_ids_;
+  std::vector<int32_t> draft_tree_depths_;
+  std::vector<int32_t> accepted_tree_nodes_;
+  std::vector<int32_t> transaction_draft_tokens_;
   size_t staged_draft_count_{};
   size_t accepted_draft_count_{};
   // Proposed draft positions whose target acceptance verification has actually examined this
@@ -698,6 +769,15 @@ struct Request : std::enable_shared_from_this<Request>,
   // MarkFinalStageAsEvaluatedNonAcceptedDraft/CommitAcceptedDraftsForTransaction for how each path
   // advances it.
   size_t evaluated_draft_count_{};
+  // The forced span: tokens the turn's grammar forced after its last sampled token. The grammar
+  // cursor is already past all of it, but a step publishes at most kMaxGrammarCommitTokensPerStep tokens,
+  // so the unpublished rest stays private here and the Request samples nothing until it is empty. A
+  // step stages the staged_forced_token_count_ tokens after the first published_forced_token_count_,
+  // which CommitStep() appends to tokens_host_ and Search already holds. Cleared once fully published
+  // or the turn ends.
+  std::vector<int32_t> forced_tokens_;
+  size_t published_forced_token_count_{};
+  size_t staged_forced_token_count_{};
   struct DraftVerificationState {
     bool completed_generation{};
     bool eos{};
@@ -737,6 +817,9 @@ struct Request : std::enable_shared_from_this<Request>,
   std::mt19937 transaction_rng_;
   int64_t transaction_processed_sequence_length_{};
   size_t transaction_tokens_host_size_{};
+  // A step only refills forced_tokens_ when it was empty and never changes it otherwise, so its size
+  // is the whole checkpoint.
+  size_t transaction_forced_tokens_size_{};
   std::unique_ptr<Search> search_;
   std::unique_ptr<ConstrainedLogitsProcessor> guidance_logits_processor_;
   std::unique_ptr<ConstrainedLogitsProcessor> guidance_transaction_checkpoint_;
@@ -753,13 +836,18 @@ struct Request : std::enable_shared_from_this<Request>,
   const Engine* engine_identity_{};
   bool needs_replay_after_rewind_{};
 
+  void SetDraftTokensImpl(std::span<const int32_t> tokens, bool allow_unbounded_top_k);
   void ApplyLogitsProcessors(DeviceSpan<float> logits, bool guidance_applied);
   void SelectNextToken();
   void StageVisibleTokens(RequestStepResult& result,
                           size_t committed_count,
-                          std::optional<int32_t> sampled_token) const;
+                          std::optional<int32_t> sampled_token,
+                          std::span<const int32_t> forced_tokens = {}) const;
   RequestStepResult StageGeneration(int64_t sequence_length_before);
   void CommitGuidanceToken(const RequestStepResult& result);
+  bool ReadsToSequenceEnd() const;
+  void StageForcedTokens(RequestStepResult& result, size_t limit);
+  std::span<const int32_t> StagedForcedTokens() const;
 };
 
 }  // namespace Generators

@@ -556,6 +556,167 @@ TEST(SamplingTests, NoRepeatNgramCorrectnessCpu) {
   // must be banned, so greedy falls back to the next-best allowed token (42).
   EXPECT_EQ(first_token(3), 42)
       << "Token 7 should be banned (repeats 3-gram 5,6,7); expected fallback to token 42.";
+
+  // Also verify prefill chunking across multiple AppendTokens calls before
+  // GenerateNextToken accumulates the full decoder prompt length.
+  {
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("max_length", 32);
+    params->SetSearchOptionBool("do_sample", false);
+    params->SetSearchOption("batch_size", batch_size);
+    params->SetSearchOption("repetition_penalty", 1.0);
+    params->SetSearchOption("no_repeat_ngram_size", 3.0);
+
+    auto generator = OgaGenerator::Create(*model, *params);
+    const std::array<int32_t, 3> chunk1{5, 6, 7};
+    const std::array<int32_t, 3> chunk2{8, 5, 6};
+    generator->AppendTokens(chunk1.data(), chunk1.size());
+    generator->AppendTokens(chunk2.data(), chunk2.size());
+    generator->SetLogits(*OgaTensor::Create(logits_cpu.data(), shape));
+    generator->GenerateNextToken();
+    EXPECT_EQ(generator->GetNextTokens()[0], 42);
+  }
+}
+
+// For encoder-decoder models (e.g. marian-ssru), the initial AppendTokens /
+// AppendTokenSequences call supplies the encoder's source prompt tokens, while
+// subsequent appends and generated tokens belong to the decoder sequence.
+// ApplyNoRepeatNgram must scan only the decoder sequence and must not ban
+// n-grams that appeared in the encoder prompt.
+TEST(SamplingTests, NoRepeatNgramEncoderDecoderIgnoresPromptTokensCpu) {
+  auto model = OgaModel::Create(MODEL_PATH "marian-batch-values");
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 16);
+  params->SetSearchOptionBool("do_sample", false);
+  params->SetSearchOption("batch_size", 2);
+  params->SetSearchOption("repetition_penalty", 1.0);
+  params->SetSearchOption("no_repeat_ngram_size", 2.0);
+
+  // In marian-batch-values, the decoder always scores token 3 highest for a
+  // 2-token prompt row. Putting {3, 3} in the encoder prompt creates the
+  // 2-gram (3, 3) in the encoder input.
+  const std::array<int32_t, 1> first{5};
+  const std::array<int32_t, 2> second{3, 3};
+  auto sequences = OgaSequences::Create();
+  sequences->Append(first.data(), first.size());
+  sequences->Append(second.data(), second.size());
+
+  auto generator = OgaGenerator::Create(*model, *params);
+  generator->AppendTokenSequences(*sequences);
+  const size_t generated_start = generator->TokenCount();
+  ASSERT_EQ(generated_start, 2U);
+
+  // Step 1: first generated decoder token for row 1 is 3.
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(1), generated_start + 1);
+  EXPECT_EQ(generator->GetSequenceData(1)[generated_start], 3);
+
+  // Step 2: decoder output so far is [3] (length 1 < ngram_size 2), so token 3
+  // must NOT be banned by the encoder prompt's (3, 3).
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(1), generated_start + 2);
+  EXPECT_EQ(generator->GetSequenceData(1)[generated_start + 1], 3);
+
+  // Step 3: decoder output is now [3, 3], so repeating (3, 3) in the decoder
+  // output IS banned by no_repeat_ngram_size=2 and selects the next-highest
+  // token (0 / EOS) instead of 3.
+  generator->GenerateNextToken();
+  EXPECT_NE(generator->GetNextTokens()[1], 3);
+  EXPECT_EQ(generator->GetNextTokens()[1], 0);
+
+  auto dynamic_model = OgaModel::Create(MODEL_PATH "marian-cache/dynamic");
+  auto single_params = OgaGeneratorParams::Create(*dynamic_model);
+  single_params->SetSearchOption("max_length", 16);
+  single_params->SetSearchOptionBool("do_sample", false);
+  single_params->SetSearchOption("batch_size", 1);
+  single_params->SetSearchOption("repetition_penalty", 1.0);
+  single_params->SetSearchOption("no_repeat_ngram_size", 2.0);
+
+  const int vocab_size = 128;
+  std::array<int64_t, 2> logits_shape{1, vocab_size};
+  std::vector<float> logits_cpu(vocab_size, 1.0f);
+  logits_cpu[3] = 10.0f;
+  logits_cpu[42] = 8.0f;
+
+  // RewindToLength is unsupported on marian-ssru and must fail closed without
+  // truncating sequence history.
+  {
+    auto rewind_generator = OgaGenerator::Create(*dynamic_model, *single_params);
+    rewind_generator->AppendTokens(second.data(), second.size());
+    EXPECT_THROW(rewind_generator->RewindTo(1), std::runtime_error);
+    EXPECT_EQ(rewind_generator->TokenCount(), 2U);
+  }
+
+  // Subsequent AppendTokens after generation starts (decoder continuation)
+  // preserves the initial source boundary rather than resetting it and erasing
+  // prior decoder n-gram history.
+  {
+    auto single_generator = OgaGenerator::Create(*dynamic_model, *single_params);
+    single_generator->AppendTokens(second.data(), second.size());
+    ASSERT_EQ(single_generator->TokenCount(), 2U);
+
+    single_generator->SetLogits(*OgaTensor::Create(logits_cpu.data(), logits_shape));
+    single_generator->GenerateNextToken();
+    EXPECT_EQ(single_generator->GetNextTokens()[0], 3);
+    const std::array<int32_t, 1> continuation{3};
+    single_generator->AppendTokens(continuation.data(), continuation.size());
+    single_generator->SetLogits(*OgaTensor::Create(logits_cpu.data(), logits_shape));
+    single_generator->GenerateNextToken();
+    EXPECT_EQ(single_generator->GetNextTokens()[0], 42);
+  }
+
+  // Before-first-sample decoder prefix appends: subsequent AppendTokens calls
+  // feed the decoder and remain part of GetDecoderSequence() for ApplyNoRepeatNgram.
+  {
+    auto prefix_generator = OgaGenerator::Create(*dynamic_model, *single_params);
+    const std::array<int32_t, 2> clean_source{5, 6};
+    const std::array<int32_t, 1> decoder_prefix{3};
+    prefix_generator->AppendTokens(clean_source.data(), clean_source.size());
+    prefix_generator->AppendTokens(decoder_prefix.data(), decoder_prefix.size());
+    prefix_generator->AppendTokens(decoder_prefix.data(), decoder_prefix.size());
+    prefix_generator->SetLogits(*OgaTensor::Create(logits_cpu.data(), logits_shape));
+    prefix_generator->GenerateNextToken();
+    EXPECT_EQ(prefix_generator->GetNextTokens()[0], 42);
+  }
+
+  // Beam search on Marian also ignores encoder source n-grams while banning
+  // repeated generated decoder n-grams.
+  {
+    auto uncached_model = OgaModel::Create(MODEL_PATH "marian-cache/uncached");
+    auto beam_params = OgaGeneratorParams::Create(*uncached_model);
+    beam_params->SetSearchOption("max_length", 16);
+    beam_params->SetSearchOptionBool("do_sample", false);
+    beam_params->SetSearchOption("batch_size", 1);
+    beam_params->SetSearchOption("num_beams", 2);
+    beam_params->SetSearchOption("num_return_sequences", 2);
+    beam_params->SetSearchOption("repetition_penalty", 1.0);
+    beam_params->SetSearchOption("no_repeat_ngram_size", 2.0);
+
+    std::array<int64_t, 2> beam_logits_shape{2, vocab_size};
+    std::vector<float> beam_logits(2 * vocab_size, -100.0f);
+    beam_logits[3] = 0.0f;
+    beam_logits[42] = -1.0f;
+    beam_logits[vocab_size + 3] = 0.0f;
+    beam_logits[vocab_size + 43] = -1.0f;
+
+    auto beam_generator = OgaGenerator::Create(*uncached_model, *beam_params);
+    beam_generator->AppendTokens(second.data(), second.size());
+    beam_generator->SetLogits(*OgaTensor::Create(beam_logits.data(), beam_logits_shape));
+    beam_generator->GenerateNextToken();
+    EXPECT_EQ(beam_generator->GetNextTokens()[0], 3);
+
+    // Step 2: decoder output is [3] (length 1 < 2), so encoder's (3, 3) does not ban token 3.
+    std::ignore = beam_generator->GetLogits();
+    beam_generator->SetLogits(*OgaTensor::Create(beam_logits.data(), beam_logits_shape));
+    beam_generator->GenerateNextToken();
+    EXPECT_EQ(beam_generator->GetNextTokens()[0], 3);
+
+    // Step 3: decoder output on beam 0 is [3, 3], so token 3 is banned on beam 0.
+    std::ignore = beam_generator->GetLogits();
+    beam_generator->SetLogits(*OgaTensor::Create(beam_logits.data(), beam_logits_shape));
+    beam_generator->GenerateNextToken();
+    EXPECT_NE(beam_generator->GetNextTokens()[0], 3);
+  }
 }
 
 #if USE_CUDA

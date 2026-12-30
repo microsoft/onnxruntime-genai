@@ -20,6 +20,7 @@ KV cache is out of scope. Auxiliary models such as MTP consume an independent
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -85,6 +86,17 @@ KV_CACHE_QUANT_SCHEMES = frozenset(
 # A calibration file that declares its own `qmax` can therefore be retargeted to another bit
 # width by the ratio of the two values.
 KV_CACHE_CALIBRATION_QMAX = {"int8": 128.0, "int4": 8.0, "fp8": 448.0}
+
+
+def kv_cache_calibration_factor(file_qmax, quant_scheme: str) -> float:
+    """Retarget threshold/qmax scales to the requested cache representation."""
+    if file_qmax is None:
+        return 1.0
+    if not isinstance(file_qmax, (int, float)) or isinstance(file_qmax, bool):
+        raise ValueError("kv_cache_scale_file qmax must be a number.")
+    if not math.isfinite(file_qmax) or file_qmax <= 0:
+        raise ValueError("kv_cache_scale_file qmax must be finite and positive.")
+    return float(file_qmax) / KV_CACHE_CALIBRATION_QMAX[quant_scheme.split("_", 1)[0]]
 
 
 def resolve_dtype(name: str) -> DtypeDescriptor:

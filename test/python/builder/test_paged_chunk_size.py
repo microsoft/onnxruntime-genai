@@ -48,7 +48,7 @@ class _NoGenerationConfig:
         raise FileNotFoundError("no generation_config.json")
 
 
-def _write_genai_config(monkeypatch, out_dir, extra_options, use_paged_attention=True):
+def _write_genai_config(monkeypatch, out_dir, extra_options, use_paged_attention=True, ep="cuda"):
     hf_config = SimpleNamespace(bos_token_id=None, eos_token_id=[2], pad_token_id=None)
     monkeypatch.setattr(base_module, "GenerationConfig", _NoGenerationConfig)
 
@@ -61,8 +61,8 @@ def _write_genai_config(monkeypatch, out_dir, extra_options, use_paged_attention
     }
     model.hf_token = None
     model.hf_remote = False
-    model.ep = "cuda"
-    model.ep_attrs = {"cuda": {}}
+    model.ep = ep
+    model.ep_attrs = {ep: {"profile": "hip", "enable_graph_capture": "0"} if ep == "amdgpu" else {}}
     model.extra_options = extra_options
     model.matmul_attrs = {"weights_prepacked": 0}
     model.use_paged_attention = use_paged_attention
@@ -98,6 +98,36 @@ def _write_genai_config(monkeypatch, out_dir, extra_options, use_paged_attention
 
     model.make_genai_config(hf_config, {}, str(out_dir))
     return json.loads((Path(out_dir) / "genai_config.json").read_text())
+
+
+def test_amdgpu_genai_config_uses_umbrella_provider_and_paged_engine(monkeypatch, tmp_path):
+    config = _write_genai_config(
+        monkeypatch, tmp_path, {"use_paged_attention": True, "num_blocks": 128}, ep="amdgpu"
+    )
+
+    assert config["model"]["decoder"]["session_options"]["provider_options"] == [
+        {"AMDGPU": {"profile": "hip", "enable_graph_capture": "0"}}
+    ]
+    assert config["engine"]["dynamic_batching"]["num_blocks"] == 128
+    assert "gpu_utilization_factor" not in config["engine"]["dynamic_batching"]
+    assert config["model"]["decoder"]["inputs"]["block_table"] == "block_table"
+
+
+@pytest.mark.parametrize("options", [{}, {"num_blocks": 0}, {"num_blocks": -1}])
+def test_amdgpu_paged_config_requires_positive_num_blocks(monkeypatch, tmp_path, options):
+    with pytest.raises(ValueError, match="positive num_blocks"):
+        _write_genai_config(monkeypatch, tmp_path, options, ep="amdgpu")
+
+
+def test_amdgpu_paged_attention_rejects_nonzero_softcap():
+    model = Model.__new__(Model)
+    model.ep = "amdgpu"
+    model.io_dtype = base_module.ir.DataType.FLOAT16
+    model.extra_options = {"num_blocks": 128}
+    model.attention_attrs = {"softcap": 50.0}
+
+    with pytest.raises(NotImplementedError, match="softcap"):
+        model.make_paged_attention_init()
 
 
 def test_genai_config_omits_chunk_size_by_default(monkeypatch, tmp_path):

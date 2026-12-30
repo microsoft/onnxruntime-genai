@@ -155,7 +155,18 @@ if (NOT MSVC)
   target_compile_options(unit_tests PRIVATE "-fvisibility=hidden")
 endif()
 
-add_test(NAME UnitTests COMMAND unit_tests)
+# VitisAIDeviceTests depend on what their process did first (registering the EP library, making the RMM allocator), so
+# each runs in its own process. UnitTests skips them all, so the list below must name every one of them.
+add_test(NAME UnitTests COMMAND unit_tests --gtest_filter=-VitisAIDeviceTests.*)
+foreach(vitisai_device_test LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
+                            MarianRejectsCpuEncoderWithRyzenAIModeDecoder UnregisterAfterModelDestroyed
+                            UnregisterAfterFailedLoad UnregisterWhileModelLoadedIsRefused
+                            UnregisterDuringSetupIsRefused UnregisterBeforeSetupFailsTheLoad
+                            UnregisterWhilePipelineModelLoadedIsRefused PipelineWithRyzenAIModePrimaryOptionsGenerates
+                            UnregisterNotBlockedByClearedProvider)
+  add_test(NAME VitisAIDeviceTests.${vitisai_device_test}
+           COMMAND unit_tests --gtest_filter=VitisAIDeviceTests.${vitisai_device_test})
+endforeach()
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
   add_test(NAME SharedLibraryExports
@@ -388,6 +399,12 @@ target_link_libraries(engine_unit_tests PRIVATE
 # The shared library stages the ORT runtime (and CUDA add-on) next to itself; depend on it so those
 # are present in engine_unit_tests' output directory at run time.
 add_dependencies(engine_unit_tests onnxruntime-genai)
+if(USE_CUDA AND CMAKE_CUDA_COMPILER AND ENABLE_CUDA_KERNEL_TESTS)
+  target_compile_definitions(engine_unit_tests PRIVATE ORTGENAI_TEST_CUDA_GRAPHS=1)
+  target_include_directories(engine_unit_tests PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(engine_unit_tests PRIVATE cudart)
+  set_target_properties(engine_unit_tests PROPERTIES LINKER_LANGUAGE CUDA)
+endif()
 set(CUSTOM_OPS_TEST_LIB_DIR "${CMAKE_CURRENT_BINARY_DIR}/custom_ops_test_libs")
 foreach(custom_ops_test_tag IN ITEMS first second)
   set(custom_ops_test_target "custom_ops_test_${custom_ops_test_tag}")
@@ -419,26 +436,33 @@ target_compile_definitions(engine_unit_tests PRIVATE
   ORTGENAI_TEST_CUSTOM_OPS_SECOND_FILENAME="$<TARGET_FILE_NAME:custom_ops_test_second>"
 )
 add_dependencies(engine_unit_tests custom_ops_test_first custom_ops_test_second)
-# A plane library as it shipped before the INT8 embedding table and INT8 PLE shards (no qwen38_plane_capabilities export), for
-# the loader tests in qwen38_plane_tests.cpp: it does no GPU work, so they need neither CUDA nor ENABLE_QWEN38_PLANE.
-add_library(qwen38_legacy_plane_test_lib SHARED
-  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/engine/qwen38_legacy_plane_lib/qwen38_legacy_plane_lib.cpp")
-target_include_directories(qwen38_legacy_plane_test_lib PRIVATE ${CMAKE_SOURCE_DIR}/src)
-set_target_properties(qwen38_legacy_plane_test_lib PROPERTIES FOLDER "Tests")
+# A plane library as it shipped before the INT8 embedding table and INT8 PLE shards (no qwen4_plane_capabilities export), for
+# the loader tests in qwen4_plane_tests.cpp: it does no GPU work, so they need neither CUDA nor ENABLE_QWEN4_PLANE.
+add_library(qwen4_legacy_plane_test_lib SHARED
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/engine/qwen4_legacy_plane_lib/qwen4_legacy_plane_lib.cpp")
+target_include_directories(qwen4_legacy_plane_test_lib PRIVATE ${CMAKE_SOURCE_DIR}/src)
+set_target_properties(qwen4_legacy_plane_test_lib PROPERTIES FOLDER "Tests")
 if (NOT MSVC)
-  target_compile_options(qwen38_legacy_plane_test_lib PRIVATE "-fvisibility=hidden")
+  target_compile_options(qwen4_legacy_plane_test_lib PRIVATE "-fvisibility=hidden")
 endif()
 target_compile_definitions(engine_unit_tests PRIVATE
-  ORTGENAI_TEST_QWEN38_LEGACY_PLANE_LIB_PATH="$<TARGET_FILE:qwen38_legacy_plane_test_lib>"
+  ORTGENAI_TEST_QWEN4_LEGACY_PLANE_LIB_PATH="$<TARGET_FILE:qwen4_legacy_plane_test_lib>"
 )
-add_dependencies(engine_unit_tests qwen38_legacy_plane_test_lib)
-if(TARGET qwen38_plane)
+add_dependencies(engine_unit_tests qwen4_legacy_plane_test_lib)
+if(TARGET qwen4_plane)
   target_compile_definitions(engine_unit_tests PRIVATE
-    ORTGENAI_TEST_QWEN38_PLANE_LIB_PATH="$<TARGET_FILE:qwen38_plane>"
+    ORTGENAI_TEST_QWEN4_PLANE_LIB_PATH="$<TARGET_FILE:qwen4_plane>"
+  )
+  add_dependencies(engine_unit_tests qwen4_plane)
+endif()
+if(TARGET qwen38_plane)
+  # The deprecated ENABLE_QWEN38_PLANE flag also emits the plane under its old file name (see the qwen38_plane target).
+  target_compile_definitions(engine_unit_tests PRIVATE
+    ORTGENAI_TEST_QWEN38_PLANE_LIB_PATH="$<TARGET_FILE_DIR:qwen4_plane>/${QWEN38_PLANE_LEGACY_FILE}"
   )
   add_dependencies(engine_unit_tests qwen38_plane)
 endif()
-# The plane is compiled into onnxruntime-genai-cuda as well, and the built-in lookup of Qwen38Plane (an empty library path) loads
+# The plane is compiled into onnxruntime-genai-cuda as well, and the built-in lookup of Qwen4Plane (an empty library path) loads
 # that library from beside the module that holds the loader, which is this binary: the loader test is expected to load it
 # exactly when the target is part of the build.
 if(TARGET onnxruntime-genai-cuda)
@@ -457,3 +481,22 @@ endif()
 
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
+
+# Seed the same observation on every platform; Windows cannot set an oversized environment value.
+set(gamma_modes Default Override Seeded)
+if(NOT WIN32)
+  list(APPEND gamma_modes Oversized)
+endif()
+foreach(mode IN LISTS gamma_modes)
+  string(TOLOWER "${mode}" gamma_mode)
+  add_test(NAME DFlash2AdaptiveGamma${mode}
+      COMMAND engine_unit_tests --gtest_brief=0 --gtest_repeat=1 --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
+  set_tests_properties(DFlash2AdaptiveGamma${mode} PROPERTIES
+      LABELS "engine;unit"
+      # Fail fast instead of waiting for the CTest default timeout if a proposal hangs.
+      TIMEOUT 60
+      ENVIRONMENT "ORTGENAI_TEST_DFLASH2_GAMMA_MODE=${gamma_mode}"
+      ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=unset:"
+      FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\];Running 0 tests"
+  )
+endforeach()

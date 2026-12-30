@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from .base import QuantizedDecoderLayer, TensorModule
 
 
-class Qwen38MTPLoader:
+class Qwen4MTPLoader:
     def load_mtp(self):
         try:
             mtp = self.make_namespace("mtp")

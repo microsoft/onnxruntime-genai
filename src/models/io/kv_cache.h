@@ -22,6 +22,27 @@ DeviceSpan<T> WrapKvCacheTensor(DeviceInterface& device, OrtValue& value, ONNXTe
   }
   return WrapTensor<T>(device, value);
 }
+
+template <typename T>
+void CopyReorderedBlocks(DeviceSpan<T>& destination, DeviceSpan<T>& source,
+                         std::span<const int32_t> indices, size_t block_size) {
+  for (size_t destination_index = 0; destination_index < indices.size(); ++destination_index) {
+    const size_t source_index = static_cast<size_t>(indices[destination_index]);
+    auto source_block = source.subspan(source_index * block_size, block_size);
+    auto destination_block = destination.subspan(destination_index * block_size, block_size);
+    destination_block.CopyFrom(source_block);
+  }
+}
+
+template <typename T>
+void CopyRows(DeviceSpan<T>& destination, DeviceSpan<T>& source, size_t row_count,
+              size_t source_stride, size_t copy_count) {
+  for (size_t row = 0; row < row_count; ++row) {
+    auto source_row = source.subspan(row * source_stride, copy_count);
+    auto destination_row = destination.subspan(row * copy_count, copy_count);
+    destination_row.CopyFrom(source_row);
+  }
+}
 }  // namespace KeyValueCacheDetail
 
 struct KeyValueCache {
@@ -41,6 +62,19 @@ struct KeyValueCache {
 
   virtual bool IsModelManaged() const { return false; }
 
+  virtual void Prepare(DeviceSpan<int32_t> beam_indices, int total_length, size_t next_kv_width) {
+    (void)next_kv_width;
+    Update(beam_indices, total_length);
+  }
+
+  virtual void OnRunComplete() {}
+
+  virtual void CommitLayers(std::span<const size_t> layer_indices, size_t next_kv_width) {
+    (void)layer_indices;
+    (void)next_kv_width;
+    throw std::runtime_error("CommitLayers is not supported.");
+  }
+
   virtual void PartialUpdate(DeviceSpan<int32_t> beam_indices, int total_length,
                              std::span<const size_t> layer_indices_to_update) {
     throw std::runtime_error("PartialUpdate is not supported.");
@@ -56,10 +90,34 @@ bool CanUseTopLevelDeviceKeyValueCachePolicy(const Model& model);
 bool UsesNonRewindableWindowedKeyValueCache(
     const Model& model, const Config::Model::Decoder& decoder);
 
+// Returns true when CreateStandardKeyValueCache selects WindowedKeyValueCache for `model`.
+bool SelectsWindowedKeyValueCache(const Model& model);
+
+// Resolves the KV-cache output slot width for a step from the step's input token width.
+// Models with slide_key_value_cache produce window_size KV slots on prefill even when
+// slide_inputs is false and next_input_width is shorter than window_size.
+size_t ResolveKeyValueCacheSlotWidth(const Config::Model::Decoder& decoder,
+                                     bool is_prefill,
+                                     size_t next_input_width);
+
 // Standard exposed past/present cache policy shared by EPs that do not provide a custom design.
 std::unique_ptr<KeyValueCache> CreateStandardKeyValueCache(State& state);
 
 // No-op binding policy for EP-managed stateful models.
 std::unique_ptr<KeyValueCache> CreateModelManagedKeyValueCache(State& state);
+
+// Rounds seq_len up to the nearest multiple of block_size. block_size <= 0 is a no-op.
+inline int64_t RoundUpToKvCacheBlock(int64_t seq_len, int64_t block_size) {
+  if (block_size <= 0 || seq_len <= 0)
+    return seq_len;
+  return ((seq_len + block_size - 1) / block_size) * block_size;
+}
+
+// Rounds a shared KV buffer's sequence capacity up to the device's block size. Returns seq_len
+// unchanged for pipelines (whose stages may bind KV under other names), devices without a block
+// size, and graphs where any bound past or present tensor has a fixed sequence dimension.
+int64_t AlignKeyValueCacheCapacity(const Model& model, int64_t seq_len,
+                                   const std::vector<std::string>& input_names,
+                                   const std::vector<std::string>& output_names);
 
 }  // namespace Generators

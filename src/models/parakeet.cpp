@@ -361,11 +361,13 @@ void ParakeetTdtState::EncodeNextChunk() {
   // to copy back via the session's own allocator; with our CPU-resident inputs
   // ORT typically routes outputs back to CPU via MemcpyToHost. Handle both
   // just in case.
-  auto enc_shape = enc_output->GetTensorTypeAndShapeInfo()->GetShape();
+  auto enc_info = enc_output->GetTensorTypeAndShapeInfo();
+  if (enc_info->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+    throw std::runtime_error("Encoder output must be float32");
+  auto enc_shape = enc_info->GetShape();
   ValidateParakeetEncoderOutputShape(enc_shape, cfg_.hidden_dim);
   current_enc_time_ = enc_shape[2];
-  size_t enc_elems = 1;
-  for (auto d : enc_shape) enc_elems *= static_cast<size_t>(d);
+  const size_t enc_elems = enc_info->GetElementCount();
 
   auto& enc_mi = enc_output->GetTensorMemoryInfo();
   bool enc_on_cpu = (enc_mi.GetDeviceType() == OrtMemoryInfoDeviceType_CPU);
@@ -379,6 +381,11 @@ void ParakeetTdtState::EncodeNextChunk() {
     current_encoder_cpu_.assign(enc_cpu.begin(), enc_cpu.end());
   }
 
+  auto enc_len_info = enc_length->GetTensorTypeAndShapeInfo();
+  if (enc_len_info->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+      enc_len_info->GetElementCount() != 1)
+    throw std::runtime_error("Encoder length output must contain one int64 element");
+
   auto& enc_len_mi = enc_length->GetTensorMemoryInfo();
   bool enc_len_on_cpu = (enc_len_mi.GetDeviceType() == OrtMemoryInfoDeviceType_CPU);
   int64_t enc_total;
@@ -389,6 +396,7 @@ void ParakeetTdtState::EncodeNextChunk() {
     auto enc_len_span = WrapTensor<int64_t>(inference_device, *enc_length);
     enc_total = enc_len_span.CopyDeviceToCpu()[0];
   }
+  ValidateParakeetEncoderLength(enc_total, current_enc_time_);
 
   // Map chunk start/end (sample-space) to encoder-frame indices within this
   // window. encoder_frame_index = mel_frame_index / subsampling_factor.
@@ -408,7 +416,6 @@ void ParakeetTdtState::EncodeNextChunk() {
 int32_t ParakeetTdtState::EmitNextToken() {
   auto& cpu_allocator = model_.allocator_cpu_;
 
-  const int num_durations = static_cast<int>(cfg_.tdt_durations.size());
   const int blank_id = cfg_.blank_id;
   const int max_sym = cfg_.max_symbols_per_step;
   const int64_t hidden_dim = cfg_.hidden_dim;
@@ -424,6 +431,8 @@ int32_t ParakeetTdtState::EmitNextToken() {
     // encoder output. Allocated once, reused.
     const float* enc_data = current_encoder_cpu_.data();
     const int64_t enc_time = current_enc_time_;
+    if (current_t_ < 0 || current_t_ >= enc_time)
+      throw std::runtime_error("Encoder frame index is outside the encoder output time dimension");
     auto frame_shape = std::array<int64_t, 3>{1, 1, hidden_dim};
     if (!encoder_frame_) {
       encoder_frame_ = OrtValue::CreateTensor(cpu_allocator, frame_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
@@ -435,8 +444,10 @@ int32_t ParakeetTdtState::EmitNextToken() {
 
     // Decoder output is [1, dec_dim, 1]; reshape to [1, 1, dec_dim] for
     // the joiner via a plain memcpy (layout is identical for contiguous data).
-    auto dec_output_shape = decoder_output_->GetTensorTypeAndShapeInfo()->GetShape();
-    ValidateParakeetDecoderOutputShape(dec_output_shape, dec_dim);
+    auto dec_output_info = decoder_output_->GetTensorTypeAndShapeInfo();
+    if (dec_output_info->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+      throw std::runtime_error("Parakeet predictor output must be float32");
+    ValidateParakeetDecoderOutputShape(dec_output_info->GetShape(), dec_dim);
     auto dec_shape = std::array<int64_t, 3>{1, 1, dec_dim};
     if (!decoder_frame_) {
       decoder_frame_ = OrtValue::CreateTensor(cpu_allocator, dec_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
@@ -450,6 +461,13 @@ int32_t ParakeetTdtState::EmitNextToken() {
     joiner_state_->Run(0, dummy_tokens, {});
 
     OrtValue* join_logits = joiner_state_->outputs_[0];
+    auto join_logits_info = join_logits->GetTensorTypeAndShapeInfo();
+    if (join_logits_info->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+      throw std::runtime_error("Joiner output must be float32");
+    ValidateParakeetJoinerOutputSize(join_logits_info->GetElementCount(),
+                                     model_.config_->model.vocab_size,
+                                     cfg_.tdt_durations.size());
+
     const float* logits_data;
     std::vector<float> logits_buf;
     auto& mi_jout = join_logits->GetTensorMemoryInfo();
@@ -475,29 +493,8 @@ int32_t ParakeetTdtState::EmitNextToken() {
       }
     }
 
-    // Duration argmax. When the predicted token is blank, forbid duration
-    // index 0: (blank, 0) emits nothing AND doesn't advance current_t_, and
-    // since symbols_this_frame_ is only incremented on a non-blank emit, the
-    // max_symbols_per_step escape never fires either. The loop would hang on
-    // the same frame forever, re-running the joiner with identical inputs.
-    // Forcing dur_idx >= 1 on blank guarantees forward progress.
-    int dur_idx = 0;
-    {
-      const int dur_off = num_tok_logits;
-      const int start_i = (best_token == blank_id) ? 1 : 0;
-      float best_dur_score = -std::numeric_limits<float>::infinity();
-      for (int i = start_i; i < num_durations; ++i) {
-        if (logits_data[dur_off + i] > best_dur_score) {
-          best_dur_score = logits_data[dur_off + i];
-          dur_idx = i;
-        }
-      }
-    }
-    // Map the duration argmax index to an actual encoder-frame skip count via
-    // the TDT duration table (e.g. v3 uses [0,1,2,3,4], so the lookup is the
-    // identity here, but the table format supports non-contiguous schedules
-    // like [0,1,2,4,8]).
-    int skip = cfg_.tdt_durations[dur_idx];
+    const std::span<const float> duration_logits{logits_data + num_tok_logits, cfg_.tdt_durations.size()};
+    int skip = SelectParakeetDuration(cfg_.tdt_durations, duration_logits, best_token == blank_id);
 
     bool emitted = false;
     int32_t emitted_token = 0;

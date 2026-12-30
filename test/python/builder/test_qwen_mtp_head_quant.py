@@ -16,7 +16,7 @@ from loaders.qwen import Qwen4ExpMTPModel, QwenMTPModel
 from safetensors.torch import save_file
 
 from models.builders.qwen import Qwen4ExpModel, Qwen35DenseMTPModel, Qwen35Model, Qwen35MoEModel
-from models.builders.qwen3_8 import vision as qwen_vision
+from models.builders.qwen4 import vision as qwen_vision
 
 
 def _resolve(extra_options, main_onnx_dtype=ir.DataType.INT4):
@@ -97,6 +97,7 @@ def test_qwen4_exp_builds_standalone_lookup_only_for_a_consumer(
         "make_preprocessing_nodes",
         "make_aux_hidden_states",
         "make_postprocessing_nodes",
+        "validate_tree_parent_ids_bindings",
     ):
         monkeypatch.setattr(decoder, method, lambda: None, raising=False)
     monkeypatch.setattr(decoder, "load_weights", lambda path: weights, raising=False)

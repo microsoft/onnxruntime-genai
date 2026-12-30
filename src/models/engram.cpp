@@ -11,11 +11,13 @@ EngramState::EngramState(const Model& model, OrtSession& session, const Generato
   if (params.search.num_beams != 1) {
     throw std::runtime_error("Engram-backed models currently support num_beams=1 only");
   }
+  SessionInfo engram_info;
+  engram_info.Add(session);
   input_ids_index_ = inputs_.size();
   inputs_.push_back(nullptr);
   input_names_.push_back(model_.config_->model.engram.inputs.input_ids.c_str());
-  embeddings_type_ = model_.session_info_.GetOutputDataType(model_.config_->model.engram.outputs.embeddings);
-  const auto embeddings_shape = model_.session_info_.GetOutputShape(model_.config_->model.engram.outputs.embeddings);
+  embeddings_type_ = engram_info.GetOutputDataType(model_.config_->model.engram.outputs.embeddings);
+  const auto embeddings_shape = engram_info.GetOutputShape(model_.config_->model.engram.outputs.embeddings);
   if (embeddings_shape.empty() || embeddings_shape.back() <= 0) {
     throw std::runtime_error("Engram embeddings must have a static width");
   }
@@ -24,7 +26,7 @@ EngramState::EngramState(const Model& model, OrtSession& session, const Generato
   outputs_.push_back(nullptr);
   output_names_.push_back(model_.config_->model.engram.outputs.embeddings.c_str());
 
-  auto token_shape = model_.session_info_.GetInputShape(model_.config_->model.engram.inputs.past_tokens);
+  auto token_shape = engram_info.GetInputShape(model_.config_->model.engram.inputs.past_tokens);
   if (token_shape.empty()) {
     throw std::runtime_error("Engram token history must have a batch dimension");
   }

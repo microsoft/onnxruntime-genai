@@ -58,25 +58,27 @@ def test_block_size_is_parsed_from_a_string():
 
 
 @pytest.mark.parametrize(
-    ("model_type", "has_vision", "text_only", "supported"),
+    ("model_type", "has_vision", "text_only", "provider", "supported"),
     [
-        ("bailing_moe_v3_vl", True, False, True),
-        ("bailing_moe_v3_vl", True, True, False),
-        ("bailing_moe_v3_vl", False, False, False),
-        ("bailing_hybrid", True, False, False),
-        ("qwen3_5", True, False, True),
-        ("qwen3_5_moe", True, False, True),
-        ("qwen4_exp", True, False, True),
-        ("qwen4_exp", True, True, False),
-        ("qwen4_exp", False, False, False),
-        ("qwen4_exp_text", True, False, False),
-        ("qwen3_5", True, True, False),
-        ("qwen3_5", False, False, False),
-        ("llama", True, False, False),
+        ("bailing_moe_v3_vl", True, False, "cuda", True),
+        ("bailing_moe_v3_vl", True, True, "cuda", False),
+        ("bailing_moe_v3_vl", False, False, "cuda", False),
+        ("bailing_hybrid", True, False, "cuda", False),
+        ("qwen3_5", True, False, "cuda", True),
+        ("qwen3_5_moe", True, False, "cuda", True),
+        ("qwen4_exp", True, False, "cuda", True),
+        ("qwen4_exp", True, True, "cuda", False),
+        ("qwen4_exp", False, False, "cuda", False),
+        ("qwen4_exp_text", True, False, "cuda", False),
+        ("qwen3_5", True, True, "cuda", True),
+        ("qwen3_5_moe", False, True, "cuda", True),
+        ("qwen3_5", True, True, "cpu", False),
+        ("qwen3_5", False, False, "cuda", False),
+        ("llama", True, False, "cuda", False),
     ],
 )
-def test_paged_excluded_embeddings_require_a_vision_composite(
-    monkeypatch, model_type, has_vision, text_only, supported
+def test_paged_excluded_embeddings_require_a_supported_export(
+    monkeypatch, model_type, has_vision, text_only, provider, supported
 ):
     config = types.SimpleNamespace(
         model_type=model_type,
@@ -86,10 +88,10 @@ def test_paged_excluded_embeddings_require_a_vision_composite(
     monkeypatch.setattr(builder_module, "get_hf_details", lambda *args, **kwargs: {"hf_config": config})
     options = {"use_paged_attention": "true", "exclude_embeds": "true", "text_only": text_only}
     if supported:
-        builder_module.check_extra_options("dummy-model", "", "", "fp16", "cuda", "", options)
+        builder_module.check_extra_options("dummy-model", "", "", "fp16", provider, "", options)
     else:
-        with pytest.raises(ValueError, match="requires a complete supported vision composite"):
-            builder_module.check_extra_options("dummy-model", "", "", "fp16", "cuda", "", options)
+        with pytest.raises(ValueError, match="vision composite or a CUDA Qwen3.5-family text_only export"):
+            builder_module.check_extra_options("dummy-model", "", "", "fp16", provider, "", options)
 
 
 @pytest.mark.parametrize("block_size", [8, 15])
@@ -109,3 +111,14 @@ def test_non_powers_of_two_are_rejected(block_size):
 def test_non_positive_block_sizes_are_rejected(block_size):
     with pytest.raises(ValueError, match="paged_block_size must be a positive integer"):
         _check_extra_options({"use_paged_attention": "true", "paged_block_size": block_size})
+
+
+@pytest.mark.parametrize(("paged", "accepted"), [("true", True), ("false", False)])
+def test_tree_verification_requires_paged_attention(paged, accepted):
+    options = {"use_paged_attention": paged, "tree_verification": "true"}
+    if accepted:
+        _check_extra_options(options)
+        assert options["tree_verification"] is True
+    else:
+        with pytest.raises(ValueError, match="tree_verification requires the CUDA EP and use_paged_attention=true"):
+            _check_extra_options(options)

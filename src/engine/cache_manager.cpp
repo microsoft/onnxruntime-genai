@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../models/io/windowed_kv_cache.h"
 #include "../models/model_state_manifest.h"
 #include "../logging.h"
 #include "dflash2_drafter.h"
@@ -52,16 +53,19 @@ class CompositeCacheStepReservation final : public CacheStepReservation {
           entry.prefix_match.get(),
       });
       if (fixed_state_pool) {
+        const bool is_tree = entry.draft_token_count != 0 && entry.request && entry.request->HasDraftTree();
+        const size_t capture_cnt = is_tree ? entry.unprocessed_token_count : entry.draft_token_count;
         // Fixed and paged track the same per-request cache-slot boundary: the fixed target_tokens
         // mirror the paged target so both commit at one token boundary. The pool infers resident
         // vs. new ownership itself, so no newly_admitted flag is passed.
         fixed_requests.push_back(FixedStateReservationRequest{
             entry.request_id,
             entry.target_cache_slots,
-            entry.draft_token_count,
+            capture_cnt,
             entry.prefix_match
                 ? entry.prefix_match->fixed_state_checkpoint
                 : nullptr,
+            is_tree,
         });
       }
       if (entry.newly_admitted) {
@@ -122,6 +126,45 @@ class CompositeCacheStepReservation final : public CacheStepReservation {
       fixed_reservation_->CommitPrefix(row, step_tokens, kept_tokens);
     }
     paged_reservation_->CommitPrefix(request_id, step_tokens, kept_tokens);
+  }
+
+  void CommitTreePath(size_t row, const void* request_id,
+                      size_t past_slots, size_t step_tokens,
+                      std::span<const int32_t> accepted_nodes,
+                      Tensor* aux_hidden_states,
+                      size_t aux_packed_offset) override {
+    if (prepared_ || committed_) {
+      throw std::logic_error(
+          "Composite cache step reservation no longer accepts tree commits.");
+    }
+    if (fixed_reservation_) {
+      fixed_reservation_->CommitTreePath(row, step_tokens, accepted_nodes);
+    }
+    std::vector<TableRowCompactionDesc> compactions;
+    compactions.reserve(40);
+    cache_.AppendTreeCompactionDescs(request_id, past_slots, accepted_nodes, *paged_reservation_, compactions);
+    if (aux_hidden_states && accepted_nodes.size() > 1) {
+      const auto aux_shape = aux_hidden_states->GetShape();
+      if (aux_shape.size() == 2 && aux_shape[1] > 0) {
+        TableRowCompactionDesc aux_desc{};
+        aux_desc.base = aux_hidden_states->GetMutableRawData();
+        aux_desc.row_bytes = static_cast<uint64_t>(aux_shape[1]) * Ort::SizeOf(aux_hidden_states->type_);
+        for (size_t j = 1; j < accepted_nodes.size() && aux_desc.pair_count < kMaxTableRowCompactionPairs; ++j) {
+          const size_t src_node = static_cast<size_t>(accepted_nodes[j]);
+          if (src_node == j) continue;
+          aux_desc.dst_rows[aux_desc.pair_count] = static_cast<uint32_t>(aux_packed_offset + j);
+          aux_desc.src_rows[aux_desc.pair_count] = static_cast<uint32_t>(aux_packed_offset + src_node);
+          ++aux_desc.pair_count;
+        }
+        if (aux_desc.pair_count > 0) {
+          compactions.push_back(aux_desc);
+        }
+      }
+    }
+    if (!compactions.empty()) {
+      cache_.KvCacheDevice()->CompactTableRows(compactions.data(), compactions.size());
+    }
+    paged_reservation_->CommitPrefix(request_id, step_tokens, accepted_nodes.size());
   }
 
   void ValidateCommit() const override {
@@ -239,9 +282,24 @@ std::unique_ptr<CacheManager> CacheManager::Create(std::shared_ptr<Model> model,
 }
 
 StaticCacheManager::StaticCacheManager(std::shared_ptr<Model> model)
-    : CacheManager(model) {}
+    : CacheManager(model) {
+  const auto& decoder = model_->config_->model.decoder;
+  if (decoder.sliding_window.has_value() && decoder.sliding_window->slide_inputs) {
+    throw std::runtime_error(
+        "Static Engine does not support sliding_window.slide_inputs; set slide_inputs to false "
+        "or use Generator instead.");
+  }
+  if (SelectsWindowedKeyValueCache(*model_)) {
+    WindowedKeyValueCache::ValidateModel(*model_);
+    uses_windowed_kv_cache_ = true;
+  }
+}
 
 bool StaticCacheManager::CanAllocate(const std::vector<std::shared_ptr<Request>>& requests) const {
+  if (requests.empty() || requests.size() > MaxBatchSize()) {
+    return false;
+  }
+
   if (cache_allocated_requests_.empty()) {
     return true;
   }
@@ -258,20 +316,14 @@ bool StaticCacheManager::CanAllocate(const std::vector<std::shared_ptr<Request>>
 }
 
 void StaticCacheManager::Allocate(const std::vector<std::shared_ptr<Request>>& requests) {
-  assert(CanAllocate(requests));
-
-  if (!cache_allocated_requests_.empty() &&
-      std::all_of(cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
-                  [](const std::shared_ptr<Request>& request) {
-                    return IsTurnComplete(request->status_) ||
-                           IsClosed(request->status_);
-                  })) {
-    // If every request is TurnComplete or Closed, recycle the static batch before allocating new requests.
-    Deallocate(cache_allocated_requests_);
+  if (!CanAllocate(requests)) {
+    throw std::runtime_error("StaticCacheManager cannot allocate the requested batch.");
   }
 
-  for (const auto& request : requests) {
-    cache_allocated_requests_.push_back(request);
+  if (!cache_allocated_requests_.empty()) {
+    // CanAllocate already verified every resident request is TurnComplete or Closed; release the
+    // previous batch's cache before allocating the replacement so two full caches need not coexist.
+    Deallocate(cache_allocated_requests_);
   }
 
   if (!key_value_cache_) {
@@ -282,38 +334,81 @@ void StaticCacheManager::Allocate(const std::vector<std::shared_ptr<Request>>& r
               return a->MaxSessionTokens() < b->MaxSessionTokens();
             });
 
-    params_ = std::make_shared<GeneratorParams>(*model_);
-    params_->search.max_length = static_cast<int>(
+    auto next_params = std::make_shared<GeneratorParams>(*model_);
+    next_params->search.max_length = static_cast<int>(
         (*request_with_max_max_sequence_length)->MaxSessionTokens());
-    params_->search.batch_size = static_cast<int>(cache_allocated_requests_.size());
+    next_params->search.batch_size = static_cast<int>(requests.size());
 
-    key_value_cache_state_ = std::make_unique<KeyValueCacheState>(*params_, *model_);
-    key_value_cache_ = model_->p_device_kvcache_->CreateKeyValueCache(*key_value_cache_state_);
-    if (!key_value_cache_)
+    auto next_state = std::make_unique<KeyValueCacheState>(*next_params, *model_);
+    auto next_cache = model_->p_device_kvcache_->CreateKeyValueCache(*next_state);
+    if (!next_cache)
       throw std::runtime_error("The selected execution provider did not create a KV cache for the static Engine.");
-    if (key_value_cache_->IsModelManaged()) {
+    if (next_cache->IsModelManaged()) {
       throw std::runtime_error(
           "Static Engine does not support model-managed KV caches. Use the Generator API for stateful "
           "execution-provider models, or use a model with exposed past/present KV cache tensors.");
     }
+    next_cache->Add();
 
-    key_value_cache_->Add();
+    params_ = std::move(next_params);
+    key_value_cache_state_ = std::move(next_state);
+    key_value_cache_ = std::move(next_cache);
+  }
+
+  for (const auto& request : requests) {
+    cache_allocated_requests_.push_back(request);
   }
 }
 
 bool StaticCacheManager::SupportsDynamicBatching() const { return false; }
 
 void StaticCacheManager::Step() {
+  PrepareStepForRequests(cache_allocated_requests_);
+}
+
+void StaticCacheManager::PrepareStep(
+    const std::vector<std::shared_ptr<Request>>& requests,
+    ExecutionContext&) {
+  PrepareStepForRequests(requests);
+}
+
+void StaticCacheManager::PrepareStepForRequests(
+    const std::vector<std::shared_ptr<Request>>& requests) {
+  const auto& source_requests = requests.empty() ? cache_allocated_requests_ : requests;
   auto request_with_max_sequence_length =
       std::max_element(
           cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
           [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
             return a->CurrentSequenceLength() < b->CurrentSequenceLength();
           });
+  auto request_with_max_scheduled_tokens =
+      std::max_element(
+          source_requests.begin(), source_requests.end(),
+          [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
+            return a->ScheduledTokenCount() < b->ScheduledTokenCount();
+          });
 
   const int64_t max_sequence_length = (*request_with_max_sequence_length)->CurrentSequenceLength();
+  const size_t max_scheduled_tokens = (*request_with_max_scheduled_tokens)->ScheduledTokenCount();
+  if (max_scheduled_tokens == 0) {
+    key_value_cache_->Update({}, static_cast<int>(max_sequence_length));
+    return;
+  }
 
-  key_value_cache_->Update({}, static_cast<int>(max_sequence_length));
+  const bool is_prefill = std::any_of(
+      source_requests.begin(), source_requests.end(),
+      [](const std::shared_ptr<Request>& request) {
+        return request->ScheduledTokenCount() > 0 && request->IsPrefill();
+      });
+  const size_t next_kv_width = ResolveKeyValueCacheSlotWidth(
+      model_->config_->model.decoder, is_prefill, max_scheduled_tokens);
+  key_value_cache_->Prepare({}, static_cast<int>(max_sequence_length), next_kv_width);
+}
+
+void StaticCacheManager::OnDecodeComplete() {
+  if (key_value_cache_) {
+    key_value_cache_->OnRunComplete();
+  }
 }
 
 void StaticCacheManager::Deallocate(std::vector<std::shared_ptr<Request>>& requests) {
@@ -382,6 +477,10 @@ PagedCacheManager::PagedCacheManager(std::shared_ptr<Model> model,
                                      size_t optional_draft_checkpoint_bytes)
     : CacheManager(model),
       params_(std::make_shared<GeneratorParams>(*model_)) {
+  if (model_->p_device_kvcache_->GetType() == DeviceType::AMDGPU &&
+      model_->config_->engine.dynamic_batching->num_blocks.value_or(0) == 0) {
+    throw std::invalid_argument("AMDGPU paged Engine requires an explicit positive num_blocks.");
+  }
   // The paged cache resolves its own paged_kv group. The fixed pool is created only when the
   // decoder manifest declares fixed state groups, so a dense paged model owns no pool and
   // the composite path degrades to paged-only. Its capacity matches the paged batch limit so paged
@@ -746,9 +845,32 @@ size_t PagedCacheManager::MaxDraftTokensPerStep() const {
   // Recurrent state can only be replayed through the compact transitions the operators captured.
   // Without fixed state the paged KV boundary alone decides, and any tail slot can be left
   // uncommitted.
+  const bool tree_mode = model_->config_->model.dflash2.tree_budget > 0;
+  size_t limit = MaxDraftTokensPerStepCeiling(tree_mode);
+  if (fixed_state_pool_) {
+    const size_t cap = fixed_state_pool_->StateUpdateCapacity();
+    limit = std::min(limit, tree_mode ? (cap > 0 ? cap - 1 : 0) : cap);
+  }
+  if (const size_t query_cap = MaxQueryTokensPerRequest(); query_cap != 0) {
+    limit = std::min(limit, query_cap - 1);
+  }
+  return limit;
+}
+
+size_t PagedCacheManager::MaxDraftTreeTokensPerStep() const {
+  const auto device_type = model_->p_device_kvcache_->GetType();
+  // Both accepted-node KV compaction and fixed-state replay are implemented on CPU and CUDA.
+  if (device_type != DeviceType::CPU && device_type != DeviceType::CUDA) {
+    return 0;
+  }
   size_t limit = kMaxDraftTokensPerStep;
   if (fixed_state_pool_) {
-    limit = std::min(limit, fixed_state_pool_->StateUpdateCapacity());
+    // Tree replay must consume the accepted node indices for every fixed-state group.
+    if (!fixed_state_pool_->SupportsTreeReplay()) {
+      return 0;
+    }
+    const size_t cap = fixed_state_pool_->StateUpdateCapacity();
+    limit = std::min(limit, cap > 0 ? cap - 1 : 0);
   }
   if (const size_t query_cap = MaxQueryTokensPerRequest(); query_cap != 0) {
     limit = std::min(limit, query_cap - 1);
@@ -767,16 +889,19 @@ bool PagedCacheManager::IsResident(const std::shared_ptr<Request>& request) cons
 StepPlanningResult PagedCacheManager::PlanStepResources(StepPlan& plan) const {
   plan.fixed_state = {};
   if (fixed_state_pool_) {
-    const bool has_prefill = std::any_of(
+    const bool has_chunk = std::any_of(
         plan.requests.begin(), plan.requests.end(),
-        [](const RequestStepPlan& entry) { return entry.is_prefill; });
+        [](const RequestStepPlan& entry) {
+          return entry.is_prefill || entry.ReadsSeveralCommittedTokens();
+        });
     const bool has_drafts = std::any_of(
         plan.requests.begin(), plan.requests.end(),
         [](const RequestStepPlan& entry) { return entry.draft_token_count != 0; });
-    if (has_prefill && has_drafts) {
+    if (has_chunk && has_drafts) {
       // Packed recurrent operators cannot capture intermediate draft checkpoints while a prefill
-      // shares the step. Remove those optional rows before paged capacity planning so they cannot
-      // displace a request that the actual mixed step has room to execute.
+      // chunk or a decode row reading several committed tokens shares the step. The dynamic
+      // scheduler already plans such steps without drafts; removing them here keeps any other plan
+      // from displacing a request that the actual mixed step has room to execute.
       for (auto& entry : plan.requests) {
         entry.unprocessed_token_count -= entry.draft_token_count;
         entry.target_cache_slots -= entry.draft_token_count;
