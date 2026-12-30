@@ -163,12 +163,11 @@ for packages derived from the same `--dflash2` package with `build_ubtree_packag
 
 - The UBTree drafter accepts more tokens per step than the DFlash 2 tree, but a round that verifies 16 rows costs about
   1.2x one of 8 rows. Its gain therefore comes from the adaptive choice between its full tree and its best 7 nodes.
-- `"fp8_prefill": true` shortens the time to first token further (DFlash 2 tree: 318.5 -> 349.4 tok/s output). It is
-  opt-in: the option goes into the `datacenter-gpu-120gb` runtime profile of `genai_config.json`, and the base config
-  keeps the INT4 prefill. GenAI selects that profile by itself on GPUs with at least 120 GB; with
+- `"fp8_prefill": true` is opt-in: the option goes into the `datacenter-gpu-120gb` runtime profile of `genai_config.json`,
+  and the base config keeps the INT4 prefill. GenAI selects that profile by itself on GPUs with at least 120 GB; with
   `ORTGENAI_ENABLE_RUNTIME_PROFILE=none`, or on smaller GPUs, prompts run on the INT4 kernels. As every package with a
   runtime profile, it runs on CUDA device 0 only (choose the GPU with `CUDA_VISIBLE_DEVICES`) unless the profiles are
-  turned off with `none`.
+  turned off with `none`. Its speed and its costs are below.
 - Concurrent requests: the `max_verify_rows` / `max_drafting_requests` / `context_only_steps` limits also bound trees.
   DFlash 2 tree at 2 / 4 / 8 / 16 requests: 590 / 762 / 1,049 / 1,573 tok/s, against 553 / 723 / 859 / 895 when
   every request verifies its full tree.
@@ -176,7 +175,42 @@ for packages derived from the same `--dflash2` package with `build_ubtree_packag
   That costs 5% to 7% of a decode step: 6.29 ms instead of 5.96 ms at 8 requests and 7.65 ms instead of 7.15 ms at 16
   (the same package with and without its drafter, ONNX Runtime main). A deployment that always serves more requests than
   that should turn the drafter off with an empty `model.dflash2.filename` in `genai_config.json`.
-- Short INT4 scales, the smaller drafter graph and ONNX Runtime's faster SM90 decode kernels (562 SPEED-Bench and
-  LiveCodeBench requests, one at a time, UBTree drafter with adaptive trees and FP8 prefill): 507 -> 595 decode tok/s
-  greedy and 441 -> 516 at temperature 1.0. MMLU-Pro 200 stays at 85.0%, with and without FP8 prefill; LiveCodeBench v6
-  89.1% (FP8 prefill) against 90.3%, within the sampling error.
+
+### What each change contributes
+
+One thing changes per row and everything else stays the same: H200, ONNX Runtime `main`, UBTree drafter with adaptive trees,
+SPEED-Bench and LiveCodeBench prompts. The timings come from runs on a GPU that no other process used, and a comparison pairs
+runs on the same GPU.
+
+| Change | Effect |
+|---|---|
+| Engine: compaction of a tree's accepted path in one launch | 31.8 -> 2.4 us of GPU time per tree step |
+| Engine: vectorized tree build | 18.2 -> 10.2 us of CPU time per round, on lattices recorded from real requests |
+| Package: short INT4 scales and the smaller drafter graph | 7.51 -> 7.39 ms per round (1 request, greedy) |
+| Package: `max_verify_rows` 16 instead of no limit | 707 -> 773 tok/s greedy and 645 -> 730 at temperature 1.0 (4 requests) |
+| ONNX Runtime: microsoft/onnxruntime#34818 | 8.55 -> 7.39 ms per round (1 request, greedy), 695 -> 773 tok/s (4 requests, greedy) |
+
+The two Engine changes save about 0.04 ms of a round (0.5%) and do not change the generated tokens. A comparison of the
+complete older and newer stacks (562 requests, one at a time: 507 -> 595 decode tok/s greedy, 441 -> 516 at temperature 1.0)
+changed ONNX Runtime, GenAI and the package together, and most of it comes from ONNX Runtime.
+
+### FP8 prefill: speed and quality
+
+The same package and runtime with `--fp8-prefill off` and `on`:
+
+| | INT4 prefill | FP8 prefill |
+|---|---:|---:|
+| Time to first token of an 8K / 16K / 32K / 100K prompt, 8,192-row chunks | 0.78 / 1.46 / 3.00 / 10.8 s | 0.46 / 0.95 / 1.99 / 7.5 s |
+| KLD of the rows inside a prompt | 0.0160 | 0.0214 |
+| KLD of the last 3,072 rows of a 64K prompt | 0.0235 | 0.0269 |
+| KLD of the 1,024 tokens decoded after a 64K prompt | 0.0123 | 0.0124 |
+| LongBench v2, 384 questions with prompts of 10K to 200K tokens | 251 correct | 260 correct |
+| MMLU-Pro 200 | 170 correct | 170 correct |
+| Peak VRAM, 261K-token request | 25.3 GiB | 25.3 GiB |
+
+- FP8 costs precision in the rows inside a prompt. The tokens after it run on the INT4 kernels, and the KV cache that the FP8
+  kernels wrote does not change their KLD.
+- The benchmark scores are one greedy run each. On LongBench v2, 18 questions were right only with FP8 and 9 only with INT4,
+  which shows no loss and does not prove a gain.
+- LiveCodeBench v6 with FP8 prefill, one rollout per problem: 156 of 175 solved, against 158 for the package before the short
+  scales. One rollout does not show whether that difference is noise.

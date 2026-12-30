@@ -413,6 +413,10 @@ def traces(args):
         print(f"{failed} of {len(prompts)} turns failed and were not saved", flush=True)
 
 
+# With the entry that turns it on, the drafter's session reserves about 1.1 GiB more than with the packages' provider option.
+GRAPH_HELP = "1 / 0: turn CUDA graphs on or off for the decoder and the drafter (default: as the package says)"
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -421,14 +425,14 @@ def main():
     s.add_argument("--prompt", default="What is the capital of France? Answer in one word.")
     s.add_argument("--effort", default="low")
     s.add_argument("--max-new", type=int, default=256)
-    s.add_argument("--cuda-graph", type=int, default=None)
+    s.add_argument("--cuda-graph", type=int, default=None, help=GRAPH_HELP)
     b = sub.add_parser("bench")
     b.add_argument("--model", type=Path, required=True)
     b.add_argument("--prompt", default=ESSAY)
     b.add_argument("--max-new", type=int, default=1024)
     b.add_argument("--prompt-tokens", type=int, default=0)
     b.add_argument("--corpus", default="/data/models/Muse-Glimmer-1.5-30B-ONNX-work/kld_ref/corpus.json")
-    b.add_argument("--cuda-graph", type=int, default=1)
+    b.add_argument("--cuda-graph", type=int, default=None, help=GRAPH_HELP)
     add_prompt_arguments(b)
     b.add_argument("--save", type=Path, default=None)
     t = sub.add_parser("traces")
