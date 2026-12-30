@@ -1412,6 +1412,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     size_t token_budget{kMaxVerifyRows};
     int64_t sequence{};
     bool prompt_features{}, drafted{};
+    bool sampled_on_device{};  // the step's result holds sampled tokens
   };
   std::array<BatchTreeSlot, kMaxBatch> batch_trees_;
   PlaneHostBuffer batch_tree_results_;
@@ -1420,7 +1421,9 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // sampled_proposal shared_noise: the noise of the running turn, drawn from its sampling generator.
   bool SharedNoiseActive(int slot = 0) const;
   // Whether the device samples the rows, so that the next tree can follow without the host.
-  bool SharedNoiseOnDevice() const;
+  bool SharedNoiseOnDevice(int slot = 0) const;
+  // Samples the rows of a target pass over the slots first .. end - 1 on the device, for the slots that SharedNoiseOnDevice allows.
+  void SamplePassOnDevice(const Direction& direction, int first, int end);
   uint64_t sample_noise_key_{0};
   // The next tokens of the rows of the step in flight, on the device: argmax or sampled tokens.
   const void* step_tokens_{};

@@ -2047,8 +2047,8 @@ __global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_collect(const 
 }
 
 // One block per row. A thread holds an entry of the row, then the entry of its rank.
-__global__ void __launch_bounds__(kTopLogitsThreads) k_sample_rows(Qwen4RowSampler sampler, const Qwen4TreeRows* device_rows,
-                                                                   const Qwen4TopLogits* logits, i64* tokens) {
+__device__ void SampleRow(const Qwen4RowSampler& sampler, const Qwen4TreeRows* device_rows, const Qwen4TopLogits* logits,
+                          i64* tokens, int index) {
   __shared__ float s_logit[kTopLogitsThreads];
   __shared__ int s_token[kTopLogitsThreads];
   __shared__ float s_sorted[QWEN4_PLANE_MAX_TOP_LOGITS];
@@ -2057,10 +2057,10 @@ __global__ void __launch_bounds__(kTopLogitsThreads) k_sample_rows(Qwen4RowSampl
   __shared__ float s_best[kTopLogitsThreads / 32];
   __shared__ int s_best_token[kTopLogitsThreads / 32];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const Qwen4TopLogits& row = logits[blockIdx.x];
+  const Qwen4TopLogits& row = logits[index];
   // More values than the capacity tie with the smallest one: any of them may take the last places.
   const int count = min(row.count, QWEN4_PLANE_TOP_LOGITS_CAPACITY);
-  const int depth = device_rows != nullptr ? device_rows->depths[blockIdx.x] : sampler.depths[blockIdx.x];
+  const int depth = device_rows != nullptr ? device_rows->depths[index] : sampler.depths[index];
   const float logit = tid < count ? row.entries[tid].logit : -INFINITY;
   const int token = tid < count ? row.entries[tid].token : -1;
   s_logit[tid] = logit;
@@ -2118,8 +2118,26 @@ __global__ void __launch_bounds__(kTopLogitsThreads) k_sample_rows(Qwen4RowSampl
         choice = s_best_token[w];
       }
     }
-    tokens[blockIdx.x] = choice;  // -1 when the row has no number
+    tokens[index] = choice;  // -1 when the row has no number
   }
+}
+
+__global__ void __launch_bounds__(kTopLogitsThreads) k_sample_rows(Qwen4RowSampler sampler, const Qwen4TreeRows* device_rows,
+                                                                   const Qwen4TopLogits* logits, i64* tokens) {
+  SampleRow(sampler, device_rows, logits, tokens, blockIdx.x);
+}
+
+struct PassSamplers {
+  Qwen4RowSampler samplers[QWEN4_PLANE_MAX_SAMPLERS];
+  int first_rows[QWEN4_PLANE_MAX_SAMPLERS];
+};
+
+// One block per row of a sampler, the samplers one after the other.
+__global__ void __launch_bounds__(kTopLogitsThreads) k_sample_pass(PassSamplers pass, const Qwen4TopLogits* logits, i64* tokens) {
+  int which = 0, row = blockIdx.x;
+  while (row >= pass.samplers[which].rows) row -= pass.samplers[which++].rows;
+  const int first = pass.first_rows[which];
+  SampleRow(pass.samplers[which], nullptr, logits + first, tokens + first, row);
 }
 
 /* ---- fast prefill support (v12): batched PLE rows for the dense prompt chunks, dense -> packed state hand-off ---- */
@@ -3289,7 +3307,7 @@ static_assert(std::is_same<decltype(&qwen4_plane_publish_tree), Qwen4PlanePublis
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_top_logits(void* s, const void* logits, int rows, int vocab, int count,
                                                          void* workspace, Qwen4TopLogits* results) {
-  if (logits == nullptr || workspace == nullptr || results == nullptr || rows <= 0 || rows > QWEN4_PLANE_MAX_TREE_ROWS ||
+  if (logits == nullptr || workspace == nullptr || results == nullptr || rows <= 0 || rows > QWEN4_PLANE_MAX_PASS_ROWS ||
       vocab <= 0 || count <= 0 || count > QWEN4_PLANE_MAX_TOP_LOGITS) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
@@ -3322,6 +3340,32 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_sample_rows(void* s, const Qwen4Ro
 }
 static_assert(std::is_same<decltype(&qwen4_plane_sample_rows), Qwen4PlaneSampleRowsFn>::value,
               "qwen4_plane_sample_rows must match Qwen4PlaneSampleRowsFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_sample_pass(void* s, const Qwen4RowSampler* samplers, const int32_t* first_rows,
+                                                          int count, const Qwen4TopLogits* logits, int64_t* tokens) {
+  if (samplers == nullptr || first_rows == nullptr || logits == nullptr || tokens == nullptr || count < 1 ||
+      count > QWEN4_PLANE_MAX_SAMPLERS) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  PassSamplers pass{};
+  int rows = 0;
+  for (int i = 0; i < count; ++i) {
+    const Qwen4RowSampler& sampler = samplers[i];
+    if (sampler.rows <= 0 || sampler.rows > QWEN4_PLANE_MAX_TREE_ROWS || sampler.top_k < 1 ||
+        sampler.top_k > QWEN4_PLANE_MAX_TOP_LOGITS || !(sampler.temperature > 0.0f) || first_rows[i] < 0 ||
+        first_rows[i] + sampler.rows > QWEN4_PLANE_MAX_PASS_ROWS) {
+      return static_cast<int>(cudaErrorInvalidValue);
+    }
+    pass.samplers[i] = sampler;
+    pass.first_rows[i] = first_rows[i];
+    rows += sampler.rows;
+  }
+  BeginLaunch();
+  k_sample_pass<<<rows, kTopLogitsThreads, 0, (cudaStream_t)s>>>(pass, logits, (i64*)tokens);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_sample_pass), Qwen4PlaneSamplePassFn>::value,
+              "qwen4_plane_sample_pass must match Qwen4PlaneSamplePassFn");
 
 QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int n, void* outv, void* outi, int nblocks) {
   BeginLaunch();

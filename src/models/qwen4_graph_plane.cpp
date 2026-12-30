@@ -261,6 +261,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(publish_tree, "publish_tree");
     load_opt(top_logits, "top_logits");
     load_opt(sample_rows, "sample_rows");
+    load_opt(sample_pass, "sample_pass");
     load_opt(walk_tree, "walk_tree");
     load_opt(build_tree, "build_tree");
     load_opt(prep_tree_rows, "prep_tree_rows");
@@ -419,6 +420,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(publish_tree, "publish_tree");
     load_opt(top_logits, "top_logits");
     load_opt(sample_rows, "sample_rows");
+    load_opt(sample_pass, "sample_pass");
     load_opt(walk_tree, "walk_tree");
     load_opt(build_tree, "build_tree");
     load_opt(prep_tree_rows, "prep_tree_rows");

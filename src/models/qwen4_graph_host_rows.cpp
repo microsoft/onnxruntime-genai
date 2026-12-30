@@ -134,9 +134,10 @@ void Qwen4GraphEngine::PublishHostRows(const Direction& direction, int sampled_r
                "publish the result of a verify step");
 }
 
-bool Qwen4GraphEngine::SharedNoiseOnDevice() const {
-  const int top_k = sampled_draft_callbacks_[0].top_k;
-  return SharedNoiseActive() && plane_.top_logits && plane_.sample_rows && top_k > 1 && top_k <= QWEN4_PLANE_MAX_TOP_LOGITS &&
+bool Qwen4GraphEngine::SharedNoiseOnDevice(int slot) const {
+  const int top_k = sampled_draft_callbacks_[slot].top_k;
+  return SharedNoiseActive(slot) && plane_.top_logits && (max_batch_ == 1 ? plane_.sample_rows != nullptr : plane_.sample_pass != nullptr) &&
+         top_k > 1 && top_k <= QWEN4_PLANE_MAX_TOP_LOGITS &&
          model_.session_info_.GetOutputDataType("logits") == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
 }
 
@@ -167,6 +168,43 @@ void Qwen4GraphEngine::SampleRowsOnDevice(const Direction& direction) {
                                   logits, reinterpret_cast<int64_t*>(sampled_rows_.data())),
                "sample the rows of a verify step");
   step_tokens_ = sampled_rows_.data();
+}
+
+void Qwen4GraphEngine::SamplePassOnDevice(const Direction& direction, int first, int end) {
+  std::vector<Qwen4RowSampler> samplers;
+  std::vector<int32_t> first_rows;
+  int pass_rows = 0, top_k = 0;
+  for (int s = first; s < end; ++s) {
+    auto& tree = batch_trees_[s];
+    pass_rows += tree.rows_per_slot;
+    tree.sampled_on_device = SharedNoiseOnDevice(s);
+    if (!tree.sampled_on_device) continue;
+    const auto& sampling = sampled_draft_callbacks_[s];
+    Qwen4RowSampler sampler{};
+    sampler.noise_key = tree.noise_key;
+    sampler.root_position = static_cast<int64_t>(slot_ledgers_[s].Length());
+    sampler.temperature = sampling.temperature;
+    sampler.top_p = sampling.top_p;
+    sampler.top_k = sampling.top_k;
+    sampler.rows = tree.rows_per_slot;
+    std::copy_n(tree.rows.depths, tree.rows_per_slot, sampler.depths);
+    samplers.push_back(sampler);
+    first_rows.push_back(tree.row_offset);
+    top_k = std::max(top_k, sampling.top_k);
+  }
+  if (samplers.empty()) return;
+  if (!sampled_rows_.data()) {
+    constexpr size_t kRows = QWEN4_PLANE_MAX_PASS_ROWS;
+    top_logits_workspace_ = PlaneBuffer(plane_, QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(kRows), stream_);
+    sampled_rows_ = PlaneBuffer(plane_, kRows * sizeof(int64_t), stream_);
+    sampled_row_logits_ = PlaneBuffer(plane_, kRows * sizeof(Qwen4TopLogits), stream_);
+  }
+  auto* const logits = reinterpret_cast<Qwen4TopLogits*>(sampled_row_logits_.data());
+  plane_.Check(plane_.top_logits(stream_, direction.logits, pass_rows, vocab_, top_k, top_logits_workspace_.data(), logits),
+               "select the largest logits of a target pass");
+  plane_.Check(plane_.sample_pass(stream_, samplers.data(), first_rows.data(), static_cast<int>(samplers.size()), logits,
+                                  reinterpret_cast<int64_t*>(sampled_rows_.data())),
+               "sample the rows of a target pass");
 }
 
 const int64_t* Qwen4GraphEngine::WaitHostRows() {

@@ -367,7 +367,7 @@ typedef int (*Qwen4PlanePrepTreeRowsFn)(void* stream, const void* P, const Qwen4
                                         const Qwen4TreeRows* device_rows, const Qwen4TreeStepBuffers* buffers);
 
 // The largest logits of the rows of a step, for a host that samples with top-k (optional export "qwen4_plane_top_logits").
-// `logits` holds `rows` (1 .. QWEN4_PLANE_MAX_TREE_ROWS) rows of `vocab` bfloat16 values. Row r gets, in host memory that the
+// `logits` holds `rows` (1 .. QWEN4_PLANE_MAX_PASS_ROWS) rows of `vocab` bfloat16 values. Row r gets, in host memory that the
 // device can write, results[r].count entries in any order: the `count` (1 .. QWEN4_PLANE_MAX_TOP_LOGITS) largest values of the
 // row, all values that tie with the last of them, and possibly a few more. A results[r].count above
 // QWEN4_PLANE_TOP_LOGITS_CAPACITY means that not all of them fit: the entries are then of no use. A NaN is never an entry.
@@ -375,6 +375,7 @@ typedef int (*Qwen4PlanePrepTreeRowsFn)(void* stream, const void* P, const Qwen4
 // `workspace` is device memory of QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(rows) bytes, 16-byte aligned. The host may read the
 // results after publish_tree has stored the sequence number of the step. Returns 0 or a cudaError_t.
 #define QWEN4_PLANE_MAX_TOP_LOGITS 128
+#define QWEN4_PLANE_MAX_PASS_ROWS 64  // of a target pass over several request slots
 #define QWEN4_PLANE_TOP_LOGITS_CAPACITY 511
 typedef struct Qwen4TopLogits {
   int32_t count;
@@ -403,6 +404,13 @@ typedef struct Qwen4RowSampler {
   int32_t depths[QWEN4_PLANE_MAX_TREE_ROWS];
 } Qwen4RowSampler;
 typedef int (*Qwen4PlaneSampleRowsFn)(void* stream, const Qwen4RowSampler* sampler, const Qwen4TreeRows* device_rows,
+                                      const Qwen4TopLogits* logits, int64_t* tokens);
+
+// sample_rows for `count` (1 .. QWEN4_PLANE_MAX_SAMPLERS) requests of one target pass (optional export
+// "qwen4_plane_sample_pass"): those of samplers[i] are the rows first_rows[i] .. first_rows[i] + samplers[i].rows - 1 of
+// `logits` and `tokens`. The rows of no sampler keep their tokens.
+#define QWEN4_PLANE_MAX_SAMPLERS 8
+typedef int (*Qwen4PlaneSamplePassFn)(void* stream, const Qwen4RowSampler* samplers, const int32_t* first_rows, int count,
                                       const Qwen4TopLogits* logits, int64_t* tokens);
 
 // Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN4_PLANE_ABI_VERSION).

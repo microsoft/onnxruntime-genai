@@ -1046,17 +1046,19 @@ void Qwen4GraphEngine::EnqueueBatchTrees(std::span<const size_t> active_slots) {
                          << std::endl;
     }
     const auto logits_type = model_.session_info_.GetOutputDataType("logits");
+    SamplePassOnDevice(d, first, end);
     const size_t logits_row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type);
     for (int s = first; s < end; ++s) {
       auto& tree = batch_trees_[s];
       const size_t row_offset = static_cast<size_t>(tree.row_offset);
-      if (token_samplers_[s]) {
+      if (token_samplers_[s] && !tree.sampled_on_device) {
         plane_.Check(plane_.memcpy_d2d(sampled_logits_device_[s].data(), d.logits + row_offset * logits_row_bytes,
                                        static_cast<size_t>(tree.rows.nodes + 1) * logits_row_bytes, stream_),
                      "save tree slot logits");
       }
       auto* out = batch_tree_results_.data() + s * (verify_rows_ + 2);
-      const auto* tokens = reinterpret_cast<const int64_t*>(d.tokens) + row_offset;
+      const auto* tokens =
+          reinterpret_cast<const int64_t*>(tree.sampled_on_device ? sampled_rows_.data() : d.tokens) + row_offset;
       plane_.Check(plane_.publish_tree(stream_, d.status, static_cast<int>(d.status_count),
                                        ctl_slot(s), tokens, tree.rows_per_slot, out, ++tree.sequence),
                    "publish the tree slot result");
@@ -1082,12 +1084,12 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitBatchTree(int slot) {
   const int64_t position = static_cast<int64_t>(slot_ledgers_[slot].Length());
   const auto type = model_.session_info_.GetOutputDataType("logits");
   const size_t row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(type);
-  const uint8_t* logits = sampled ? CopyLogitsRowsToHost(sampled_logits_device_[slot].data(), tree.rows.nodes + 1,
+  const uint8_t* logits = sampled && !tree.sampled_on_device ? CopyLogitsRowsToHost(sampled_logits_device_[slot].data(), tree.rows.nodes + 1,
                                                          row_bytes, "read tree slot logits")
                                   : nullptr;
   const auto verify_node = [&](int row, std::span<const int> children, int& child) {
     int32_t token;
-    if (sampled) {
+    if (sampled && !tree.sampled_on_device) {
       auto& converted = sampling_logits_[slot];
       ConvertLogitsRow(logits + static_cast<size_t>(row) * row_bytes, type, converted);
       if (!tree.distributions.empty())

@@ -173,6 +173,7 @@ struct Qwen4Plane {
   Qwen4PlanePublishTreeFn publish_tree{};
   Qwen4PlaneTopLogitsFn top_logits{};
   Qwen4PlaneSampleRowsFn sample_rows{};
+  Qwen4PlaneSamplePassFn sample_pass{};
   Qwen4PlaneWalkTreeFn walk_tree{};
   Qwen4PlaneBuildTreeFn build_tree{};
   Qwen4PlanePrepTreeRowsFn prep_tree_rows{};
