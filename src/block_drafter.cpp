@@ -318,6 +318,8 @@ inline float ExpNonPositive(float x) {
 }
 
 // Log-softmax of one lattice row's scores times `scale`; -inf for the scores that are not finite. False when none is.
+// The rounding of the FP32 sum decides which of two paths with equal scores ranks first in a tree. Either choice is
+// valid: verification keeps the target's distribution for any tree.
 bool LatticeRowLogSoftmax(const float* row, size_t count, float scale, float* out) {
   constexpr float kMax = std::numeric_limits<float>::max();
   constexpr float kNegInf = -std::numeric_limits<float>::infinity();
