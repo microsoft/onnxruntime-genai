@@ -87,7 +87,13 @@
           "dynamic_batching": {
             "num_blocks": 1028,
             "max_batch_size": 1,
-            "max_scheduled_tokens": 4096
+            "max_scheduled_tokens": 4096,
+            "device_memory_headroom_bytes": 1073741824,
+            "max_snapshots": 1,
+            "snapshot_cache": {
+              "vram_bytes": 4294967296,
+              "ram_bytes": 4294967296
+            }
           }
         }
       }
