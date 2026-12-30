@@ -3117,6 +3117,8 @@ struct Qwen4Graph_Element : JSON::Element {
       v_.verify_row_cost = GetVerifyRowCost(value);
     } else if (name == "tree_batch_rows") {
       v_.tree_batch_rows = GetTreeBatchRows(value);
+    } else if (name == "share_tree_rows") {
+      v_.share_tree_rows = JSON::Get<bool>(value);
     } else if (name == "host_embedding") {
       v_.host_embedding = JSON::Get<bool>(value);
     } else {
@@ -3956,6 +3958,8 @@ struct RuntimeProfileQwen4Graph_Element : JSON::Element {
       v_.qwen4_graph_verify_row_cost = GetVerifyRowCost(value);
     } else if (name == "tree_batch_rows") {
       v_.qwen4_graph_tree_batch_rows = GetTreeBatchRows(value);
+    } else if (name == "share_tree_rows") {
+      v_.qwen4_graph_share_tree_rows = JSON::Get<bool>(value);
     } else if (name == "host_embedding") {
       v_.qwen4_graph_host_embedding = JSON::Get<bool>(value);
     } else {
@@ -4295,6 +4299,7 @@ void ValidateRuntimeProfiles(const Config& config) {
                                    profile.overlay.model.qwen4_graph_warmup ||
                                    profile.overlay.model.qwen4_graph_verify_row_cost ||
                                    profile.overlay.model.qwen4_graph_tree_batch_rows ||
+                                   profile.overlay.model.qwen4_graph_share_tree_rows ||
                                    profile.overlay.model.qwen4_graph_host_embedding;
     if (has_graph_overlay && !ModelType::IsQwen4Graph(config.model.type)) {
       throw std::runtime_error("runtime profile '" + profile.id +
@@ -5011,6 +5016,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.qwen4_graph_tree_batch_rows) {
     candidate.model.qwen4_graph.tree_batch_rows = *selected->overlay.model.qwen4_graph_tree_batch_rows;
+  }
+  if (selected->overlay.model.qwen4_graph_share_tree_rows) {
+    candidate.model.qwen4_graph.share_tree_rows = *selected->overlay.model.qwen4_graph_share_tree_rows;
   }
   if (selected->overlay.model.qwen4_graph_host_embedding) {
     candidate.model.qwen4_graph.host_embedding = *selected->overlay.model.qwen4_graph_host_embedding;

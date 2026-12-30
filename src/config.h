@@ -874,6 +874,10 @@ struct Config {
       // share, from 2 rows (one draft) up to the verify width of the target. One slot always gets the full width.
       int tree_batch_rows{16};
 
+      // Those rows go to the best draft nodes of all slots instead, up to the verify width of the target for one slot. Needs a
+      // target whose stateful operators take row_offsets (metadata com.microsoft.genai.tree_row_offsets).
+      bool share_tree_rows{true};
+
       // Keeps the shared embedding table of prefill.weights_pool in host memory, where the GPU reads the rows of a step from.
       // ORT_QWEN4_HOST_MAP_EMBED overrides it. Unset: in host memory with expert offload, else on the GPU. Can be
       // overridden per runtime profile.
@@ -1174,6 +1178,7 @@ struct Config {
         std::optional<bool> qwen4_graph_warmup;
         std::optional<float> qwen4_graph_verify_row_cost;
         std::optional<int> qwen4_graph_tree_batch_rows;
+        std::optional<bool> qwen4_graph_share_tree_rows;
         std::optional<bool> qwen4_graph_host_embedding;
       } model;
 

@@ -162,6 +162,7 @@ struct Qwen4Plane {
   Qwen4PlaneSelectDraftInputsFn select_draft_inputs{};
   Qwen4PlaneStartDraftFn start_draft{};
   Qwen4PlaneStoreInt32Fn store_int32{};
+  Qwen4PlaneStoreWordsFn store_words{};
   Qwen4PlaneSubmitFn submit{};
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
   Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};

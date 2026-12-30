@@ -594,6 +594,18 @@ size_t BestUbTreeBudget(std::span<const float> log_probs, std::span<const float>
   return best;
 }
 
+std::vector<size_t> ShareUbTreeNodes(std::span<const std::vector<float>> scores, size_t nodes) {
+  std::vector<std::pair<float, size_t>> ranking;
+  for (size_t request = 0; request < scores.size(); ++request) {
+    for (const float score : scores[request]) ranking.emplace_back(score, request);
+  }
+  std::stable_sort(ranking.begin(), ranking.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  ranking.resize(std::min(ranking.size(), nodes));
+  std::vector<size_t> kept(scores.size(), 0);
+  for (const auto& [_, request] : ranking) ++kept[request];
+  return kept;
+}
+
 void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
                         std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores) {
   const size_t count = tokens.size();
@@ -2475,6 +2487,18 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     fill_int32(*past_lengths_ptr, layout.past_sequence_lengths);
   }
 
+  Tensor* request_input = nullptr;
+  if (request_input_value_) {
+    std::vector<int32_t> values;
+    for (const size_t i : served) values.push_back(request_input_value_(feeds[i].request));
+    const size_t generation = buffer_generation_;
+    request_input = &StepTensor(step_tensors_.request_input, device, int32_type, {static_cast<int64_t>(served.size())});
+    if (generation != buffer_generation_ || values != step_tensors_.last_request_input) {
+      fill_int32(*request_input, values);
+      step_tensors_.last_request_input = std::move(values);
+    }
+  }
+
   const size_t prev_gen = buffer_generation_;
   auto& block_table = StepTensor(
       step_tensors_.block_table, device, int32_type,
@@ -2648,6 +2672,10 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   if (anchor_row_index) {
     input_names.push_back(config_.inputs.anchor_row_index.c_str());
     inputs.push_back(anchor_row_index->GetOrtTensor());
+  }
+  if (request_input) {
+    input_names.push_back(request_input_name_.c_str());
+    inputs.push_back(request_input->GetOrtTensor());
   }
   for (const auto& [name, value] : external_inputs_) {
     input_names.push_back(name.c_str());

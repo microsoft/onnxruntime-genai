@@ -113,6 +113,10 @@ void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector
 // first as a fraction of a step that verifies the root alone. At least 1, unless the tree is empty.
 size_t BestUbTreeBudget(std::span<const float> log_probs, std::span<const float> scores, float row_cost);
 
+// Splits `nodes` draft nodes between requests: they go to the best nodes of all trees, whose out_scores (BuildUbTreeProposal)
+// are given per request. Returns how many nodes each tree keeps (TrimUbTreeProposal).
+std::vector<size_t> ShareUbTreeNodes(std::span<const std::vector<float>> scores, size_t nodes);
+
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
 
 // Whether a step of `tokens_per_request` rows is the smaller tree of an adaptive UBTree (adaptive_tree_budget) whose
@@ -231,6 +235,11 @@ struct BlockDrafter {
   // Inputs that every step binds as they are, such as the KV cache of the target for layers that read it. The values stay at
   // their addresses and outlive the drafter. Call this before the first step.
   void SetExternalInputs(std::vector<std::pair<std::string, OrtValue*>> inputs) { external_inputs_ = std::move(inputs); }
+  // An int32 input with one value for every request of a step.
+  void SetRequestInput(std::string name, std::function<int32_t(const Request*)> value) {
+    request_input_name_ = std::move(name);
+    request_input_value_ = std::move(value);
+  }
 
   static size_t BytesPerBlock(const Config& config, size_t paged_block_size,
                               ONNXTensorElementDataType cache_type);
@@ -403,6 +412,8 @@ struct BlockDrafter {
     std::unique_ptr<Tensor> anchor_row_index;
     std::unique_ptr<Tensor> cumulative_sequence_lengths;
     std::unique_ptr<Tensor> past_sequence_lengths;
+    std::unique_ptr<Tensor> request_input;
+    std::vector<int32_t> last_request_input;  // what request_input holds; empty when unknown
     std::unique_ptr<Tensor> block_table;
     std::unique_ptr<Tensor> attention_metadata;
     std::unique_ptr<Tensor> candidate_ids;
@@ -425,6 +436,8 @@ struct BlockDrafter {
   GraphAnnotationIds graph_ids_;
   size_t buffer_generation_{};
   std::vector<std::pair<std::string, OrtValue*>> external_inputs_;
+  std::string request_input_name_;
+  std::function<int32_t(const Request*)> request_input_value_;
   std::vector<int32_t> free_blocks_;
   std::unordered_map<const Request*, RequestState> requests_;
   size_t admission_misses_{};

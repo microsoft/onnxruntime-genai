@@ -4676,6 +4676,29 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_store_int32(void* stream, void* de
 static_assert(std::is_same<decltype(&qwen4_plane_store_int32), Qwen4PlaneStoreInt32Fn>::value,
               "qwen4_plane_store_int32 must match Qwen4PlaneStoreInt32Fn");
 
+namespace {
+struct StoredWords {
+  int32_t values[QWEN4_PLANE_MAX_STORE_WORDS];
+};
+__global__ void k_store_words(int32_t* destination, StoredWords words, int count) {
+  if (static_cast<int>(threadIdx.x) < count) destination[threadIdx.x] = words.values[threadIdx.x];
+}
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_store_words(void* stream, void* destination, const int32_t* values, int count) {
+  if (!destination || !values || count < 1 || count > QWEN4_PLANE_MAX_STORE_WORDS) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  StoredWords words{};
+  for (int i = 0; i < count; ++i) words.values[i] = values[i];
+  BeginLaunch();
+  k_store_words<<<1, QWEN4_PLANE_MAX_STORE_WORDS, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<int32_t*>(destination),
+                                                                                          words, count);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_store_words), Qwen4PlaneStoreWordsFn>::value,
+              "qwen4_plane_store_words must match Qwen4PlaneStoreWordsFn");
+
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_submit(void* stream) {
   const cudaError_t query = cudaStreamQuery(static_cast<cudaStream_t>(stream));
   if (query != cudaErrorNotReady) return static_cast<int>(query);

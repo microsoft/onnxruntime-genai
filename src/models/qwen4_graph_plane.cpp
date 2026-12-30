@@ -250,6 +250,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(select_draft_inputs, "select_draft_inputs");
     load_opt(start_draft, "start_draft");
     load_opt(store_int32, "store_int32");
+    load_opt(store_words, "store_words");
     load_opt(submit, "submit");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(tree_gather_rows, "tree_gather_rows");
@@ -407,6 +408,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(select_draft_inputs, "select_draft_inputs");
     load_opt(start_draft, "start_draft");
     load_opt(store_int32, "store_int32");
+    load_opt(store_words, "store_words");
     load_opt(submit, "submit");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(tree_gather_rows, "tree_gather_rows");

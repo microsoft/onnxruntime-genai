@@ -336,7 +336,7 @@ Qwen4GraphEngine::TreeProposal Qwen4GraphEngine::BuildTreeProposal(Dflash2Lattic
                                                                    size_t budget, uint64_t noise_key, size_t position) {
   TreeProposal proposal;
   if (lattice.top_k == 0) return proposal;
-  auto& [tokens, parents, depths, distributions] = proposal;
+  auto& [tokens, parents, depths, distributions, log_probs, scores] = proposal;
   const auto& cfg = model_.config_->model.dflash2;
   // Scores only fall along a path, so a budget of N nodes needs at most N depths and N candidates per frontier.
   const size_t depth_count = std::min(lattice.Steps(), budget);
@@ -357,10 +357,9 @@ Qwen4GraphEngine::TreeProposal Qwen4GraphEngine::BuildTreeProposal(Dflash2Lattic
                             1.0f / (sampling.temperature * cfg.tree_noise_temperature),
                             cfg.tree_noise_weight / cfg.tree_noise_temperature);
     }
-    std::vector<float> log_probs, scores;
     BuildUbTreeProposal(lattice, anchor, budget, width, cfg.tree_depth_bonus, tokens, parents, depths,
                         shared_noise ? 1.0f : cfg.tree_temperature, &log_probs, &scores);
-    if (tree_trims_rows_) {
+    if (tree_trims_rows_ && max_batch_ == 1) {  // a pass over several slots computes all its rows
       const size_t worthwhile =
           BestUbTreeBudget(log_probs, scores, static_cast<float>(active_rows_cost_milli_) / 1000.0f);
       TrimUbTreeProposal(std::max(worthwhile, static_cast<size_t>(active_rows_floor_ - 1)), tokens, parents, depths,
@@ -827,17 +826,17 @@ void Qwen4GraphEngine::BeginBatchTreeSlot(int slot) {
 void Qwen4GraphEngine::DraftBatchTrees(std::span<const size_t> active_slots) {
   for (const size_t s : active_slots) {
     auto& tree = batch_trees_[s];
-    const int rows = tree.rows_per_slot;
     tree.distributions.clear();
     tree.drafted = false;
     tree.rows.nodes = 0;
-    std::fill_n(tree.rows.tokens, rows, slot_pending_[s]);
-    std::fill_n(tree.rows.parents, rows, 0);
-    std::fill_n(tree.rows.depths, rows, 1);
+    std::fill_n(tree.rows.tokens, kMaxVerifyRows, slot_pending_[s]);
+    std::fill_n(tree.rows.parents, kMaxVerifyRows, 0);
+    std::fill_n(tree.rows.depths, kMaxVerifyRows, 1);
     tree.rows.parents[0] = -1;
     tree.rows.depths[0] = 0;
   }
   if (force_reject_) return;
+  std::array<TreeProposal, kMaxBatch> proposals;
   // Prompt fragments and accepted decode features live in different fixed-stride buffers.
   for (const bool prompt : {true, false}) {
     const size_t stride = prompt ? dflash_prompt_slot_rows_ : static_cast<size_t>(verify_rows_);
@@ -875,20 +874,74 @@ void Qwen4GraphEngine::DraftBatchTrees(std::span<const size_t> active_slots) {
     for (size_t i = 0; i < slots.size(); ++i) {
       const int s = slots[i];
       auto& tree = batch_trees_[s];
-      const size_t budget = static_cast<size_t>(std::min(TreeDraftBudget(), tree.rows_per_slot - 1));
-      auto proposal = BuildTreeProposal(lattices.at(i), s, slot_pending_[s], budget, tree.noise_key,
-                                        slot_ledgers_[s].Length());
-      tree.rows.nodes = static_cast<int32_t>(proposal.tokens.size());
-      std::copy(proposal.tokens.begin(), proposal.tokens.end(), tree.rows.tokens + 1);
-      if (tree.rows.nodes > 0) {
-        std::copy(proposal.parents.begin(), proposal.parents.end(), tree.rows.parents);
-        std::copy(proposal.depths.begin(), proposal.depths.end(), tree.rows.depths);
-      }
-      tree.distributions = std::move(proposal.distributions);
+      const int most_rows = tree_shares_rows_ ? verify_rows_ : tree.rows_per_slot;
+      const size_t budget = static_cast<size_t>(std::min(TreeDraftBudget(), most_rows - 1));
+      proposals[s] = BuildTreeProposal(lattices.at(i), s, slot_pending_[s], budget, tree.noise_key,
+                                       slot_ledgers_[s].Length());
       tree.feature_rows = 0;
       tree.drafted = true;
     }
   }
+  if (tree_shares_rows_) ShareTreeRows(active_slots, proposals);
+  for (const size_t s : active_slots) {
+    auto& tree = batch_trees_[s];
+    auto& proposal = proposals[s];
+    tree.rows.nodes = static_cast<int32_t>(proposal.tokens.size());
+    std::copy(proposal.tokens.begin(), proposal.tokens.end(), tree.rows.tokens + 1);
+    if (tree.rows.nodes > 0) {
+      std::copy(proposal.parents.begin(), proposal.parents.end(), tree.rows.parents);
+      std::copy(proposal.depths.begin(), proposal.depths.end(), tree.rows.depths);
+    }
+    tree.distributions = std::move(proposal.distributions);
+  }
+}
+
+void Qwen4GraphEngine::ShareTreeRows(std::span<const size_t> active_slots, std::array<TreeProposal, kMaxBatch>& proposals) {
+  std::vector<size_t> slots(active_slots.begin(), active_slots.end());
+  std::sort(slots.begin(), slots.end());
+  for (size_t begin = 0, end = 0; begin < slots.size(); begin = end) {
+    // A target pass covers neighboring slots.
+    int spare = 0;
+    std::vector<std::vector<float>> scores;
+    for (end = begin; end < slots.size() && slots[end] == slots[begin] + (end - begin); ++end) {
+      spare += batch_trees_[slots[end]].rows_per_slot - 1;
+      scores.push_back(proposals[slots[end]].scores);
+    }
+    const auto kept = ShareUbTreeNodes(scores, static_cast<size_t>(spare));
+    for (size_t i = 0; i < kept.size(); ++i) {
+      auto& proposal = proposals[slots[begin + i]];
+      TrimUbTreeProposal(kept[i], proposal.tokens, proposal.parents, proposal.depths, proposal.log_probs, proposal.scores);
+      batch_trees_[slots[begin + i]].rows_per_slot = static_cast<int>(kept[i]) + 1;
+      spare -= static_cast<int>(kept[i]);
+    }
+    // Trees with fewer nodes than the pass has rows for: the shape of a pass is fixed, so the other rows are padding.
+    int offset = 0;
+    for (size_t i = begin; i < end; ++i) {
+      auto& tree = batch_trees_[slots[i]];
+      const int padding = std::min(spare, verify_rows_ - tree.rows_per_slot);
+      tree.rows_per_slot += padding;
+      spare -= padding;
+      tree.row_offset = offset;
+      offset += tree.rows_per_slot;
+    }
+  }
+}
+
+void Qwen4GraphEngine::SetRowLayout(RowInputs& in, int first, int end) {
+  const int batch = end - first;
+  std::vector<int32_t> layout(static_cast<size_t>(3 * batch + 1));
+  for (int i = 0; i < batch; ++i) {
+    const int rows = batch_trees_[first + i].rows_per_slot;
+    layout[i + 1] = layout[i] + rows;
+    layout[batch + 1 + i] = rows - 1;
+    layout[2 * batch + 1 + i] = rows;
+  }
+  if (layout == in.uploaded_layout) return;
+  const int count = static_cast<int>(layout.size());
+  plane_.Check(plane_.store_words ? plane_.store_words(stream_, in.row_layout, layout.data(), count)
+                                  : plane_.memcpy_h2d(in.row_layout, layout.data(), layout.size() * sizeof(int32_t), stream_),
+               "set the rows of the tree slots");
+  in.uploaded_layout = std::move(layout);
 }
 
 void Qwen4GraphEngine::EnqueueBatchTrees(std::span<const size_t> active_slots) {
@@ -909,8 +962,10 @@ void Qwen4GraphEngine::EnqueueBatchTrees(std::span<const size_t> active_slots) {
     if (active[s]) interval_end[s] = s + 1 < max_batch_ && active[s + 1] ? interval_end[s + 1] : s + 1;
   }
   for (int first = 0; first < max_batch_; first = active[first] ? interval_end[first] : first + 1) {
-    for (int s = first; s < interval_end[first]; ++s)
+    for (int s = first; s < interval_end[first]; ++s) {
       batch_trees_[s].rows_per_slot = BatchVerifyRows(interval_end[first] - first);
+      batch_trees_[s].row_offset = (s - first) * batch_trees_[s].rows_per_slot;
+    }
   }
   DraftBatchTrees(active_slots);
   // A pass packs the features of its slots, so a narrow one can write over rows a waiting slot left there. Move those to the
@@ -935,8 +990,9 @@ void Qwen4GraphEngine::EnqueueBatchTrees(std::span<const size_t> active_slots) {
     }
     const int end = interval_end[first];
     const int batch = end - first;
-    const int rows = BatchVerifyRows(batch);
-    const RowInputs& in = batch == 1 ? inputs_[rows - 1] : batch_inputs_[batch - 1];
+    const int pass_rows = batch * BatchVerifyRows(batch);
+    RowInputs& in = batch == 1 ? inputs_[pass_rows - 1] : batch_inputs_[batch - 1];
+    if (batch > 1) SetRowLayout(in, first, end);
     for (int s = first; s < end; ++s) {
       auto& tree = batch_trees_[s];
       auto& ledger = slot_ledgers_[s];
@@ -957,7 +1013,8 @@ void Qwen4GraphEngine::EnqueueBatchTrees(std::span<const size_t> active_slots) {
         }
         ledger.SetBank(bank_phase_);
       }
-      const int row_offset = (s - first) * rows;
+      const int rows = tree.rows_per_slot;
+      const int row_offset = tree.row_offset;
       tree.step_row = static_cast<size_t>(first * verify_rows_ + row_offset);
       Qwen4TreeStep step{};
       step.length = static_cast<int64_t>(ledger.Length());
@@ -979,7 +1036,7 @@ void Qwen4GraphEngine::EnqueueBatchTrees(std::span<const size_t> active_slots) {
       plane_.Check(plane_.prep_tree(stream_, params_dev_.data(), &step, &buffers), "prepare the batched tree rows");
     }
     if (in.inputs_embeds)
-      plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, batch * rows);
+      plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, pass_rows);
     Direction& d = BatchDirection(first, batch, bank_phase_);
     RunTarget(d, nullptr, Qwen4FirstSlots(static_cast<size_t>(batch)) << first);
     if (log_live_batch_runs_ && g_log.enabled) {
@@ -989,20 +1046,19 @@ void Qwen4GraphEngine::EnqueueBatchTrees(std::span<const size_t> active_slots) {
                          << std::endl;
     }
     const auto logits_type = model_.session_info_.GetOutputDataType("logits");
-    const size_t logits_bytes = static_cast<size_t>(rows) * vocab_ * Qwen4DenseLogitsElementBytes(logits_type);
+    const size_t logits_row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type);
     for (int s = first; s < end; ++s) {
       auto& tree = batch_trees_[s];
-      const size_t local = static_cast<size_t>(s - first);
+      const size_t row_offset = static_cast<size_t>(tree.row_offset);
       if (token_samplers_[s]) {
-        const size_t live_bytes = logits_bytes / rows * static_cast<size_t>(tree.rows.nodes + 1);
-        plane_.Check(plane_.memcpy_d2d(sampled_logits_device_[s].data(), d.logits + local * logits_bytes,
-                                       live_bytes, stream_),
+        plane_.Check(plane_.memcpy_d2d(sampled_logits_device_[s].data(), d.logits + row_offset * logits_row_bytes,
+                                       static_cast<size_t>(tree.rows.nodes + 1) * logits_row_bytes, stream_),
                      "save tree slot logits");
       }
       auto* out = batch_tree_results_.data() + s * (verify_rows_ + 2);
-      const auto* tokens = reinterpret_cast<const int64_t*>(d.tokens) + local * rows;
+      const auto* tokens = reinterpret_cast<const int64_t*>(d.tokens) + row_offset;
       plane_.Check(plane_.publish_tree(stream_, d.status, static_cast<int>(d.status_count),
-                                       ctl_slot(s), tokens, rows, out, ++tree.sequence),
+                                       ctl_slot(s), tokens, tree.rows_per_slot, out, ++tree.sequence),
                    "publish the tree slot result");
       slot_inflight_dirs_[s] = &d;
       slot_target_group_[s] = static_cast<size_t>(first);

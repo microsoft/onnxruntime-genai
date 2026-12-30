@@ -5,19 +5,22 @@
 // the earlier rows of its own block, instead of keeping a cache of its own.
 //
 // UBTreeKvRows
-//   aux [rows, width] BF16, cumulative [2] int32, past [1] int32, kv_rows [8] int32
-//   -> positions [layers, 2048] int32, counts [layers + 1] int32, features [rows, id_column] BF16
+//   aux [rows, width] BF16, cumulative [requests + 1] int32, past [requests] int32, kv_rows [8] int32, kv_base [requests] int32
+//   -> positions [requests, layers, 2048] int32, counts [requests, layers + 1] int32, features [rows, id_column] BF16
 //   The rows of aux are the target's features of the tokens a step committed. From column `id_column` on they hold the blocks
 //   that the target's indexer selected, per reader layer 512 ids as id + 1 = hi * 256 + lo (hi, then lo). The ids of the last
 //   committed row give the positions a layer reads: the first 1,536 selected tokens that are older than the last 512, then
-//   those 512. A history of at most 2,048 tokens is read completely. counts[layers] is the committed length. After a tree
-//   step the cache still holds the rows of the tree: accepted token i of the step is at past + kv_rows[i]. `features` are
-//   the columns in front of the ids; as the drafter begins with them, this operator runs at the start of its graph.
+//   those 512. A history of at most 2,048 tokens is read completely. counts[.., layers] is the committed length. After a tree
+//   step the cache still holds the rows of the tree: accepted token i of the step is at past + kv_rows[i]. kv_base is the row
+//   of the target's cache where the first KV head of a request begins (2 * capacity * its slot); it is part of `positions`.
+//   `features` are the columns in front of the ids; as the drafter begins with them, this operator runs at the start of its
+//   graph.
 // UBTreeBlockIds
-//   selection [rows, >= 2048] int32, the packed token list of the target's indexer, -> ids [1, rows, 1024] BF16 for aux
+//   selection [batch * length, >= 2048] int32, the packed token list of the target's indexer, input_ids [batch, length] int64,
+//   of which only the shape is read, -> ids [batch, length, 1024] BF16 for aux
 // UBTreeKvAttention
-//   qkv [8, 9216] BF16: 16 x [256 query | 256 output gate], then 2 x 256 keys and 2 x 256 values of the block rows
-//   -> [8, 4096] BF16, the gated attention output. Queries and block keys are RMS-normalized and rotated in their first 64
+//   qkv [8 * requests, 9216] BF16: 16 x [256 query | 256 output gate], then 2 x 256 keys and 2 x 256 values of the block rows
+//   -> [8 * requests, 4096] BF16, the gated attention output. Queries and block keys are RMS-normalized and rotated in their first 64
 //   channels. `sink` is the logit of an extra key with the value zero.
 //
 // Tensor cores of SM 8.0 (mma.sync) and 75 KB of shared memory per block, so it runs on every GPU from the RTX 30 series on.
@@ -88,9 +91,18 @@ struct Args {
   const float* k_scale;
   const float* v_scale;
   const float* inv_freq;
-  float* partials;  // [kv heads, queries, parts, kPartial]
+  float* partials;  // [requests, kv heads, queries, parts, kPartial]
   int64_t capacity;
   float eps;
+  int layers;  // of positions [requests, layers, kSlots] and counts [requests, layers + 1]
+
+  __device__ void SelectRequest(int request) {
+    qkv += static_cast<size_t>(request) * kRows * kQkvWidth;
+    positions += static_cast<size_t>(request) * layers * kSlots;
+    counts += request * (layers + 1);
+    committed += request * (layers + 1);
+    partials += static_cast<size_t>(request) * kKvHeads * kQueries * kParts * kPartial;
+  }
 };
 
 __device__ __forceinline__ uint32_t Smem(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
@@ -258,10 +270,11 @@ __device__ void BlockRows(const Args& a, int h, int half, unsigned char* smem) {
   }
 }
 
-// Grid (parts, KV heads, halves).
-__global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(const Args a) {
+// Grid (parts, KV heads, halves of the requests).
+__global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(Args a) {
   extern __shared__ __align__(16) unsigned char smem[];
-  const int part = blockIdx.x, h = blockIdx.y, half = blockIdx.z;
+  const int part = blockIdx.x, h = blockIdx.y, half = blockIdx.z % kHalves;
+  a.SelectRequest(blockIdx.z / kHalves);
   if (part == 0) {
     BlockRows(a, h, half, smem);
     return;
@@ -427,15 +440,15 @@ __global__ void __launch_bounds__(kThreads, 1) KvAttentionKernel(const Args a) {
 
 constexpr int kMergeThreads = kDim / 2;
 
-// Grid (queries, KV heads): the parts, the sink and the output gate of one query.
+// Grid (queries of all requests, KV heads): the parts, the sink and the output gate of one query.
 __global__ void __launch_bounds__(kMergeThreads)
     KvMergeKernel(const float* __restrict__ partials, const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ sink,
                   __nv_bfloat16* __restrict__ out) {
   __shared__ float weights[kParts];
   __shared__ float2 total;
-  const int query = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
-  const int row = query / kGroup, head = h * kGroup + query % kGroup;
-  const float* base = partials + (static_cast<size_t>(h) * kQueries + query) * kParts * kPartial;
+  const int request = blockIdx.x / kQueries, query = blockIdx.x % kQueries, h = blockIdx.y, tid = threadIdx.x;
+  const int row = blockIdx.x / kGroup, head = h * kGroup + query % kGroup;
+  const float* base = partials + ((static_cast<size_t>(request) * kKvHeads + h) * kQueries + query) * kParts * kPartial;
   GridDependencyTrigger();
   GridDependencyWait();
   float2 x[kParts];
@@ -476,27 +489,32 @@ __global__ void __launch_bounds__(kMergeThreads)
 
 constexpr int kGroups = 512, kRatio = 4, kWindow = 512, kSparse = kSlots - kWindow;
 
-// Grid (layers + rows): one block per reader layer, with a thread per selected block, then one per row for the features.
+// Grid (requests * layers + rows): one block per request and reader layer, with a thread per selected block, then one per row
+// for the features. The rows of aux that belong to a request follow those of the request before; padding comes last.
 __global__ void __launch_bounds__(kGroups)
     KvRowsKernel(const __nv_bfloat16* __restrict__ aux, const int32_t* __restrict__ cumulative, const int32_t* __restrict__ past,
-                 const int32_t* __restrict__ kv_rows, int32_t* __restrict__ positions, int32_t* __restrict__ counts,
-                 __nv_bfloat16* __restrict__ features, int width, int id_column, int layers) {
+                 const int32_t* __restrict__ kv_rows, const int32_t* __restrict__ kv_base, int32_t* __restrict__ positions,
+                 int32_t* __restrict__ counts, __nv_bfloat16* __restrict__ features, int width, int id_column, int layers,
+                 int requests) {
   __shared__ int list[kSparse];
   __shared__ int warp_sum[kGroups / 32];
-  const int layer = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int block = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   GridDependencyTrigger();
   GridDependencyWait();
-  if (layer >= layers) {
-    const size_t row = layer - layers;
+  if (block >= requests * layers) {
+    const size_t row = block - requests * layers;
     const auto* source = reinterpret_cast<const uint4*>(aux + row * width);
     auto* destination = reinterpret_cast<uint4*>(features + row * id_column);
     for (int i = tid; i < id_column / 8; i += kGroups) destination[i] = source[i];
     return;
   }
-  const int rows = max(1, cumulative[1] - kRows);  // committed rows of this step
-  const int committed = past[0] + rows;
+  const int request = block / layers, layer = block % layers;
+  const int rows = max(1, cumulative[request + 1] - cumulative[request] - kRows);  // committed rows of this step
+  const int first_row = cumulative[request] - request * kRows;
+  const int committed = past[request] + rows;
+  const int base = kv_base[request];
   const int tail = committed - kWindow;
-  const __nv_bfloat16* ids = aux + static_cast<size_t>(rows - 1) * width + id_column + layer * 2 * kGroups;
+  const __nv_bfloat16* ids = aux + static_cast<size_t>(first_row + rows - 1) * width + id_column + layer * 2 * kGroups;
   const int group = static_cast<int>(__bfloat162float(ids[tid]) * 256.0f + __bfloat162float(ids[kGroups + tid])) - 1;
   // a block is older than the window as a whole or crosses its start
   const int keep = group < 0 ? 0 : max(0, min(kRatio, tail - group * kRatio));
@@ -530,13 +548,14 @@ __global__ void __launch_bounds__(kGroups)
     } else if (i < kept + kWindow) {
       position = tail + i - kept;
     }
-    const int step_row = position - past[0];
-    if (rows <= kRows && step_row >= 0 && step_row < rows) position = past[0] + kv_rows[step_row];
-    positions[layer * kSlots + i] = position;
+    const int step_row = position - past[request];
+    if (rows <= kRows && step_row >= 0 && step_row < rows) position = past[request] + kv_rows[step_row];
+    positions[block * kSlots + i] = base + position;
   }
   if (tid == 0) {
-    counts[layer] = whole ? committed : kept + kWindow;
-    if (layer == 0) counts[layers] = committed;
+    int32_t* const own_counts = counts + request * (layers + 1);
+    own_counts[layer] = whole ? committed : kept + kWindow;
+    if (layer == 0) own_counts[layers] = committed;
   }
 }
 
@@ -555,10 +574,14 @@ __global__ void __launch_bounds__(kGroups) BlockIdsKernel(const int32_t* __restr
 struct BlockIds {
   BlockIds(const OrtApi*, const OrtKernelInfo*) {}
 
-  void Compute(OrtKernelContext* context, const Ort::Custom::Tensor<int32_t>& selection, Ort::Custom::Tensor<BF16>& ids) {
+  void Compute(OrtKernelContext* context, const Ort::Custom::Tensor<int32_t>& selection, const Ort::Custom::Tensor<int64_t>& input_ids,
+               Ort::Custom::Tensor<BF16>& ids) {
     const auto& shape = selection.Shape();
-    if (shape.size() != 2 || shape[1] < kSlots) throw std::invalid_argument("UBTreeBlockIds: selection must be [rows, >= 2048]");
-    __nv_bfloat16* out = Alloc(ids, {1, shape[0], 2 * kGroups});
+    const auto& rows = input_ids.Shape();
+    if (shape.size() != 2 || shape[1] < kSlots || rows.size() != 2 || rows[0] * rows[1] != shape[0]) {
+      throw std::invalid_argument("UBTreeBlockIds: selection must be [batch * length, >= 2048] for input_ids [batch, length]");
+    }
+    __nv_bfloat16* out = Alloc(ids, {rows[0], rows[1], 2 * kGroups});
     if (shape[0] == 0) return;
     Launch(BlockIdsKernel, dim3(static_cast<unsigned>(shape[0])), kGroups, 0, Stream(context), selection.Data(),
            static_cast<int>(shape[1]), out);
@@ -574,22 +597,26 @@ struct KvRows {
 
   void Compute(OrtKernelContext* context, const Ort::Custom::Tensor<BF16>& aux, const Ort::Custom::Tensor<int32_t>& cumulative,
                const Ort::Custom::Tensor<int32_t>& past, const Ort::Custom::Tensor<int32_t>& kv_rows,
-               Ort::Custom::Tensor<int32_t>& positions, Ort::Custom::Tensor<int32_t>& counts,
+               const Ort::Custom::Tensor<int32_t>& kv_base, Ort::Custom::Tensor<int32_t>& positions, Ort::Custom::Tensor<int32_t>& counts,
                Ort::Custom::Tensor<BF16>& features) {
     const auto& shape = aux.Shape();
     if (shape.size() != 2 || shape[1] < id_column_ + layers_ * 2 * kGroups) {
       throw std::invalid_argument("UBTreeKvRows: aux must be [rows, width] with the block ids of every layer");
     }
     if (kv_rows.NumberOfElement() != kRows) throw std::invalid_argument("UBTreeKvRows: kv_rows must have 8 values");
-    if (past.NumberOfElement() != 1) throw std::invalid_argument("UBTreeKvRows: a step has one sequence");
-    int32_t* position_data = positions.Allocate({layers_, kSlots});
-    int32_t* count_data = counts.Allocate({layers_ + 1});
+    const int64_t requests = past.NumberOfElement();
+    if (requests < 1 || cumulative.NumberOfElement() != requests + 1 || kv_base.NumberOfElement() != requests) {
+      throw std::invalid_argument("UBTreeKvRows: cumulative, past and kv_base must describe the same requests");
+    }
+    int32_t* position_data = positions.Allocate({requests, layers_, kSlots});
+    int32_t* count_data = counts.Allocate({requests, layers_ + 1});
     __nv_bfloat16* feature_data = Alloc(features, {shape[0], id_column_});
     if (shape[1] % 8 != 0 || id_column_ % 8 != 0 || reinterpret_cast<uintptr_t>(aux.Data()) % 16 != 0) {
       throw std::invalid_argument("UBTreeKvRows: the rows of aux must be aligned to 16 bytes");
     }
-    Launch(KvRowsKernel, dim3(static_cast<unsigned>(layers_ + shape[0])), kGroups, 0, Stream(context), Ptr(aux), cumulative.Data(),
-           past.Data(), kv_rows.Data(), position_data, count_data, feature_data, static_cast<int>(shape[1]), id_column_, layers_);
+    Launch(KvRowsKernel, dim3(static_cast<unsigned>(requests * layers_ + shape[0])), kGroups, 0, Stream(context), Ptr(aux), cumulative.Data(),
+           past.Data(), kv_rows.Data(), kv_base.Data(), position_data, count_data, feature_data, static_cast<int>(shape[1]),
+           id_column_, layers_, static_cast<int>(requests));
   }
 
   int layers_{};
@@ -617,11 +644,13 @@ struct KvAttention {
       partials.Allocate({0});
       return;
     }
-    if (qkv.Shape() != std::vector<int64_t>{kRows, kQkvWidth}) {
-      throw std::invalid_argument("UBTreeKvAttention: qkv must be [8, 9216]");
+    const auto& qkv_shape = qkv.Shape();
+    const int64_t requests = positions.Shape().front();
+    if (qkv_shape != std::vector<int64_t>{requests * kRows, kQkvWidth}) {
+      throw std::invalid_argument("UBTreeKvAttention: qkv must be [8 * requests, 9216]");
     }
-    if (key_shape.size() != 4 || key_shape[0] != 1 || key_shape[1] != kKvHeads || key_shape[3] != kDim || value.Shape() != key_shape) {
-      throw std::invalid_argument("UBTreeKvAttention: key and value must be [1, 2, capacity, 256]");
+    if (key_shape.size() != 4 || key_shape[0] < requests || key_shape[1] != kKvHeads || key_shape[3] != kDim || value.Shape() != key_shape) {
+      throw std::invalid_argument("UBTreeKvAttention: key and value must be [slots, 2, capacity, 256]");
     }
     Args args;
     args.qkv = Ptr(qkv);
@@ -635,13 +664,15 @@ struct KvAttention {
     args.k_scale = k_scale.Data();
     args.v_scale = v_scale.Data();
     args.inv_freq = inv_freq.Data();
-    args.partials = partials.Allocate({kKvHeads, kQueries, kParts, kPartial});
+    args.partials = partials.Allocate({requests, kKvHeads, kQueries, kParts, kPartial});
     args.capacity = key_shape[2];
     args.eps = epsilon_;
-    __nv_bfloat16* result = Alloc(out, {kRows, kKvHeads * kGroup * kDim});
+    args.layers = layers_;
+    __nv_bfloat16* result = Alloc(out, {requests * kRows, kKvHeads * kGroup * kDim});
+    const unsigned count = static_cast<unsigned>(requests);
     const cudaStream_t stream = Stream(context);
-    Launch<false>(KvAttentionKernel, dim3(kParts, kKvHeads, kHalves), kThreads, kSharedBytes, stream, args);
-    Launch(KvMergeKernel, dim3(kQueries, kKvHeads), kMergeThreads, 0, stream, args.partials, args.qkv, sink.Data(), result);
+    Launch<false>(KvAttentionKernel, dim3(kParts, kKvHeads, kHalves * count), kThreads, kSharedBytes, stream, args);
+    Launch(KvMergeKernel, dim3(kQueries * count, kKvHeads), kMergeThreads, 0, stream, args.partials, args.qkv, sink.Data(), result);
   }
 
   int layer_{};

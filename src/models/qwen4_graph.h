@@ -1208,6 +1208,9 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     uint8_t* committed{};
     uint8_t* ple{};
     uint8_t* tree_parents{};  // int32 [rows] of a tree-capable target
+    // Several slots: int32 row offsets [batch + 1], rows less one [batch] and rows [batch] of the slots, and what they hold.
+    uint8_t* row_layout{};
+    std::vector<int32_t> uploaded_layout;
   };
   struct HeadSession {
     int rows{};
@@ -1347,6 +1350,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   struct TreeProposal {
     std::vector<int32_t> tokens, parents, depths;
     std::vector<TargetTokenSelection> distributions;
+    std::vector<float> log_probs, scores;  // of a deterministic tree (BuildUbTreeProposal)
   };
   TreeProposal BuildTreeProposal(Dflash2Lattice& lattice, int slot, int32_t anchor, size_t budget,
                                  uint64_t noise_key, size_t position);
@@ -1389,6 +1393,10 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor, int slot) const;
   void BeginBatchTreeSlot(int slot);
   void DraftBatchTrees(std::span<const size_t> active_slots);
+  // Gives the rows of every target pass to the best nodes of the trees of its slots.
+  void ShareTreeRows(std::span<const size_t> active_slots, std::array<TreeProposal, kMaxBatch>& proposals);
+  // Writes the rows of the slots first .. end - 1 where their target pass reads them.
+  void SetRowLayout(RowInputs& in, int first, int end);
   void EnqueueBatchTrees(std::span<const size_t> active_slots);
   Qwen4CycleRecord WaitBatchTree(int slot);
   struct BatchTreeSlot {
@@ -1399,7 +1407,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     uint64_t noise_key{};
     size_t feature_rows{}, feature_position{};
     size_t step_row{};    // its first row in d_dflash_step_aux_
-    int rows_per_slot{};  // BatchVerifyRows of the pass it joins
+    int rows_per_slot{};  // its rows in the pass it joins
+    int row_offset{};     // its first row there
     size_t token_budget{kMaxVerifyRows};
     int64_t sequence{};
     bool prompt_features{}, drafted{};
@@ -1450,6 +1459,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int tree_pool_count_{0};
   PlaneBuffer tree_qsa_constants_;  // float32: QSA key norms, then the indexer cos / sin rows (tree_qsa_constants.txt)
   uint64_t tree_steps_{0}, tree_accepted_{0}, tree_rows_{0};
+  bool tree_shares_rows_{false};  // the slots of a target pass may have different numbers of rows
   bool tree_trims_rows_{false};  // drafts whose expected gain is below active_rows_cost_milli_ are not verified
   // ORT_QWEN4_TREE_PROFILE=1: host seconds of the tree phases (draft, enqueue, wait, commit), printed on Reset.
   bool tree_profile_{false};

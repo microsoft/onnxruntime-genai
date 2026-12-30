@@ -189,6 +189,9 @@ typedef int (*Qwen4PlaneStartDraftFn)(void* stream, const Qwen4DraftStart* draft
 // store_int32 (optional export) writes one int32 from a kernel. A copy of that size would make the GPU switch to its
 // copy engine and back in the middle of a step.
 typedef int (*Qwen4PlaneStoreInt32Fn)(void* stream, void* destination, int32_t value);
+// store_words (optional export) writes up to 32 int32 the same way.
+#define QWEN4_PLANE_MAX_STORE_WORDS 32
+typedef int (*Qwen4PlaneStoreWordsFn)(void* stream, void* destination, const int32_t* values, int count);
 // submit (optional export) hands the work queued on `stream` to the GPU, which a Windows driver may hold back until the
 // next query or synchronization. Returns 0 or a cudaError_t; unfinished work is not an error.
 typedef int (*Qwen4PlaneSubmitFn)(void* stream);

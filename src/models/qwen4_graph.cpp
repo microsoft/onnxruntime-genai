@@ -2126,14 +2126,19 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
 
 // Layers of a UBTree drafter can read the target's INT8 sparse-attention KV cache: the graph then has the inputs
 // target_key.<layer> and target_value.<layer>, and target_kv_rows [verify rows], which tells where that cache holds the rows
-// of the step before (see Qwen4DraftStart::kv_rows).
+// of the step before (see Qwen4DraftStart::kv_rows). target_kv_base [requests] is the first row of a request's slot in the
+// caches of all slots, [slots * KV heads * capacity, head size]; several slots need it. Their steps compact an accepted path
+// before the next draft, so target_kv_rows is always in order.
 void Qwen4GraphEngine::BindTargetCacheReaders() {
   const auto& info = dflash_model_->session_info_;
   if (!info.HasInput("target_kv_rows")) return;
-  if (max_batch_ != 1 || !tree_mode_ || model_.dual_gpu_) {
+  const bool has_base = info.HasInput("target_kv_base");
+  if ((max_batch_ != 1 && !has_base) || !tree_mode_ || model_.dual_gpu_) {
     throw std::runtime_error(
-        "qwen4_graph: a drafter that reads the target's KV cache needs a tree target with one slot on one GPU");
+        "qwen4_graph: a drafter that reads the target's KV cache needs a tree target on one GPU, and the input target_kv_base "
+        "for more than one slot");
   }
+  int64_t slot_rows = 0;
   std::vector<std::pair<std::string, OrtValue*>> inputs;
   for (int layer = 0; layer < model_.config_->model.decoder.num_hidden_layers; ++layer) {
     for (const char* tail : {"key", "value"}) {
@@ -2144,7 +2149,16 @@ void Qwen4GraphEngine::BindTargetCacheReaders() {
         throw std::runtime_error("qwen4_graph: the target has no KV cache for the drafter input " + input);
       }
       inputs.emplace_back(input, found->second->value.get());
+      const auto shape = found->second->value->GetTensorTypeAndShapeInfo()->GetShape();
+      slot_rows = shape.at(1) * shape.at(2);
     }
+  }
+  if (has_base) {
+    if (slot_rows * max_batch_ > std::numeric_limits<int32_t>::max())
+      throw std::runtime_error("qwen4_graph: the KV cache is too large for the drafter input target_kv_base");
+    dflash_->SetRequestInput("target_kv_base", [slot_rows](const Request* request) {
+      return static_cast<int32_t>((reinterpret_cast<uintptr_t>(request) - 1) * static_cast<uintptr_t>(slot_rows));
+    });
   }
   const int64_t shape[1] = {verify_rows_};
   const size_t bytes = static_cast<size_t>(verify_rows_) * sizeof(int32_t);
@@ -2872,6 +2886,10 @@ void Qwen4GraphEngine::BuildTarget() {
   if (!info.HasOutput("next_tokens") || !info.HasOutput("logits"))
     throw std::runtime_error("qwen4_graph: target must expose logits and next_tokens outputs");
   if (const auto metadata = session.GetModelMetadata()) {
+    const auto& config = *model_.config_;
+    tree_shares_rows_ = max_batch_ > 1 && config.model.qwen4_graph.share_tree_rows &&
+                        config.model.dflash2.sampled_proposal != Config::Model::Dflash2::SampledProposal::Lattice &&
+                        metadata->LookupCustomMetadataMap("com.microsoft.genai.tree_row_offsets") == "1";
     const std::string labels = metadata->LookupCustomMetadataMap("experiment.validation_status_names");
     bool inside = false;
     std::string current;
@@ -3716,11 +3734,26 @@ void Qwen4GraphEngine::BuildTarget() {
         set64(NewDeviceTensor(in.tensors, "attention_mask", {B, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64), ones);
         in.position_ids = NewDeviceTensor(in.tensors, "position_ids", {B, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)->ptr;
         in.committed = NewDeviceTensor(in.tensors, "committed_length", {B}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)->ptr;
-        set32(NewDeviceTensor(in.tensors, "sequence_length_minus_one", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
-              {rows - 1});
-        set32(NewDeviceTensor(in.tensors, "cumulative_sequence_lengths", {B + 1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
-              cu_seq);
-        if (info.HasInput("state_update_capture_count"))
+        if (tree_mode_) {  // one tensor behind the other, so that a step can write them together
+          auto* layout = NewDeviceTensor(in.tensors, "row_layout", {3 * B + 1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+          in.row_layout = layout->ptr;
+          in.uploaded_layout = cu_seq;
+          in.uploaded_layout.insert(in.uploaded_layout.end(), B, rows - 1);
+          in.uploaded_layout.insert(in.uploaded_layout.end(), B, rows);
+          set32(layout, in.uploaded_layout);
+          const auto part = [&](const char* name, int first, int count) {
+            in.tensors[name] = MakeTensor(in.row_layout + first * sizeof(int32_t), {count}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+          };
+          part("cumulative_sequence_lengths", 0, B + 1);
+          part("sequence_length_minus_one", B + 1, B);
+          part("state_update_capture_count", 2 * B + 1, B);
+        } else {
+          set32(NewDeviceTensor(in.tensors, "sequence_length_minus_one", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
+                {rows - 1});
+          set32(NewDeviceTensor(in.tensors, "cumulative_sequence_lengths", {B + 1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
+                cu_seq);
+        }
+        if (!tree_mode_ && info.HasInput("state_update_capture_count"))
           set32(NewDeviceTensor(in.tensors, "state_update_capture_count", {B}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
                 cap_cnt);
         if (tree_mode_) {
