@@ -414,7 +414,7 @@ void DsparkPackedDecodeViews::InitializeDynamicSingleDecode(DeviceInterface* dev
   const std::array<int64_t, 1> two_shape{2};
   const std::array<int64_t, 2> ids_shape{1, static_cast<int64_t>(block_size)};
   fixed_input_ids = make_view(base, block_size * sizeof(int64_t),
-                              std::span<const int64_t>(ids_shape).subspan(ids_per_block ? 0 : 1),
+                              ids_per_block ? std::span<const int64_t>(ids_shape) : std::span<const int64_t>(block_shape),
                               Ort::TypeToTensorType<int64_t>);
   fixed_block_row_index = make_view(base + 2 * block_size, block_size * sizeof(int32_t), block_shape, int32_type);
   fixed_anchor_row_index = make_view(base + 3 * block_size, sizeof(int32_t), one_shape, int32_type);
