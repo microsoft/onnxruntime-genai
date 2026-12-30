@@ -77,6 +77,12 @@ FetchContent_Declare(
 set(OCOS_BUILD_PRESET ort_genai)
 onnxruntime_fetchcontent_makeavailable(onnxruntime_extensions)
 
+# onnxruntime-extensions builds the third-party PCRE2 library for G2P. Keep its warnings visible but not fatal:
+# msvc_security.cmake's /WX is for GenAI's own code, and PCRE2 10.50 raises C4267 on 64-bit Windows.
+if(MSVC AND TARGET pcre2-8-static)
+  target_compile_options(pcre2-8-static PRIVATE /WX-)
+endif()
+
 list(APPEND EXTERNAL_LIBRARIES
   onnxruntime_extensions
   ocos_operators
