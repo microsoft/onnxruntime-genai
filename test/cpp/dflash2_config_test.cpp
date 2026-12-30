@@ -5029,6 +5029,73 @@ TEST(Dflash2ConfigTest, WideUbTreeBeamSelectsTheBestFirstTree) {
   }
 }
 
+TEST(Dflash2ConfigTest, UbTreesDifferFromTheExactRankingOnlyBetweenTiedPaths) {
+  // Scores from a few levels make many paths tie, and FP32 rounding then decides which of the equal paths are drafted.
+  // The tree can hold other nodes than a double-precision search that drops nothing, but its nodes must score like the
+  // reference's, rank by rank. The beams are at least as wide as the budget: a beam cut between tied paths then leaves
+  // the scores of the best `budget` nodes as they are.
+  struct Node {
+    size_t slot;
+    double score;
+  };
+  std::mt19937 rng(1);
+  constexpr int kTrials = 2000;
+  int boundary_ties = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const size_t top_k = std::array<size_t, 3>{8, 16, 32}[rng() % 3];
+    const size_t steps = std::array<size_t, 3>{3, 7, 15}[rng() % 3];
+    const float temperature = std::array<float, 3>{1.0f, 1.5f, 0.7f}[rng() % 3];
+    const float depth_bonus = trial % 3 == 0 ? -0.1f : 0.0f;
+    const auto [width, budget] = trial % 2 == 0 ? std::pair<size_t, size_t>{16, 15} : std::pair<size_t, size_t>{12, 7};
+    const uint32_t levels = 2 + rng() % 4;
+    BlockDrafterLattice lattice;
+    lattice.top_k = top_k;
+    lattice.candidate_ids.resize(steps * top_k);
+    lattice.scores.resize(steps * top_k * top_k);
+    for (size_t i = 0; i < lattice.candidate_ids.size(); ++i) lattice.candidate_ids[i] = static_cast<int32_t>(i);
+    for (float& score : lattice.scores) score = 0.7f * static_cast<float>(rng() % levels);
+
+    const auto edge = [&](size_t depth, size_t prev, size_t slot) {
+      const float* row = lattice.scores.data() + (depth * top_k + prev) * top_k;
+      double sum = 0.0;
+      for (size_t c = 0; c < top_k; ++c) sum += std::exp(static_cast<double>(row[c]) / temperature);
+      return static_cast<double>(row[slot]) / temperature - std::log(sum);
+    };
+    std::vector<double> expected;
+    std::vector<Node> beam{{0, 0.0}};
+    for (size_t depth = 0; depth < steps; ++depth) {
+      std::vector<Node> next;
+      for (const Node& node : beam) {
+        for (size_t slot = 0; slot < top_k; ++slot) next.push_back({slot, node.score + edge(depth, node.slot, slot)});
+      }
+      std::stable_sort(next.begin(), next.end(), [](const Node& a, const Node& b) { return a.score > b.score; });
+      next.resize(std::min(next.size(), std::min(width, top_k)));
+      for (const Node& node : next) expected.push_back(node.score + depth_bonus * static_cast<double>(depth + 1));
+      beam = std::move(next);
+    }
+    std::sort(expected.begin(), expected.end(), std::greater<>());
+
+    std::vector<int32_t> tokens, parents, depths;
+    BuildUbTreeProposal(lattice, 1, budget, width, depth_bonus, tokens, parents, depths, temperature);
+    ASSERT_EQ(tokens.size(), std::min(budget, expected.size())) << "trial " << trial;
+    if (expected.size() > budget && expected[budget - 1] - expected[budget] < 1e-9) ++boundary_ties;
+    std::vector<Node> nodes{{0, 0.0}};
+    std::vector<double> actual;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const size_t depth = static_cast<size_t>(depths[i + 1] - 1);
+      const size_t slot = static_cast<size_t>(tokens[i]) - depth * top_k;
+      const Node& parent = nodes[static_cast<size_t>(parents[i + 1])];
+      nodes.push_back({slot, parent.score + edge(depth, parent.slot, slot)});
+      actual.push_back(nodes.back().score + depth_bonus * static_cast<double>(depth + 1));
+    }
+    std::sort(actual.begin(), actual.end(), std::greater<>());
+    for (size_t rank = 0; rank < actual.size(); ++rank) {
+      ASSERT_NEAR(actual[rank], expected[rank], 1e-4) << "trial " << trial << " rank " << rank;
+    }
+  }
+  EXPECT_GT(boundary_ties, kTrials / 2);  // the budget itself cuts between tied paths
+}
+
 TEST(Dflash2ConfigTest, SampledUbTreeTailTemperatureSharpensTheTailDistribution) {
   // One depth whose row ranks 10 > 11 > 12 > 13; a 2-node budget gives the root two children: the first is the
   // deterministic top candidate and the second is drawn from the tail {11, 12, 13}.

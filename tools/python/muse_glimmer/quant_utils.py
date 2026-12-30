@@ -14,11 +14,29 @@ def _work_device(w: torch.Tensor) -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def short_scales(scales: torch.Tensor) -> torch.Tensor:
+    """BF16 / FP16 scales rounded to six (BF16) or nine (FP16) significant bits (the two lowest bits zero).
+
+    ONNX Runtime's INT4 tensor-core GEMV dequantizes (code - 8) * scale with one FMA instead of two operations when
+    24 * scale is exact, which such scales guarantee. The largest relative change is 0.8% (BF16).
+    """
+    if scales.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"expected BF16 or FP16 scales, got {scales.dtype}")
+    bits = scales.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    low = bits & 3
+    up = (low > 2) | ((low == 2) & ((bits & 4) != 0))  # half to even
+    rounded = ((bits >> 2) + up.to(torch.int32)) << 2
+    # A nonzero (subnormal) scale stays nonzero.
+    bits = torch.where(((rounded & 0x7FFF) == 0) & ((bits & 0x7FFF) != 0), rounded | 4, rounded)
+    return (((bits + 0x8000) & 0xFFFF) - 0x8000).to(torch.int16).view(scales.dtype)
+
+
 def quantize_blockwise(w: torch.Tensor, bits: int, block: int, scale_dtype=torch.bfloat16):
     """Symmetric MatMulNBits blockwise quantization with signed scales (MLAS default convention).
 
     w: [N, K] float tensor. Returns (B [N, K/block, block*bits/8] uint8, scales [N, K/block] scale_dtype).
-    The scale is rounded to its storage type before the codes are chosen, so codes match the stored scale.
+    The scale is rounded to its storage type (short_scales for 4 bits) before the codes are chosen, so codes match the
+    stored scale.
     """
     n, k = w.shape
     nb = k // block
@@ -31,7 +49,8 @@ def quantize_blockwise(w: torch.Tensor, bits: int, block: int, scale_dtype=torch
     scale = signed_max / qmin
     eps = torch.finfo(torch.float32).eps
     scale = torch.where(scale.abs() < eps, torch.full_like(scale, eps), scale)
-    scale = scale.to(scale_dtype).float()
+    scale = scale.to(scale_dtype)
+    scale = (short_scales(scale) if bits == 4 else scale).float()
     q = torch.clamp(torch.round(wf / scale), qmin, qmax).to(torch.int32) + (1 << (bits - 1))
     if bits == 4:
         packed = (q[..., 0::2] | (q[..., 1::2] << 4)).to(torch.uint8)
@@ -46,7 +65,8 @@ def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat
     """quantize_blockwise for 4 bits with the scale of each block chosen to minimize its squared error.
 
     Candidates are the signed max / -8 scale of quantize_blockwise and 20 positive scales from 0.68 to 1.12 times
-    max|w| / 7.5, each rounded to scale_dtype before its codes are chosen. Same return format as quantize_blockwise.
+    max|w| / 7.5, each rounded to scale_dtype (short_scales) before its codes are chosen. Same return format as
+    quantize_blockwise.
     """
     n, k = w.shape
     nb = k // block
@@ -58,13 +78,16 @@ def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat
     def codes(scale):
         return torch.clamp(torch.round(wf / scale), -8, 7)
 
+    def stored(scale):
+        return short_scales(scale.to(scale_dtype)).float()
+
     idx = wf.abs().argmax(dim=-1, keepdim=True)
     best = wf.gather(-1, idx) / -8.0
-    best = torch.where(best.abs() < eps, torch.full_like(best, eps), best).to(scale_dtype).float()
+    best = stored(torch.where(best.abs() < eps, torch.full_like(best, eps), best))
     best_err = ((codes(best) * best - wf) ** 2).sum(-1, keepdim=True)
     base = torch.clamp(wf.abs().amax(dim=-1, keepdim=True) / 7.5, min=eps)
     for ratio in torch.linspace(0.68, 1.12, 20).tolist():
-        cand = torch.clamp((base * ratio).to(scale_dtype).float(), min=eps)
+        cand = torch.clamp(stored(base * ratio), min=eps)
         err = ((codes(cand) * cand - wf) ** 2).sum(-1, keepdim=True)
         better = err < best_err
         best_err = torch.where(better, err, best_err)
@@ -102,6 +125,22 @@ def prepack_sm80(packed: torch.Tensor, n: int, k: int, bits: int) -> torch.Tenso
     from quantization.cuda_quantizer import CudaQuantizer  # noqa: PLC0415
 
     return torch.from_numpy(CudaQuantizer.prepack_matmulnbits_weight(packed.numpy(), n, k, bits, 80).copy())
+
+
+def unpack_sm80(packed: torch.Tensor, n: int, k: int, bits: int) -> torch.Tensor:
+    """The inverse of prepack_sm80, for 4 and 8 bits: the SM80 fpA_intB layout -> offset codes [N, K/32, 4*bits]."""
+    codes = packed.reshape(-1)
+    if bits == 4:
+        codes = torch.stack((codes & 15, codes >> 4), dim=-1)
+    # A 32-bit word holds its even codes before its odd ones.
+    codes = codes.reshape(-1, 2, 16 // bits).transpose(1, 2)
+    # 16 / bits neighbouring rows alternate in tiles of 64 codes.
+    codes = codes.reshape(-1, k // 64, 16 // bits, 64).transpose(1, 2)
+    # Each run of 128 / bits codes takes its pairs from every eighth position.
+    codes = codes.reshape(n, -1, 4, 16 // bits, 2).transpose(2, 3).reshape(n, k)
+    if bits == 4:
+        codes = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return codes.reshape(n, k // 32, 4 * bits)
 
 
 def dequantize_blockwise(packed: torch.Tensor, scales: torch.Tensor, bits: int) -> torch.Tensor:

@@ -66,10 +66,10 @@ TAPS = 2  # convolution width (conv_kernel_size)
 # UBTree candidates per position: 32 accept as many tokens as the trained 64, with a smaller lattice for the Engine to
 # copy and search each step.
 UBTREE_CANDIDATE_K = 32
-# A single request verifies its full draft tree only when it is expected to earn its 16-row cost (1.22x 8 rows on
+# A single request verifies its full draft tree only when it is expected to earn its 16-row cost (1.18x 8 rows on
 # H200, Engine adaptive_tree_budget), else its best 7 nodes.
 ADAPTIVE_TREE_BUDGET = 7
-ADAPTIVE_TREE_COST_RATIO = 1.22
+ADAPTIVE_TREE_COST_RATIO = 1.18
 
 
 def shared_descriptor(tensor: onnx.TensorProto) -> dict:
@@ -321,46 +321,34 @@ def build_dflash2(
     )
     emb = g.op("Cast", [emb], "/dflash2/embed/bf16", to=BF16)
 
-    # Block geometry: rows are whole blocks; the convolution's second tap is masked at each block's first row.
+    # Block geometry: rows are whole blocks, so everything follows from the block count (shape arithmetic on the CPU).
+    # The convolution's second tap is masked at each block's first row, which leaves its state unread: all blocks and
+    # layers share one zero state.
     rows = g.op("Gather", [g.op("Shape", [emb], "/dflash2/conv/shape"), g.const(0)], "/dflash2/conv/rows")
-    pos_in_block = g.op(
-        "Mod",
-        [g.op("Range", [g.const(0), rows, g.const(1)], "/dflash2/conv/range"), g.const(block)],
-        "/dflash2/conv/mod",
+    end = g.op("Add", [rows, g.const(1)], "/dflash2/conv/end")
+    offsets = g.op(
+        "Cast",
+        [g.op("Range", [g.const(0), end, g.const(block)], "/dflash2/conv/offsets64")],
+        "/dflash2/conv/offsets",
+        to=I32,
     )
+    blocks = g.op("Div", [rows, g.const(block)], "/dflash2/conv/blocks")
+    blocks = g.op("Unsqueeze", [blocks, g.const([0])], "/dflash2/conv/blocks_1d")
+    block_mask = np.ones((block, 1), dtype=np.float32)
+    block_mask[0] = 0
     shift_mask = g.op(
-        "Reshape",
+        "Tile",
         [
-            g.op(
-                "Cast",
-                [g.op("Greater", [pos_in_block, g.const(0)], "/dflash2/conv/gt")],
-                "/dflash2/conv/mask_cast",
-                to=BF16,
-            ),
-            g.const([-1, 1]),
+            g.const(block_mask, BF16),
+            g.op("Concat", [blocks, g.const([1])], "/dflash2/conv/mask_repeats", axis=0),
         ],
         "/dflash2/conv/mask",
     )
-    starts = g.op("Range", [g.const(0), rows, g.const(block)], "/dflash2/conv/starts")
-    ends = g.op(
-        "Slice",
-        [
-            g.op(
-                "Range",
-                [g.const(0), g.op("Add", [rows, g.const(1)], "/dflash2/conv/end"), g.const(1)],
-                "/dflash2/conv/all",
-            ),
-            g.const([-1]),
-            g.const([np.iinfo(np.int64).max]),
-            g.const([0]),
-        ],
-        "/dflash2/conv/last",
-    )
-    offsets = g.op(
-        "Cast", [g.op("Concat", [starts, ends], "/dflash2/conv/offsets64", axis=0)], "/dflash2/conv/offsets", to=I32
-    )
-    seed_rows = g.op(
-        "Max", [g.op("Sub", [starts, g.const(1)], "/dflash2/conv/seed_sub"), g.const(0)], "/dflash2/conv/seed"
+    zero_state = g.op(
+        "ConstantOfShape",
+        [g.op("Concat", [blocks, g.const([hidden, 1])], "/dflash2/conv/state_shape", axis=0)],
+        "/dflash2/conv/state",
+        value=onnx.helper.make_tensor("value", BF16, [1], [0.0]),
     )
 
     def conv_deltas(x: str, weight: torch.Tensor, name: str) -> str:
@@ -369,15 +357,10 @@ def build_dflash2(
 
     def conv(x: str, deltas: str, delta_offset: int, base: torch.Tensor, name: str) -> str:
         kernel = bf16_init(f"{name}.base_kernel", base.reshape(TAPS, hidden).flip(0).t().unsqueeze(1))
-        state = g.op(
-            "Unsqueeze",
-            [g.op("Gather", [x, seed_rows], f"/dflash2/{name}/seed", axis=0), g.const([2])],
-            f"/dflash2/{name}/state",
-        )
         out = [f"/dflash2/{name}/output_0", f"/dflash2/{name}/final_state"]
         g.op(
             "VarlenCausalConvWithState",
-            [x, kernel, offsets, "", state, "", deltas, shift_mask],
+            [x, kernel, offsets, "", zero_state, "", deltas, shift_mask],
             f"/dflash2/{name}/VarlenCausalConvWithState",
             domain=MS,
             activation="none",
@@ -493,8 +476,12 @@ def build_dflash2(
         accuracy_level=0,
         weight_prepacked=int(head_attrs.get("weight_prepacked", 0)),
     )
-    logits = g.op("Cast", [logits], "/dflash2/lm_head/f32", to=F32)
+    # TopK takes the FP16 logits as they are. ONNX Runtime has no BF16 TopK in this opset (it starts at 24).
+    if head_type == BF16:
+        logits = g.op("Cast", [logits], "/dflash2/lm_head/f32", to=F32)
     unary, cand = g.op("TopK", [logits, g.const([top_k])], "/dflash2/topk", n_out=2, axis=-1, largest=1, sorted=1)
+    if head_type != BF16:
+        unary = g.op("Cast", [unary], "/dflash2/topk/f32", to=F32)
     cand = g.op("Reshape", [cand, g.const([-1, n_spec, top_k])], "/dflash2/topk/cand")
     unary = g.op("Reshape", [unary, g.const([-1, n_spec, 1, top_k])], "/dflash2/topk/unary")
 

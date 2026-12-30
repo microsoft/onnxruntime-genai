@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 import torch
-from genai_tools import plugin_library
+from genai_tools import merged, plugin_library, prompt_settings, resolve_overlay
 from onnx import TensorProto
 
 _ONNX_FROM_TORCH = {
@@ -69,10 +69,17 @@ class OrtGlimmer:
         session_config=None,
         enable_profiling=False,
         provider_options=None,
+        profile=None,
+        fp8_prefill=None,
     ):
+        """profile, fp8_prefill: as genai_tools.resolve_overlay, for the session options. This runner has no other
+        runtime-profile selection, so without them a package runs with its base config. `session_config` entries come
+        last."""
         self.ort = ort
         model_dir = Path(model_dir)
         cfg = json.loads((model_dir / "genai_config.json").read_text())
+        overlay, profile = resolve_overlay(cfg, profile, fp8_prefill)
+        cfg = merged(cfg, overlay)
         dec = cfg["model"]["decoder"]
         block_size = block_size or cfg.get("engine", {}).get("dynamic_batching", {}).get("block_size", 256)
         self.window = dec.get("sliding_window", {}).get("window_size", 0)
@@ -81,6 +88,7 @@ class OrtGlimmer:
         so = ort.SessionOptions()
         options = {k: v for k, v in dec.get("session_options", {}).items() if k not in ("provider_options", "log_id")}
         options.update(session_config or {})
+        self.settings = prompt_settings(profile, options, chunk)
         for key, value in options.items():
             so.add_session_config_entry(key, str(value))
         if enable_profiling:

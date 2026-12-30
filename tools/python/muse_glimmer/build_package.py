@@ -50,7 +50,7 @@ from onnx_graph import (
     save_model,
     write_new_text,
 )
-from quant_utils import prepack_sm80, quantize_blockwise, sm80_prepack_supported, swiglu_block4_order
+from quant_utils import prepack_sm80, quantize_blockwise, short_scales, sm80_prepack_supported, swiglu_block4_order
 from safetensors.torch import load_file
 
 # GenAI's "int4" shorthand means per-(token, head) scales; the static calibrated scales are per channel.
@@ -125,10 +125,11 @@ class Recipe:
     # 1.22x 8 rows on H200). SPEED-Bench c1 (greedy, H200): 317 tok/s geomean instead of 303 for the chain. A UBTree
     # drafter (--dflash2 with a bigram_selector checkpoint) always sets it and brings its trained tree settings.
     tree: bool = False
-    # Prompt products of the INT4 MatMulNBits nodes (from 512 rows) run as FP8 E4M3 GEMMs on SM 9.0
-    # (ep.cuda.matmul_nbits_fp8_prefill; other devices ignore it), in the target and the drafter. Decoding keeps the
-    # exact INT4 GEMVs. H200: 32K prefill 9.8K -> 13.8K tok/s, SPEED-Bench c1 +9.7% (TTFT -24% to -33% per cell); KLD
-    # of rows decoded after an FP8-prefilled prompt +0.0001, MMLU-Pro 200 170 -> 169. Needs ORT with the option.
+    # Prompt products of the target's INT4 MatMulNBits nodes (from 512 rows) run as FP8 E4M3 GEMMs on SM 9.0
+    # (ep.cuda.matmul_nbits_fp8_prefill; other devices ignore it). Only the large-GPU runtime profile turns it on; the
+    # base config keeps the INT4 kernels. The drafter's prefill gains nothing from it. Decoding keeps the exact INT4
+    # GEMVs. H200: 32K prefill 9.8K -> 13.8K tok/s, SPEED-Bench c1 +9.7% (TTFT -24% to -33% per cell); KLD of rows
+    # decoded after an FP8-prefilled prompt +0.0001, MMLU-Pro 200 170 -> 169. Needs ORT with the option.
     fp8_prefill: bool = False
 
     def __post_init__(self):
@@ -277,7 +278,7 @@ class GlimmerBuilder:
                     f"{name}: GPTQ codes {tuple(codes[0].shape)} / {codes[1].dtype} scales do not fit {bits}-bit "
                     f"[{n}, {k}] with {scale_dtype} activations"
                 )
-            packed, scales = codes
+            packed, scales = codes[0], short_scales(codes[1])
         else:
             packed, scales = quantize_blockwise(weight, bits, block, scale_dtype)
         attrs = {}
@@ -682,7 +683,6 @@ def write_genai_config(
         "ep.cuda.fpa_intb_gemm": "1",
         # Persist the fpA_intB GEMM tactics next to model.onnx, so profiling is paid once per package and GPU type.
         "ep.cuda.gemm_tactic_cache_to_model": "1",
-        **({"ep.cuda.matmul_nbits_fp8_prefill": "1"} if recipe.fp8_prefill else {}),
         "provider_options": [{"cuda": {"enable_cuda_graph": "1"}}],
     }
     config = {
@@ -779,19 +779,21 @@ def write_genai_config(
         config["speculative"] = {
             "max_draft_tokens": config["model"]["dflash2"].get("tree_budget", dflash2["num_draft_tokens"])
         }
+    overlay = {}
+    if recipe.fp8_prefill:
+        overlay["model"] = {"decoder": {"session_options": {"ep.cuda.matmul_nbits_fp8_prefill": "1"}}}
     if slots > 1:
         contexts = min(slots, settings.kv_requests or slots)
-        overlay = {
-            "engine": {
-                "dynamic_batching": {
-                    "max_batch_size": slots,
-                    "num_blocks": paged_pool_blocks(recipe, block, num_layers, dflash2, slots, contexts),
-                }
+        overlay["engine"] = {
+            "dynamic_batching": {
+                "max_batch_size": slots,
+                "num_blocks": paged_pool_blocks(recipe, block, num_layers, dflash2, slots, contexts),
             }
         }
         if base_chunk != max_scheduled_tokens:
             overlay["engine"]["dynamic_batching"]["max_scheduled_tokens"] = max_scheduled_tokens
             overlay["search"] = {"chunk_size": max_scheduled_tokens}
+    if overlay:
         config["runtime_profiles"] = [
             {
                 "id": "datacenter-gpu-120gb",

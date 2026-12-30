@@ -1068,6 +1068,53 @@ struct CudaInterfaceImplBase : DeviceInterface {
                                    static_cast<int>(count) - fast_count, fast_blocks, stream);
   }
 
+  // Packs the descriptors into one kernel argument. False when they do not fit or a table is not made of 16-byte vectors.
+  static bool BuildCompactionBatch(std::span<const TableRowCompactionDesc> descs, cuda::TableRowCompactionBatchGpu& batch) {
+    if (descs.size() > static_cast<size_t>(batch.kMaxTables)) return false;
+    std::array<const TableRowCompactionDesc*, cuda::TableRowCompactionBatchGpu::kMaxLists> list_owner{};
+    size_t list_count = 0;
+    uint64_t vectors = 0;
+    batch.table_count = 0;
+    for (const auto& desc : descs) {
+      if (desc.pair_count == 0 || desc.row_bytes == 0) continue;
+      if (desc.pair_count > kMaxTableRowCompactionPairs || desc.row_bytes % 16 != 0 ||
+          reinterpret_cast<uintptr_t>(desc.base) % 16 != 0) {
+        return false;
+      }
+      size_t list = 0;
+      for (; list < list_count; ++list) {
+        const auto& owner = *list_owner[list];
+        if (owner.pair_count == desc.pair_count &&
+            std::equal(desc.dst_rows.begin(), desc.dst_rows.begin() + desc.pair_count, owner.dst_rows.begin()) &&
+            std::equal(desc.src_rows.begin(), desc.src_rows.begin() + desc.pair_count, owner.src_rows.begin())) {
+          break;
+        }
+      }
+      if (list == list_count) {
+        if (list_count == list_owner.size()) return false;
+        // The pairs apply in order; the kernel loads several sources before it stores.
+        for (uint32_t i = 0; i < desc.pair_count; ++i) {
+          for (uint32_t j = i + 1; j < desc.pair_count; ++j) {
+            if (desc.dst_rows[i] == desc.src_rows[j]) return false;
+          }
+        }
+        auto& rows = batch.lists[list_count];
+        rows.pair_count = desc.pair_count;
+        std::copy(desc.dst_rows.begin(), desc.dst_rows.end(), rows.dst_rows);
+        std::copy(desc.src_rows.begin(), desc.src_rows.end(), rows.src_rows);
+        list_owner[list_count++] = &desc;
+      }
+      auto& table = batch.tables[batch.table_count++];
+      table.base = static_cast<unsigned char*>(desc.base);
+      table.first_vector = static_cast<uint32_t>(vectors);
+      table.list = static_cast<uint32_t>(list);
+      vectors += desc.row_bytes / 16;
+      if (vectors > std::numeric_limits<uint32_t>::max() / 2) return false;
+    }
+    batch.total_vectors = static_cast<uint32_t>(vectors);
+    return true;
+  }
+
   void CompactTableRows(const TableRowCompactionDesc* descs, size_t count) override {
     if (count == 0) return;
     constexpr size_t kMaxDescriptors = 65535;
@@ -1076,6 +1123,10 @@ struct CudaInterfaceImplBase : DeviceInterface {
     }
     std::scoped_lock lock{state_update_replay_mutex_};
     cudaStream_t stream = GetStream();
+    if (BuildCompactionBatch(std::span<const TableRowCompactionDesc>{descs, count}, compaction_batch_)) {
+      cuda::LaunchCompactTableRowsBatch(compaction_batch_, stream);
+      return;
+    }
     compaction_host_scratch_.resize(count);
     uint64_t max_row_bytes = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -1557,6 +1608,7 @@ struct CudaInterfaceImplBase : DeviceInterface {
   cuda_unique_ptr<cuda::TableRowCompactionDescGpu> table_compaction_descriptors_;
   size_t table_compaction_capacity_{0};
   std::vector<cuda::TableRowCompactionDescGpu> compaction_host_scratch_;
+  cuda::TableRowCompactionBatchGpu compaction_batch_{};
   int device_id_{};  // device the allocator binds to; 0 unless a derived interface binds another
 };
 

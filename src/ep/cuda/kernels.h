@@ -18,6 +18,27 @@ struct TableRowCompactionDescGpu {
   uint32_t src_rows[32];
 };
 
+// A whole tree-path compaction as one kernel argument (at most 4 KiB): the tables of a step share a few row lists (the
+// full-attention layers', the sliding-window layers', the drafter's context rows), so the lists are stored once.
+struct TableRowCompactionBatchGpu {
+  static constexpr int kMaxTables = 160;
+  static constexpr int kMaxLists = 4;
+  struct Table {
+    unsigned char* base;
+    uint32_t first_vector;  // running count of 16-byte vectors per row over the preceding tables
+    uint32_t list;
+  };
+  struct RowList {
+    uint32_t pair_count;
+    uint32_t dst_rows[32];
+    uint32_t src_rows[32];
+  };
+  Table tables[kMaxTables];
+  RowList lists[kMaxLists];
+  int table_count;
+  uint32_t total_vectors;
+};
+
 template <typename T>
 void Launch_UpdatePositionIds(T* positions, int batch_beam_size, int total_length, int new_kv_length, cudaStream_t stream);
 template <typename T>
@@ -89,6 +110,7 @@ void LaunchReplayStateUpdates(const StateUpdateReplayDescGpu* descs, int fast_co
 int ReplayGatedDeltaNetBlocks(int heads, int value_width);
 void LaunchCompactTableRows(const TableRowCompactionDescGpu* descs, int count, int blocks_per_desc,
                             cudaStream_t stream);
+void LaunchCompactTableRowsBatch(const TableRowCompactionBatchGpu& batch, cudaStream_t stream);
 
 // Small copies as kernels. On WDDM every switch between a copy-engine operation (cudaMemcpyAsync,
 // cudaMemsetAsync) and a kernel on the same stream costs tens of microseconds of device idle time,

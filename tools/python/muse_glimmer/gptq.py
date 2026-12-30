@@ -22,7 +22,7 @@ from pathlib import Path
 
 import torch
 from pytorch_ref import MODEL
-from quant_utils import fake_quant
+from quant_utils import fake_quant, short_scales
 from safetensors.torch import save_file
 from transformers import AutoTokenizer
 
@@ -92,13 +92,14 @@ def gptq_int4(w_f32: torch.Tensor, h: torch.Tensor, damp_pct: float = 0.01, row_
             amax = wb.abs().amax(dim=-1)
             argmax = wb.abs().argmax(dim=-1, keepdim=True)
             smax = torch.gather(wb, -1, argmax).squeeze(-1)
-            best_s = torch.where(smax.abs() < eps, torch.full_like(smax, eps), smax / -8.0).to(torch.bfloat16)
+            signed = torch.where(smax.abs() < eps, torch.full_like(smax, eps), smax / -8.0)
+            best_s = short_scales(signed.to(torch.bfloat16))
             sf0 = best_s.float().unsqueeze(-1)
             sf0_s = torch.where(sf0.abs() < eps, torch.full_like(sf0, eps), sf0)
             best_err = ((torch.clamp(torch.round(wb / sf0_s), -8, 7) * sf0 - wb) ** 2).mean(dim=-1)
             base = (amax / 7.5).clamp(min=eps)
             for r in ratios:
-                sc = (base * r).to(torch.bfloat16)
+                sc = short_scales((base * r).to(torch.bfloat16))
                 scf = sc.float().abs().clamp(min=eps).unsqueeze(-1)
                 er = ((torch.clamp(torch.round(wb / scf), -8, 7) * scf - wb) ** 2).mean(dim=-1)
                 m = er < best_err
