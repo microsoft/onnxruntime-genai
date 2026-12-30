@@ -3127,7 +3127,9 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
   auto engine = MakeDoublesEngine(model_, /*capacity=*/2, filler);
-  engine.cache->SetMaxDraftTokensPerStep(kMaxDraftTokensPerStep);
+  // Seven drafts: the verify step publishes them and its bonus token, then the two queued requests fail.
+  constexpr size_t kDrafts = 7;
+  engine.cache->SetMaxDraftTokensPerStep(kDrafts);
   auto abandoned = CreateEngineRequest(engine.engine);
   auto survivor = CreateEngineRequest(engine.engine);
   ExternalRequestReference abandoned_external{*abandoned};
@@ -3572,6 +3574,110 @@ TEST_F(EngineRunTest, DraftDroppedByCapacityPlanningGivesItsTokenToThePrefill) {
     }
   });
   RunOne(*engine.engine);
+}
+
+// The requests that verify together can differ from the ones that drafted together, so the draft limits have to bound the
+// batch the scheduler selects, not only the one that proposed.
+TEST_F(EngineRunTest, DraftLimitsBoundTheBatchTheSchedulerSelects) {
+  model_->config_->model.dflash2.max_verify_rows = 16;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
+  engine.cache->SetMaxDraftTokensPerStep(15);
+  auto alone = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  auto deferred = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  std::array<EngineEvent, 32> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+
+  // Drafts per request of each step, in {alone, deferred} order; -1 for a request that did not run.
+  std::vector<std::array<int, 2>> drafts;
+  engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+    ASSERT_NE(context.plan, nullptr);
+    std::array<int, 2> step{-1, -1};
+    for (const auto& entry : context.plan->requests) {
+      step[entry.request_id == alone.get() ? 0 : 1] = static_cast<int>(entry.draft_token_count);
+      // What the cache reserved covers the drafts that run, not the ones proposed.
+      EXPECT_EQ(entry.target_cache_slots,
+                static_cast<size_t>(entry.request->ProcessedSequenceLength()) + 1 + entry.draft_token_count);
+    }
+    drafts.push_back(step);
+  });
+  const std::vector<int32_t> proposal(15, 11);
+  const std::span<const int32_t> seven = std::span<const int32_t>{proposal}.first(7);
+
+  // Two requests draft 7 tokens each. One of them is deferred, so the other one runs and then drafts 15 alone.
+  alone->SetDraftTokens(seven);
+  deferred->SetDraftTokens(seven);
+  engine.cache->SetCapacityDeferredRequest(deferred);
+  ASSERT_EQ(engine.engine->Run(events), 1u);
+  ASSERT_EQ(deferred->PendingDraftTokenCount(), 7u);
+  alone->SetDraftTokens(proposal);
+
+  // Together they hold 24 rows for a limit of 16, so each verifies 7 of its drafts and emits them with a bonus token.
+  engine.cache->SetCapacityDeferredRequest(nullptr);
+  engine.executor->SetForcedToken(11);
+  EXPECT_EQ(engine.engine->Run(events), 16u);
+  EXPECT_EQ(drafts, (std::vector<std::array<int, 2>>{{7, -1}, {7, 7}}));
+  EXPECT_EQ(engine.executor->decoded_token_counts.back(), 16u);
+  EXPECT_EQ(alone->PendingDraftTokenCount(), 0u);
+}
+
+// Neither limit defers a request: past max_drafting_requests, or with more anchor rows than max_verify_rows, every
+// decoding request still runs its anchor row, and the tokens its drafts would have taken go to a prompt.
+TEST_F(EngineRunTest, DraftLimitsKeepEveryAnchorRowAndGiveTheirTokensToThePrompt) {
+  struct Limits {
+    int max_drafting_requests;
+    int max_verify_rows;
+  };
+  for (const auto& limits : {Limits{2, 0}, Limits{0, 2}}) {
+    SCOPED_TRACE(::testing::Message() << limits.max_drafting_requests << " / " << limits.max_verify_rows);
+    auto model = LoadDummyDecoderModel();
+    model->config_->engine.dynamic_batching = Config::Engine::DynamicBatching{};
+    model->config_->engine.dynamic_batching->max_scheduled_tokens = 12;
+    model->config_->model.dflash2.max_drafting_requests = limits.max_drafting_requests;
+    model->config_->model.dflash2.max_verify_rows = limits.max_verify_rows;
+    auto engine = MakeDoublesEngine(model, /*capacity=*/8, /*forced_token=*/5);
+    engine.cache->SetMaxDraftTokensPerStep(3);
+    std::vector<std::shared_ptr<Request>> decoding;
+    for (const int32_t seed : {10, 20, 30}) decoding.push_back(CreateRequestWithPrompt(engine.engine, Prompt(seed)));
+    std::array<EngineEvent, 16> events;
+    ASSERT_EQ(engine.engine->Run(events), 3u);
+    for (const auto& request : decoding) request->SetDraftTokens(std::array<int32_t, 3>{11, 12, 13});
+    auto prompt = CreateRequestWithPrompt(engine.engine, SequentialPrompt(20));
+
+    engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+      ASSERT_NE(context.plan, nullptr);
+      ASSERT_EQ(context.plan->requests.size(), 4u);
+      for (const auto& entry : context.plan->requests) {
+        EXPECT_EQ(entry.draft_token_count, 0u);
+        EXPECT_EQ(entry.unprocessed_token_count, entry.request_id == prompt.get() ? 9u : 1u);
+      }
+    });
+    EXPECT_EQ(engine.engine->Run(events), 3u);
+  }
+}
+
+// A tree cut by the limits keeps its first, shallowest nodes, whose parents are all kept. A child that was cut can still
+// be the next token: it comes from its parent's row instead.
+TEST_F(EngineRunTest, DraftLimitsCutATreeToItsShallowestNodes) {
+  model_->config_->model.dflash2.max_verify_rows = 8;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
+  engine.cache->SetMaxDraftTokensPerStep(5);
+  auto tree = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  auto peer = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  std::array<EngineEvent, 8> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+
+  // Nodes 1-3 are the root's children 11, 15 and 12; nodes 4 and 5 (token 14, below node 3) do not fit in 8 / 2 rows.
+  tree->SetDraftTree(std::array<int32_t, 5>{11, 15, 12, 13, 14}, std::array<int32_t, 6>{-1, 0, 0, 0, 1, 3},
+                     std::array<int32_t, 6>{0, 1, 1, 1, 2, 2});
+  engine.executor->SetVerifyRowTokens({12, 30, 30, 14, 7});  // the tree's root and three nodes, then the peer
+  ASSERT_EQ(engine.engine->Run(events), 3u);
+  EXPECT_EQ(events[0].token, 12);
+  EXPECT_EQ(events[1].token, 14);
+  EXPECT_EQ(events[2].request, peer);
+  EXPECT_EQ(events[2].token, 7);
+  ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->tree_commits[0].step_tokens, 4u);
+  EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 3}));
 }
 
 TEST_F(EngineRunTest, SpeculativeRunKeepsAcceptedPrefixAndEmitsAllTokens) {

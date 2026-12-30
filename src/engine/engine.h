@@ -391,6 +391,10 @@ struct Engine : std::enable_shared_from_this<Engine>,
   std::vector<std::vector<TargetTokenSelection>> dflash2_draft_distributions_;
   std::vector<Dflash2Lattice> dflash2_lattices_;
   std::vector<size_t> dflash2_draft_widths_;
+  std::vector<float> dflash2_step_confidence_;
+  // Multi-request speculation limits (config.h Dflash2::max_drafting_requests / max_verify_rows; 0: none).
+  int dflash2_max_drafting_requests_{};
+  int dflash2_max_verify_rows_{};
   // Adaptive UBTree size (Config::Model::Dflash2::adaptive_tree_budget): ORTGENAI_UBTREE_ADAPTIVE=0 disables it, and
   // ORTGENAI_UBTREE_ADAPTIVE_MARGIN overrides the margin by which the full tree must out-earn its cost.
   bool dflash2_adaptive_tree_enabled_{true};

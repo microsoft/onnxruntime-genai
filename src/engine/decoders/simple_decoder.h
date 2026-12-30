@@ -54,6 +54,9 @@ struct SimpleDecoder : public Decoder {
   std::shared_ptr<ElasticKvMoeCoordinator> elastic_coordinator_;
   std::unordered_map<int, uint32_t> captured_graph_runs_;
   bool target_warmup_reported_{false};
+  // Dflash2ConcurrencyLimits: the verify width a capped multi-request step steadily runs is graph-captured.
+  int dflash2_max_drafting_requests_{};
+  int dflash2_max_verify_rows_{};
 };
 
 }  // namespace Generators

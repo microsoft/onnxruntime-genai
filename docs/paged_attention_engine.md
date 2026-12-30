@@ -2573,38 +2573,95 @@ named by `model.dflash2.main_aux_hidden_states` or `model.dspark.main_aux_hidden
 appear in one configuration. DFlash 2 uses `block_size - 1` draft rows because its first row is an
 anchor; DSpark predicts from all `block_size` rows.
 
-For a single greedy Engine request whose next proposal may use all seven configured draft
-tokens, adaptive drafting selects two, four, or seven proposals; DFlash 2 additionally
-requires `selector_top_k >= 8`. Requests limited to fewer drafts, sampled requests
-(including `sampled_proposal: "greedy_path"`), and batches keep the full-width proposal.
+For a single Engine request whose next proposal may use every configured draft token, adaptive
+drafting cuts the proposal to one of three widths by the drafter's per-step confidence and the
+measured cost of each verification width: two, four, or seven of seven drafts, or three, seven,
+or fifteen of fifteen drafts (four-, eight-, and sixteen-row verification; on H200 eight rows cost
+about 1.3 ms less per round than sixteen). DFlash 2 additionally requires `selector_top_k >= 8`.
+Greedy requests adapt both geometries. Sampled requests adapt fifteen-draft blocks of the default
+`sampled_proposal: "lattice"`. Their width comes from the confidences along the lattice's greedy walk
+and is fixed before any candidate is sampled. A width that read the sampled path would keep a draft
+depending on its own value and bias the verified distribution. Other sampled requests (including
+`"greedy_path"`), requests limited to fewer drafts, and batches keep the full-width proposal.
 The Engine opts each proposal in explicitly, so other block-drafter hosts, such as the
-Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
-The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
-graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
-before process startup to disable the respective controller. DFlash 2 confidence calibration
-uses exponent 1.25 below 16K context and 1.0 at or above 16K; `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`
-overrides the exponent at every context length. If the override cannot be read, DFlash 2
-uses the default exponents and attempts to emit one warning per process when warning logging
-is enabled. The Engine whose adaptive proposal observed the failure logs it at the end of
-`Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
-never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all
-of the step's events, the warning waits for the later `Run` that drains the last queued event.
-While the callback runs, a `Run` on the Engine that is logging the warning is rejected. The
-guard is per Engine, so the callback can still run a different Engine.
-Callback log streams are isolated per thread, but callbacks can run concurrently on different
-Engine threads. Synchronize any shared state used by the callback, and configure logging before
-starting those threads.
-DFlash 2 keeps separate online verification costs for each width below and at or above 16K,
-using the same context length as confidence calibration: processed tokens plus the anchor,
-before any drafted rows. Unseen widths use the priors, scaled only by a measured width in
-the same context class. A timing sample covers an untruncated, single-request adaptive
-verification and its next adaptive proposal after the target step commits. The Engine
-excludes steps crossing 16K and the eager warmup and capture runs for each target or drafter
-CUDA graph ID. Backend prewarm calls do not record Engine timing samples. DSpark keeps its
-existing context-independent calibration and shared per-width cost estimates. Sampled and
-batched partial steps do not gain adaptive-bucket graph eligibility merely because the model
-enables it. The Engine's `dflash2_adaptive_width_{2,4,7}` counters count published DFlash 2
-choices, separately from timing samples.
+Nemotron Bolt and Qwen3.8 graph executors, always receive all of their drafts. The corresponding
+target verification buckets can reuse CUDA graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or
+`ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0` before process startup to disable the respective controller, or
+`ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_DRAFT=0` to keep sampled requests at full width. DFlash 2
+confidence calibration uses exponent 1.25 below 16K context and 1.0 at or above 16K;
+`ORTGENAI_DFLASH2_ADAPTIVE_GAMMA` overrides the exponent at every context length, and
+`ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_GAMMA` overrides it for sampled requests. If the override cannot
+be read, DFlash 2 uses the default exponents and attempts to emit one warning per process when
+warning logging is enabled. The Engine whose adaptive proposal observed the failure logs it at the
+end of `Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
+never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all of
+the step's events, the warning waits for the later `Run` that drains the last queued event. While
+the callback runs, a `Run` on the Engine that is logging the warning is rejected. The guard is per
+Engine, so the callback can still run a different Engine. Callback log streams are isolated per
+thread, but callbacks can run concurrently on different Engine threads. Synchronize any shared state
+used by the callback, and configure logging before starting those threads. DFlash 2 keeps separate
+online verification costs for each width below and at or above 16K, using the same context length as
+confidence calibration: processed tokens plus the anchor, before any drafted rows. Unseen widths use
+the priors, scaled only by a measured width in the same context class. A timing sample covers an
+untruncated, single-request adaptive verification and its next adaptive proposal after the target
+step commits. The Engine excludes budget-truncated tails, steps crossing 16K and the eager warmup
+and capture runs for each target or drafter CUDA graph ID, which would otherwise price their width
+out for good. Backend prewarm calls do not record Engine timing samples. DSpark keeps its existing
+context-independent calibration and shared per-width cost estimates. Batched partial steps do not
+gain adaptive-bucket graph eligibility merely because the model enables it. The Engine's
+`dflash2_adaptive_width_{2,3,4,7,15}` counters count published DFlash 2 choices, separately from
+timing samples.
+
+Concurrent requests can bound their speculation with `model.dflash2.max_drafting_requests` and
+`model.dflash2.max_verify_rows` (0, the default, means no limit; the environment variables
+`ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS` and `ORTGENAI_DFLASH2_MAX_VERIFY_ROWS` override them). A
+step with more decoding requests than `max_drafting_requests` drafts nothing, and otherwise each
+request drafts at most `max_verify_rows / requests - 1` tokens. That keeps a step's target
+projections in the short-row GEMV range rather than a full GEMM. The capped verification width is
+the steady width of its batch size, so it is graph-captured. The Engine applies the limits when it
+drafts, for the requests of the step that just finished, and the scheduler applies them again to the
+batch it selects for the next step, before it assigns the token budget and reserves cache blocks.
+Those batches can differ: a request deferred for capacity keeps its proposal while another one
+drafts alone. The scheduler then cuts each proposal to the cap of the new batch (a chain to its first
+tokens, a tree to its shallowest nodes) and offers the freed tokens to prompt chunks. The limits only
+remove drafts and never defer a request. Every decoding request verifies its anchor row, so a step
+with more than `max_verify_rows` decoding requests runs one row per request and exceeds
+`max_verify_rows` by those rows alone. Both limits also bound draft trees
+(`tree_budget > 0`): a tree request verifies at most `max_verify_rows / requests - 1` nodes, where
+it would otherwise verify its full tree. Muse Glimmer DFlash 2 trees on H200 at 2 / 4 / 8 / 16
+requests: 590 / 762 / 1,049 / 1,573 tok/s with the limits, 553 / 723 / 859 / 895 without. The drafter still ingests every
+request's context while no request drafts. With `model.dflash2.context_only_steps` (environment
+override `ORTGENAI_DFLASH2_CONTEXT_ONLY_STEPS`), such a step runs the drafter on the context rows
+alone. Without it, the step borrows one request's 16-row query block, whose output it then drops.
+A context-only step's block-row path (attention output, MLP, head, selector) runs on zero rows, so
+the drafter graph's ops must accept zero block rows. ONNX Runtime's `VarlenCausalConvWithState`
+does so from the empty-batch change onward. Graphs with a `q_row_map` or `anchor_row_index` input,
+and fixed single-request drafters, keep the borrowed block.
+
+A drafting request costs a whole query block however few of its drafts the step verifies. So a
+draft limit of one token per request loses to no drafting once context-only steps are available.
+On H200 with Muse Glimmer (conversation, structured-output and prose prompts, `max_verify_rows` 16):
+- 6 requests: 755 tok/s with one draft each, 818 without drafting.
+- 8 requests: 956 vs. 1,051.
+
+The builder therefore writes `max_drafting_requests: 5` with `context_only_steps: true`.
+
+A drafter that steps aside still costs its context-only pass, so that drafting can resume when requests
+finish. Steady decoding on H200 (ONNX Runtime main, `max_drafting_requests` 5), for one Muse Glimmer
+package with and without its drafter, as the mean of four pairs of runs on a GPU without other processes:
+
+| Decoding requests | With the drafter | Without | Remaining cost (range of the pairs) |
+|---:|---:|---:|---:|
+| 6 | 6.13 ms, 980 tok/s | 5.81 ms, 1,034 tok/s | 0.32 ms (0.26 to 0.38), 5% of the step |
+| 8 | 6.29 ms, 1,273 tok/s | 5.96 ms, 1,342 tok/s | 0.32 ms (0.26 to 0.40), 5% |
+| 16 | 7.65 ms, 2,097 tok/s | 7.15 ms, 2,239 tok/s | 0.50 ms (0.40 to 0.60), 7% |
+
+Most of it is the drafter graph, which projects the auxiliary hidden states and runs the K/V projection
+and an attention kernel in each drafter layer. The rest is the second graph launch and the copy of the
+context rows. A deployment that always serves more than
+`max_drafting_requests` requests avoids the whole cost with an empty `model.dflash2.filename` in
+`genai_config.json` or in a config overlay (a runtime profile cannot set an empty one). The step then
+takes as long as with a package built without a drafter.
 
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only
