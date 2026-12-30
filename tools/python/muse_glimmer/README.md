@@ -143,6 +143,6 @@ for packages derived from the same `--dflash2` package with `build_ubtree_packag
   DFlash 2 tree at 2 / 4 / 8 / 16 requests: 590 / 762 / 1,049 / 1,573 tok/s, against 553 / 723 / 859 / 895 when
   every request verifies its full tree.
 - Above 5 requests nobody drafts, but the drafter still reads every request's context so that drafting can resume.
-  That costs about 6% of a decode step: 6.26 ms instead of 5.90 ms at 8 requests and 7.57 ms instead of 7.11 ms at 16
+  That costs 5% to 7% of a decode step: 6.29 ms instead of 5.96 ms at 8 requests and 7.65 ms instead of 7.15 ms at 16
   (the same package with and without its drafter, ONNX Runtime main). A deployment that always serves more requests than
   that should turn the drafter off with an empty `model.dflash2.filename` in `genai_config.json`.

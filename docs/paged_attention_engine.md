@@ -2648,17 +2648,17 @@ The builder therefore writes `max_drafting_requests: 5` with `context_only_steps
 
 A drafter that steps aside still costs its context-only pass, so that drafting can resume when requests
 finish. Steady decoding on H200 (ONNX Runtime main, `max_drafting_requests` 5), for one Muse Glimmer
-package with and without its drafter:
+package with and without its drafter, as the mean of four pairs of runs on a GPU without other processes:
 
-| Decoding requests | With the drafter | Without | Remaining cost |
+| Decoding requests | With the drafter | Without | Remaining cost (range of the pairs) |
 |---:|---:|---:|---:|
-| 6 | 6.08 ms, 987 tok/s | 5.74 ms, 1,046 tok/s | 0.34 ms (6.0% of the step) |
-| 8 | 6.26 ms, 1,279 tok/s | 5.90 ms, 1,356 tok/s | 0.36 ms (6.1%) |
-| 16 | 7.57 ms, 2,114 tok/s | 7.11 ms, 2,250 tok/s | 0.46 ms (6.4%) |
+| 6 | 6.13 ms, 980 tok/s | 5.81 ms, 1,034 tok/s | 0.32 ms (0.26 to 0.38), 5% of the step |
+| 8 | 6.29 ms, 1,273 tok/s | 5.96 ms, 1,342 tok/s | 0.32 ms (0.26 to 0.40), 5% |
+| 16 | 7.65 ms, 2,097 tok/s | 7.15 ms, 2,239 tok/s | 0.50 ms (0.40 to 0.60), 7% |
 
-At 8 requests the drafter graph takes 0.29 ms of that on the GPU: it projects the auxiliary hidden
-states and runs the K/V projection and an attention kernel in each drafter layer. The rest is the second
-graph launch and the copy of the context rows. A deployment that always serves more than
+Most of it is the drafter graph, which projects the auxiliary hidden states and runs the K/V projection
+and an attention kernel in each drafter layer. The rest is the second graph launch and the copy of the
+context rows. A deployment that always serves more than
 `max_drafting_requests` requests avoids the whole cost with an empty `model.dflash2.filename` in
 `genai_config.json` or in a config overlay (a runtime profile cannot set an empty one). The step then
 takes as long as with a package built without a drafter.
