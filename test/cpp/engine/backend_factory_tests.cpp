@@ -523,6 +523,7 @@ TEST(EngineBackendFactoryTest, StaticMaxRequestLengthIsClampedToModelContextLeng
                std::runtime_error);
 }
 
+#if USE_CUDA
 TEST(CudaInitSessionOptionsTest, ForwardsTheDeviceAndTheGrowthOfTheArena) {
   auto* device = GetDeviceInterface(DeviceType::CUDA);
   if (!device) {
@@ -536,6 +537,7 @@ TEST(CudaInitSessionOptionsTest, ForwardsTheDeviceAndTheGrowthOfTheArena) {
       {"device_id", "0"}, {"max_power_of_two_extend_bytes", "134217728"}, {"arena_extend_strategy", "kNextPowerOfTwo"}};
   EXPECT_EQ(init_options.options, expected);
 }
+#endif
 
 }  // namespace
 }  // namespace Generators::test
