@@ -52,6 +52,8 @@ examples/csharp/ModelChat/models
 !test/models/mistral3/*
 !test/models/multimodal-decoder-no-input-ids/*
 !test/models/multimodal-decoder-with-input-ids/*
+!/test/models/nemotron-omni/
+!test/models/nemotron-omni/*
 !test/models/phi3-v/*
 !test/models/pipeline-model/*.json
 !test/models/qwen2-5-vl/*
