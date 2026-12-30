@@ -3750,6 +3750,66 @@ TEST(CAPITests, TokenId_FromConfig) {
   std::filesystem::remove_all(temp_dir);
 }
 
+// NPU packages converted by Olive rename the model type to "decoder-pipeline", which hides the
+// qwen2/qwen3/phi3 type that the fallback map relies on. The tool-call markers must then come
+// from the package's own vocabulary.
+TEST(CAPITests, TokenId_DecoderPipelineFromVocabulary) {
+  // qwen2-5-vl has <tool_call> and </tool_call> in its vocabulary but no IDs in its config.
+  // Its own model type is not in the fallback map, so the vocabulary is not consulted.
+  auto config = OgaConfig::Create(MODEL_PATH "qwen2-5-vl");
+  EXPECT_THROW(OgaTokenizer::Create(*config)->GetBotTokenId(), std::runtime_error);
+
+  config->Overlay(R"({"model": {"type": "decoder-pipeline"}})");
+  auto tokenizer = OgaTokenizer::Create(*config);
+  EXPECT_EQ(tokenizer->GetBotTokenId(), 151657);
+  EXPECT_EQ(tokenizer->GetEotTokenId(), 151658);
+}
+
+TEST(CAPITests, TokenId_DecoderPipelineWithoutMarkers) {
+  // pipeline-model is a decoder-pipeline package whose vocabulary has no tool-call markers.
+  auto tokenizer = OgaTokenizer::Create(MODEL_PATH "pipeline-model");
+  EXPECT_THROW(tokenizer->GetBotTokenId(), std::runtime_error);
+  EXPECT_THROW(tokenizer->GetEotTokenId(), std::runtime_error);
+}
+
+TEST(CAPITests, TokenId_DecoderPipelineIgnoresPartialMatches) {
+  struct ScopedDir {
+    std::filesystem::path path;
+    ~ScopedDir() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+
+  // pipeline-model plus added tokens that are prefixes of the markers. A prefix must not be
+  // reported as the marker.
+  ScopedDir pkg{std::filesystem::temp_directory_path() / "oga_test_pipeline_partial_markers"};
+  std::error_code ec;
+  std::filesystem::remove_all(pkg.path, ec);
+  std::filesystem::copy(MODEL_PATH "pipeline-model", pkg.path);
+
+  const auto tokenizer_json = pkg.path / "tokenizer.json";
+  std::string json;
+  {
+    std::ifstream in(tokenizer_json, std::ios::binary);
+    json.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  const std::string anchor = "\"added_tokens\": [";
+  const auto pos = json.find(anchor);
+  ASSERT_NE(pos, std::string::npos);
+  json.insert(pos + anchor.size(),
+              R"({"id": 50295, "content": "<tool", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},)"
+              R"({"id": 50296, "content": "</", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},)");
+  {
+    std::ofstream out(tokenizer_json, std::ios::binary | std::ios::trunc);
+    out << json;
+  }
+
+  auto tokenizer = OgaTokenizer::Create(pkg.path.string().c_str());
+  EXPECT_THROW(tokenizer->GetBotTokenId(), std::runtime_error);
+  EXPECT_THROW(tokenizer->GetEotTokenId(), std::runtime_error);
+}
+
 // Regression test for MSRC: malformed audio buffers smaller than the minimum valid
 // audio header size must be rejected with an error, not cause a crash.
 TEST(CAPITests, LoadAudiosFromBuffersRejectsEmptyBuffer) {

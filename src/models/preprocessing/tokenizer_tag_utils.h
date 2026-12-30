@@ -15,9 +15,10 @@ struct Tokenizer;
 // Foundry Local backward compatibility with older model packages that predate
 // these config fields.
 //
-// Returns the resolved token ID if found in the fallback map and tokenizer vocabulary,
-// or std::nullopt if the model type/tag name is not in the map or the token string
-// doesn't resolve in the vocabulary.
+// Returns the hardcoded token ID when the model type and tag are in the fallback map.
+// "decoder-pipeline" packages (for example NPU models converted by Olive) no longer carry
+// their original model type, so for them the tool-call markers (bot/eot) are looked up in
+// the tokenizer vocabulary instead. Returns std::nullopt otherwise.
 std::optional<int32_t> ResolveFallbackTokenId(const std::string& model_type,
                                               const std::string& tag_name,
                                               const Tokenizer& tokenizer);
