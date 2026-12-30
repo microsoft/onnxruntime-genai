@@ -62,7 +62,6 @@ struct PosTestModel final : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const override {
     throw std::runtime_error("The preprocessing fixture has no synthesis model.");
   }
-
 };
 
 std::shared_ptr<PosTestModel> MakeModel(std::string_view locale = "en-US") {
@@ -92,7 +91,10 @@ std::vector<int64_t> ReferenceIds(const std::string& phonemes, const Json& vocab
   std::vector<int64_t> result{0};
   for (size_t offset = 0; offset < phonemes.size();) {
     const auto lead = static_cast<unsigned char>(phonemes[offset]);
-    const size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+    const size_t length = lead < 0x80   ? 1
+                          : lead < 0xE0 ? 2
+                          : lead < 0xF0 ? 3
+                                        : 4;
     const auto symbol = phonemes.substr(offset, length);
     if (vocab.contains(symbol)) result.push_back(vocab.at(symbol).get<int64_t>());
     offset += length;
