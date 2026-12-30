@@ -576,6 +576,9 @@ struct Config {
       // Compact per-token state transitions a forward captures so a partial accept can be replayed
       // without rerunning the model. 0 means the model does not export the state-update bindings.
       int state_update_capacity{};
+      // True only when the exported selected-logits decoder graph is verified to accept zero rows
+      // on `logits_indices` without altering state/KV updates or failing shape checks.
+      bool allow_zero_selected_logits{false};
 
       // Hybrid SSM+Attention (LFM2) parameters
       std::vector<std::string> layer_types;  // Per-layer type: "conv", "full_attention" or "sliding_attention"
@@ -613,7 +616,8 @@ struct Config {
           SideFormat v;
         };
         struct Format {
-          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|...) or shorthand (int8|fp8|bf16|...)
+          // preset (int8_g64|fp8_token_head|nvfp4_g16|k8v4|k4v4_cptc|k4v2_cptc|k2v2_cptc|fp8_tensor), shorthand
+          // (int8|fp8|bf16|...), or a pair spec "k=<spec>|v=<spec>"
           std::string preset;
           SideFormat k;
           SideFormat v;
@@ -641,7 +645,7 @@ struct Config {
         Indexer,
       };
 
-      static constexpr int MaxStateUpdateCapacity = 8;
+      static constexpr int MaxStateUpdateCapacity = 32;
 
       struct StateUpdate {
         int capacity{};
@@ -700,6 +704,11 @@ struct Config {
         std::string past_indexer_state_lengths_names;
         std::string state_update_capture_count{Defaults::StateUpdateCaptureCountName};  // Per-sequence capture count
         std::string state_update_active{Defaults::StateUpdateActiveName};               // Capture enable flag
+        // Deferred state updates (optional): per-sequence pending transition count, plus per-layer
+        // inputs that feed back the previous step's captured conv values / recurrent capsules.
+        std::string state_update_pending_count;
+        std::string past_state_update_conv_value_names;
+        std::string past_state_update_recurrent_capsule_names;
 
         // Last hidden-state input (e.g. the MTP head consumes the main model's hidden state).
         // Empty unless the model graph takes a hidden_states input.
@@ -715,6 +724,7 @@ struct Config {
 
         // Parakeet TDT decoder (prediction network) extra inputs
         std::string targets_length;
+        std::string tree_parent_ids;
       } inputs;
 
       struct Outputs {
@@ -927,6 +937,7 @@ struct Config {
     struct Dflash2 {
       std::string filename;  // e.g. "dflash2.onnx"
       bool is_dspark{};      // True when parsed from the model.dspark alias.
+      bool is_ubtree{};      // True when parsed from the model.ubtree alias or tree_budget > 0.
       std::optional<bool> configured_alias_is_dspark;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
@@ -937,10 +948,24 @@ struct Config {
       int num_key_value_heads{};
       int head_size{};
       int block_size{};        // Query rows per request.
-      int num_draft_tokens{};  // DFlash 2: block_size - 1; DSpark: block_size.
+      int num_draft_tokens{};  // DFlash 2 / UBTree: block_size - 1; DSpark: block_size.
       int selector_top_k{};
       int mask_token_id{};
       int sliding_window{-1};
+      int tree_budget{0};               // Non-root UBTree verification nodes (0 = linear lattice walk).
+      int tree_budget_multibatch{0};    // Optional smaller tree_budget when active batch > 1.
+      int tree_budget_long_context{0};  // Optional tree_budget cap at long context (>= 16K); 0 = auto.
+      int supertree_width{12};          // UBTree beam width per depth.
+      float tree_depth_bonus{0.0f};     // Non-positive UBTree depth bonus.
+      float tree_temperature{1.0f};     // Divides the edge scores that rank UBTree paths (> 1 widens the tree).
+      // A sampled UBTree node's last child is drawn from the tail of its row at the turn's temperature times this.
+      float tree_tail_temperature{1.0f};
+      // Adaptive UBTree size (0 = off): a single request verifies its tree_budget-node tree only when the drafter
+      // expects it to yield more tokens per round than its best adaptive_tree_budget nodes by more than
+      // adaptive_tree_cost_ratio (> 0), the round cost of the full tree relative to the smaller one, times a margin;
+      // otherwise the smaller tree.
+      int adaptive_tree_budget{0};
+      float adaptive_tree_cost_ratio{0.0f};
       // How a sampled (non-greedy) turn drafts. Greedy turns always walk the lattice greedily.
       enum class SampledProposal {
         None,         // Sampled turns decode without block drafts.
@@ -953,6 +978,20 @@ struct Config {
       float sampling_temperature{0.1f};
       float sampling_top_p{0.95f};
       float sampling_min_p{0.3f};
+      // Multi-request speculation (0: no limit). Above max_drafting_requests decoding requests a step drafts nothing:
+      // every request verifies one row, and no request's query block runs through the drafter (with
+      // context_only_steps; otherwise one borrowed block does). max_verify_rows caps the rows a step verifies over all
+      // of its requests: each request drafts at most max_verify_rows / requests - 1 tokens, so a step's projections
+      // stay in the short GEMV range instead of a full GEMM. Both limits only remove drafts, also from proposals made
+      // for an earlier batch: a request's anchor row always runs, so more than max_verify_rows decoding requests run one
+      // row each.
+      int max_drafting_requests{};
+      int max_verify_rows{};
+      // A step in which no request drafts runs the drafter on the context rows alone, without a query block: the
+      // drafter cache still ingests every accepted token, but the block rows' attention output, MLP, head and selector
+      // run on zero rows. Needs a drafter graph whose ops accept zero block rows (ONNX Runtime's
+      // VarlenCausalConvWithState with an empty batch); otherwise such a step borrows one request's query block.
+      bool context_only_steps{};
       std::vector<int> aux_hidden_state_layers;
 
       // Name of the main decoder's auxiliary hidden-states output that feeds the drafter.
@@ -1018,6 +1057,9 @@ struct Config {
   } search;
 
   struct Speculative {
+    static constexpr int kMaxDraftTokens = 31;
+    // Standalone draft-model and n-gram strategies verify at most this many drafts per round.
+    static constexpr int kMaxStandaloneDraftTokens = 16;
     // Fixed proposal width when min_adaptive_k is 0. Four conservatively amortizes target
     // verification without excessive draft work; the best value depends on acceptance and EP cost.
     int max_draft_tokens{4};
@@ -1148,6 +1190,7 @@ void SetSearchNumber(Config::Search& search, std::string_view name, double value
 void SetSearchBool(Config::Search& search, std::string_view name, bool value);
 void SetSpeculativeNumber(Config::Speculative& speculative, std::string_view name, double value);
 void SetSpeculativeBool(Config::Speculative& speculative, std::string_view name, bool value);
+void ValidateStandaloneSpeculativeWidths(const Config::Model& model, const Config::Speculative& speculative);
 // Build the decoder-model view used to run model.mtp as an internal session. The projection keeps
 // the main model's device, batching and paged-attention contract, but replaces model-specific
 // decoder state with the single MTP attention layer.
@@ -1186,6 +1229,8 @@ void WarnOnClampedDraftWidth(const Config& config);
 // "CUDAExecutionProvider") to the canonical dispatch-table name; unknown names pass through.
 std::string_view NormalizeProviderName(std::string_view name);
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options);
+// A conservative count of successful runs per annotation to exclude from steady-state timing.
+size_t GraphTimingWarmupRuns(const Config::SessionOptions& session_options);
 // Makes the cuda provider option enable_cuda_graph follow the last ep.cuda.enable_cuda_graph config entry, the value
 // IsGraphCaptureEnabled honors. The provider-bridge CUDA EP reads only the provider option, and only when it is
 // appended. Returns true if an option changed.

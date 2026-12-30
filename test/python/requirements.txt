@@ -9,4 +9,4 @@ sympy
 pytest
 onnx>=1.21.0
 onnx_ir==1.1.0
-transformers==5.23.0
+transformers==5.25.0

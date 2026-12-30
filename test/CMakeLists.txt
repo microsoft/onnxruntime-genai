@@ -156,7 +156,18 @@ if (NOT MSVC)
   target_compile_options(unit_tests PRIVATE "-fvisibility=hidden")
 endif()
 
-add_test(NAME UnitTests COMMAND unit_tests)
+# VitisAIDeviceTests depend on what their process did first (registering the EP library, making the RMM allocator), so
+# each runs in its own process. UnitTests skips them all, so the list below must name every one of them.
+add_test(NAME UnitTests COMMAND unit_tests --gtest_filter=-VitisAIDeviceTests.*)
+foreach(vitisai_device_test LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
+                            MarianRejectsCpuEncoderWithRyzenAIModeDecoder UnregisterAfterModelDestroyed
+                            UnregisterAfterFailedLoad UnregisterWhileModelLoadedIsRefused
+                            UnregisterDuringSetupIsRefused UnregisterBeforeSetupFailsTheLoad
+                            UnregisterWhilePipelineModelLoadedIsRefused PipelineWithRyzenAIModePrimaryOptionsGenerates
+                            UnregisterNotBlockedByClearedProvider)
+  add_test(NAME VitisAIDeviceTests.${vitisai_device_test}
+           COMMAND unit_tests --gtest_filter=VitisAIDeviceTests.${vitisai_device_test})
+endforeach()
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
   add_test(NAME SharedLibraryExports
@@ -392,6 +403,12 @@ target_link_libraries(engine_unit_tests PRIVATE
 # The shared library stages the ORT runtime (and CUDA add-on) next to itself; depend on it so those
 # are present in engine_unit_tests' output directory at run time.
 add_dependencies(engine_unit_tests onnxruntime-genai)
+if(USE_CUDA AND CMAKE_CUDA_COMPILER AND ENABLE_CUDA_KERNEL_TESTS)
+  target_compile_definitions(engine_unit_tests PRIVATE ORTGENAI_TEST_CUDA_GRAPHS=1)
+  target_include_directories(engine_unit_tests PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(engine_unit_tests PRIVATE cudart)
+  set_target_properties(engine_unit_tests PROPERTIES LINKER_LANGUAGE CUDA)
+endif()
 set(CUSTOM_OPS_TEST_LIB_DIR "${CMAKE_CURRENT_BINARY_DIR}/custom_ops_test_libs")
 foreach(custom_ops_test_tag IN ITEMS first second)
   set(custom_ops_test_target "custom_ops_test_${custom_ops_test_tag}")
@@ -468,3 +485,22 @@ endif()
 
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
+
+# Seed the same observation on every platform; Windows cannot set an oversized environment value.
+set(gamma_modes Default Override Seeded)
+if(NOT WIN32)
+  list(APPEND gamma_modes Oversized)
+endif()
+foreach(mode IN LISTS gamma_modes)
+  string(TOLOWER "${mode}" gamma_mode)
+  add_test(NAME DFlash2AdaptiveGamma${mode}
+      COMMAND engine_unit_tests --gtest_brief=0 --gtest_repeat=1 --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
+  set_tests_properties(DFlash2AdaptiveGamma${mode} PROPERTIES
+      LABELS "engine;unit"
+      # Fail fast instead of waiting for the CTest default timeout if a proposal hangs.
+      TIMEOUT 60
+      ENVIRONMENT "ORTGENAI_TEST_DFLASH2_GAMMA_MODE=${gamma_mode}"
+      ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=unset:"
+      FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\];Running 0 tests"
+  )
+endforeach()

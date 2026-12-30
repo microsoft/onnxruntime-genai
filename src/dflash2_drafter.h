@@ -38,8 +38,9 @@ inline bool Dflash2PinsBlockTableWidth(bool capture_enabled, bool windowed, bool
 }
 
 inline bool Dflash2CapturesPinnedStep(bool drafts_wanted, size_t num_ctx_rows, size_t block_size,
-                                      size_t served, bool device_selection) noexcept {
-  return BlockDrafterCapturesPinnedStep(drafts_wanted, num_ctx_rows, block_size, served, device_selection);
+                                      size_t served, bool device_selection, bool padded_batch = false) noexcept {
+  return BlockDrafterCapturesPinnedStep(drafts_wanted, num_ctx_rows, block_size, served, device_selection,
+                                        padded_batch);
 }
 
 inline Tensor& Dflash2StepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
@@ -65,6 +66,11 @@ inline void Dflash2SampleLatticePath(const Dflash2Lattice& lattice, size_t steps
                                      std::vector<int32_t>& tokens,
                                      std::vector<TargetTokenSelection>& distributions) {
   BlockDrafterSampleLatticePath(lattice, steps, temperature, top_k, top_p, rng, tokens, distributions);
+}
+
+inline void Dflash2LatticeGreedyConfidence(const Dflash2Lattice& lattice, size_t steps,
+                                           std::vector<float>& confidence) {
+  BlockDrafterLatticeGreedyConfidence(lattice, steps, confidence);
 }
 
 inline std::unique_ptr<Config> CreateDflash2Config(const Config& config) {

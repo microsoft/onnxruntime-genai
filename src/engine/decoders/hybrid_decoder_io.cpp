@@ -13,10 +13,12 @@ HybridDecoderIO::HybridDecoderIO(std::shared_ptr<DecoderOnly_Model> model,
                                  const ExecutionContext& execution_context,
                                  VarlenGraphBuffers* graph_buffers,
                                  size_t position_planes,
-                                 CpuEmbedding::Workspace* embedding_workspace)
+                                 CpuEmbedding::Workspace* embedding_workspace,
+                                 VarlenDecodeWorkspace* decode_workspace)
     : DecoderIO(model, scheduled_requests, cache_manager),
       varlen_io_{model, scheduled_requests, cache_manager,
-                 &execution_context, graph_buffers, position_planes, embedding_workspace} {
+                 &execution_context, graph_buffers, position_planes,
+                 embedding_workspace, decode_workspace} {
   input_names_ = varlen_io_.input_names_;
   inputs_ = varlen_io_.inputs_;
   output_names_ = varlen_io_.output_names_;
@@ -69,6 +71,8 @@ void HybridDecoderIO::BindFixedState(
   const char* active_name{};
   OrtValue* active{};
   size_t update_capacity{};
+  const char* pending_count_name{};
+  OrtValue* pending_count{};
   for (const auto& binding : execution_context.fixed_state_bindings) {
     if (!binding.input_name || !binding.output_name || !binding.input || !binding.output ||
         !input_names.insert(binding.input_name).second ||
@@ -120,6 +124,45 @@ void HybridDecoderIO::BindFixedState(
                update_capacity != binding.state_update_capacity) {
       throw std::runtime_error(
           "Hybrid fixed state bindings disagree on the shared state_update contract.");
+    }
+
+    if (bool(binding.pending_count_name) != bool(binding.pending_count)) {
+      throw std::runtime_error("Hybrid fixed state contains incomplete pending_count metadata.");
+    }
+    if (binding.pending_count_name) {
+      if (!pending_count_name) {
+        if (!input_names.insert(binding.pending_count_name).second) {
+          throw std::runtime_error(
+              "Hybrid state_update pending_count collides with another decoder input.");
+        }
+        pending_count_name = binding.pending_count_name;
+        pending_count = binding.pending_count;
+        input_names_.push_back(pending_count_name);
+        inputs_.push_back(pending_count);
+      } else if (std::string_view{pending_count_name} != binding.pending_count_name ||
+                 pending_count != binding.pending_count) {
+        throw std::runtime_error(
+            "Hybrid fixed state bindings disagree on the shared pending_count input.");
+      }
+      const auto bind_pending_input = [&](const char* name, OrtValue* value) {
+        if (bool(name) != bool(value)) {
+          throw std::runtime_error("Hybrid fixed state contains an incomplete pending state_update.");
+        }
+        if (!value) {
+          return;
+        }
+        if (!input_names.insert(name).second) {
+          throw std::runtime_error(
+              "Hybrid fixed state contains a duplicate pending state_update input.");
+        }
+        input_names_.push_back(name);
+        inputs_.push_back(value);
+      };
+      bind_pending_input(binding.pending_value_name, binding.pending_value);
+      bind_pending_input(binding.pending_capsule_name, binding.pending_capsule);
+    } else if (pending_count_name || binding.pending_value || binding.pending_capsule) {
+      throw std::runtime_error(
+          "Hybrid fixed state bindings disagree on the shared pending_count input.");
     }
 
     const bool has_update_outputs =

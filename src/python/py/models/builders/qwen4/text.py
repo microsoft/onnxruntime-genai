@@ -183,6 +183,10 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
         extra_options["exclude_embeds"] = not text_only
         extra_options.setdefault("filename", "model.onnx" if text_only else "text.onnx")
         super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
+        if extra_options.get("deferred_state_update", False) and (
+            config.ple_layer_ids or "indexed_attention" in self.layer_types
+        ):
+            raise ValueError("deferred_state_update does not support Qwen4 PLE or indexer state")
         if not hasattr(self, "context_length_attrs"):
             self.context_length_attrs = {"state_window": 0, "state_window_dims": []}
         self.use_cpu_embedding_gather = False
@@ -341,6 +345,8 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             if self.use_paged_attention
             else 0
         )
+        if state_update_capacity > 8 and (self.ple_attrs["layer_ids"] or qsa_layers):
+            raise ValueError("Qwen4 PLE and sparse indexer state_update_capacity must not exceed 8")
         if state_update_capacity and (self.ple_attrs["layer_ids"] or qsa_layers):
             self.context_length_attrs["state_update_capacity"] = state_update_capacity
             self.input_names["state_update.capture_count"] = "state_update_capture_count"

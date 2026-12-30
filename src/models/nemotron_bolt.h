@@ -87,6 +87,7 @@ struct NemotronBoltState : private std::unique_lock<std::mutex>, State {
   void RewindTo(size_t length) override;
   void SetExtraInputs(const std::vector<ExtraInput>& inputs) override;
   void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) override;
+  bool SupportsExplicitPrefillLengths() const override { return params_->BatchBeamSize() == 1; }
   void Prefill(std::span<const int32_t> tokens, PrefixCacheMetrics* cache_events = nullptr);
   int32_t NextToken(size_t public_length);
   SpeculativeStats Stats() const;

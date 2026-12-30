@@ -826,7 +826,7 @@ TEST(NemotronBolt, PublicSpeculativeSetterAllowsZeroOnlyForBolt) {
       EXPECT_THROW(params.SetSpeculativeNumber("max_draft_tokens", 0), std::exception);
       EXPECT_EQ(params.GetSpeculativeNumber("max_draft_tokens"), 7);
     }
-    for (double invalid : {-1.0, 0.5, 17.0}) {
+    for (double invalid : {-1.0, 0.5, static_cast<double>(Config::Speculative::kMaxDraftTokens + 1)}) {
       EXPECT_THROW(params.SetSpeculativeNumber("max_draft_tokens", invalid), std::exception);
     }
   }
@@ -850,7 +850,9 @@ TEST(NemotronBolt, ValidatesTargetOnlyAfterMergingConfiguration) {
     OverlayConfig(config, R"({"speculative":{"max_draft_tokens":-1}})");
     FAIL() << "Negative draft width was accepted";
   } catch (const std::runtime_error& error) {
-    EXPECT_NE(std::string{error.what()}.find("must be between 0 and 16"), std::string::npos);
+    EXPECT_NE(std::string{error.what()}.find(
+                  "must be between 0 and " + std::to_string(Config::Speculative::kMaxDraftTokens)),
+              std::string::npos);
   }
 }
 

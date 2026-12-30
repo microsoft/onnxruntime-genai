@@ -5,12 +5,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
-#include <string_view>
+#include <vector>
 
+#include "../../models/cpu_engram.h"
 #include "../../models/decoder_only.h"
 #include "../../models/utils.h"
 #include "../paged_key_value_cache.h"
@@ -53,100 +55,6 @@ void ValidatePackedHiddenStatesInputShape(
         "The packed hidden_states input shape does not match the scheduled token rows.");
   }
 }
-
-struct CpuEngram {
-  explicit CpuEngram(const DecoderOnly_Model& model)
-      : config{model.config_->model.engram}, session{*model.session_engram_}, pad_id{model.config_->model.decoder.ple_token_pad_id} {
-    const auto history_shape = model.session_info_.GetInputShape(config.inputs.past_tokens);
-    const auto output_shape = model.session_info_.GetOutputShape(config.outputs.embeddings);
-    const auto& decoder_input = model.config_->model.decoder.inputs.engram_embeddings;
-    const auto decoder_shape = model.session_info_.GetInputShape(decoder_input);
-    type = model.session_info_.GetOutputDataType(config.outputs.embeddings);
-    if (model.session_info_.GetInputDataType(config.inputs.input_ids) != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-        model.session_info_.GetInputDataType(config.inputs.past_tokens) != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-        history_shape.size() != 2 || history_shape[1] <= 0 ||
-        output_shape.size() != 3 || output_shape[2] <= 0 ||
-        decoder_shape.size() != 2 || decoder_shape[1] != output_shape[2] ||
-        model.session_info_.GetInputDataType(decoder_input) != type) {
-      throw std::runtime_error("Engine Engram output must match the packed decoder Engram input.");
-    }
-    history_length = history_shape[1];
-    width = output_shape[2];
-    if (model.session_info_.HasInput(config.outputs.present_tokens)) {
-      const auto shape = model.session_info_.GetInputShape(config.outputs.present_tokens);
-      if (model.session_info_.GetInputDataType(config.outputs.present_tokens) != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-          shape.size() != 2 || shape[1] != history_length) {
-        throw std::runtime_error("Engram token history must match the packed decoder history input.");
-      }
-    }
-    run_options = OrtRunOptions::Create();
-    if (config.run_options) {
-      for (const auto& [key, value] : *config.run_options) {
-        run_options->AddConfigEntry(key.c_str(), value.c_str());
-      }
-    }
-  }
-
-  void Run(std::span<const std::shared_ptr<Request>> requests, Tensor& output,
-           CpuEmbedding::Workspace& workspace, Tensor* present_tokens) const {
-    auto bytes = workspace.Prepare(output);
-    auto host = bytes.CpuSpan();
-    const size_t row_bytes = static_cast<size_t>(width) * Ort::SizeOf(type);
-    const auto& cpu_memory = GetDeviceInterface(DeviceType::CPU)->GetAllocator().GetInfo();
-    size_t offset = 0;
-    size_t history_offset = 0;
-    DeviceSpan<int64_t> present_span;
-    if (present_tokens) present_span = present_tokens->GetDeviceSpan<int64_t>();
-    for (const auto& request : requests) {
-      const auto tokens = request->UnprocessedTokensCpu();
-      const auto history = request->TokensCpu();
-      const auto processed = static_cast<size_t>(request->ProcessedSequenceLength());
-      if (processed > history.size() || (offset + tokens.size()) * row_bytes > host.size_bytes()) {
-        throw std::runtime_error("Engine Engram tokens do not match the packed decoder rows.");
-      }
-      auto& ids = workspace.engram_input_ids;
-      auto& past = workspace.engram_past_tokens;
-      ids.assign(tokens.begin(), tokens.end());
-      past.assign(static_cast<size_t>(history_length), pad_id);
-      const size_t count = std::min(past.size(), processed);
-      std::transform(history.begin() + processed - count, history.begin() + processed,
-                     past.end() - count, [](int32_t token) { return static_cast<int64_t>(token); });
-      const std::array<int64_t, 2> ids_shape{1, static_cast<int64_t>(ids.size())};
-      const std::array<int64_t, 2> past_shape{1, history_length};
-      const std::array<int64_t, 3> embeddings_shape{1, static_cast<int64_t>(ids.size()), width};
-      auto ids_tensor = OrtValue::CreateTensor(cpu_memory, ids.data(), ids.size() * sizeof(int64_t),
-                                               ids_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
-      auto past_tensor = OrtValue::CreateTensor(cpu_memory, past.data(), past.size() * sizeof(int64_t),
-                                                past_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
-      // The workspace owns any physical pinning; this is a host tensor, as in CpuEmbedding::Run.
-      auto embeddings = OrtValue::CreateTensor(cpu_memory, host.data() + offset * row_bytes,
-                                               ids.size() * row_bytes, embeddings_shape, type);
-      auto present = present_tokens
-                         ? OrtValue::CreateTensor(cpu_memory, present_span.CpuSpan().data() + history_offset,
-                                                  static_cast<size_t>(history_length) * sizeof(int64_t),
-                                                  past_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
-                         : OrtValue::CreateTensor(GetDeviceInterface(DeviceType::CPU)->GetAllocator(),
-                                                  past_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
-      const char* input_names[]{config.inputs.input_ids.c_str(), config.inputs.past_tokens.c_str()};
-      OrtValue* input_values[]{ids_tensor.get(), past_tensor.get()};
-      const char* output_names[]{config.outputs.embeddings.c_str(), config.outputs.present_tokens.c_str()};
-      OrtValue* output_values[]{embeddings.get(), present.get()};
-      session.Run(run_options.get(), input_names, input_values, 2, output_names, output_values, 2);
-      offset += ids.size();
-      history_offset += static_cast<size_t>(history_length);
-    }
-    if (present_tokens) present_span.CopyCpuToDevice();
-    workspace.Upload();
-  }
-
-  const Config::Model::Engram& config;
-  OrtSession& session;
-  std::unique_ptr<OrtRunOptions> run_options;
-  ONNXTensorElementDataType type{};
-  int64_t width{};
-  int64_t history_length{};
-  int64_t pad_id{};
-};
 
 namespace {
 
@@ -336,6 +244,7 @@ struct GraphBufferPlan {
     kHiddenStatesInput,
     kHiddenStates,
     kAuxHiddenStates,
+    kTreeParentIds,
     kSlotCount,
   };
 
@@ -446,6 +355,10 @@ GraphBufferPlan PlanGraphBuffers(const Model& model, size_t position_planes,
     plan.buffers[GraphBufferPlan::kAuxHiddenStates] = {
         model.session_info_.GetOutputDataType(aux_hidden_states_name), {rows, shape[1]}};
   }
+  const auto& tree_parent_ids_name = model.config_->model.decoder.inputs.tree_parent_ids;
+  if (!tree_parent_ids_name.empty() && model.session_info_.HasInput(tree_parent_ids_name)) {
+    plan.buffers[GraphBufferPlan::kTreeParentIds] = {Ort::TypeToTensorType<int32_t>, {rows}};
+  }
   return plan;
 }
 
@@ -481,7 +394,10 @@ VarlenGraphBuffers::VarlenGraphBuffers(DecoderOnly_Model& model, size_t position
     if (buffer.shape.empty()) {
       return nullptr;
     }
-    auto tensor = std::make_unique<Tensor>(model.p_device_inputs_, buffer.type);
+    auto* device = slot == GraphBufferPlan::kLogits
+                       ? model.p_device_logits_
+                       : model.p_device_inputs_;
+    auto tensor = std::make_unique<Tensor>(device, buffer.type);
     tensor->CreateTensor(buffer.shape, /*make_static=*/true);
     return tensor;
   };
@@ -499,6 +415,7 @@ VarlenGraphBuffers::VarlenGraphBuffers(DecoderOnly_Model& model, size_t position
   hidden_states_input = make(GraphBufferPlan::kHiddenStatesInput);
   hidden_states = make(GraphBufferPlan::kHiddenStates);
   aux_hidden_states = make(GraphBufferPlan::kAuxHiddenStates);
+  tree_parent_ids = make(GraphBufferPlan::kTreeParentIds);
 }
 
 std::optional<GraphAnnotationIds::Key> DecodeGraphKey(size_t batch_size, size_t tokens_per_request,
@@ -524,13 +441,63 @@ std::optional<GraphAnnotationIds::Key> DecodeGraphKey(size_t batch_size, size_t 
                                  static_cast<size_t>(indexshare_decode), extra_binding_layout_key};
 }
 
+Tensor* VarlenDecodeWorkspace::AcquireSlot(std::unique_ptr<Tensor>& slot,
+                                           size_t& capacity_bytes,
+                                           DeviceInterface* device,
+                                           ONNXTensorElementDataType type,
+                                           std::span<const int64_t> shape,
+                                           size_t max_reusable_bytes) {
+  if (!device || device->GetType() != DeviceType::CPU) {
+    return nullptr;
+  }
+  const size_t elem_size = Ort::SizeOf(type);
+  const size_t elem_count = ElementCountFromShape(shape);
+  if (elem_size == 0 || elem_count == 0 || elem_count > max_reusable_bytes / elem_size) {
+    return nullptr;
+  }
+  const size_t needed = elem_size * elem_count;
+  if (!slot || slot->GetType() != type || needed > capacity_bytes) {
+    auto replacement = std::make_unique<Tensor>(device, type);
+    replacement->CreateTensor(shape, /*make_static=*/true, needed);
+    slot = std::move(replacement);
+    capacity_bytes = needed;
+  } else {
+    slot->CreateTensor(shape, /*make_static=*/true);
+  }
+  return slot.get();
+}
+
+Tensor* VarlenDecodeWorkspace::AcquireLogits(DeviceInterface* device,
+                                             ONNXTensorElementDataType type,
+                                             std::span<const int64_t> shape) {
+  constexpr size_t kMaxReusableLogitsBytes = 32u * 1024u * 1024u;
+  return AcquireSlot(logits_, logits_capacity_bytes_, device, type, shape, kMaxReusableLogitsBytes);
+}
+
+Tensor* VarlenDecodeWorkspace::AcquireHiddenStates(DeviceInterface* device,
+                                                   ONNXTensorElementDataType type,
+                                                   std::span<const int64_t> shape) {
+  constexpr size_t kMaxReusableHiddenBytes = 8u * 1024u * 1024u;
+  return AcquireSlot(hidden_states_, hidden_capacity_bytes_, device, type, shape,
+                     kMaxReusableHiddenBytes);
+}
+
+Tensor* VarlenDecodeWorkspace::AcquireAuxHiddenStates(DeviceInterface* device,
+                                                      ONNXTensorElementDataType type,
+                                                      std::span<const int64_t> shape) {
+  constexpr size_t kMaxReusableAuxBytes = 8u * 1024u * 1024u;
+  return AcquireSlot(aux_hidden_states_, aux_capacity_bytes_, device, type, shape,
+                     kMaxReusableAuxBytes);
+}
+
 VarlenDecoderIO::VarlenDecoderIO(std::shared_ptr<DecoderOnly_Model> model,
                                  ScheduledRequests& scheduled_requests,
                                  std::shared_ptr<CacheManager> cache_manager,
                                  const ExecutionContext* execution_context,
                                  VarlenGraphBuffers* graph_buffers,
                                  size_t position_planes,
-                                 CpuEmbedding::Workspace* embedding_workspace)
+                                 CpuEmbedding::Workspace* embedding_workspace,
+                                 VarlenDecodeWorkspace* decode_workspace)
     : DecoderIO(model, scheduled_requests, cache_manager),
       graph_buffers_{graph_buffers},
       plan_{execution_context ? execution_context->plan : nullptr},
@@ -540,12 +507,14 @@ VarlenDecoderIO::VarlenDecoderIO(std::shared_ptr<DecoderOnly_Model> model,
       hidden_states_input_{
           execution_context ? execution_context->hidden_states_input : nullptr},
       position_planes_{position_planes},
-      embedding_workspace_{embedding_workspace ? embedding_workspace : &local_embedding_workspace_} {
+      embedding_workspace_{embedding_workspace ? embedding_workspace : &local_embedding_workspace_},
+      decode_workspace_{decode_workspace} {
   logits_are_per_token_ = DecoderLogitsArePerToken(*model);
   logits_are_selected_ = DecoderLogitsAreSelected(*model);
 
   PrepareInputIds(model, scheduled_requests);
   PreparePositionIds(model, scheduled_requests);
+  PrepareTreeParentIds(model, scheduled_requests);
   PrepareRotaryPositionIds(model, scheduled_requests);
   PrepareAttentionMetadata(model, scheduled_requests);
   PrepareHiddenStatesInput(model, scheduled_requests);
@@ -654,11 +623,8 @@ void VarlenDecoderIO::PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, 
     if (device_input_ids.size() != num_tokens) {
       throw std::runtime_error("Packed device input IDs do not match the step token count.");
     }
-    if (!model->p_device_inputs_->Cast(
-            device_input_ids.Span().data(), device_span.Span().data(),
-            Ort::TypeToTensorType<int32_t>, Ort::TypeToTensorType<int64_t>, num_tokens)) {
-      throw std::runtime_error("The model device cannot cast packed input IDs to int64.");
-    }
+    CastOrThrow(*model->p_device_inputs_, device_input_ids.Span().data(), device_span.Span().data(),
+                Ort::TypeToTensorType<int32_t>, Ort::TypeToTensorType<int64_t>, num_tokens);
   }
 
   for (size_t i = 0, running_length = 0; i < scheduled_requests.size(); ++i) {
@@ -701,12 +667,17 @@ void VarlenDecoderIO::PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, 
   cumulative_sequence_lengths_span.CopyCpuToDevice();
   sequence_lengths_span.CopyCpuToDevice();
 
-  if (model->cpu_embedding_ || model->session_engram_) {
+  const bool has_engram = !model->config_->model.engram.filename.empty();
+  if (model->cpu_embedding_ || has_engram) {
     if (!device_input_ids.empty()) {
       device_span.CopyDeviceToCpu();
     }
-    if (model->session_engram_) {
-      std::call_once(model->cpu_engram_init_, [&] { model->cpu_engram_ = std::make_shared<CpuEngram>(*model); });
+    if (has_engram) {
+      std::call_once(model->cpu_engram_init_, [&] {
+        if (!model->cpu_engram_) {
+          model->cpu_engram_ = std::make_shared<CpuEngram>(*model);
+        }
+      });
     }
     const auto* engram = model->cpu_engram_.get();
     if (model->cpu_embedding_) {
@@ -747,7 +718,14 @@ void VarlenDecoderIO::PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, 
                                  ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                                  {static_cast<int64_t>(scheduled_requests.size()), engram->history_length});
       }
-      engram->Run(scheduled_requests.Requests(), *embeddings, *embedding_workspace_, present_tokens);
+      std::vector<EngramRequestView> engram_requests;
+      engram_requests.reserve(scheduled_requests.size());
+      for (const auto& request : scheduled_requests) {
+        engram_requests.push_back({request->UnprocessedTokensCpu(),
+                                   request->TokensCpu(),
+                                   static_cast<int64_t>(request->ProcessedSequenceLength())});
+      }
+      engram->Run(engram_requests, *embeddings, *embedding_workspace_, present_tokens);
       if (present_tokens) {
         input_names_.push_back(name.c_str());
         inputs_.push_back(present_tokens->GetOrtTensor());
@@ -831,7 +809,27 @@ void VarlenDecoderIO::PreparePositionIds(
       }
     }
     const int64_t first_position = request->ProcessedSequenceLength();
-    if (request->Media().empty()) {
+    if (token_count > 1 && request->HasDraftTree()) {
+      const auto depths = request->DraftTreeDepths();
+      if (depths.size() < token_count) {
+        throw std::logic_error("Draft tree depths do not cover scheduled token count.");
+      }
+      // Each node sits at logical index first_position + depth; map it like the linear path so a
+      // request with media keeps its rotary position offset.
+      for (size_t token = 0; token < token_count; ++token) {
+        const int64_t logical = first_position + depths[token];
+        if (request->Media().empty()) {
+          for (size_t plane = 0; plane < position_planes_; ++plane) {
+            position_cpu[plane * num_tokens + packed_offset + token] = logical;
+          }
+        } else {
+          const auto positions = request->Position(static_cast<size_t>(logical));
+          for (size_t plane = 0; plane < position_planes_; ++plane) {
+            position_cpu[plane * num_tokens + packed_offset + token] = positions[plane];
+          }
+        }
+      }
+    } else if (request->Media().empty()) {
       for (size_t plane = 0; plane < position_planes_; ++plane) {
         std::iota(position_cpu.begin() + plane * num_tokens + packed_offset,
                   position_cpu.begin() + plane * num_tokens + packed_offset + token_count, first_position);
@@ -851,6 +849,61 @@ void VarlenDecoderIO::PreparePositionIds(
   input_names_.push_back(position_ids_name.c_str());
   inputs_.push_back(position_ids_tensor->GetOrtTensor());
   if (owned_position_ids) owned_inputs_.push_back(std::move(owned_position_ids));
+}
+
+void VarlenDecoderIO::PrepareTreeParentIds(
+    std::shared_ptr<DecoderOnly_Model> model,
+    ScheduledRequests& scheduled_requests) {
+  bool any_tree = false;
+  for (const auto& request : scheduled_requests) {
+    if (request->ScheduledTokenCount() > 1 && request->HasDraftTree()) {
+      any_tree = true;
+      break;
+    }
+  }
+  const std::string& tree_parent_ids_name = model->config_->model.decoder.inputs.tree_parent_ids;
+  if (tree_parent_ids_name.empty() || !model->session_info_.HasInput(tree_parent_ids_name)) {
+    if (any_tree) {
+      throw std::runtime_error(
+          "Scheduled draft tree requires a target model with a configured tree_parent_ids input.");
+    }
+    return;
+  }
+  const size_t num_tokens = TokenCount(scheduled_requests);
+  const std::vector<int64_t> shape{static_cast<int64_t>(num_tokens)};
+  std::unique_ptr<Tensor> owned_parents;
+  Tensor* parents_tensor{};
+  if (graph_buffers_ != nullptr) {
+    if (!graph_buffers_->tree_parent_ids) {
+      throw std::runtime_error("Captured decoder step has no persistent tree_parent_ids buffer.");
+    }
+    graph_buffers_->tree_parent_ids->CreateTensor(shape, /*make_static=*/true);
+    parents_tensor = graph_buffers_->tree_parent_ids.get();
+  } else {
+    owned_parents = std::make_unique<Tensor>(model->p_device_inputs_, Ort::TypeToTensorType<int32_t>);
+    owned_parents->CreateTensor(shape);
+    parents_tensor = owned_parents.get();
+  }
+  auto span = parents_tensor->GetDeviceSpan<int32_t>();
+  auto cpu = span.CpuSpan();
+  size_t offset = 0;
+  for (const auto& request : scheduled_requests) {
+    const size_t count = request->ScheduledTokenCount();
+    if (count > 1 && request->HasDraftTree()) {
+      const auto parents = request->DraftTreeParentIds();
+      if (parents.size() < count) {
+        throw std::logic_error("Draft tree parent_ids do not cover scheduled token count.");
+      }
+      std::copy_n(parents.begin(), count, cpu.begin() + offset);
+    } else {
+      std::fill_n(cpu.begin() + offset, count, int32_t{-2});
+    }
+    offset += count;
+  }
+  span.CopyCpuToDevice();
+  input_names_.push_back(tree_parent_ids_name.c_str());
+  inputs_.push_back(parents_tensor->GetOrtTensor());
+  if (owned_parents) owned_inputs_.push_back(std::move(owned_parents));
 }
 
 void VarlenDecoderIO::PrepareRotaryPositionIds(
@@ -993,7 +1046,22 @@ void VarlenDecoderIO::PrepareLogitsIndices(
           throw std::runtime_error("Step plan order does not match logits batch order.");
         }
       }
-      valid_token_indices_ = GetSelectedLogitsIndices(*plan_);
+      if (logits_are_selected_ && graph_buffers_ == nullptr &&
+          model->p_device_inputs_->GetType() == DeviceType::CPU &&
+          plan_->requests.size() == 1 && plan_->requests.front().is_prefill &&
+          plan_->requests.front().draft_token_count == 0 &&
+          !scheduled_requests[0]->IsChunkComplete()) {
+        const auto& decoder = model->config_->model.decoder;
+        if (decoder.allow_zero_selected_logits) {
+          const auto indices_shape = model->session_info_.GetInputShape(decoder.inputs.logits_indices);
+          const auto logits_shape = model->session_info_.GetOutputShape(decoder.outputs.logits);
+          skip_prefill_logits_ = indices_shape.size() == 1 && indices_shape[0] < 0 &&
+                                 logits_shape.size() == 2 && logits_shape[0] < 0;
+        }
+      }
+      if (!skip_prefill_logits_) {
+        valid_token_indices_ = GetSelectedLogitsIndices(*plan_);
+      }
     } else {
       valid_token_indices_.reserve(scheduled_requests.size());
       size_t running_length = 0;
@@ -1040,15 +1108,17 @@ void VarlenDecoderIO::PrepareLogitsIndices(
     indices = owned_indices.get();
   }
 
-  auto device_span = indices->GetDeviceSpan<int32_t>();
-  auto cpu_span = device_span.CpuSpan();
-  for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
-    if (valid_token_indices_[i] > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::runtime_error("A selected logits row exceeds the int32 graph-input range.");
+  if (!valid_token_indices_.empty()) {
+    auto device_span = indices->GetDeviceSpan<int32_t>();
+    auto cpu_span = device_span.CpuSpan();
+    for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
+      if (valid_token_indices_[i] > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::runtime_error("A selected logits row exceeds the int32 graph-input range.");
+      }
+      cpu_span[i] = static_cast<int32_t>(valid_token_indices_[i]);
     }
-    cpu_span[i] = static_cast<int32_t>(valid_token_indices_[i]);
+    device_span.CopyCpuToDevice();
   }
-  device_span.CopyCpuToDevice();
   input_names_.push_back(name.c_str());
   inputs_.push_back(indices->GetOrtTensor());
   if (owned_indices) {
@@ -1064,13 +1134,16 @@ void VarlenDecoderIO::PrepareLogits(std::shared_ptr<DecoderOnly_Model> model, Sc
   const std::vector<int64_t> logits_shape = {
       static_cast<int64_t>(logits_rows),
       static_cast<int64_t>(model->config_->model.vocab_size)};
+  const auto logits_type =
+      model->session_info_.GetOutputDataType(model->config_->model.decoder.outputs.logits);
   if (graph_buffers_ != nullptr) {
     graph_buffers_->logits->CreateTensor(logits_shape, /*make_static=*/true);
     active_logits_ = graph_buffers_->logits.get();
+  } else if (decode_workspace_ != nullptr &&
+             (active_logits_ = decode_workspace_->AcquireLogits(
+                  model->p_device_logits_, logits_type, logits_shape)) != nullptr) {
   } else {
-    logits_ = std::make_unique<Tensor>(
-        model->p_device_inputs_,
-        model->session_info_.GetOutputDataType(model->config_->model.decoder.outputs.logits));
+    logits_ = std::make_unique<Tensor>(model->p_device_logits_, logits_type);
     logits_->CreateTensor(logits_shape);
     active_logits_ = logits_.get();
   }
@@ -1100,12 +1173,15 @@ void VarlenDecoderIO::PrepareHiddenStates(std::shared_ptr<DecoderOnly_Model> mod
   const std::vector<int64_t> hidden_states_shape = {
       static_cast<int64_t>(TokenCount(scheduled_requests)),
       shape[1]};
+  const auto hidden_type = model->session_info_.GetOutputDataType(hidden_states_name);
   if (graph_buffers_ != nullptr && graph_buffers_->hidden_states != nullptr) {
     graph_buffers_->hidden_states->CreateTensor(hidden_states_shape, /*make_static=*/true);
     active_hidden_states_ = graph_buffers_->hidden_states.get();
+  } else if (decode_workspace_ != nullptr &&
+             (active_hidden_states_ = decode_workspace_->AcquireHiddenStates(
+                  model->p_device_inputs_, hidden_type, hidden_states_shape)) != nullptr) {
   } else {
-    hidden_states_ = std::make_unique<Tensor>(model->p_device_inputs_,
-                                              model->session_info_.GetOutputDataType(hidden_states_name));
+    hidden_states_ = std::make_unique<Tensor>(model->p_device_inputs_, hidden_type);
     hidden_states_->CreateTensor(hidden_states_shape);
     active_hidden_states_ = hidden_states_.get();
   }
@@ -1130,12 +1206,15 @@ void VarlenDecoderIO::PrepareAuxHiddenStates(std::shared_ptr<DecoderOnly_Model> 
   }
   const std::vector<int64_t> output_shape{
       static_cast<int64_t>(TokenCount(scheduled_requests)), shape[1]};
+  const auto aux_type = model->session_info_.GetOutputDataType(name);
   if (graph_buffers_ != nullptr && graph_buffers_->aux_hidden_states != nullptr) {
     graph_buffers_->aux_hidden_states->CreateTensor(output_shape, /*make_static=*/true);
     active_aux_hidden_states_ = graph_buffers_->aux_hidden_states.get();
+  } else if (decode_workspace_ != nullptr &&
+             (active_aux_hidden_states_ = decode_workspace_->AcquireAuxHiddenStates(
+                  model->p_device_inputs_, aux_type, output_shape)) != nullptr) {
   } else {
-    aux_hidden_states_ = std::make_unique<Tensor>(model->p_device_inputs_,
-                                                  model->session_info_.GetOutputDataType(name));
+    aux_hidden_states_ = std::make_unique<Tensor>(model->p_device_inputs_, aux_type);
     aux_hidden_states_->CreateTensor(output_shape);
     active_aux_hidden_states_ = aux_hidden_states_.get();
   }
@@ -1144,7 +1223,38 @@ void VarlenDecoderIO::PrepareAuxHiddenStates(std::shared_ptr<DecoderOnly_Model> 
   outputs_.push_back(active_aux_hidden_states_->GetOrtTensor());
 }
 
+bool VarlenDecoderIO::TryGetCpuFp16LogitsRows(
+    std::vector<std::span<const uint16_t>>& rows) const {
+  if (skip_prefill_logits_ || active_logits_ == nullptr ||
+      model_.p_device_logits_->GetType() != DeviceType::CPU ||
+      active_logits_->GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+    return false;
+  }
+  const auto shape = active_logits_->GetShape();
+  if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0) {
+    return false;
+  }
+  const size_t vocab_size = static_cast<size_t>(shape[1]);
+  const size_t total_rows = static_cast<size_t>(shape[0]);
+  const auto* base = static_cast<const uint16_t*>(active_logits_->GetRawData());
+  rows.clear();
+  rows.reserve(valid_token_indices_.size());
+  for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
+    const size_t output_row = logits_are_selected_ ? i : valid_token_indices_[i];
+    if (output_row >= total_rows) {
+      rows.clear();
+      return false;
+    }
+    rows.emplace_back(base + output_row * vocab_size, vocab_size);
+  }
+  return true;
+}
+
 std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
+  if (skip_prefill_logits_) {
+    // Keep the request-indexed slot; an incomplete prefill never samples it.
+    return {DeviceSpan<float>{}};
+  }
   // The output shape is either [batch_size, vocab_size] or [num_tokens, vocab_size].
   const auto active_logits_shape = active_logits_->GetShape();
   const int64_t vocab_size = active_logits_shape[1];
@@ -1165,7 +1275,7 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
   const bool requires_cast = active_logits_->GetType() != Ort::TypeToTensorType<float>;
   DeviceSpan<float> logits_fp32_span;
   if (requires_cast) {
-    logits_fp32_ = std::make_unique<Tensor>(model_.p_device_inputs_, Ort::TypeToTensorType<float>);
+    logits_fp32_ = std::make_unique<Tensor>(model_.p_device_logits_, Ort::TypeToTensorType<float>);
     logits_fp32_->CreateTensor(logits_shape);
     // Wrapped once so that every row below is a subspan of the same allocation: GetDeviceSpan()
     // wraps the tensor memory afresh on each call, which would leave the rows unrelated.
@@ -1180,9 +1290,9 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
   }
 
   if (requires_cast && rows_are_contiguous) {
-    model_.p_device_inputs_->Cast(logits_bytes.Span().data(), logits_fp32_span.Span().data(),
-                                  active_logits_->GetType(), Ort::TypeToTensorType<float>,
-                                  valid_token_indices_.size() * static_cast<size_t>(vocab_size));
+    CastOrThrow(*model_.p_device_logits_, logits_bytes.Span().data(), logits_fp32_span.Span().data(),
+                active_logits_->GetType(), Ort::TypeToTensorType<float>,
+                valid_token_indices_.size() * static_cast<size_t>(vocab_size));
     for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
       logits_vector.push_back(logits_fp32_span.subspan(i * vocab_size, vocab_size));
     }
@@ -1194,10 +1304,11 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
       auto logits_of_last_token_fp32 = logits_fp32_span.subspan(i * vocab_size, vocab_size);
       void* src_data = logits_bytes_vector[i].Span().data();
       void* dst_data = logits_of_last_token_fp32.Span().data();
-      model_.p_device_inputs_->Cast(src_data, dst_data, active_logits_->GetType(), Ort::TypeToTensorType<float>, vocab_size);
+      CastOrThrow(*model_.p_device_logits_, src_data, dst_data, active_logits_->GetType(),
+                  Ort::TypeToTensorType<float>, vocab_size);
       logits_vector.push_back(logits_of_last_token_fp32);
     } else {
-      auto logits_of_last_token_fp32 = model_.p_device_inputs_->WrapMemory<float>(
+      auto logits_of_last_token_fp32 = model_.p_device_logits_->WrapMemory<float>(
           std::span(reinterpret_cast<float*>(logits_bytes_vector[i].Span().data()), vocab_size));
       logits_vector.push_back(logits_of_last_token_fp32);
     }

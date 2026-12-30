@@ -39,21 +39,38 @@ class GraphAnnotationIds {
   // Unused trailing components are zero, so keys of different widths never collide.
   using Key = std::array<size_t, kMaxKeyComponents>;
 
-  // Returns a positive annotation id, or -1 once the budget is exhausted. ORT reserves -1 for
-  // "do not capture or replay".
-  int Id(const Key& key) {
+  struct Annotation {
+    int id;
+    size_t warmup_runs_remaining;
+
+    // Count warmup and capture by id, not by verify width: a width can have many layouts and shapes.
+    bool NoteSuccessfulRun() noexcept {
+      if (warmup_runs_remaining == 0) return false;
+      --warmup_runs_remaining;
+      return true;
+    }
+  };
+
+  // Must be set before assigning annotations when the owner uses them for timing.
+  void SetTimingWarmupRuns(size_t runs) noexcept { timing_warmup_runs_ = runs; }
+
+  // Returns a stable annotation, or nullptr once the budget is exhausted.
+  Annotation* GetOrAssign(const Key& key) {
     const auto existing = ids_.find(key);
     if (existing != ids_.end()) {
-      return existing->second;
+      return &existing->second;
     }
     if (ids_.size() >= kMaxCapturedShapes) {
-      return -1;
+      return nullptr;
     }
     const int id = NextProcessWideId();
-    if (id < 0) {
-      return -1;
-    }
-    return ids_.emplace(key, id).first->second;
+    return id < 0 ? nullptr : &ids_.emplace(key, Annotation{id, timing_warmup_runs_}).first->second;
+  }
+
+  // ORT reserves -1 for "do not capture or replay".
+  int Id(const Key& key) {
+    const auto* annotation = GetOrAssign(key);
+    return annotation ? annotation->id : -1;
   }
 
   size_t size() const { return ids_.size(); }
@@ -63,7 +80,7 @@ class GraphAnnotationIds {
     std::vector<int> assigned;
     assigned.reserve(ids_.size());
     for (const auto& entry : ids_) {
-      assigned.push_back(entry.second);
+      assigned.push_back(entry.second.id);
     }
     return assigned;
   }
@@ -71,7 +88,7 @@ class GraphAnnotationIds {
   template <typename Callback>
   void ForEachAssignedId(Callback&& callback) const {
     for (const auto& entry : ids_) {
-      callback(entry.second);
+      callback(entry.second.id);
     }
   }
 
@@ -84,7 +101,8 @@ class GraphAnnotationIds {
     return id <= std::numeric_limits<int>::max() ? static_cast<int>(id) : -1;
   }
 
-  std::map<Key, int> ids_;
+  std::map<Key, Annotation> ids_;
+  size_t timing_warmup_runs_{};
 };
 
 }  // namespace Generators

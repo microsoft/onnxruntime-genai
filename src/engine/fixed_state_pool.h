@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../config.h"
+#include "../smartptrs.h"
 
 #include "onnxruntime_c_api.h"
 
@@ -46,6 +47,17 @@ FixedStateGeometry ValidateFixedStateGeometry(std::string_view input_name,
 // Checks the byte-copy widths supported by compact replay on every execution provider.
 void ValidateFixedStateUpdateElementSize(
     Config::Model::Decoder::StateUpdateKind kind, size_t element_size);
+
+// Returns true when a compact CPU replay batch meets the threshold, has pairwise-disjoint
+// destination spans, and has no read input (`source_state`, `value`, `decay`, `key`, `delta`)
+// overlapping any destination span so workers can execute descriptors concurrently.
+bool CanParallelizeFixedStateCpuReplay(
+    const DeviceInterface* device, std::span<const StateUpdateReplayDesc> descriptors);
+
+// Executes a compact CPU replay batch, using parallel workers when
+// CanParallelizeFixedStateCpuReplay allows it and falling back to serial replay otherwise.
+void ExecuteFixedStateCpuReplay(
+    DeviceInterface& device, std::span<const StateUpdateReplayDesc> descriptors);
 
 enum class FixedStateSlotOwnership {
   Free,
@@ -84,16 +96,19 @@ struct FixedStateReservationRequest {
   FixedStateReservationRequest(
       const void* request_id_value, uint64_t target_tokens_value,
       size_t capture_count_value = 0,
-      std::shared_ptr<const FixedStatePrefixCheckpoint> prefix_checkpoint_value = {})
+      std::shared_ptr<const FixedStatePrefixCheckpoint> prefix_checkpoint_value = {},
+      bool tree_verify_value = false)
       : request_id{request_id_value},
         target_tokens{target_tokens_value},
         capture_count{capture_count_value},
-        prefix_checkpoint{std::move(prefix_checkpoint_value)} {}
+        prefix_checkpoint{std::move(prefix_checkpoint_value)},
+        tree_verify{tree_verify_value} {}
 
   const void* request_id{};
   uint64_t target_tokens{};
   size_t capture_count{};
   std::shared_ptr<const FixedStatePrefixCheckpoint> prefix_checkpoint;
+  bool tree_verify{};
 };
 
 struct FixedStateBinding {
@@ -113,6 +128,14 @@ struct FixedStateBinding {
   OrtValue* state_update_value{};
   const char* state_update_capsule_name{};
   OrtValue* state_update_capsule{};
+  // Deferred state updates: transitions captured by the previous step that the operator applies
+  // before this step's tokens. Null when the model does not expose pending inputs.
+  const char* pending_count_name{};
+  OrtValue* pending_count{};
+  const char* pending_value_name{};
+  OrtValue* pending_value{};
+  const char* pending_capsule_name{};
+  OrtValue* pending_capsule{};
 };
 
 enum class FixedStateReservationState {
@@ -198,6 +221,7 @@ class FixedStateReservation {
   // by replaying the captured compact updates through the accepted transition and lowering the
   // row's committed token boundary by the rejected tokens. Must be called before PrepareCommit.
   void CommitPrefix(size_t row, size_t step_tokens, size_t kept_tokens);
+  void CommitTreePath(size_t row, size_t step_tokens, std::span<const int32_t> accepted_nodes);
 
   // Commit is split into three phases so a composite Engine transaction can validate and stage all
   // of its resources, synchronize once, and then publish them at a single infallible boundary:
@@ -221,6 +245,10 @@ class FixedStateReservation {
   void Commit();
   void Discard();
 
+  // Runs `draft` while overlapping eligible deferred CPU state-update replay on Apple Arm64.
+  // Requires a Committed reservation whose captured inputs remain live until this call returns.
+  void ReplayAlongsideDraft(const std::function<void()>& draft);
+
  private:
   struct Storage;
 
@@ -239,6 +267,7 @@ class FixedStateReservation {
 class FixedStatePool {
  public:
   static size_t StateBankBytes(const Model& model, size_t capacity);
+  static size_t MaxReplayDescriptorsPerRequest(const Model& model);
   FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
                  size_t prefix_checkpoint_capacity = 0);
   ~FixedStatePool();
@@ -263,6 +292,10 @@ class FixedStatePool {
   size_t PlannedStagingBytes(size_t row_count, bool captures_state_updates = false) const;
   bool SupportsStateUpdates() const;
   size_t StateUpdateCapacity() const;
+  // True when every fixed-state tensor can replay an accepted tree path. Only causal-conv and
+  // GatedDeltaNet replay consume accepted node indices; snapshot (PLE) and indexer replay commit a
+  // contiguous token prefix, which would keep rejected tree branches.
+  bool SupportsTreeReplay() const;
   size_t PrefixCheckpointCapacity() const;
   size_t AvailablePrefixCheckpoints() const;
   std::shared_ptr<const FixedStatePrefixCheckpoint> CapturePrefixCheckpoint(
@@ -304,7 +337,7 @@ class FixedStatePool {
   void ValidatePrefixCheckpoint(
       const FixedStatePrefixCheckpoint& checkpoint) const;
 
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 
   friend class FixedStateReservation;
 };

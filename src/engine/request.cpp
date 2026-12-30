@@ -3,6 +3,8 @@
 
 #include "request.h"
 
+#include <cmath>
+#include <unordered_set>
 #include <utility>
 
 #include "engine.h"
@@ -363,6 +365,9 @@ void Request::MarkClosedFromEngine(const Engine& engine) noexcept {
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
   draft_verification_.Reset();
+  std::vector<int32_t>{}.swap(forced_tokens_);
+  published_forced_token_count_ = 0;
+  staged_forced_token_count_ = 0;
 }
 
 void Request::CompleteCloseFromEngine(const Engine& engine) noexcept {
@@ -407,6 +412,10 @@ void Request::ReleaseTurnResources() noexcept {
   // Request unable to execute again at all.
   draft_tokens_.clear();
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
+  transaction_draft_tokens_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -417,6 +426,10 @@ void Request::ReleaseTurnResources() noexcept {
   // reseeded step was rolled back), so it is discarded without touching the durable basis.
   pending_reseed_.reset();
   pending_reseed_applied_ = false;
+  // The grammar cursor that forced these tokens is gone; output already published stays committed.
+  forced_tokens_.clear();
+  published_forced_token_count_ = 0;
+  staged_forced_token_count_ = 0;
 }
 
 void Request::Schedule() {
@@ -470,6 +483,9 @@ void Request::CompleteClose() noexcept {
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
   draft_verification_.Reset();
+  std::vector<int32_t>{}.swap(forced_tokens_);
+  published_forced_token_count_ = 0;
+  staged_forced_token_count_ = 0;
   std::vector<int32_t>{}.swap(tokens_host_);
   std::vector<int32_t>{}.swap(prefix_tokens_);
   std::vector<MediaSpan>{}.swap(media_);
@@ -572,7 +588,7 @@ int Request::TurnEosFloor() const noexcept {
                           turn_policy_.min_generated_tokens);
 }
 
-const char* Request::DraftTokenValidationError() const noexcept {
+const char* Request::DraftTokenValidationError(bool allow_unbounded_top_k) const noexcept {
   // A stop-enabled turn is not excluded here: draft verification observes target-accepted tokens
   // through stop_controller_ in exactly the same committed order the ordinary one-token path uses
   // (CommitAcceptedDraftsForTransaction for greedy verification, StageGenerationForTransaction for
@@ -584,7 +600,7 @@ const char* Request::DraftTokenValidationError() const noexcept {
   if (guidance_logits_processor_ && guidance_logits_processor_->IsDelimitedActive()) {
     return "Speculative draft tokens are not supported inside a delimited region.";
   }
-  if (!turn_policy_.IsGreedy() && turn_policy_.top_k <= 0) {
+  if (!allow_unbounded_top_k && !turn_policy_.IsGreedy() && turn_policy_.top_k <= 0) {
     return "Sampled speculative draft tokens require a positive top_k.";
   }
   if (turn_policy_.repetition_penalty != 1.0f || turn_policy_.no_repeat_ngram_size > 0) {
@@ -604,6 +620,10 @@ bool Request::HasGuidance() const {
 }
 
 void Request::SetDraftTokens(std::span<const int32_t> tokens) {
+  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/false);
+}
+
+void Request::SetDraftTokensImpl(std::span<const int32_t> tokens, bool allow_unbounded_top_k) {
   if (staged_draft_count_ != 0) {
     throw std::runtime_error("Cannot replace draft tokens while a step is in flight.");
   }
@@ -613,20 +633,24 @@ void Request::SetDraftTokens(std::span<const int32_t> tokens) {
   if (tokens.empty()) {
     draft_tokens_.clear();
     draft_token_distributions_.clear();
+    draft_tree_parent_ids_.clear();
+    draft_tree_depths_.clear();
+    accepted_tree_nodes_.clear();
     return;
   }
   if (!IsExecuting(status_) || IsPrefill()) {
     throw std::runtime_error(
         "Speculative draft tokens may only be proposed when the request is ready to decode.");
   }
-  if (const char* error = DraftTokenValidationError()) {
+  if (const char* error = DraftTokenValidationError(allow_unbounded_top_k)) {
     throw std::runtime_error(error);
   }
   auto engine = engine_.lock();
   if (!engine) {
     throw std::runtime_error("Cannot propose draft tokens before the request is added to an engine.");
   }
-  const size_t max_drafts = engine->MaxDraftTokensPerStep();
+  const size_t max_drafts =
+      allow_unbounded_top_k ? engine->MaxDraftTreeTokensPerStep() : engine->MaxDraftTokensPerStep();
   if (max_drafts == 0) {
     throw std::runtime_error("This engine does not support speculative draft verification.");
   }
@@ -649,6 +673,9 @@ void Request::SetDraftTokens(std::span<const int32_t> tokens) {
   }
   draft_tokens_.assign(tokens.begin(), tokens.end());
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
 }
 
 void Request::SetDraftTokenDistributions(
@@ -679,6 +706,86 @@ void Request::SetSampledDraftTokens(std::span<const int32_t> tokens,
   SetDraftTokens(tokens);
   draft_token_distributions_.assign(distributions.begin(),
                                     distributions.begin() + draft_tokens_.size());
+}
+
+void Request::SetDraftTree(std::span<const int32_t> tokens,
+                           std::span<const int32_t> parent_ids,
+                           std::span<const int32_t> depths,
+                           std::span<const TargetTokenSelection> distributions) {
+  if (tokens.empty()) {
+    SetDraftTokens({});
+    return;
+  }
+  if (auto engine = engine_.lock()) {
+    const size_t max_tree_drafts = engine->MaxDraftTreeTokensPerStep();
+    if (max_tree_drafts == 0) {
+      throw std::runtime_error("This engine does not support speculative draft tree verification.");
+    }
+    if (tokens.size() > max_tree_drafts) {
+      throw std::runtime_error(
+          "A tree step accepts at most " + std::to_string(max_tree_drafts) + " draft tokens.");
+    }
+  }
+  if (parent_ids.size() != tokens.size() + 1 || depths.size() != tokens.size() + 1) {
+    throw std::runtime_error("SetDraftTree requires parent_ids and depths of length tokens.size() + 1.");
+  }
+  if (!distributions.empty() && distributions.size() != tokens.size()) {
+    throw std::runtime_error("SetDraftTree distributions must be empty or match tokens.size().");
+  }
+  for (size_t i = 0; i < distributions.size(); ++i) {
+    const auto& distribution = distributions[i];
+    if (distribution.indices.empty() || distribution.indices.size() != distribution.probs.size()) {
+      throw std::runtime_error("Each sampled tree draft distribution must be non-empty and aligned.");
+    }
+    double probability_sum = 0.0;
+    bool contains_proposed_token = false;
+    std::unordered_set<int32_t> seen;
+    for (size_t j = 0; j < distribution.indices.size(); ++j) {
+      const auto token = distribution.indices[j];
+      const auto probability = distribution.probs[j];
+      if (token < 0 || static_cast<size_t>(token) >= static_cast<size_t>(params_->config.model.vocab_size) ||
+          !seen.insert(token).second ||
+          !std::isfinite(probability) || probability < 0.0f) {
+        throw std::runtime_error(
+            "Sampled tree draft distributions require valid unique token IDs and finite nonnegative probabilities.");
+      }
+      probability_sum += probability;
+      contains_proposed_token |= token == tokens[i] && probability > 0.0f;
+    }
+    if (std::abs(probability_sum - 1.0) > 1e-5 || !contains_proposed_token) {
+      throw std::runtime_error(
+          "Sampled tree draft probabilities must sum to one and assign positive mass to the proposed token.");
+    }
+  }
+  if (parent_ids[0] != -1 || depths[0] != 0) {
+    throw std::runtime_error("SetDraftTree root node must have parent -1 and depth 0.");
+  }
+  for (size_t i = 1; i < parent_ids.size(); ++i) {
+    if (parent_ids[i] < 0 || static_cast<size_t>(parent_ids[i]) >= i ||
+        depths[i] != depths[static_cast<size_t>(parent_ids[i])] + 1) {
+      throw std::runtime_error(
+          "SetDraftTree requires topological parent_ids and each child depth equal to its parent depth + 1.");
+    }
+  }
+  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/true);
+  const size_t kept = draft_tokens_.size();
+  if (kept > 0) {
+    draft_tree_parent_ids_.assign(parent_ids.begin(), parent_ids.begin() + kept + 1);
+    draft_tree_depths_.assign(depths.begin(), depths.begin() + kept + 1);
+    if (!distributions.empty()) {
+      draft_token_distributions_.assign(distributions.begin(), distributions.begin() + kept);
+    }
+  }
+}
+
+void Request::StageAcceptedTreePath(std::span<const int32_t> accepted_draft_tokens,
+                                    std::span<const int32_t> accepted_nodes) {
+  if (accepted_nodes.size() != accepted_draft_tokens.size() + 1 ||
+      accepted_draft_tokens.size() > draft_tokens_.size()) {
+    throw std::logic_error("StageAcceptedTreePath received mismatched tree acceptance counts.");
+  }
+  std::copy(accepted_draft_tokens.begin(), accepted_draft_tokens.end(), draft_tokens_.begin());
+  accepted_tree_nodes_.assign(accepted_nodes.begin(), accepted_nodes.end());
 }
 
 std::span<const int32_t> Request::StagedDraftTokens() const {
@@ -713,9 +820,13 @@ void Request::AppendDraftsForTransaction(size_t draft_count) {
   draft_verification_.Reset();
 }
 
-void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
+void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count,
+                                                 std::span<const size_t> tree_evaluated) {
   if (accepted_count > staged_draft_count_) {
     throw std::logic_error("The step accepted more draft tokens than it staged.");
+  }
+  if (!tree_evaluated.empty() && tree_evaluated.size() != accepted_count + 1) {
+    throw std::logic_error("Tree verification did not count proposals for every selected token.");
   }
   const size_t proposed_count = staged_draft_count_;
   const size_t committed_length =
@@ -750,17 +861,17 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
       tokens_host_.insert(tokens_host_.end(), accepted_span.begin(), accepted_span.end());
       staged_draft_count_ = accepted_count;
       accepted_draft_count_ = accepted_count;
-      evaluated_draft_count_ = accepted_count + (accepted_count < proposed_count ? 1 : 0);
+      evaluated_draft_count_ = tree_evaluated.empty()
+                                   ? accepted_count + (accepted_count < proposed_count ? 1 : 0)
+                                   : tree_evaluated.back();
       return;
     }
   }
 
   for (size_t offset = 0; offset < accepted_count; ++offset) {
-    // Every iteration examines exactly one proposed draft position's target acceptance, whether or
-    // not it turns out to append/match/end the round below -- this is what lets
-    // Engine::RecordSpeculativeCommit read an exact "rows examined" count instead of inferring one
-    // from token_appended/finish_reason after the fact.
-    ++evaluated_draft_count_;
+    // Include the checks for this token even when it ends generation; later selections are
+    // discarded. Linear verification examines one proposal here, whereas a tree may try siblings.
+    evaluated_draft_count_ = tree_evaluated.empty() ? evaluated_draft_count_ + 1 : tree_evaluated[offset];
     const int32_t token = draft_tokens_[offset];
     const int64_t sequence_length_before = CurrentSequenceLength();
     search_->CommitToken(token);
@@ -810,8 +921,12 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
   // turn/context limit interrupted it) and the caller proposed more drafts than were confirmed,
   // that rejected position was examined (compared against the target's own argmax and found not to
   // match) even though it is not processed here, so it counts too.
-  if (!draft_verification_.completed_generation && accepted_count < proposed_count) {
-    ++evaluated_draft_count_;
+  if (!draft_verification_.completed_generation) {
+    if (!tree_evaluated.empty()) {
+      evaluated_draft_count_ = tree_evaluated.back();
+    } else if (accepted_count < proposed_count) {
+      ++evaluated_draft_count_;
+    }
   }
 }
 
@@ -866,6 +981,7 @@ void Request::DiscardStagedDrafts() noexcept {
   }
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
+  accepted_tree_nodes_.clear();
   draft_verification_.Reset();
 }
 
@@ -912,8 +1028,16 @@ void Request::BindScheduledTokenCount(size_t token_count) {
   scheduled_token_count_ = token_count;
 }
 
-bool Request::IsChunkComplete() const {
+bool Request::ReadsToSequenceEnd() const {
   return processed_sequence_length_ + static_cast<int64_t>(ScheduledTokenCount()) >= CurrentSequenceLength();
+}
+
+bool Request::IsChunkComplete() const {
+  return ReadsToSequenceEnd() && forced_tokens_.empty();
+}
+
+bool Request::PublishesForcedTokens() const {
+  return ReadsToSequenceEnd() && !forced_tokens_.empty();
 }
 
 void Request::AdvanceChunk() {
@@ -1042,6 +1166,12 @@ void Request::SaveStateForTransaction() {
   transaction_rng_ = rng_;
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
+  transaction_forced_tokens_size_ = forced_tokens_.size();
+  if (HasDraftTree()) {
+    transaction_draft_tokens_ = draft_tokens_;
+  } else {
+    transaction_draft_tokens_.clear();
+  }
   stop_controller_transaction_checkpoint_ =
       stop_controller_ ? stop_controller_->TurnTokens().size() : 0;
 }
@@ -1062,6 +1192,8 @@ void Request::SaveStateForNewTurnTransaction() {
   transaction_rng_ = rng_;
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
+  transaction_forced_tokens_size_ = forced_tokens_.size();
+  transaction_draft_tokens_.clear();
   stop_controller_transaction_checkpoint_ = 0;
 }
 
@@ -1074,6 +1206,12 @@ void Request::SaveStateForExternalSamplingTransaction() {
   transaction_rng_ = rng_;
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
+  transaction_forced_tokens_size_ = forced_tokens_.size();
+  if (HasDraftTree()) {
+    transaction_draft_tokens_ = draft_tokens_;
+  } else {
+    transaction_draft_tokens_.clear();
+  }
   stop_controller_transaction_checkpoint_ =
       stop_controller_ ? stop_controller_->TurnTokens().size() : 0;
 }
@@ -1138,16 +1276,32 @@ RequestStepResult Request::StageDraftCompletionForTransaction() {
   return result;
 }
 
+RequestStepResult Request::StageForcedTokensForTransaction() {
+  if (!PublishesForcedTokens()) {
+    throw std::logic_error("Forced tokens were staged for a step that does not publish them.");
+  }
+  RequestStepResult result;
+  StageForcedTokens(result, kMaxGrammarCommitTokensPerStep);
+  StageVisibleTokens(result, 0, std::nullopt, StagedForcedTokens());
+  return result;
+}
+
 void Request::RestoreStateForTransaction() {
   search_->RestoreStateForTransaction();
   rng_ = transaction_rng_;
   processed_sequence_length_ = transaction_processed_sequence_length_;
   tokens_host_.resize(transaction_tokens_host_size_);
+  if (!transaction_draft_tokens_.empty()) {
+    draft_tokens_ = transaction_draft_tokens_;
+  }
+  accepted_tree_nodes_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
   scheduled_token_count_ = 0;
   draft_verification_.Reset();
+  staged_forced_token_count_ = 0;
+  forced_tokens_.resize(transaction_forced_tokens_size_);
   // The pending reseed itself is deliberately kept so the retry reseeds identically; only its
   // "already applied to the live streams" marker is undone, because rng_ was just rolled back.
   pending_reseed_applied_ = false;
@@ -1167,11 +1321,17 @@ void Request::QueueStateRestoreForTransaction() {
   rng_ = transaction_rng_;
   processed_sequence_length_ = transaction_processed_sequence_length_;
   tokens_host_.resize(transaction_tokens_host_size_);
+  if (!transaction_draft_tokens_.empty()) {
+    draft_tokens_ = transaction_draft_tokens_;
+  }
+  accepted_tree_nodes_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
   scheduled_token_count_ = 0;
   draft_verification_.Reset();
+  staged_forced_token_count_ = 0;
+  forced_tokens_.resize(transaction_forced_tokens_size_);
   pending_reseed_applied_ = false;
   // Deliberately does not replay the stop controller yet: like the guidance checkpoint swap below,
   // that work is deferred to CompleteStateRestoreForTransaction() so this stays lightweight
@@ -1212,9 +1372,23 @@ void Request::CommitStep(const RequestStepPlan& plan,
   // at this commit boundary.
   const size_t accepted_drafts = accepted_draft_count_;
   turn_generated_tokens_ += accepted_drafts;
+  if (plan.chunk_service_stamp != 0) {
+    chunk_service_stamp_ = plan.chunk_service_stamp;
+  }
   if (result.token_appended) {
     tokens_host_.push_back(result.token);
     ++turn_generated_tokens_;
+  }
+  // Forced tokens are committed output the model has not read, so processed_sequence_length_ below
+  // stops short of them.
+  const auto forced_tokens = StagedForcedTokens();
+  tokens_host_.insert(tokens_host_.end(), forced_tokens.begin(), forced_tokens.end());
+  turn_generated_tokens_ += forced_tokens.size();
+  published_forced_token_count_ += forced_tokens.size();
+  staged_forced_token_count_ = 0;
+  if (published_forced_token_count_ == forced_tokens_.size()) {
+    forced_tokens_.clear();
+    published_forced_token_count_ = 0;
   }
   // A verify step reserved cache slots for every draft; the rejected ones were never committed.
   processed_sequence_length_ =
@@ -1228,6 +1402,10 @@ void Request::CommitStep(const RequestStepPlan& plan,
   }
   draft_tokens_.clear();
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
+  transaction_draft_tokens_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -1235,14 +1413,17 @@ void Request::CommitStep(const RequestStepPlan& plan,
 }
 
 // Records the tokens this step makes externally visible, in sequence order. Accepted drafts are
-// already in tokens_host_; a freshly sampled token is only appended by CommitStep.
+// already in tokens_host_; a freshly sampled token and any staged forced tokens are only appended by
+// CommitStep.
 void Request::StageVisibleTokens(RequestStepResult& result,
                                  size_t committed_count,
-                                 std::optional<int32_t> sampled_token) const {
-  result.tokens_appended = committed_count + static_cast<size_t>(sampled_token.has_value());
+                                 std::optional<int32_t> sampled_token,
+                                 std::span<const int32_t> forced_tokens) const {
+  result.tokens_appended =
+      committed_count + static_cast<size_t>(sampled_token.has_value()) + forced_tokens.size();
   result.candidates_consumed = result.tokens_appended +
                                static_cast<size_t>(result.finish_reason == GenerationFinishReason::EosToken);
-  if (committed_count + (sampled_token ? 1u : 0u) > result.visible_tokens.size()) {
+  if (result.tokens_appended > result.visible_tokens.size()) {
     throw std::logic_error(
         "A single engine step produced more visible tokens than it can report.");
   }
@@ -1256,6 +1437,9 @@ void Request::StageVisibleTokens(RequestStepResult& result,
   if (sampled_token) {
     result.visible_tokens[result.visible_token_count++] = *sampled_token;
   }
+  std::copy(forced_tokens.begin(), forced_tokens.end(),
+            result.visible_tokens.begin() + static_cast<ptrdiff_t>(result.visible_token_count));
+  result.visible_token_count += forced_tokens.size();
 }
 
 void Request::ApplyLogitsProcessors(DeviceSpan<float> logits,
@@ -1340,10 +1524,20 @@ RequestStepResult Request::StageGeneration(int64_t sequence_length_before) {
       finish_reason,
       matched_stop_string_index,
   };
-  StageVisibleTokens(
-      result, accepted_draft_count_,
-      token_appended ? std::optional<int32_t>{token} : std::nullopt);
   CommitGuidanceToken(result);
+  if (guidance_logits_processor_ && token_appended && !done) {
+    if (!forced_tokens_.empty()) {
+      throw std::logic_error(
+          "A Request sampled before publishing its whole forced span.");
+    }
+    // The grammar computed the whole forced span when it committed the sampled token; only its first
+    // tokens become visible this step.
+    forced_tokens_ = guidance_logits_processor_->GetFFTokens(0);
+    StageForcedTokens(result, kMaxGrammarCommitTokensPerStep - 1);
+  }
+  StageVisibleTokens(result, accepted_draft_count_,
+                     token_appended ? std::optional<int32_t>{token} : std::nullopt,
+                     StagedForcedTokens());
   return result;
 }
 
@@ -1352,6 +1546,67 @@ void Request::CommitGuidanceToken(const RequestStepResult& result) {
     int32_t token = result.token;
     guidance_logits_processor_->CommitTokens(std::span<int32_t>{&token, 1});
   }
+}
+
+// Stages up to `limit` more of the forced span with StageGeneration()'s stop-string, EOS, turn and
+// context checks. Reaching `limit` leaves the rest for a later step; a check that ends the turn
+// releases the cursor and drops the unpublished rest of the span.
+void Request::StageForcedTokens(RequestStepResult& result, size_t limit) {
+  const size_t pending_offset = published_forced_token_count_ + staged_forced_token_count_;
+  const auto pending = std::span<const int32_t>{forced_tokens_}.subspan(
+      pending_offset, forced_tokens_.size() - pending_offset);
+  if (pending.empty()) {
+    return;
+  }
+  if (staged_draft_count_ != 0 || accepted_draft_count_ != 0) {
+    throw std::logic_error(
+        "Grammar-forced tokens cannot be staged in a step that verifies drafts.");
+  }
+
+  for (const int32_t forced_token : pending.first(std::min(limit, pending.size()))) {
+    const int64_t sequence_length_before = CurrentSequenceLength();
+    search_->CommitToken(forced_token);
+    if (CurrentSequenceLength() != sequence_length_before + 1) {
+      // Search marks EOS done without appending it, exactly as for a sampled EOS.
+      if (search_->IsDone() && contains(params_->config.model.eos_token_id, forced_token)) {
+        result.done = true;
+        result.finish_reason = GenerationFinishReason::EosToken;
+        result.forced_eos_token = forced_token;
+        return;
+      }
+      throw std::logic_error(
+          "Committing a grammar-forced token produced an invalid sequence transition.");
+    }
+    ++staged_forced_token_count_;
+
+    if (stop_controller_) {
+      if (const auto& match = stop_controller_->ObserveToken(forced_token)) {
+        result.done = true;
+        result.finish_reason = GenerationFinishReason::StopString;
+        result.matched_stop_string_index = static_cast<int32_t>(match->index);
+        return;
+      }
+    }
+    const size_t generated_tokens =
+        turn_generated_tokens_ + static_cast<size_t>(result.token_appended) + staged_forced_token_count_;
+    if (turn_policy_.max_generated_tokens &&
+        generated_tokens >= *turn_policy_.max_generated_tokens) {
+      result.done = true;
+      result.finish_reason = GenerationFinishReason::TurnLimit;
+      return;
+    }
+    if (static_cast<size_t>(CurrentSequenceLength()) >= max_session_tokens_ ||
+        search_->IsDone()) {
+      result.done = true;
+      result.finish_reason = GenerationFinishReason::ContextLimit;
+      return;
+    }
+  }
+}
+
+std::span<const int32_t> Request::StagedForcedTokens() const {
+  return std::span<const int32_t>{forced_tokens_}.subspan(published_forced_token_count_,
+                                                          staged_forced_token_count_);
 }
 
 void Request::PrepareGeneration(DeviceSpan<float> logits,
@@ -1556,12 +1811,78 @@ Request::ExternalDraftVerification Request::VerifyExternalSampledDraftRow(
   return out;
 }
 
+void Request::ExternalTargetDistribution(std::span<const float> logits, std::vector<int32_t>& indices,
+                                         std::vector<float>& probs) {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error(
+        "An external target distribution requires an active sampled turn and one vocabulary-sized logits row.");
+  }
+  SampledCategorical distribution;
+  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p, turn_policy_.temperature, distribution);
+  indices.assign(distribution.indices.begin(), distribution.indices.end());
+  probs.assign(distribution.probs.begin(), distribution.probs.end());
+}
+
+float Request::SampleExternalUniform() {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("External uniform draws require an active sampled turn.");
+  }
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  return uniform(rng_);
+}
+
+std::mt19937& Request::ExternalDraftRng() {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("The external draft generator requires an active sampled turn.");
+  }
+  return draft_rng_;
+}
+
+int32_t Request::SelectGuidedExternalToken(std::span<const float> logits) {
+  if (!HasGuidance() || !turn_policy_.IsGreedy() ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error("Guided external selection requires an active greedy turn and a full logits row.");
+  }
+  const auto mask = GetReadyGuidanceMask();
+  if (mask.size() != (logits.size() + 31) / 32) {
+    throw std::logic_error("Guidance mask does not match the model vocabulary.");
+  }
+  const auto allows = [mask](size_t token) { return (mask[token / 32] & (uint32_t{1} << (token % 32))) != 0; };
+  const auto& eos = params_->config.model.eos_token_id;
+  // LLGuidance uses the primary EOS; the model's other EOS IDs are aliases, not grammar text.
+  const bool accepts_eos = !eos.empty() && allows(static_cast<size_t>(eos.front()));
+  int32_t best = -1;
+  float score = -std::numeric_limits<float>::infinity();
+  for (size_t id = 0; id < logits.size(); ++id) {
+    const auto token = static_cast<int32_t>(id);
+    if ((contains(eos, token) ? accepts_eos : allows(id)) &&
+        std::isfinite(logits[id]) && logits[id] > score) {
+      score = logits[id];
+      best = token;
+    }
+  }
+  return best;
+}
+
+bool Request::ExternalTokenEndsTurn(int32_t token) {
+  if (!IsExecuting(status_)) {
+    throw std::logic_error("Only an active turn can be asked whether a token ends it.");
+  }
+  // A stop token is not appended, so the stop strings never see it.
+  if (IsStopToken(token)) return true;
+  return stop_controller_ && stop_controller_->ObserveToken(token).has_value();
+}
+
 RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens) {
   if (tokens.empty() || tokens.size() > kMaxGeneratedTokensPerStep) {
     throw std::logic_error("An executor must commit between one and the per-step maximum of tokens.");
   }
   if (!IsExecuting(status_)) {
     throw std::logic_error("Tokens can only be committed to an active request.");
+  }
+  if (HasGuidance() && tokens.size() != 1) {
+    throw std::logic_error("Guided external decoding must commit exactly one token per step.");
   }
   // Everything before this step has been processed by the model, exactly as for sampled steps.
   processed_sequence_length_ = CurrentSequenceLength();
@@ -1575,6 +1896,11 @@ RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens)
   for (const int32_t token : tokens) {
     ++consumed_count;
     last_token = token;
+    if (guidance_logits_processor_) {
+      const auto& eos = params_->config.model.eos_token_id;
+      int32_t grammar_token = contains(eos, token) ? eos.front() : token;
+      guidance_logits_processor_->CommitTokens({&grammar_token, 1});
+    }
     const int64_t sequence_length_before = CurrentSequenceLength();
     search_->CommitToken(token);
     const bool appended = CurrentSequenceLength() > sequence_length_before;
@@ -1583,7 +1909,15 @@ RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens)
       ++turn_generated_tokens_;
       ++appended_count;
       if (stop_controller_) {
-        if (const auto& match = stop_controller_->ObserveToken(token)) {
+        // ExternalTokenEndsTurn() can have observed this token already, with later ones of the step. It stops at a match,
+        // which therefore belongs to the last token it observed.
+        const auto& observed = stop_controller_->TurnTokens();
+        if (observed.size() < turn_generated_tokens_) {
+          stop_controller_->ObserveToken(token);
+        } else if (observed[turn_generated_tokens_ - 1] != token) {
+          throw std::logic_error("An executor committed another token than the one it asked about.");
+        }
+        if (const auto& match = stop_controller_->Match(); match && observed.size() == turn_generated_tokens_) {
           finish_reason = GenerationFinishReason::StopString;
           matched_stop_string_index = static_cast<int32_t>(match->index);
           break;

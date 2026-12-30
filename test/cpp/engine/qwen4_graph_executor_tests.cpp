@@ -122,6 +122,7 @@ struct Outcome {
   std::vector<int32_t> tokens;
   GenerationFinishReason finish_reason{GenerationFinishReason::None};
   int32_t matched_stop_string_index{-1};
+  int32_t terminal_token_id{-1};
   TurnUsage usage{};
   size_t runs{};
   size_t finished_events{};
@@ -168,6 +169,7 @@ class Qwen4GraphEngineTest : public ::testing::Test {
           ++outcome.finished_events;
           outcome.finish_reason = event.finish_reason;
           outcome.matched_stop_string_index = event.matched_stop_string_index;
+          outcome.terminal_token_id = event.terminal_token_id;
           outcome.usage = event.usage;
         }
       }
@@ -671,6 +673,34 @@ TEST_F(Qwen4GraphEngineTest, MultiSlotDecodersOnBothSidesOfAPromptCountSeparateT
   EXPECT_EQ(engine->GetSpeculativeStats().target_forward_passes, 2u);
   EXPECT_EQ(device_->CallCount("prefill_slot:1:8"), 2u);
   EXPECT_EQ(RunToCompletion(*engine, middle).failure_flags, 0u);
+}
+
+// Adjacent slots whose prompt chunks have the same length share one batched prefill call per step, including a short
+// final subchunk and a run that does not start at slot 0; a slot with a different chunk length is prefilled alone.
+TEST_F(Qwen4GraphEngineTest, MultiSlotEqualPromptChunksArePrefilledAsOneContiguousBatch) {
+  device_ = std::make_shared<ScriptedQwen4Device>(/*capacity=*/68, /*mtp=*/true, /*max_batch_size=*/3);
+  device_->dense_prefill = true;
+  device_->preferred_chunk = 8;
+  auto engine = MakeEngine();
+  auto lone = Begin(*engine, Prompt(3), /*max_generated_tokens=*/4);
+  auto left = Begin(*engine, Prompt(20), /*max_generated_tokens=*/4);
+  auto right = Begin(*engine, Prompt(20), /*max_generated_tokens=*/4);
+  const auto results = RunAllToCompletion(*engine, {lone, left, right});
+  ASSERT_EQ(results.size(), 3u);
+  for (const auto& result : results) EXPECT_EQ(result.failure_flags, 0u);
+  EXPECT_EQ(results[0].tokens, Expected(3, 4));
+  EXPECT_EQ(results[1].tokens, Expected(20, 4));
+  EXPECT_EQ(results[2].tokens, Expected(20, 4));
+  EXPECT_EQ(device_->CallCount("prefill_slot:0:3"), 1u);
+  EXPECT_EQ(device_->CallCount("prefill_batch:1:2:8"), 2u) << testing::PrintToString(device_->calls);
+  EXPECT_EQ(device_->CallCount("prefill_batch:1:2:4"), 1u) << testing::PrintToString(device_->calls);
+  EXPECT_EQ(device_->CallCount("prefill_slot:1:8"), 2u);
+  EXPECT_EQ(device_->CallCount("prefill_slot:2:8"), 2u);
+  EXPECT_EQ(device_->CallCount("prefill_slot:1:4"), 1u);
+  EXPECT_EQ(device_->CallCount("prefill_slot:2:4"), 1u);
+  for (const auto& call : device_->calls) {
+    EXPECT_NE(call.rfind("prefill_batch:0:", 0), 0u) << "slot 0's 3-token chunk must not join the 8-token run";
+  }
 }
 
 TEST_F(Qwen4GraphEngineTest, ATurnLimitOnTheCorrectionTokenCountsTheRejectedPositionToo) {
@@ -2194,6 +2224,199 @@ TEST_F(Qwen4GraphEngineTest, UnsupportedTurnOptionsAreRejectedBeforeTheRequestCh
   EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, 2));
 }
 
+TEST_F(Qwen4GraphEngineTest, UnsupportedGuidanceIsRejectedBeforeTheTurnStarts) {
+  // In a guidance build test a backend without a logits callback; otherwise test a capable backend.
+  device_->sampling_supported = !USE_GUIDANCE;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  const auto prompt = Prompt(4);
+  auto options = Limit(2);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]>";
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  EXPECT_TRUE(request->IsAwaitingFirstTurn());
+  EXPECT_TRUE(device_->calls.empty());
+
+  options.guidance_type.clear();
+  options.guidance_data.clear();
+  request->BeginTurn(prompt, options);
+  EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, 2));
+}
+
+#if USE_GUIDANCE
+TEST_F(Qwen4GraphEngineTest, GuidedAdmissionRejectsUnsupportedOptionsWithoutMutatingRequest) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_->sampling_supported = true;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  const auto prompt = Prompt(4);
+  auto options = Limit(8);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]>";
+  options.do_sample = true;
+  options.top_k = 5;
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  options.do_sample = false;
+  options.top_k.reset();
+  options.guidance_fast_forward = true;
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  options.guidance_fast_forward = false;
+  options.guidance_data = "start: missing_rule";
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  EXPECT_TRUE(request->IsAwaitingFirstTurn());
+  EXPECT_TRUE(device_->calls.empty());
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedTurnsMaskPrefillAndDecodeUntilAnEosAliasIsLegal) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  model_->config_->model.eos_token_id = {98, 57};
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[57] = 5.0f;
+  device_->sampled_logits[98] = 4.0f;
+  device_->sampled_logits[32] = 3.0f;  // A is preferred even after it has already been consumed.
+  device_->sampled_logits[34] = 2.0f;  // C
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(8);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]> <[34]>";
+  request->BeginTurn(Prompt(4), options);
+
+  const auto outcome = RunToCompletion(*engine, request);
+  EXPECT_EQ(outcome.failure_flags, 0u);
+  EXPECT_EQ(outcome.tokens, (std::vector<int32_t>{32, 34}));
+  EXPECT_EQ(outcome.finish_reason, GenerationFinishReason::EosToken);
+  EXPECT_EQ(outcome.terminal_token_id, 57);
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedTurnBypassesSharedPrefixAndCanContinueAfterItsLimit) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_->prefix_caching = true;
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[32] = 3.0f;
+  auto engine = MakeEngine();
+  const auto prompt = Prompt(5);
+  auto unguided = Begin(*engine, prompt, 1);
+  RunToCompletion(*engine, unguided);
+  unguided->Close();
+  ASSERT_EQ(device_->CallCount("capture"), 1u);
+
+  auto request = engine->CreateRequest();
+  auto guided = Limit(1);
+  guided.request = request;
+  guided.guidance_type = "lark_grammar";
+  guided.guidance_data = "start: <[32]> <[34]>";
+  request->BeginTurn(prompt, guided);
+  const auto limited = RunToCompletion(*engine, request);
+  EXPECT_EQ(limited.tokens, (std::vector<int32_t>{32}));
+  EXPECT_EQ(limited.finish_reason, GenerationFinishReason::TurnLimit);
+  EXPECT_EQ(limited.usage.cached_prompt_tokens, 0u);
+  EXPECT_EQ(device_->CallCount("restore:5"), 0u);
+
+  auto follow_up = Limit(2);
+  follow_up.request = request;
+  const std::vector<int32_t> input{40};
+  request->BeginTurn(input, follow_up);
+  EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(prompt.size() + 2, 2));
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidanceDeadEndAtPrefillDoesNotStartDecode) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -std::numeric_limits<float>::infinity());
+  device_->sampled_logits[32] = 1.0f;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(8);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[34]>";
+  const auto turn = request->BeginTurn(Prompt(4), options);
+
+  EXPECT_EQ(RunUntilFailure(*engine), EngineErrorCode::GuidanceDeadEnd);
+  EXPECT_EQ(device_->cycles_enqueued, 0u);
+  EXPECT_THROW(request->BeginTurn(Prompt(4), options), std::runtime_error);
+  EXPECT_THROW(engine->RewindRequestToStartOfTurn(request, turn), std::runtime_error);
+  EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 2)).tokens, Expected(4, 2));
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedSlotJoinsNeighborsAndFailsWithoutRetiringThem) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_ = std::make_shared<ScriptedQwen4Device>(68, true, 2);
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -std::numeric_limits<float>::infinity());
+  device_->sampled_logits[32] = 1.0f;
+  auto engine = MakeEngine();
+  auto guided = engine->CreateRequest();
+  auto options = Limit(12);
+  options.request = guided;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]> <[32]> <[34]>";
+  guided->BeginTurn(Prompt(4), options);
+  auto neighbor = Begin(*engine, Prompt(4, 20), 12);
+
+  const auto outcomes = RunAllToCompletion(*engine, {guided, neighbor});
+  EXPECT_EQ(outcomes[0].tokens, (std::vector<int32_t>{32, 32}));
+  EXPECT_NE(outcomes[0].failure_flags & EngineEventFlagFailed, 0u);
+  EXPECT_EQ(outcomes[1].failure_flags, 0u);
+  EXPECT_EQ(outcomes[1].tokens, Expected(4, 12));
+  EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
+  EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 3)).tokens, Expected(4, 3));
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedSlotResumesAfterItsOnlyPeerIsRetired) {
+  for (const bool close : {false, true}) {
+    SCOPED_TRACE(close ? "close peer" : "cancel peer");
+    model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+    model_->config_->engine.dynamic_batching.reset();
+    model_->config_->model.eos_token_id = {98};
+    device_ = std::make_shared<ScriptedQwen4Device>(68, true, 2);
+    device_->sampling_supported = true;
+    device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+    device_->sampled_logits[98] = 5.0f;
+    device_->sampled_logits[32] = 3.0f;
+    device_->sampled_logits[34] = 2.0f;
+    auto engine = MakeEngine();
+    auto guided = engine->CreateRequest();
+    auto options = Limit(8);
+    options.request = guided;
+    options.guidance_type = "lark_grammar";
+    options.guidance_data = "start: <[32]> <[34]>";
+    guided->BeginTurn(Prompt(4), options);
+
+    auto peer = engine->CreateRequest();
+    options = Limit(12);
+    options.request = peer;
+    const auto turn = peer->BeginTurn(Prompt(4, 20), options);
+    std::array<EngineEvent, 16> events;
+    ASSERT_EQ(engine->Run(events), 2u);
+    EXPECT_EQ(device_->CallCount("enqueue_batch:1"), 1u);
+    if (close) {
+      peer->Close();
+    } else {
+      ASSERT_TRUE(engine->CancelRequest(peer, turn));
+    }
+
+    const auto outcome = RunToCompletion(*engine, guided);
+    EXPECT_EQ(outcome.failure_flags, 0u);
+    EXPECT_EQ(outcome.tokens, (std::vector<int32_t>{34}));
+    EXPECT_EQ(outcome.finish_reason, GenerationFinishReason::EosToken);
+    EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 3)).tokens, Expected(4, 3));
+  }
+}
+#endif
+
 TEST_F(Qwen4GraphEngineTest, SampledTurnsUseTheTargetDistributionAndDoNotCountDrafts) {
   device_->sampling_supported = true;
   device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
@@ -2429,6 +2652,164 @@ TEST_F(Qwen4GraphEngineTest, SampledDraftLatticeAndGreedyPathCallbacksWorkAndRes
   EXPECT_EQ(result.tokens, std::vector<int32_t>(3, 12));  // 1 token already emitted above + 3 remaining
   EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_accepted, 2u);
   request->Close();
+}
+
+// ---- tree verify steps -------------------------------------------------------------------------
+TEST(Qwen4TreeWalkTest, FollowsTheConfirmedChildrenAndReportsWhatItExamined) {
+  // 0 -> {1: 5, 2: 6}, 2 -> {3: 7, 4: 8}, 4 -> {5: 9}
+  const std::vector<int32_t> tokens{0, 5, 6, 7, 8, 9};
+  const std::vector<int32_t> parents{-1, 0, 0, 2, 2, 4};
+  struct Case {
+    const char* name;
+    std::vector<int32_t> target;  // the tokens the target selects along the walk
+    size_t max_tokens;
+    int32_t stop;
+    std::vector<int32_t> path;
+    std::vector<int> examined;
+    bool ends_on_draft;
+    bool ends_past_leaf;
+  };
+  const Case cases[] = {
+      {"past the deepest leaf", {6, 8, 9, 3}, 8, -1, {0, 2, 4, 5}, {2, 4, 5, 5}, false, true},
+      {"past a sibling leaf", {5, 3}, 8, -1, {0, 1}, {1, 1}, false, true},
+      {"no child matches", {6, 3}, 8, -1, {0, 2}, {2, 4}, false, false},
+      {"nothing accepted", {3}, 8, -1, {0}, {2}, false, false},
+      {"out of tokens on a draft", {6, 8}, 2, -1, {0, 2}, {2, 4}, true, false},
+      {"out of tokens on a correction", {6, 3}, 2, -1, {0, 2}, {2, 4}, false, false},
+      {"a stop token among the drafts", {6, 8}, 8, 8, {0, 2}, {2, 4}, true, false},
+      {"a stop token as the correction", {6, 3}, 8, 3, {0, 2}, {2, 4}, false, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    size_t selected = 0;
+    const auto walk = WalkQwen4Tree(
+        parents, c.max_tokens,
+        [&](int, std::span<const int> children, int& accepted) {
+          const int32_t token = c.target.at(selected++);  // throws when the walk asks for a token too many
+          for (size_t i = 0; i < children.size() && accepted < 0; ++i) {
+            if (tokens[static_cast<size_t>(children[i])] == token) accepted = static_cast<int>(i);
+          }
+          return token;
+        },
+        [&](int32_t token) { return token == c.stop; });
+    EXPECT_EQ(walk.tokens, c.target);
+    EXPECT_EQ(walk.path, c.path);
+    EXPECT_EQ(std::vector<int>(walk.verification.examined.begin(),
+                               walk.verification.examined.begin() + static_cast<std::ptrdiff_t>(walk.tokens.size())),
+              c.examined);
+    EXPECT_EQ(walk.verification.ends_on_draft, c.ends_on_draft);
+    EXPECT_EQ(walk.verification.ends_past_leaf, c.ends_past_leaf);
+    EXPECT_EQ(walk.verification.ends_turn, c.target.back() == c.stop);
+  }
+}
+
+TEST_F(Qwen4GraphEngineTest, ASeededTreeTurnThatEndsOnAnAcceptedBranchContinuesLikeATurnWithoutDrafts) {
+  SpeculativeStats first_stats;
+  const auto two_turns = [&](bool tree, int32_t a, int32_t b, const TurnOptions& first) {
+    device_ = std::make_shared<ScriptedQwen4Device>();
+    // Both tokens of the target's support at every node: a walk accepts two drafts and draws a bonus token.
+    if (tree) device_->SetTree({0, a, b, a, b, a, b}, {-1, 0, 0, 1, 1, 2, 2});
+    device_->sampling_supported = true;
+    device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+    device_->sampled_logits[a] = device_->sampled_logits[b] = 0.0f;
+    auto engine = MakeEngine();
+    auto request = engine->CreateRequest();
+    std::vector<int32_t> tokens;
+    for (auto options : {first, Limit(12)}) {
+      options.request = request;
+      options.do_sample = true;
+      options.top_k = 2;
+      options.top_p = 1.0f;
+      options.temperature = 1.0f;
+      request->BeginTurn(Prompt(4), options);
+      const auto turn = RunToCompletion(*engine, request);
+      EXPECT_EQ(turn.failure_flags, 0u);
+      if (options.stop_strings.empty()) {
+        EXPECT_EQ(turn.tokens.size(), *options.max_generated_tokens);
+      } else {
+        EXPECT_EQ(turn.finish_reason, GenerationFinishReason::StopString);
+        // The walk or the first token has shown that the turn is over: no cycle runs ahead.
+        if (tree) EXPECT_FALSE(device_->inflight());
+      }
+      if (tokens.empty()) first_stats = engine->GetSpeculativeStats();
+      tokens.insert(tokens.end(), turn.tokens.begin(), turn.tokens.end());
+    }
+    request->Close();
+    return tokens;
+  };
+  {
+    SCOPED_TRACE("the token limit");
+    model_->config_->search.random_seed = 17;
+    // 1 token from the prompt, 3 from a whole walk and 2 from one that the limit ends on its second draft.
+    const auto tokens = two_turns(true, 12, 13, Limit(6));
+    EXPECT_EQ(first_stats.draft_tokens_accepted, 4u);
+    EXPECT_EQ(first_stats.bonus_tokens, 1u);
+    EXPECT_EQ(first_stats.correction_tokens, 0u);
+    EXPECT_EQ(first_stats.tokens_discarded, 0u);
+    EXPECT_EQ(tokens, two_turns(false, 12, 13, Limit(6)));
+  }
+  // Tokens 5 and 6 decode to "ST" and "OP". Over the seeds, the stop strings complete on the first token of a turn, on a
+  // draft and on a bonus token.
+  for (const char* stop : {"STOP", "ST"}) {
+    for (int seed = 1; seed <= 8; ++seed) {
+      SCOPED_TRACE(std::string{stop} + ", seed " + std::to_string(seed));
+      model_->config_->search.random_seed = seed;
+      auto first = Limit(50);
+      first.stop_strings = {stop};
+      const auto tokens = two_turns(true, 5, 6, first);
+      EXPECT_EQ(first_stats.tokens_discarded, 0u);
+      EXPECT_EQ(tokens, two_turns(false, 5, 6, first));
+    }
+  }
+}
+
+TEST_F(Qwen4GraphEngineTest, TreeRoundsCountTheSiblingsTheyExaminedAndTheKindOfTheirLastToken) {
+  const auto run = [&](std::vector<int32_t> tokens, std::vector<int32_t> parents, size_t limit) {
+    device_ = std::make_shared<ScriptedQwen4Device>();
+    device_->SetTree(std::move(tokens), std::move(parents));
+    auto engine = MakeEngine();
+    auto request = Begin(*engine, Prompt(4), limit);
+    EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, limit));
+    request->Close();
+    return engine->GetSpeculativeStats();
+  };
+  const int32_t first = device_->TokenAt(5);
+  const int32_t second = device_->TokenAt(6);
+  {
+    SCOPED_TRACE("the second of two sibling leaves, then a bonus");
+    const auto stats = run({0, 3, first}, {-1, 0, 0}, 3);
+    EXPECT_EQ(stats.rounds, 1u);
+    EXPECT_EQ(stats.draft_tokens_proposed, 2u);
+    EXPECT_EQ(stats.draft_tokens_evaluated, 2u);
+    EXPECT_EQ(stats.draft_tokens_accepted, 1u);
+    EXPECT_EQ(stats.bonus_tokens, 1u);
+    EXPECT_EQ(stats.correction_tokens, 0u);
+  }
+  {
+    SCOPED_TRACE("no child of the accepted draft matches");
+    const auto stats = run({0, first, 3, 4, 5}, {-1, 0, 0, 1, 1}, 3);
+    EXPECT_EQ(stats.draft_tokens_evaluated, 3u);
+    EXPECT_EQ(stats.draft_tokens_accepted, 1u);
+    EXPECT_EQ(stats.bonus_tokens, 0u);
+    EXPECT_EQ(stats.correction_tokens, 1u);
+  }
+  {
+    SCOPED_TRACE("the turn ends on a draft");
+    const auto stats = run({0, first, 3, 4, second}, {-1, 0, 0, 1, 1}, 3);
+    EXPECT_EQ(stats.draft_tokens_evaluated, 3u);
+    EXPECT_EQ(stats.draft_tokens_accepted, 2u);
+    EXPECT_EQ(stats.bonus_tokens, 0u);
+    EXPECT_EQ(stats.correction_tokens, 0u);
+    EXPECT_EQ(stats.tokens_discarded, 0u);
+  }
+  {
+    SCOPED_TRACE("the drafter runs but proposes no node");
+    const auto stats = run({0}, {-1}, 3);
+    EXPECT_EQ(stats.rounds, 2u);
+    EXPECT_EQ(stats.draft_forward_passes, 2u);
+    EXPECT_EQ(stats.draft_tokens_proposed, 0u);
+    EXPECT_EQ(stats.target_verify_forward_passes, 0u);
+  }
 }
 
 TEST_F(Qwen4GraphEngineTest, SampledTurnsAreAdmittedWhileAPerTurnSeedIsStillRejected) {

@@ -4,9 +4,9 @@
 #include "marian.h"
 #include "session_options.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <fstream>
-#include <unordered_set>
 
 namespace Generators {
 
@@ -495,21 +495,30 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
 
       if (uniform_prefix && resolved != nullptr) {
         active_shortlist_ = resolved;
+        extra_source_token_ids_.clear();
+        extra_source_row_offsets_.clear();
 
         if (sl.include_source_input_ids) {
-          std::unordered_set<int32_t> seen_extra;
+          extra_source_row_offsets_.reserve(batch_size + 1);
+          extra_source_row_offsets_.push_back(0);
           for (size_t b = 0; b < batch_size; ++b) {
+            const size_t row_start = extra_source_token_ids_.size();
             const auto row_src = extended_cpu_span.subspan(b * dst_width, dst_width);
             for (int32_t tok : row_src) {
               if (tok < 0 || tok == pad_token_id || static_cast<int64_t>(tok) >= sl.vocab_size) continue;
               const size_t byte_i = static_cast<size_t>(tok) >> 3u;
               const uint8_t bit_m = static_cast<uint8_t>(1u << (static_cast<uint32_t>(tok) & 7u));
-              if ((active_shortlist_->bitset[byte_i] & bit_m) == 0 && seen_extra.insert(tok).second) {
+              if ((active_shortlist_->bitset[byte_i] & bit_m) == 0) {
                 extra_source_token_ids_.push_back(tok);
               }
             }
+            auto begin_it = extra_source_token_ids_.begin() + static_cast<std::ptrdiff_t>(row_start);
+            std::sort(begin_it, extra_source_token_ids_.end());
+            extra_source_token_ids_.erase(
+                std::unique(begin_it, extra_source_token_ids_.end()),
+                extra_source_token_ids_.end());
+            extra_source_row_offsets_.push_back(extra_source_token_ids_.size());
           }
-          std::sort(extra_source_token_ids_.begin(), extra_source_token_ids_.end());
         }
 
         const bool need_hidden_out = !extra_source_token_ids_.empty();
@@ -614,12 +623,14 @@ DeviceSpan<float> MarianState::ComputeShortlistedLogits() {
   }
 
   if (!extra_source_token_ids_.empty() && decoder_hidden_out_ != nullptr) {
-    EvaluateMarianExtraShortlistRowsCpu(
+    EvaluateMarianExtraShortlistRowsPerBatchRowCpu(
         decoder_hidden_out_->GetData<float>(),
         batch_size,
         *model_.extracted_lm_head_,
         extra_source_token_ids_,
+        extra_source_row_offsets_,
         dst_logits,
+        shortlist_eval_scratch_,
         model_.ShouldUseShortlistInt8Activations());
   }
 

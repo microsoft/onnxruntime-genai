@@ -1414,6 +1414,11 @@ std::filesystem::path ResolveQwen4SplitModelDumpDir(std::string_view env_value) 
   return dir;
 }
 
+std::filesystem::path Qwen4SplitExternalInitializersFolder(const std::filesystem::path& package_root,
+                                                           const std::string& target_filename) {
+  return std::filesystem::absolute(package_root / std::filesystem::path{target_filename}).parent_path();
+}
+
 void WriteQwen4SplitModelsToDirectory(
     const Qwen4SplitOnnxModels& split_models,
     const Qwen4DualGpuSplitPlan& plan,

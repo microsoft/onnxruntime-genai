@@ -60,17 +60,23 @@ class Qwen35MoEModel(MTPModel):
         self.model_type = self.decoder.model_type
         self.vision = None
         self.vision_config = getattr(config, "vision_config", None)
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
-            if self.vision_config is None or self.decoder.extra_options.get("text_only", False):
-                raise ValueError(
-                    "The Qwen3.5 packed embedding export requires vision configuration and cannot use text_only."
-                )
+        if self.is_packed_vision():
+            if self.vision_config is None:
+                raise ValueError("The Qwen3.5 packed vision export requires vision configuration.")
             if self.vision_config.out_hidden_size != self.decoder.hidden_size:
                 raise ValueError("The Qwen3.5 vision output width must match the decoder embedding width.")
-            if self.mtp is not None:
-                raise ValueError(
-                    "Packed Qwen3.5 vision does not support MTP; set exclude_mtp=true or select a block drafter."
-                )
+        if self.decoder.use_paged_attention and self.decoder.exclude_embeds and self.mtp is not None:
+            mode = "vision" if self.is_packed_vision() else "with separate text embeddings"
+            raise ValueError(
+                f"Packed Qwen3.5 {mode} does not support MTP; set exclude_mtp=true or select a block drafter."
+            )
+
+    def is_packed_vision(self):
+        return (
+            self.decoder.use_paged_attention
+            and self.decoder.exclude_embeds
+            and not self.decoder.extra_options.get("text_only", False)
+        )
 
     def make_mtp_init(self, config, extra_options):
         decoder_options = super().make_mtp_init(config, extra_options)
@@ -152,7 +158,7 @@ class Qwen35MoEModel(MTPModel):
             mtp_options.pop("kv_cache_scale_file", None)
 
     def make_model(self, input_path):
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds and self.decoder.adapter_path:
+        if self.is_packed_vision() and self.decoder.adapter_path:
             from peft.utils.save_and_load import load_peft_weights  # noqa: PLC0415
 
             adapter = load_peft_weights(
@@ -163,7 +169,7 @@ class Qwen35MoEModel(MTPModel):
                     "Packed Qwen3.5 vision does not support vision-targeted adapters; export a merged checkpoint."
                 )
         self.decoder.make_model(input_path)
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
+        if self.is_packed_vision():
             visual = load_qwen35_visual(
                 self.decoder.resolve_transformers_class("Qwen3_5VisionModel"),
                 self.vision_config,
@@ -195,7 +201,7 @@ class Qwen35MoEModel(MTPModel):
         self.decoder.model_type = self.model_type
         self.decoder.make_genai_config(config, extra_kwargs, out_dir)
         if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
-            self.add_vision_to_genai_config(config, out_dir)
+            self.add_packed_components_to_genai_config(config, out_dir)
         if self.mtp is not None:
             self.add_mtp_to_genai_config(out_dir)
         if self.dflash2 is not None:
@@ -224,20 +230,21 @@ class Qwen35MoEModel(MTPModel):
             config_file.write(serialize_genai_config(genai_config))
         print("Set search.do_sample to false: a block drafter only proposes drafts for greedy turns.")
 
-    def add_vision_to_genai_config(self, config, out_dir):
+    def add_packed_components_to_genai_config(self, config, out_dir):
         config_path = os.path.join(out_dir, "genai_config.json")
         with open(config_path) as config_file:
             genai_config = json.load(config_file)
         model_config = genai_config["model"]
-        model_config["image_token_id"] = config.image_token_id
-        model_config["vision_start_token_id"] = config.vision_start_token_id
-        model_config["vision"] = {
-            "filename": "vision.onnx",
-            "spatial_merge_size": config.vision_config.spatial_merge_size,
-            "patch_size": config.vision_config.patch_size,
-            "inputs": {"pixel_values": "pixel_values", "image_grid_thw": "image_grid_thw"},
-            "outputs": {"image_features": "image_features"},
-        }
+        if self.is_packed_vision():
+            model_config["image_token_id"] = config.image_token_id
+            model_config["vision_start_token_id"] = config.vision_start_token_id
+            model_config["vision"] = {
+                "filename": "vision.onnx",
+                "spatial_merge_size": config.vision_config.spatial_merge_size,
+                "patch_size": config.vision_config.patch_size,
+                "inputs": {"pixel_values": "pixel_values", "image_grid_thw": "image_grid_thw"},
+                "outputs": {"image_features": "image_features"},
+            }
         # Configuration-only exports do not construct the lookup graph.
         model_config.setdefault(
             "embedding",
@@ -291,7 +298,7 @@ class Qwen35MoEModel(MTPModel):
 
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         self.decoder.save_processing(model_name_or_path, extra_kwargs, out_dir)
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
+        if self.is_packed_vision():
             save_image_processor(model_name_or_path, extra_kwargs, out_dir, self.hf_token)
 
     def require_specforge_aux_taps(self, target_layer_ids, drafter_name):

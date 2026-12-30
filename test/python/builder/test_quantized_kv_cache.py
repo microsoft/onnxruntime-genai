@@ -1309,6 +1309,7 @@ def test_scale_file_with_wrong_per_channel_size_is_rejected(tmp_path):
 
 def _make_gqa_model(kv_cache_quant_type="none", kv_quant_type="PER_TENSOR", kv_cache_bit_width=8):
     model = Model.__new__(Model)
+    model.ep = "cuda"
     model.num_attn_heads = 8
     model.num_kv_heads = 2
     model.head_size = 16

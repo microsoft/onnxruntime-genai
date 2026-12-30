@@ -172,7 +172,17 @@ DeviceSpan<float> SpeculativeDecodingState::Run(int total_length,
   return target_state_->Run(total_length, next_tokens, next_indices);
 }
 
+bool SpeculativeDecodingState::SupportsRewind() const {
+  return draft_state_->SupportsRewind() && target_state_->SupportsRewind();
+}
+
+void SpeculativeDecodingState::ValidateRewindTo(size_t index) const {
+  target_state_->ValidateRewindTo(index);
+  draft_state_->ValidateRewindTo(index);
+}
+
 void SpeculativeDecodingState::RewindTo(size_t index) {
+  ValidateRewindTo(index);
   target_state_->RewindTo(index);
   draft_state_->RewindTo(index);
   // draft_pending_logits_ is stale after a rewind and must not seed the next proposal.
@@ -225,6 +235,23 @@ void SpeculativeDecodingState::SetExtraInputs(const std::vector<ExtraInput>& ext
 
   target_state_->SetExtraInputs(extra_inputs);
   draft_state_->SetExtraInputs(extra_inputs);
+}
+
+bool SpeculativeDecodingState::SupportsExplicitPrefillLengths() const {
+  return draft_state_->SupportsExplicitPrefillLengths() &&
+         target_state_->SupportsExplicitPrefillLengths();
+}
+
+void SpeculativeDecodingState::PreparePrefill(std::optional<ValidTokenRange> valid_range) {
+  State::PreparePrefill(valid_range);
+  draft_state_->PreparePrefill(valid_range);
+  target_state_->PreparePrefill(valid_range);
+}
+
+void SpeculativeDecodingState::PreparePrefillBatch(std::vector<size_t> row_valid_lengths) {
+  draft_state_->PreparePrefillBatch(row_valid_lengths);
+  target_state_->PreparePrefillBatch(row_valid_lengths);
+  State::PreparePrefillBatch(std::move(row_valid_lengths));
 }
 
 }  // namespace Generators

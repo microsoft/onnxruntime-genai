@@ -154,6 +154,26 @@ TEST(SessionOptionPathsTest, RuntimeProfileLeavesTheOtherEntriesAsConfigured) {
   EXPECT_EQ(ReadSessionConfigEntry(session_options, "session.disable_prepacking"), std::optional<std::string>{"1"});
 }
 
+// Pipeline models that inherit the decoder session options also take the entries a runtime profile changes.
+TEST(SessionOptionPathsTest, RuntimeProfileEntriesReachInheritingPipelineModels) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  const std::string stage_filename = config->model.decoder.filename;
+  config->model.type = "decoder-pipeline";
+  auto& stage = config->model.decoder.pipeline.emplace_back();
+  stage.model_id = "stage0";
+  stage.filename = stage_filename;
+  stage.session_options.emplace();
+  stage.inherit_session_options = true;
+  OverlayConfig(*config, R"({"runtime_profiles":[{"id":"profile","eligibility":{"minimum_total_device_memory_bytes":0},
+    "overlay":{"model":{"decoder":{"session_options":{"session.disable_prepacking":"1"}}}}}]})");
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+
+  EXPECT_EQ(ReadSessionConfigEntry(*model->GetSessionOptions("stage0"), "session.disable_prepacking"),
+            std::optional<std::string>{"1"});
+}
+
 TEST(SessionOptionPathsTest, RuntimeProfileMoeOffloadCpuThreadsIsClamped) {
   const unsigned int hw = std::thread::hardware_concurrency();
   if (hw == 0) GTEST_SKIP() << "hardware_concurrency() returned 0";

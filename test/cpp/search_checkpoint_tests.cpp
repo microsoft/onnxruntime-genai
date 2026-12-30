@@ -140,6 +140,69 @@ TEST_F(CpuSearchCheckpointTest, EnforcesOneActiveCheckpoint) {
   EXPECT_THROW(search->CommitStateForTransaction(), std::logic_error);
 }
 
+TEST(BeamSearchAppendTest, RepeatedCpuBeamAppendsPreservePrefixAndDecoderHistory) {
+  Config config;
+  config.model.type = "marian-ssru";
+  config.model.vocab_size = 8;
+  config.model.context_length = 8;
+  config.model.eos_token_id = {0};
+  config.model.pad_token_id = 0;
+  config.search.batch_size = 2;
+  config.search.num_beams = 2;
+  config.search.num_return_sequences = 2;
+  config.search.max_length = 6;
+
+  auto params = std::make_shared<GeneratorParams>(config);
+  BeamSearch_Cpu beam_search(*params);
+
+  auto alloc_tokens = [&](std::initializer_list<int32_t> values) {
+    auto span = params->p_device->Allocate<int32_t>(values.size());
+    std::copy(values.begin(), values.end(), span.CpuSpan().begin());
+    return span;
+  };
+
+  // Initial append records the encoder source boundary (2 tokens per row: [5, 6] and [1, 2]).
+  auto source = alloc_tokens({5, 6, 1, 2});
+  beam_search.AppendTokens(source);
+  EXPECT_EQ(beam_search.sequences_.GetEncoderPromptLength(), 2);
+  EXPECT_EQ(beam_search.sequences_.GetDecoderSequenceLength(), 0);
+
+  // Two subsequent decoder-prefix appends ([3] then [3] on row 0; [4] then [4] on row 1)
+  // preserve the existing beam prefixes and populate decoder positions 2..3.
+  auto prefix1 = alloc_tokens({3, 4});
+  auto prefix2 = alloc_tokens({3, 4});
+  beam_search.AppendTokens(prefix1);
+  beam_search.AppendTokens(prefix2);
+  ASSERT_EQ(beam_search.GetSequenceLength(), 4);
+  EXPECT_EQ(beam_search.sequences_.GetEncoderPromptLength(), 2);
+  EXPECT_EQ(beam_search.sequences_.GetDecoderPromptLength(), 2);
+  EXPECT_EQ(beam_search.sequences_.GetDecoderSequenceLength(), 2);
+
+  for (int b = 0; b < 4; ++b) {
+    const auto full = beam_search.GetSequence(b).CpuSpan();
+    const std::vector<int32_t> expected = (b < 2) ? std::vector<int32_t>{5, 6, 3, 3}
+                                                  : std::vector<int32_t>{1, 2, 4, 4};
+    EXPECT_EQ(std::vector<int32_t>(full.begin(), full.end()), expected) << "beam=" << b;
+  }
+
+  // ApplyNoRepeatNgram(2) bans token 3 on row 0 beams ([3, 3]) and token 4 on row 1 beams ([4, 4]),
+  // while leaving encoder-prompt tokens (6 on row 0, 2 on row 1) unbanned.
+  auto logits = params->p_device->Allocate<float>(4 * config.model.vocab_size);
+  std::fill(logits.CpuSpan().begin(), logits.CpuSpan().end(), 1.0f);
+  beam_search.SetLogits(logits);
+  beam_search.ApplyNoRepeatNgram(2);
+  for (int b = 0; b < 4; ++b) {
+    const auto scores = beam_search.GetScores(b);
+    const int banned = (b < 2) ? 3 : 4;
+    const int encoder_tok = (b < 2) ? 6 : 2;
+    EXPECT_LT(scores[banned], -1e30f) << "beam=" << b;
+    EXPECT_FLOAT_EQ(scores[encoder_tok], 1.0f) << "beam=" << b;
+  }
+
+  auto overflow = alloc_tokens({1, 2, 3, 4, 5, 6});
+  EXPECT_THROW(beam_search.AppendTokens(overflow), std::runtime_error);
+}
+
 #if USE_CUDA
 struct CudaSearchCheckpointTest : testing::Test {
   CudaSearchCheckpointTest() {
@@ -482,6 +545,39 @@ TEST_F(CudaSearchCheckpointTest, RollbackRestoresDoneEosAndLengthState) {
   search->SelectTop();
   EXPECT_TRUE(search->IsDone());
   EXPECT_EQ(search->GetSequenceLength(), 2);
+}
+
+TEST_F(CudaSearchCheckpointTest, RepeatedCudaBeamAppendsPreservePrefix) {
+  auto beam_params = CreateGeneratorParams(*model);
+  beam_params->search.batch_size = 2;
+  beam_params->search.num_beams = 2;
+  beam_params->search.num_return_sequences = 2;
+  beam_params->search.max_length = 6;
+  auto beam_search = CreateSearch(*beam_params);
+
+  auto alloc_cuda_tokens = [&](std::initializer_list<int32_t> values) {
+    auto span = beam_params->p_device->Allocate<int32_t>(values.size());
+    std::copy(values.begin(), values.end(), span.CpuSpan().begin());
+    span.CopyCpuToDevice();
+    return span;
+  };
+
+  auto first = alloc_cuda_tokens({1, 2, 0, 1});
+  auto second = alloc_cuda_tokens({2, 0});
+  beam_search->AppendTokens(first);
+  beam_search->AppendTokens(second);
+  ASSERT_EQ(beam_search->GetSequenceLength(), 3);
+  EXPECT_EQ(beam_search->sequences_.GetDecoderPromptLength(), 3);
+
+  for (int b = 0; b < 4; ++b) {
+    const auto seq = beam_search->GetSequence(b).CopyDeviceToCpu();
+    const std::vector<int32_t> expected = (b < 2) ? std::vector<int32_t>{1, 2, 2}
+                                                  : std::vector<int32_t>{0, 1, 0};
+    EXPECT_EQ(std::vector<int32_t>(seq.begin(), seq.begin() + 3), expected) << "beam=" << b;
+  }
+
+  auto overflow = alloc_cuda_tokens({1, 2, 1, 2, 1, 2, 1, 2});
+  EXPECT_THROW(beam_search->AppendTokens(overflow), std::runtime_error);
 }
 #endif
 

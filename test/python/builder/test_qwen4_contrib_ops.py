@@ -326,7 +326,13 @@ def test_paged_qwen4_resolves_compact_capacity_for_ple_and_indexer(linear_layers
     )
     # Set after construction so this fixture also works with older Transformers config validators.
     config.layer_types = ["linear_attention" if linear_layers else "indexed_attention", "indexed_attention"]
+    if getattr(config, "rope_scaling", None) is None and hasattr(config, "rope_scaling"):
+        del config.rope_scaling
     options = {"use_paged_attention": True, "text_only": True}
+    with pytest.raises(ValueError, match="Qwen4 PLE and sparse indexer state_update_capacity must not exceed 8"):
+        Qwen4ExpTextModel(
+            config, ir.DataType.FLOAT16, ir.DataType.FLOAT16, "cuda", "", {**options, "state_update_capacity": 9}
+        )
     options.update({"state_window": 8} if linear_layers else {"state_update_capacity": 7})
     model = Qwen4ExpTextModel(config, ir.DataType.FLOAT16, ir.DataType.FLOAT16, "cuda", "", options)
 

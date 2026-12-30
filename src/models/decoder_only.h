@@ -16,6 +16,7 @@
 namespace Generators {
 struct EngramState;
 struct CpuEngram;
+struct DecoderOnly_Model;
 
 struct PackedVision {
   std::unique_ptr<OrtSessionOptions> session_options;
@@ -31,9 +32,12 @@ struct DecoderOnly_Model : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths_unk, const GeneratorParams& params) const override;
 
   void InitializeIndexShare(const Config::Model::Mtp::IndexShare& config, OrtEnv& ort_env);
+  OrtSession* EnsureEngramSession() const;
 
+  OrtEnv* ort_env_{};
   std::unique_ptr<OrtSession> session_decoder_;
   Config::Model::Mtp::IndexShare index_share_config_;
+  mutable std::mutex engram_session_mutex_;
   std::unique_ptr<OrtSession> session_engram_;
   std::unique_ptr<OrtSessionOptions> engram_session_options_;
   std::shared_ptr<CpuEmbedding> cpu_embedding_;
@@ -54,8 +58,10 @@ struct DecoderOnly_State : State {
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices,
                         bool all_tokens_valid);
 
+  bool SupportsRewind() const override;
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
+  bool SupportsExplicitPrefillLengths() const override;
 
   void SnapshotState(size_t position) override;
 
@@ -76,9 +82,15 @@ struct DecoderOnly_State : State {
 
  private:
   DeviceSpan<float> RunWithChunking(int total_length, DeviceSpan<int32_t>& next_tokens,
-                                    DeviceSpan<int32_t> next_indices, size_t chunk_size, bool all_tokens_valid);
+                                    DeviceSpan<int32_t> next_indices, size_t chunk_size,
+                                    std::optional<ValidTokenRange> valid_range,
+                                    bool all_tokens_valid);
 
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length);
+  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length,
+                           std::optional<ValidTokenRange> valid_range = std::nullopt,
+                           bool is_sliding_prefill = false,
+                           std::span<const size_t> row_valid_lengths = {},
+                           bool is_prefill = false);
 
   const DecoderOnly_Model& model_;
 

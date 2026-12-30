@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -238,6 +239,19 @@ class VmmPagedTensor {
     mapped_bytes_ = 0;
   }
 
+  // Final teardown: releases every page or, if any cannot be released now, abandons the reservation
+  // and the pages it still backs so the destructor cannot retry later. Returns the bytes of the physical pages
+  // abandoned that way (0 when everything was released).
+  size_t ReleaseOrAbandon() noexcept {
+    ReleaseAll();
+    if (!ptr_) return 0;
+    const size_t abandoned = mapped_bytes_;
+    ptr_ = nullptr;
+    va_bytes_ = 0;
+    page_handles_.clear();
+    return abandoned;
+  }
+
  private:
   DeviceInterface* device_{};
   uint8_t* ptr_{};
@@ -312,15 +326,49 @@ class ElasticKvMoeCoordinator {
 
   static std::shared_ptr<ElasticKvMoeCoordinator> ForDevice(DeviceInterface* device) {
     if (!device) return nullptr;
-    static std::mutex reg_mu;
-    static std::unordered_map<DeviceInterface*, std::weak_ptr<ElasticKvMoeCoordinator>> reg;
+    const int ordinal = device->GetDeviceId(nullptr);
+    const auto key = std::make_pair(device, ordinal);
+    auto& [reg_mu, reg] = CoordinatorRegistry();
     std::lock_guard<std::mutex> lk(reg_mu);
-    if (auto existing = reg[device].lock()) {
+    if (auto existing = reg[key].lock()) {
       return existing;
     }
-    auto created = std::shared_ptr<ElasticKvMoeCoordinator>(new ElasticKvMoeCoordinator(device));
-    reg[device] = created;
+    auto created = std::shared_ptr<ElasticKvMoeCoordinator>(new ElasticKvMoeCoordinator(device, ordinal));
+    // Pages a closed pool could not unmap outlive its coordinator, so their reclaim floor is restored. It is sent to
+    // the device when a session registers a pool (see ReapplyRetainedFloorLocked).
+    created->retained_reclaim_bytes_ = RetainedReclaimBytes(created->device_key_);
+    created->reclaim_target_bytes_ = created->retained_reclaim_bytes_;
+    reg[key] = created;
     return created;
+  }
+
+  // Device teardown that also releases the device's memory (its pages are gone), so nothing retained remains to account
+  // for. Coordinators are keyed by the interface address, so this must run before that address can be reused.
+  static void ForgetDevice(DeviceInterface* device) {
+    const int ordinal = device->GetDeviceId(nullptr);
+    {
+      auto& [reg_mu, reg] = CoordinatorRegistry();
+      std::lock_guard<std::mutex> lk(reg_mu);
+      reg.erase({device, ordinal});
+    }
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    retained.bytes.erase({device->GetType(), ordinal});
+  }
+
+  static void InitializeRegistries() noexcept {
+    (void)CoordinatorRegistry();
+    (void)RetainedReclaimRegistry();
+  }
+
+  // Process-level teardown (OgaShutdown / OrtGlobals destruction) destroys every device interface, so their coordinators
+  // are retired and a later init starts from a clean registry even if a new interface reuses an old address. Teardown
+  // neither resets the CUDA primary context nor frees pages abandoned by `ReleaseOrAbandon`, so their retained reclaim
+  // floor (keyed by device type and ordinal) stays in effect for the same GPU after reinitialization.
+  static void ForgetAllDevices() noexcept {
+    auto& [reg_mu, reg] = CoordinatorRegistry();
+    std::lock_guard<std::mutex> lk(reg_mu);
+    reg.clear();
   }
 
   void RegisterPool(const void* pool_owner, bool reclaim_required = false,
@@ -331,26 +379,31 @@ class ElasticKvMoeCoordinator {
           "Elastic MoE offload is required (session.moe.offload.elastic_reclaim_bytes > 0), "
           "but OrtCudaMoeSetDeviceElasticReclaimBytes is unavailable in the loaded CUDA execution provider.");
     }
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     auto& state = pools_[pool_owner];
     state.reclaim_required = state.reclaim_required || reclaim_required;
     const void* eff_session = session_key ? session_key : pool_owner;
+    bool new_session = false;
     if (state.session_key != eff_session) {
       if (state.session_key) {
         DecrementSessionRefLocked(state.session_key);
       }
       state.session_key = eff_session;
       auto& sess = sessions_[eff_session];
-      ++sess.pool_ref_count;
+      new_session = ++sess.pool_ref_count == 1;
     }
     if (session_needs_drafter) {
       sessions_[eff_session].needs_drafter = true;
     }
+    if (new_session) ReapplyRetainedFloorLocked();
   }
 
   void BindPoolToSession(const void* pool_owner, const void* session_key, bool session_needs_drafter = true) {
     if (!device_ || !pool_owner || !session_key) return;
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
+    bool new_session = false;
     auto it = pools_.find(pool_owner);
     if (it != pools_.end()) {
       if (it->second.session_key != session_key) {
@@ -358,27 +411,34 @@ class ElasticKvMoeCoordinator {
           DecrementSessionRefLocked(it->second.session_key);
         }
         it->second.session_key = session_key;
-        ++sessions_[session_key].pool_ref_count;
+        new_session = ++sessions_[session_key].pool_ref_count == 1;
       }
     }
     if (session_needs_drafter) {
       sessions_[session_key].needs_drafter = true;
     }
+    if (new_session) ReapplyRetainedFloorLocked();
   }
 
   void NoteTargetDecodeReady(const void* session_key, bool ready = true) noexcept {
     if (!device_ || !session_key) return;
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     if (auto it = sessions_.find(session_key); it != sessions_.end()) {
+      const bool was_warm = IsSessionWarmLocked(session_key);
       it->second.target_ready = ready;
+      if (!was_warm && IsSessionWarmLocked(session_key)) ReapplyRetainedFloorLocked();
     }
   }
 
   void NoteDrafterDecodeReady(const void* session_key, bool ready = true) noexcept {
     if (!device_ || !session_key) return;
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     if (auto it = sessions_.find(session_key); it != sessions_.end()) {
+      const bool was_warm = IsSessionWarmLocked(session_key);
       it->second.drafter_ready = ready;
+      if (!was_warm && IsSessionWarmLocked(session_key)) ReapplyRetainedFloorLocked();
     }
   }
 
@@ -512,11 +572,22 @@ class ElasticKvMoeCoordinator {
     }
   }
 
-  void UnregisterPool(const void* pool_owner) noexcept {
+  // `abandoned_bytes` is the size of the physical pages the pool could not unmap (for example after a failed
+  // rollback). Those pages still occupy VRAM, so that much of the reclaim target in effect stays counted (no more than
+  // the target itself: pages that fit without a reclaim need none); the rest of the target is released as usual.
+  void UnregisterPool(const void* pool_owner, uint64_t abandoned_bytes = 0) noexcept {
     if (!device_ || !pool_owner) return;
     ClearTargetEmptyCallback(pool_owner);
     auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_bytes > 0) {
+      const uint64_t ceiling = std::max(retained_reclaim_bytes_, reclaim_target_bytes_);
+      retained_reclaim_bytes_ = std::min(ceiling, retained_reclaim_bytes_ + std::min(abandoned_bytes, ceiling));
+      auto& retained = RetainedReclaimRegistry();
+      std::lock_guard<std::mutex> retained_lk(retained.mu);
+      auto& bytes = retained.bytes[device_key_];
+      bytes = std::max(bytes, retained_reclaim_bytes_);
+    }
     if (auto it = pools_.find(pool_owner); it != pools_.end()) {
       if (it->second.session_key) {
         DecrementSessionRefLocked(it->second.session_key);
@@ -525,9 +596,9 @@ class ElasticKvMoeCoordinator {
     }
     if (pools_.empty()) {
       sessions_.clear();
-      if (reclaim_target_bytes_ > 0) {
-        reclaim_target_bytes_ = 0;
-        device_->SetElasticMoeReclaimBytes(0);
+      if (reclaim_target_bytes_ > retained_reclaim_bytes_) {
+        reclaim_target_bytes_ = retained_reclaim_bytes_;
+        device_->SetElasticMoeReclaimBytes(reclaim_target_bytes_);
       }
       return;
     }
@@ -570,7 +641,34 @@ class ElasticKvMoeCoordinator {
     bool drafter_ready{false};
   };
 
-  explicit ElasticKvMoeCoordinator(DeviceInterface* device) : device_{device} {}
+  using DeviceKey = std::pair<DeviceType, int>;
+
+  explicit ElasticKvMoeCoordinator(DeviceInterface* device, int ordinal)
+      : device_{device}, device_key_{device->GetType(), ordinal} {}
+
+  // Abandoned pages outlive the interface that mapped them; retain their floor for the owning GPU.
+  struct RetainedReclaimState {
+    std::mutex mu;
+    std::map<DeviceKey, uint64_t> bytes;
+  };
+
+  static RetainedReclaimState& RetainedReclaimRegistry() noexcept {
+    static RetainedReclaimState state;
+    return state;
+  }
+
+  using CoordinatorMap = std::map<std::pair<DeviceInterface*, int>, std::weak_ptr<ElasticKvMoeCoordinator>>;
+  static std::pair<std::mutex, CoordinatorMap>& CoordinatorRegistry() noexcept {
+    static std::pair<std::mutex, CoordinatorMap> registry;
+    return registry;
+  }
+
+  static uint64_t RetainedReclaimBytes(DeviceKey key) noexcept {
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    const auto it = retained.bytes.find(key);
+    return it == retained.bytes.end() ? 0 : it->second;
+  }
 
   bool IsSessionWarmLocked(const void* session_key) const noexcept {
     if (!session_key) return false;
@@ -589,16 +687,36 @@ class ElasticKvMoeCoordinator {
     }
   }
 
+  // A coordinator created after OgaShutdown restores the retained floor, but the replacement CUDA session was never
+  // sent it, and a later map with enough free VRAM would not send it either. Send the target (which covers the floor)
+  // when a new session registers and again once its decode warmup completes, when its elastic MoE resources exist.
+  void ReapplyRetainedFloorLocked() noexcept {
+    if (retained_reclaim_bytes_ == 0) return;
+    reclaim_target_bytes_ = std::max(reclaim_target_bytes_, retained_reclaim_bytes_);
+    const uint64_t actual = device_->SetElasticMoeReclaimBytes(reclaim_target_bytes_);
+    if (actual > 0) {
+      reclaim_target_bytes_ = actual;
+    }
+  }
+
+  // A pinned requirement is the cumulative target when the pool pinned, and the retained floor counts abandoned pages
+  // that may have been mapped under a later part of the target. The two can cover different bytes, so their maximum is
+  // not a safe floor: keep the current target while both exist.
   void ReconcileReclaimFloorLocked() noexcept {
     bool any_expanded = false;
-    uint64_t max_pinned = 0;
+    bool any_pinned = false;
+    uint64_t max_pinned = retained_reclaim_bytes_;
     for (const auto& [owner, st] : pools_) {
       (void)owner;
       if (st.expanded) {
         any_expanded = true;
       }
+      if (st.pinned_reclaim_bytes > 0) {
+        any_pinned = true;
+      }
       max_pinned = std::max(max_pinned, st.pinned_reclaim_bytes);
     }
+    if (any_pinned && retained_reclaim_bytes_ > 0) return;
     if (!any_expanded && reclaim_target_bytes_ > max_pinned) {
       reclaim_target_bytes_ = max_pinned;
       device_->SetElasticMoeReclaimBytes(reclaim_target_bytes_);
@@ -606,9 +724,11 @@ class ElasticKvMoeCoordinator {
   }
 
   DeviceInterface* device_{};
+  const DeviceKey device_key_;
   std::recursive_mutex lease_mu_;
   std::mutex mu_;
   uint64_t reclaim_target_bytes_{0};
+  uint64_t retained_reclaim_bytes_{0};
   std::unordered_map<const void*, PoolState> pools_;
   std::unordered_map<const void*, SessionState> sessions_;
 };

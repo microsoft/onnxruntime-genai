@@ -5,6 +5,7 @@
 
 #include "models/model.h"
 #include "models/env_utils.h"
+#include "models/preprocessing/florence2_processor.h"
 #include "models/preprocessing/gemma4_multimodal_processor.h"
 #include "models/preprocessing/gemma_image_processor.h"
 #include "models/preprocessing/genai_tokenizer.h"
@@ -70,6 +71,7 @@ MultiModalProcessor::MultiModalProcessor(const Model& model, const SessionInfo& 
            }},
           {"parakeet_tdt", Processor::Create<ParakeetTdtProcessor>},
           {"phi4mm", Processor::Create<PhiMultiModalProcessor>},
+          {"florence2", Processor::Create<Florence2Processor>},
           {"gemma3", Processor::Create<GemmaImageProcessor>},
           {"lfm2_audio", Processor::Create<Lfm2AudioProcessor>},
           {"lfm2_vl", Processor::Create<Lfm2VlImageProcessor>},

@@ -2806,6 +2806,104 @@ QWEN4_PLANE_EXPORT int qwen4_plane_prep(void* s, const void* P, const void* tok_
   return LaunchStatus();
 }
 
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const void* P, int rows, const int64_t* tokens,
+                                                               const int32_t* parents, const int32_t* depths,
+                                                               const void* ctx_in, void* ctx_out, size_t ctx_stride,
+                                                               void* input_ids, void* position_ids, void* committed,
+                                                               void* past_pos, void* ple_out, size_t ple_stride,
+                                                               void* state) {
+  if (rows <= 0 || rows > QWEN4_PLANE_MAX_TREE_ROWS || tokens == nullptr || parents == nullptr || depths == nullptr ||
+      parents[0] != -1) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  for (int r = 1; r < rows; ++r) {
+    if (parents[r] < 0 || parents[r] >= r || depths[r] != depths[parents[r]] + 1)
+      return static_cast<int>(cudaErrorInvalidValue);
+  }
+  std::unique_lock<std::mutex> lock(g_staged_ple_mu);
+  cudaStream_t stream = (cudaStream_t)s;
+  bool unregistered_staged = false;
+  cudaError_t err = cudaSuccess;
+  std::shared_ptr<StagedPleWorkspace> ws =
+      resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
+  if (err != cudaSuccess) return (int)err;
+  if (ws == nullptr || unregistered_staged) return (int)cudaErrorNotSupported;
+  std::unique_lock<std::mutex> ws_lock(ws->mu);
+  if (ws->retired.load(std::memory_order_acquire)) return (int)cudaErrorInvalidValue;
+  if (staged_stream_is_capturing(stream)) return (int)cudaErrorStreamCaptureUnsupported;
+  if (static_cast<size_t>(rows) > StagedPleWorkspace::kPrepRingRows / 2) return (int)cudaErrorInvalidValue;
+  err = staged_bind_device(*ws);
+  if (err == cudaSuccess) err = ensure_staged_buffers(ws, 0, 0, lock, ws_lock);
+  if (err == cudaSuccess) err = staged_ensure_done_event(&ws->prep_done_event);
+  if (err != cudaSuccess) return (int)err;
+  if (ws->prep_in_flight && ws->last_prep_stream != stream) {
+    err = cudaEventSynchronize(ws->prep_done_event);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      return (int)err;
+    }
+    ws->prep_in_flight = false;
+  }
+  ws->invalidate_fold_snapshot();
+  const i64* state_i64 = (const i64*)state;
+  err = staged_copy_to_host(&ws->scalars[1], state_i64 + 1, sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess)
+    err = staged_copy_to_host(&ws->scalars[2], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess) err = staged_stream_sync(stream);
+  if (err != cudaSuccess) return (int)err;
+  ws->prep_in_flight = false;
+  const i64 pos0 = ws->scalars[1];
+  // int64_t is long on LP64, so the ABI's tokens cannot be passed where the gather takes i64 (long long) pointers.
+  i64 toks[QWEN4_PLANE_MAX_TREE_ROWS], c0[QWEN4_PLANE_MAX_TREE_ROWS], c1[QWEN4_PLANE_MAX_TREE_ROWS];
+  for (int r = 0; r < rows; ++r) {
+    toks[r] = tokens[r];
+    // A row's context is the one its parent produced: (parent's c1, parent's token).
+    c0[r] = r == 0 ? ws->scalars[2] : c1[parents[r]];
+    c1[r] = r == 0 ? ws->scalars[3] : tokens[parents[r]];
+  }
+
+  // The sync above retired earlier readers, so reserve contiguous ring rows for the batched host gather.
+  constexpr size_t kRowBytes = StagedPleWorkspace::kPrepRingRowBytes;
+  static_assert(QWEN4_PLANE_MAX_TREE_ROWS <= StagedPleWorkspace::kMaxBatchRows);
+  size_t first = ws->ring_idx % StagedPleWorkspace::kPrepRingRows;
+  if (first + static_cast<size_t>(rows) > StagedPleWorkspace::kPrepRingRows) first = 0;
+  ws->ring_idx = static_cast<unsigned int>(first + static_cast<size_t>(rows));
+  auto* host_rows = ws->prep_ring + first * kRowBytes;
+  const auto* device_rows = ws->prep_ring_dev + first * kRowBytes;
+  // ORT_QWEN4_TREE_PLE_BATCH=0 gathers every row right before its launch, to compare both ways in one build.
+  static const bool batched = read_ple_env("ORT_QWEN4_TREE_PLE_BATCH") != "0";
+  if (batched) (void)host_gather_ple_rows_batch(*ws, rows, toks, c0, c1, host_rows, kRowBytes);
+
+  for (int r = 0; r < rows; ++r) {
+    const i64 tok = toks[r];
+    const i64 pos = pos0 + depths[r];
+    if (!batched) host_gather_ple_row(*ws, tok, c0[r], c1[r], host_rows + static_cast<size_t>(r) * kRowBytes);
+    hook_launch();
+    BeginLaunch();
+    k_prep_staged<<<1, 1024, 0, stream>>>(ws->params.capacity, ws->params.n_heads, ws->params.head_dim,
+                                          ws->params.scale, ple_format(ws->params.pad_), tok, pos, c1[r],
+                                          device_rows + static_cast<size_t>(r) * kRowBytes,
+                                          (i64*)((unsigned char*)ctx_out + (size_t)r * ctx_stride),
+                                          (i64*)input_ids + r, (i64*)position_ids + r,
+                                          r == 0 ? (int*)committed : nullptr, (i64*)past_pos,
+                                          (__nv_bfloat16*)((unsigned char*)ple_out + (size_t)r * ple_stride),
+                                          (i64*)state);
+    const int launch_err = LaunchStatus();
+    if (launch_err != 0) {
+      // The rows launched before stay in flight on their ring slots: track their completion as a successful call would.
+      if (r > 0) {
+        ++ws->gpu_submit_epoch;
+        static_cast<void>(staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight));
+      }
+      return launch_err;
+    }
+  }
+  ++ws->gpu_submit_epoch;
+  return (int)staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight);
+}
+static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_staged), Qwen4PlanePrepTreeStagedFn>::value,
+              "qwen4_plane_prep_tree_staged must match Qwen4PlanePrepTreeStagedFn");
+
 QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int n, void* outv, void* outi, int nblocks) {
   BeginLaunch();
   k_argmax_part<<<nblocks, 256, 0, (cudaStream_t)s>>>((const __nv_bfloat16*)logits, n, (float*)outv, (int*)outi);
@@ -3402,7 +3500,7 @@ struct PlaneDriverVmmTable {
     PlaneDriverVmmTable t{};
 #if defined(_WIN32)
     HMODULE mod = GetModuleHandleA("nvcuda.dll");
-    if (!mod) mod = LoadLibraryA("nvcuda.dll");
+    if (!mod) mod = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) return t;
     auto sym = [mod](const char* n) -> void* { return reinterpret_cast<void*>(GetProcAddress(mod, n)); };
 #else
@@ -3816,21 +3914,56 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* 
   return LaunchStatus();
 }
 
+// Empirical DFlash2 per-step acceptance calibration (matches verified DFlash2 calibration buckets).
+__device__ __forceinline__ float DflashCalibratedAcc(float p) {
+  return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
+       : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+}
+
+// Smooth piecewise-linear interpolation through the calibrated DFlash2 acceptance midpoints
+// (input p is exact top-16 conditional softmax probability without tail double-discounting).
+__device__ __forceinline__ float DflashCalibratedAccSmooth(float p) {
+  constexpr float kX[9] = {0.00f, 0.15f, 0.40f, 0.60f, 0.75f, 0.85f, 0.925f, 0.97f, 1.00f};
+  constexpr float kY[9] = {0.00f, 0.12f, 0.32f, 0.50f, 0.64f, 0.75f, 0.85f,  0.93f, 0.995f};
+  if (p <= 0.0f) return 0.0f;
+  if (p >= 1.0f) return 0.995f;
+  for (int i = 0; i < 8; ++i) {
+    if (p <= kX[i + 1]) {
+      const float alpha = (p - kX[i]) / (kX[i + 1] - kX[i]);
+      return kY[i] + alpha * (kY[i + 1] - kY[i]);
+    }
+  }
+  return 0.995f;
+}
+
 __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64* control,
                              int drafts, int top_k, i64 packed_req) {
   const int slots[] = {2, 8, 9, 10, 11, 12, 13};
+  // Measured relative verify-step latency T(t)/T(2) on resident full-GPU Qwen4-35B-A3B (concave MoE scaling).
+  constexpr float kCurveDelta[7] = {0.000f, 0.041f, 0.081f, 0.122f, 0.154f, 0.183f, 0.201f};
   const i64 raw_req = (packed_req < 0)
                           ? packed_req
                           : (packed_req == 0 ? control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] : static_cast<i64>(0));
-  // Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 per-row verify cost in thousandths of a row-1 step.
-  const int cost_milli = raw_req < 0 ? static_cast<int>(((-raw_req) >> 16) & 0xFFF) : 0;
-  const float row_cost = cost_milli > 0 ? 0.001f * static_cast<float>(cost_milli) : 0.065f;
+  // Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 param_milli (per-row verify cost or curve scale
+  // in thousandths), bits 28..30 rule mode (0 = raw_rate, 1 = cal_rate, 2 = cal_curve).
+  const uint64_t upacked = raw_req < 0 ? static_cast<uint64_t>(-raw_req) : 0ull;
+  const int param_milli = static_cast<int>((upacked >> 16) & 0xFFFu);
+  const int rule_mode = static_cast<int>((upacked >> 28) & 0x7u);
+  const float row_cost = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 0.065f;
+  const float curve_scale = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 1.0f;
+  const int max_t = drafts + 1;
+  int floor_t = static_cast<int>((upacked >> 8) & 0xFFu);
+  int cap_t = static_cast<int>(upacked & 0xFFu);
+  if (floor_t < 2) floor_t = 2;
+  if (floor_t > max_t) floor_t = max_t;
+  if (cap_t < floor_t) cap_t = floor_t;
+  if (cap_t > max_t) cap_t = max_t;
   int previous = 0;
   const size_t width = static_cast<size_t>(top_k);
   float joint = 1.0f;
   float expected = 1.0f;
-  float best_rate = 1.0f;
-  int score_best_t = 2;
+  float best_rate = (rule_mode == 2) ? 0.0f : 1.0f;
+  int score_best_t = (rule_mode == 2) ? floor_t : 2;
   for (int step = 0; step < drafts; ++step) {
     // The flattened lattice holds drafts * top_k * top_k scores, which exceeds the int range for a large top_k.
     const float* row = scores + (static_cast<size_t>(step) * width + static_cast<size_t>(previous)) * width;
@@ -3847,30 +3980,36 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
         if (lv < min_l) min_l = lv;
         sum_exp += expf(lv - max_l);
       }
-      // Estimate probability mass beyond top_k using the 16th-ranked logit tail density.
-      sum_exp += 5.0f * expf(min_l - max_l);
-      const float p_step = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+      if (rule_mode != 1 && rule_mode != 2) {
+        // The raw-rate rule estimates probability mass beyond top_k using the lowest ranked logit.
+        sum_exp += 5.0f * expf(min_l - max_l);
+      }
+      const float p = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+      const float p_step = rule_mode == 2 ? DflashCalibratedAccSmooth(p)
+                         : rule_mode == 1 ? DflashCalibratedAcc(p)
+                                          : p;
       joint *= p_step;
       expected += joint;
       const int t = step + 2;
-      const float rate = expected / (1.0f + row_cost * static_cast<float>(t - 1));
-      if (rate >= best_rate) {
-        best_rate = rate;
-        score_best_t = t;
+      if (rule_mode == 2) {
+        const float rel_cost = 1.0f + curve_scale * kCurveDelta[step < 7 ? step : 6];
+        const float rate = expected / rel_cost;
+        if (t >= floor_t && t <= cap_t && rate >= best_rate) {
+          best_rate = rate;
+          score_best_t = t;
+        }
+      } else {
+        const float rate = expected / (1.0f + row_cost * static_cast<float>(t - 1));
+        if (rate >= best_rate) {
+          best_rate = rate;
+          score_best_t = t;
+        }
       }
     }
     control[slots[step]] = candidates[static_cast<size_t>(step) * width + static_cast<size_t>(best)];
     previous = best;
   }
   if (raw_req < 0) {
-    const int packed = static_cast<int>(-raw_req);
-    const int max_t = drafts + 1;
-    int floor_t = (packed >> 8) & 0xFF;
-    int cap_t = packed & 0xFF;
-    if (floor_t < 2) floor_t = 2;
-    if (floor_t > max_t) floor_t = max_t;
-    if (cap_t < floor_t) cap_t = floor_t;
-    if (cap_t > max_t) cap_t = max_t;
     int chosen = floor_t;
     if (floor_t < cap_t) {
       chosen = score_best_t;
@@ -4052,6 +4191,163 @@ __global__ void k_replay_generic(const Qwen4StateReplayDesc* __restrict__ descs,
   }
 }
 
+struct BatchedReplayParams {
+  const Qwen4StateReplayDesc* descs[QWEN4_PLANE_MAX_PREP_BATCH];
+  int kept[QWEN4_PLANE_MAX_PREP_BATCH];
+};
+
+__device__ __forceinline__ Qwen4StateReplayDesc LoadReplayDescReadOnly(const Qwen4StateReplayDesc* ptr) {
+  Qwen4StateReplayDesc d;
+  static_assert(sizeof(Qwen4StateReplayDesc) % sizeof(uint2) == 0,
+                "Qwen4StateReplayDesc must be 8-byte divisible");
+  const auto* src = reinterpret_cast<const uint2*>(ptr);
+  auto* dst = reinterpret_cast<uint2*>(&d);
+#pragma unroll
+  for (size_t i = 0; i < sizeof(Qwen4StateReplayDesc) / sizeof(uint2); ++i) {
+    dst[i] = __ldg(src + i);
+  }
+  return d;
+}
+
+__global__ void __launch_bounds__(kPlaneReplayThreads) k_replay_gdn_batched(
+    BatchedReplayParams batch_params, int generic_offset) {
+  (void)generic_offset;
+  __shared__ float key_tile[kPlaneMaxReplayTransitions * kPlaneMaxReplayKeyWidth];
+  __shared__ float delta_tile[kPlaneMaxReplayTransitions * kPlaneReplayRows];
+  __shared__ float decay_tile[kPlaneMaxReplayTransitions];
+
+  const int slot = static_cast<int>(blockIdx.z);
+  const Qwen4StateReplayDesc d = LoadReplayDescReadOnly(batch_params.descs[slot] + blockIdx.y);
+  const int value_width = static_cast<int>(d.state_width);
+  const int key_width = static_cast<int>(d.key_width);
+  const int heads = static_cast<int>(d.channel_count);
+  const int key_heads = static_cast<int>(d.key_head_count);
+  const int kept = batch_params.kept[slot];
+  const int chunks = QWEN4_PLANE_REPLAY_BLOCKS_PER_HEAD(value_width);
+  const int head = blockIdx.x / chunks;
+  if (head >= heads) return;
+  const int first_row = (blockIdx.x - head * chunks) * kPlaneReplayRows;
+  const int key_head = head / (heads / key_heads);
+
+  for (int i = threadIdx.x; i < kept * key_width; i += blockDim.x) {
+    const int t = i / key_width;
+    const int k = i - t * key_width;
+    key_tile[t * key_width + k] =
+        __ldg(&d.key[(static_cast<size_t>(t) * key_heads + key_head) * key_width + k]);
+  }
+  for (int i = threadIdx.x; i < kept * kPlaneReplayRows; i += blockDim.x) {
+    const int t = i / kPlaneReplayRows;
+    const int r = i - t * kPlaneReplayRows;
+    const int v = first_row + r;
+    delta_tile[i] = v < value_width
+                        ? __ldg(&d.delta[(static_cast<size_t>(t) * heads + head) * value_width + v])
+                        : 0.0f;
+  }
+  if (static_cast<int>(threadIdx.x) < kept) {
+    decay_tile[threadIdx.x] = __ldg(&d.decay[static_cast<size_t>(threadIdx.x) * heads + head]);
+  }
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const auto* __restrict__ source = static_cast<const float*>(d.source_state);
+  auto* __restrict__ destination = static_cast<float*>(d.destination_state);
+  for (int r = warp; r < kPlaneReplayRows; r += kPlaneReplayThreads / 32) {
+    const int v = first_row + r;
+    if (v >= value_width) break;
+    const size_t row = (static_cast<size_t>(head) * value_width + v) * key_width;
+    for (int k = lane * 4; k < key_width; k += 128) {
+      float4 s = __ldg(reinterpret_cast<const float4*>(source + row + k));
+      for (int t = 0; t < kept; ++t) {
+        const float decay = decay_tile[t];
+        const float delta = delta_tile[t * kPlaneReplayRows + r];
+        const float* key = key_tile + t * key_width + k;
+        s.x = __fmaf_rn(key[0], delta, __fmul_rn(s.x, decay));
+        s.y = __fmaf_rn(key[1], delta, __fmul_rn(s.y, decay));
+        s.z = __fmaf_rn(key[2], delta, __fmul_rn(s.z, decay));
+        s.w = __fmaf_rn(key[3], delta, __fmul_rn(s.w, decay));
+      }
+      *reinterpret_cast<float4*>(destination + row + k) = s;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kPlaneReplayThreads) k_replay_generic_batched(
+    BatchedReplayParams batch_params, int fast_count) {
+  const int slot = static_cast<int>(blockIdx.z);
+  const Qwen4StateReplayDesc descriptor =
+      LoadReplayDescReadOnly(batch_params.descs[slot] + fast_count + blockIdx.y);
+  const uint32_t kept_count = static_cast<uint32_t>(batch_params.kept[slot]);
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  const uint64_t start = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+  if (descriptor.kind == 4) {
+    const int32_t old_key_length = __ldg(&descriptor.source_lengths[0]);
+    const int32_t old_buffer_length = __ldg(&descriptor.source_lengths[1]);
+    const uint64_t new_block_count =
+        (static_cast<uint64_t>(old_buffer_length) + kept_count) / descriptor.compress_ratio;
+    const uint64_t new_buffer_length =
+        (static_cast<uint64_t>(old_buffer_length) + kept_count) % descriptor.compress_ratio;
+    for (uint64_t index = start; index < descriptor.aux_capacity * descriptor.state_width; index += stride) {
+      const uint64_t entry = index / descriptor.state_width;
+      const uint64_t component = index % descriptor.state_width;
+      uint64_t source_index = index;
+      const void* source = descriptor.source_aux_state;
+      if (entry < new_buffer_length) {
+        const uint64_t virtual_position = new_block_count * descriptor.compress_ratio + entry;
+        const bool from_old_buffer = virtual_position < static_cast<uint64_t>(old_buffer_length);
+        source_index =
+            (from_old_buffer ? virtual_position : virtual_position - old_buffer_length) *
+                descriptor.state_width +
+            component;
+        source = from_old_buffer ? descriptor.source_aux_state : descriptor.value;
+      }
+      if (descriptor.element_size == 2) {
+        static_cast<uint16_t*>(descriptor.destination_aux_state)[index] =
+            __ldg(&static_cast<const uint16_t*>(source)[source_index]);
+      } else {
+        static_cast<uint32_t*>(descriptor.destination_aux_state)[index] =
+            __ldg(&static_cast<const uint32_t*>(source)[source_index]);
+      }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      descriptor.destination_lengths[0] = old_key_length + static_cast<int32_t>(new_block_count);
+      descriptor.destination_lengths[1] = static_cast<int32_t>(new_buffer_length);
+    }
+    return;
+  }
+
+  if (descriptor.kind == 1) {
+    const uint64_t channel_count = descriptor.channel_count;
+    const uint64_t state_width = descriptor.state_width;
+    const bool history_first = descriptor.layout == QWEN4_PLANE_CONV_STATE_HISTORY_FIRST;
+    const uint64_t state_elements = channel_count * state_width;
+    for (uint64_t state_index = start; state_index < state_elements; state_index += stride) {
+      const uint64_t channel = history_first ? state_index % channel_count : state_index / state_width;
+      const uint64_t position = history_first ? state_index / channel_count : state_index % state_width;
+      const uint64_t shifted_position = position + kept_count;
+      const bool from_state = shifted_position < state_width;
+      uint64_t source_index;
+      if (!from_state) {
+        source_index = (shifted_position - state_width) * channel_count + channel;
+      } else if (history_first) {
+        source_index = shifted_position * channel_count + channel;
+      } else {
+        source_index = channel * state_width + shifted_position;
+      }
+      if (descriptor.element_size == 2) {
+        const auto* source = from_state ? static_cast<const uint16_t*>(descriptor.source_state)
+                                        : static_cast<const uint16_t*>(descriptor.value);
+        static_cast<uint16_t*>(descriptor.destination_state)[state_index] = __ldg(&source[source_index]);
+      } else if (descriptor.element_size == 4) {
+        const auto* source = from_state ? static_cast<const uint32_t*>(descriptor.source_state)
+                                        : static_cast<const uint32_t*>(descriptor.value);
+        static_cast<uint32_t*>(descriptor.destination_state)[state_index] = __ldg(&source[source_index]);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_replay_state_updates(
@@ -4079,3 +4375,147 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_replay_state_updates(
 }
 static_assert(std::is_same<decltype(&qwen4_plane_replay_state_updates), Qwen4PlaneReplayStateUpdatesFn>::value,
               "qwen4_plane_replay_state_updates must match Qwen4PlaneReplayStateUpdatesFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_replay_state_updates_batched(
+    void* stream, const void* const* descs_per_slot, const int* kept_per_slot, int slot_count,
+    int fast_count, int generic_count, int fast_blocks_per_descriptor) {
+  if (!descs_per_slot || !kept_per_slot || slot_count < 1 || slot_count > QWEN4_PLANE_MAX_PREP_BATCH ||
+      fast_count < 0 || generic_count < 0 || (fast_count > 0 && fast_blocks_per_descriptor < 1)) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BatchedReplayParams params{};
+  for (int s = 0; s < slot_count; ++s) {
+    if (!descs_per_slot[s] || kept_per_slot[s] < 1 || kept_per_slot[s] > kPlaneMaxReplayTransitions) {
+      return static_cast<int>(cudaErrorInvalidValue);
+    }
+    params.descs[s] = static_cast<const Qwen4StateReplayDesc*>(descs_per_slot[s]);
+    params.kept[s] = kept_per_slot[s];
+  }
+  cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+  BeginLaunch();
+  if (fast_count > 0) {
+    const dim3 grid(static_cast<unsigned>(fast_blocks_per_descriptor), static_cast<unsigned>(fast_count),
+                    static_cast<unsigned>(slot_count));
+    k_replay_gdn_batched<<<grid, kPlaneReplayThreads, 0, cu_stream>>>(params, 0);
+    if (const int status = LaunchStatus()) return status;
+  }
+  if (generic_count > 0) {
+    constexpr unsigned kPlaneGenericBatchedBlocksPerDesc = 16;
+    const dim3 grid(kPlaneGenericBatchedBlocksPerDesc, static_cast<unsigned>(generic_count),
+                    static_cast<unsigned>(slot_count));
+    k_replay_generic_batched<<<grid, kPlaneReplayThreads, 0, cu_stream>>>(params, fast_count);
+    if (const int status = LaunchStatus()) return status;
+  }
+  return 0;
+}
+static_assert(
+    std::is_same<decltype(&qwen4_plane_replay_state_updates_batched), Qwen4PlaneReplayStateUpdatesBatchedFn>::value,
+    "qwen4_plane_replay_state_updates_batched must match Qwen4PlaneReplayStateUpdatesBatchedFn");
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Speculative-tree commit
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+struct TreePathParams {
+  int32_t rows[QWEN4_PLANE_MAX_TREE_ROWS];
+  int32_t kept;
+  int64_t row_offset;
+};
+
+// One thread block per (descriptor, row set): moves row path[i] to row i for i = 1 .. kept - 1 in ascending order. Rows
+// of a path increase, so no copy reads a row an earlier copy wrote.
+__global__ void k_tree_gather_rows(const Qwen4TreeRowsDesc* __restrict__ descs, TreePathParams path) {
+  const Qwen4TreeRowsDesc descriptor = descs[blockIdx.x];
+  if (blockIdx.y >= descriptor.set_count) return;
+  unsigned char* set_base = static_cast<unsigned char*>(descriptor.base) + blockIdx.y * descriptor.set_stride;
+  const int64_t offset = descriptor.positional ? path.row_offset : 0;
+  const uint64_t words = descriptor.row_bytes / 4;
+  for (int i = 1; i < path.kept; ++i) {
+    const int source_row = path.rows[i];
+    if (source_row != i) {
+      const uint32_t* source = reinterpret_cast<const uint32_t*>(set_base + static_cast<uint64_t>(offset + source_row) *
+                                                                                descriptor.row_stride);
+      uint32_t* destination =
+          reinterpret_cast<uint32_t*>(set_base + static_cast<uint64_t>(offset + i) * descriptor.row_stride);
+      for (uint64_t w = threadIdx.x; w < words; w += blockDim.x) destination[w] = source[w];
+    }
+    __syncthreads();
+  }
+}
+
+// One thread block of 128 threads (one per channel) per (descriptor, closed block): the arithmetic of the target
+// indexer's QsaUpdateStateKernel (float mean, RMSNorm with a 128-thread tree reduction, leading split-half rotary at
+// the block start).
+__global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoolDesc* __restrict__ descs, int kept) {
+  const Qwen4TreePoolDesc d = descs[blockIdx.x];
+  __shared__ float s_reduce[128];
+  __shared__ float s_pooled[128];
+  const int c = threadIdx.x;
+  const int committed = d.lengths[0];
+  const int buffered = d.lengths[1];
+  const int k = blockIdx.y;
+  if (k >= (buffered + kept) / 4 || committed + k >= d.state_capacity) return;
+  float sum = 0.0f;
+  for (int t = 0; t < 4; ++t) {
+    const int v = k * 4 + t;
+    sum += v < buffered ? d.buffer[v * 128 + c] : d.raw_keys[(v - buffered) * 128 + c];
+  }
+  const float p = sum / 4.0f;
+  s_reduce[c] = p * p;
+  __syncthreads();
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (c < stride) s_reduce[c] += s_reduce[c + stride];
+    __syncthreads();
+  }
+  const float inverse_rms = rsqrtf(s_reduce[0] / 128.0f + d.epsilon);
+  s_pooled[c] = p * inverse_rms * d.knorm[c];
+  __syncthreads();
+  const int entry = committed + k;
+  const size_t row = static_cast<size_t>(entry) * 4 * d.width;
+  float result = s_pooled[c];
+  if (c < d.width) {
+    const int half = d.width / 2;
+    const float paired = c < half ? -s_pooled[c + half] : s_pooled[c - half];
+    result = s_pooled[c] * d.cos[row + c] + paired * d.sin[row + c];
+  }
+  d.index_key[static_cast<size_t>(entry) * 128 + c] = result;
+}
+
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, const void* descs, int count,
+                                                               const int32_t* path, int kept, int64_t row_offset) {
+  if (!descs || !path || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS || row_offset < 0 || path[0] != 0)
+    return static_cast<int>(cudaErrorInvalidValue);
+  TreePathParams params{};
+  for (int i = 0; i < kept; ++i) {
+    if (i > 0 && path[i] <= path[i - 1]) return static_cast<int>(cudaErrorInvalidValue);
+    params.rows[i] = path[i];
+  }
+  params.kept = kept;
+  params.row_offset = row_offset;
+  if (kept == 1 || count == 0) return 0;
+  BeginLaunch();
+  // Up to 4 row sets per descriptor (the QSA KV caches have 2 heads); a descriptor with more sets is refused by the
+  // host.
+  k_tree_gather_rows<<<dim3(static_cast<unsigned>(count), 4), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const Qwen4TreeRowsDesc*>(descs), params);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_tree_gather_rows), Qwen4PlaneTreeGatherRowsFn>::value,
+              "qwen4_plane_tree_gather_rows must match Qwen4PlaneTreeGatherRowsFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_pool_index_keys(void* stream, const void* descs, int count,
+                                                                   int kept) {
+  if (!descs || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS)
+    return static_cast<int>(cudaErrorInvalidValue);
+  if (count == 0) return 0;
+  BeginLaunch();
+  // At most (3 + kept) / 4 blocks close: three buffered tokens plus the path.
+  k_tree_pool_index_keys<<<dim3(static_cast<unsigned>(count), static_cast<unsigned>((3 + kept) / 4)), 128, 0,
+                           static_cast<cudaStream_t>(stream)>>>(static_cast<const Qwen4TreePoolDesc*>(descs), kept);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_tree_pool_index_keys), Qwen4PlaneTreePoolIndexKeysFn>::value,
+              "qwen4_plane_tree_pool_index_keys must match Qwen4PlaneTreePoolIndexKeysFn");
