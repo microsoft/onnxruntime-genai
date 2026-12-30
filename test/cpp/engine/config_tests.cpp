@@ -362,16 +362,25 @@ TEST(ConfigTest, RuntimeProfileSetsTheRowsAndTreesOfTheDrafter) {
   EXPECT_FLOAT_EQ(config.model.dflash2.adaptive_tree_cost_ratio, 1.4f);
   EXPECT_EQ(config.model.dflash2.tree_budget, 15);
 
-  config = configured(R"({"tree_budget":31,"supertree_width":16,"adaptive_tree_budget":15})");
+  config = configured(R"({"tree_budget":31,"supertree_width":16,"adaptive_tree_budget":15,"shared_tree_budget":true})");
   ApplyRuntimeProfile(config, 100);
+  EXPECT_TRUE(config.model.dflash2.shared_tree_budget);
   EXPECT_EQ(config.model.dflash2.tree_budget, 31);
   EXPECT_EQ(config.model.dflash2.supertree_width, 16);
   EXPECT_EQ(config.model.dflash2.adaptive_tree_budget, 15);
 
+  config = configured(R"({"tree_budget":31,"verify_row_choices":[8,16,32]})");
+  ApplyRuntimeProfile(config, 99);
+  EXPECT_TRUE(config.model.dflash2.verify_row_choices.empty());
+  ApplyRuntimeProfile(config, 100);
+  EXPECT_EQ(config.model.dflash2.verify_row_choices, (std::vector<int>{8, 16, 32}));
+
   for (const char* invalid : {R"({"tree_budget":32})", R"({"max_verify_rows":-1})", R"({"block_size":8})"}) {
     EXPECT_THROW(configured(invalid), std::runtime_error) << invalid;
   }
-  for (const char* conflict : {R"({"tree_budget":7})", R"({"tree_budget":0})"}) {  // not above the adaptive tree, no tree at all
+  // Not above the adaptive tree, no tree at all, nothing to share, not ascending.
+  for (const char* conflict : {R"({"tree_budget":7})", R"({"tree_budget":0})", R"({"shared_tree_budget":true,"max_verify_rows":0})",
+                               R"({"verify_row_choices":[16,8]})"}) {
     config = configured(conflict);
     EXPECT_THROW(ApplyRuntimeProfile(config, 100), std::runtime_error) << conflict;
     EXPECT_EQ(config.model.dflash2.tree_budget, 15);

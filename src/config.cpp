@@ -3842,13 +3842,22 @@ struct RuntimeProfileDflash2_Element : JSON::Element {
       v_.dflash2.adaptive_tree_budget = parsed.adaptive_tree_budget;
     } else if (name == "adaptive_tree_cost_ratio") {
       v_.dflash2.adaptive_tree_cost_ratio = parsed.adaptive_tree_cost_ratio;
+    } else if (name == "shared_tree_budget") {
+      v_.dflash2.shared_tree_budget = parsed.shared_tree_budget;
     } else {
       throw JSON::unknown_value_error{};
     }
   }
 
+  Element& OnArray(std::string_view name) override {
+    if (name != "verify_row_choices") throw JSON::unknown_value_error{};
+    verify_row_choices_.emplace(v_.dflash2.verify_row_choices.emplace());
+    return *verify_row_choices_;
+  }
+
  private:
   Config::RuntimeProfile::Overlay::Model& v_;
+  std::optional<IntArray_Element> verify_row_choices_;
 };
 
 struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
@@ -4879,11 +4888,16 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
     if (overlay.supertree_width) drafter.supertree_width = *overlay.supertree_width;
     if (overlay.adaptive_tree_budget) drafter.adaptive_tree_budget = *overlay.adaptive_tree_budget;
     if (overlay.adaptive_tree_cost_ratio) drafter.adaptive_tree_cost_ratio = *overlay.adaptive_tree_cost_ratio;
+    if (overlay.shared_tree_budget) drafter.shared_tree_budget = *overlay.shared_tree_budget;
+    if (overlay.verify_row_choices) drafter.verify_row_choices = *overlay.verify_row_choices;
     if (drafter.adaptive_tree_budget > 0 &&
         (drafter.adaptive_tree_budget >= drafter.tree_budget || !(drafter.adaptive_tree_cost_ratio > 0.0f))) {
       throw std::runtime_error("runtime profile '" + selected->id +
                                "': model.dflash2.adaptive_tree_budget must be smaller than tree_budget and needs "
                                "adaptive_tree_cost_ratio > 0");
+    }
+    if (const auto error = VerifyRowsError(drafter); !error.empty()) {
+      throw std::runtime_error("runtime profile '" + selected->id + "': model.dflash2." + error);
     }
   }
   if (selected->overlay.model.qwen4_graph_prefill.chunk) {

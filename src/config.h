@@ -1132,9 +1132,11 @@ struct Config {
           std::optional<int> supertree_width;
           std::optional<int> adaptive_tree_budget;
           std::optional<float> adaptive_tree_cost_ratio;
+          std::optional<bool> shared_tree_budget;
+          std::optional<std::vector<int>> verify_row_choices;
           bool HasAny() const {
             return max_verify_rows || max_drafting_requests || tree_budget || supertree_width || adaptive_tree_budget ||
-                   adaptive_tree_cost_ratio;
+                   adaptive_tree_cost_ratio || shared_tree_budget || verify_row_choices;
           }
         } dflash2;
         std::map<std::string, std::string> decoder_session_options;
