@@ -49,8 +49,8 @@ size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
                               size_t sequence_length_after_step, size_t sequence_limit,
                               size_t remaining_turn_tokens_after_step);
 
-// Rows of the draft block that a causal drafter computes for at most `max_drafts` draft tokens: the first 4 or 8 rows if
-// they hold the anchor and these tokens, else all `block_size` rows.
+// Rows of the draft block that a causal drafter computes for at most `max_drafts` draft tokens: the first 4, 6, 8 or 12 rows
+// if they hold the anchor and these tokens, else all `block_size` rows. Every length has its own captured graphs.
 size_t BlockDrafterBlockRows(size_t block_size, size_t max_drafts) noexcept;
 
 size_t BlockDrafterGraphBlockTableColumnLimit(size_t context_length, size_t paged_block_size,

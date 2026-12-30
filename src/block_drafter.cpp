@@ -1017,7 +1017,7 @@ size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
 }
 
 size_t BlockDrafterBlockRows(size_t block_size, size_t max_drafts) noexcept {
-  for (const size_t rows : {size_t{4}, size_t{8}}) {
+  for (const size_t rows : {size_t{4}, size_t{6}, size_t{8}, size_t{12}}) {
     if (max_drafts < rows && rows < block_size) return rows;
   }
   return block_size;
