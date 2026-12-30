@@ -1874,12 +1874,78 @@ Request::ExternalDraftVerification Request::VerifyExternalSampledDraftRow(
   return out;
 }
 
+void Request::ExternalTargetDistribution(std::span<const float> logits, std::vector<int32_t>& indices,
+                                         std::vector<float>& probs) {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error(
+        "An external target distribution requires an active sampled turn and one vocabulary-sized logits row.");
+  }
+  SampledCategorical distribution;
+  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p, turn_policy_.temperature, distribution);
+  indices.assign(distribution.indices.begin(), distribution.indices.end());
+  probs.assign(distribution.probs.begin(), distribution.probs.end());
+}
+
+float Request::SampleExternalUniform() {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("External uniform draws require an active sampled turn.");
+  }
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  return uniform(rng_);
+}
+
+std::mt19937& Request::ExternalDraftRng() {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("The external draft generator requires an active sampled turn.");
+  }
+  return draft_rng_;
+}
+
+int32_t Request::SelectGuidedExternalToken(std::span<const float> logits) {
+  if (!HasGuidance() || !turn_policy_.IsGreedy() ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error("Guided external selection requires an active greedy turn and a full logits row.");
+  }
+  const auto mask = GetReadyGuidanceMask();
+  if (mask.size() != (logits.size() + 31) / 32) {
+    throw std::logic_error("Guidance mask does not match the model vocabulary.");
+  }
+  const auto allows = [mask](size_t token) { return (mask[token / 32] & (uint32_t{1} << (token % 32))) != 0; };
+  const auto& eos = params_->config.model.eos_token_id;
+  // LLGuidance uses the primary EOS; the model's other EOS IDs are aliases, not grammar text.
+  const bool accepts_eos = !eos.empty() && allows(static_cast<size_t>(eos.front()));
+  int32_t best = -1;
+  float score = -std::numeric_limits<float>::infinity();
+  for (size_t id = 0; id < logits.size(); ++id) {
+    const auto token = static_cast<int32_t>(id);
+    if ((contains(eos, token) ? accepts_eos : allows(id)) &&
+        std::isfinite(logits[id]) && logits[id] > score) {
+      score = logits[id];
+      best = token;
+    }
+  }
+  return best;
+}
+
+bool Request::ExternalTokenEndsTurn(int32_t token) {
+  if (!IsExecuting(status_)) {
+    throw std::logic_error("Only an active turn can be asked whether a token ends it.");
+  }
+  // A stop token is not appended, so the stop strings never see it.
+  if (IsStopToken(token)) return true;
+  return stop_controller_ && stop_controller_->ObserveToken(token).has_value();
+}
+
 RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens) {
   if (tokens.empty() || tokens.size() > kMaxGeneratedTokensPerStep) {
     throw std::logic_error("An executor must commit between one and the per-step maximum of tokens.");
   }
   if (!IsExecuting(status_)) {
     throw std::logic_error("Tokens can only be committed to an active request.");
+  }
+  if (HasGuidance() && tokens.size() != 1) {
+    throw std::logic_error("Guided external decoding must commit exactly one token per step.");
   }
   // Everything before this step has been processed by the model, exactly as for sampled steps.
   processed_sequence_length_ = CurrentSequenceLength();
@@ -1893,6 +1959,11 @@ RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens)
   for (const int32_t token : tokens) {
     ++consumed_count;
     last_token = token;
+    if (guidance_logits_processor_) {
+      const auto& eos = params_->config.model.eos_token_id;
+      int32_t grammar_token = contains(eos, token) ? eos.front() : token;
+      guidance_logits_processor_->CommitTokens({&grammar_token, 1});
+    }
     const int64_t sequence_length_before = CurrentSequenceLength();
     search_->CommitToken(token);
     const bool appended = CurrentSequenceLength() > sequence_length_before;
@@ -1901,7 +1972,15 @@ RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens)
       ++turn_generated_tokens_;
       ++appended_count;
       if (stop_controller_) {
-        if (const auto& match = stop_controller_->ObserveToken(token)) {
+        // ExternalTokenEndsTurn() can have observed this token already, with later ones of the step. It stops at a match,
+        // which therefore belongs to the last token it observed.
+        const auto& observed = stop_controller_->TurnTokens();
+        if (observed.size() < turn_generated_tokens_) {
+          stop_controller_->ObserveToken(token);
+        } else if (observed[turn_generated_tokens_ - 1] != token) {
+          throw std::logic_error("An executor committed another token than the one it asked about.");
+        }
+        if (const auto& match = stop_controller_->Match(); match && observed.size() == turn_generated_tokens_) {
           finish_reason = GenerationFinishReason::StopString;
           matched_stop_string_index = static_cast<int32_t>(match->index);
           break;

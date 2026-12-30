@@ -50,9 +50,13 @@ struct SimpleDecoder : public Decoder {
   // decoder IO, is what gives the captured graph stable buffer addresses to replay against.
   std::unique_ptr<VarlenGraphBuffers> graph_buffers_;
   CpuEmbedding::Workspace embedding_workspace_;
+  VarlenDecodeWorkspace decode_workspace_;
   std::shared_ptr<ElasticKvMoeCoordinator> elastic_coordinator_;
   std::unordered_map<int, uint32_t> captured_graph_runs_;
   bool target_warmup_reported_{false};
+  // Dflash2ConcurrencyLimits: the verify width a capped multi-request step steadily runs is graph-captured.
+  int dflash2_max_drafting_requests_{};
+  int dflash2_max_verify_rows_{};
 };
 
 }  // namespace Generators

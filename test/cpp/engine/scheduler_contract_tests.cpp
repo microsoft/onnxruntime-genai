@@ -17,6 +17,7 @@
 #include "engine/scheduler.h"
 #include "engine_test_helpers.h"
 #include "engine_test_doubles.h"
+#include "scoped-environment-variable.h"
 
 namespace Generators {
 namespace test {
@@ -597,6 +598,34 @@ TEST_F(SchedulerContractTest, MediaPrefillUsesTheFurthestBudgetedBlockBoundary) 
       }
     }
   }
+}
+
+TEST_F(SchedulerContractTest, WaitOnlyPolicyCapsDraftRowsAcrossConcurrentRequests) {
+  const ScopedEnvironmentVariable request_limit{"ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS", std::nullopt};
+  const ScopedEnvironmentVariable row_limit{"ORTGENAI_DFLASH2_MAX_VERIFY_ROWS", std::nullopt};
+  model_->config_->model.dflash2.max_verify_rows = 4;
+  auto& config = *model_->config_->engine.dynamic_batching;
+  config.max_batch_size = 2;
+  config.max_scheduled_tokens = 8;
+  auto cache = std::make_shared<RecordingCacheManager>(model_, 8);
+  cache->SetMaxDraftTokensPerStep(2);
+  auto drafting = MakeDoublesEngine(model_, 8, EosToken(*model_));
+  drafting.cache->SetMaxDraftTokensPerStep(2);
+  DynamicBatchScheduler scheduler(model_, cache);
+  for (const int seed : {10, 20}) {
+    auto decode = CreateRequestWithPrompt(drafting.engine, Prompt(seed));
+    MakeDecodeResident(scheduler, *cache, decode);
+    decode->SetDraftTokens(std::array<int32_t, 2>{6, 7});
+  }
+
+  StepPlan plan;
+  ASSERT_TRUE(scheduler.PlanStep(plan).executable);
+  ASSERT_EQ(plan.requests.size(), 2u);
+  for (const auto& entry : plan.requests) {
+    EXPECT_EQ(entry.draft_token_count, 1u);
+    EXPECT_EQ(entry.unprocessed_token_count, 2u);
+  }
+  EXPECT_EQ(plan.token_count, 4u);
 }
 
 // When capacity planning drops a peer's draft, the prefill takes the freed token in a second budget

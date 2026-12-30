@@ -286,6 +286,10 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
     // able to fail the step with a bad_alloc.
     dflash2_feeds_.reserve(max_batch_size);
     dflash2_draft_widths_.reserve(max_batch_size);
+    dflash2_step_confidence_.reserve(kMaxDraftTokensPerStep);
+    std::tie(dflash2_max_drafting_requests_, dflash2_max_verify_rows_) =
+        Dflash2ConcurrencyLimits(model_->config_->model.dflash2.max_drafting_requests,
+                                 model_->config_->model.dflash2.max_verify_rows);
     GetEnv("ORTGENAI_UBTREE_ADAPTIVE", dflash2_adaptive_tree_enabled_);
     if (const auto margin = GetEnv("ORTGENAI_UBTREE_ADAPTIVE_MARGIN"); !margin.empty()) {
       const float parsed = std::strtof(margin.c_str(), nullptr);
@@ -386,6 +390,13 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
                                  const std::vector<RequestStepResult>& results) {
   const auto& dflash2_cfg = model_->config_->model.dflash2;
   const bool tree_mode = dflash2_cfg.tree_budget > 0;
+  // Requests that decode this step (a prefill chunk that has not produced its first token does not draft).
+  size_t decoding_requests = 0;
+  for (size_t i = 0; i < plan.requests.size(); ++i) {
+    if (results[i].token_appended && !results[i].done) ++decoding_requests;
+  }
+  const size_t concurrency_cap =
+      Dflash2ConcurrencyDraftCap(decoding_requests, dflash2_max_drafting_requests_, dflash2_max_verify_rows_);
   dflash2_feeds_.clear();
   dflash2_feeds_.reserve(plan.requests.size());
   dflash2_draft_widths_.clear();
@@ -467,10 +478,28 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
         tree_mode ? EffectiveUbTreeDraftCap(*model_->config_, plan.requests.size(), length_after_step)
                   : dflash2_drafter_->NumDraftTokens();
     const size_t req_max_drafts = std::min(MaxDraftTokensPerStep(), req_cfg_cap);
-    const size_t width = Dflash2DraftWidth(
+    const size_t budget_width = Dflash2DraftWidth(
         req_max_drafts, static_cast<size_t>(entry.request->SpeculativeOptions().max_draft_tokens),
         static_cast<size_t>(length_after_step), sequence_limit,
         effective_turn_budget);
+    size_t width = std::min(concurrency_cap, budget_width);
+    // A budget-truncated tail would verify a width that no CUDA graph holds, which SimpleDecoder runs eagerly. Where
+    // the full width adapts, the widest adaptive bucket within the budget reuses an already captured graph instead.
+    // A binding concurrency cap is the steady width itself, so it is left alone.
+    const size_t full_width =
+        std::min(req_max_drafts, static_cast<size_t>(std::max(0, entry.request->SpeculativeOptions().max_draft_tokens)));
+    if (!tree_mode && concurrency_cap >= full_width && width < full_width &&
+        BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(), greedy,
+                                             full_width)) {
+      const auto buckets = BlockDrafter::AdaptiveDraftBuckets(dflash2_drafter_->NumDraftTokens());
+      // The span has no reverse iterators under the C++17 fallback, so scan backward by index.
+      for (size_t k = buckets.size(); k > 0; --k) {
+        if (buckets[k - 1] <= width) {
+          width = buckets[k - 1];
+          break;
+        }
+      }
+    }
     feed.wants_drafts = drafts_enabled && width > 0 &&
                         results[i].token_appended && !results[i].done &&
                         !entry.request->DraftTokenValidationError(tree_mode);
@@ -639,9 +668,16 @@ void Engine::PublishDflash2DraftResults() {
       if (lattice) {
         dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
         const auto& policy = request.TurnPolicy();
-        Dflash2SampleLatticePath(*lattice, dflash2_draft_widths_[i], policy.temperature,
-                                 policy.top_k, policy.top_p, request.draft_rng_, drafts,
-                                 distributions);
+        size_t width = dflash2_draft_widths_[i];
+        if (dflash2_feeds_[i].adaptive_draft_width) {
+          // Chosen from the lattice's greedy walk before any candidate is sampled. A width that read the sampled path
+          // would keep a draft depending on its own value, which biases the verified distribution.
+          Dflash2LatticeGreedyConfidence(*lattice, width, dflash2_step_confidence_);
+          width = std::min(width, dflash2_drafter_->SelectAdaptiveDraftWidth(&request, dflash2_step_confidence_,
+                                                                             /*sampled=*/true));
+        }
+        Dflash2SampleLatticePath(*lattice, width, policy.temperature, policy.top_k, policy.top_p,
+                                 request.draft_rng_, drafts, distributions);
         request.SetSampledDraftTokens(drafts, distributions);
         continue;
       }
@@ -1853,11 +1889,14 @@ uint64_t Engine::AdmitTurn(const std::shared_ptr<Request>& request, std::span<co
                      model_->config_->model.vocab_size, turn_prompt_length,
                      request->MaxSessionTokens());
   model_executor_->ValidateTurn(policy, options);
+  const bool supports_whole_turn_guidance = backend_capabilities_.supports_guidance ||
+                                            (backend_capabilities_.supports_greedy_whole_turn_guidance && policy.IsGreedy() &&
+                                             !options.delimited_guidance && !options.guidance_fast_forward && options.stop_strings.empty());
   if ((!backend_capabilities_.supports_sampling && !policy.IsGreedy()) ||
       (!backend_capabilities_.supports_penalties &&
        (policy.repetition_penalty != 1.0f || policy.no_repeat_ngram_size != 0)) ||
       (!backend_capabilities_.supports_min_generated_tokens && policy.min_generated_tokens != 0) ||
-      (!backend_capabilities_.supports_guidance &&
+      (!supports_whole_turn_guidance &&
        (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance ||
         options.guidance_fast_forward))) {
     throw std::runtime_error("The selected execution backend does not support the requested turn policy.");
@@ -2438,6 +2477,13 @@ void Engine::RunStatic() {
       }
       scheduled_requests.GenerateNextTokens(step_results_);
       model_executor_->OnStepCommitted(scheduled_requests, step_results_);
+      for (size_t i = 0; i < scheduled_requests.size(); ++i) {
+        if (step_results_[i].finish_reason == GenerationFinishReason::Failed) {
+          auto request = scheduled_requests[i];
+          scheduler_->RemoveRequest(request);
+          request->CompleteFailedTurnFromEngine(*this);
+        }
+      }
     } catch (...) {
       MarkUnhealthyAndThrow(
           StepOutcomeKind::FatalExecutionFailure,
@@ -2963,11 +3009,17 @@ void Engine::RunDynamic() {
                   case 2:
                     ++speculative_stats_.dflash2_adaptive_width_2;
                     break;
+                  case 3:
+                    ++speculative_stats_.dflash2_adaptive_width_3;
+                    break;
                   case 4:
                     ++speculative_stats_.dflash2_adaptive_width_4;
                     break;
                   case 7:
                     ++speculative_stats_.dflash2_adaptive_width_7;
+                    break;
+                  case 15:
+                    ++speculative_stats_.dflash2_adaptive_width_15;
                     break;
                 }
                 if (adaptive_verify_context != 0 && proposal.draft_width != 0) {
@@ -3034,6 +3086,10 @@ void Engine::AppendEventsFromStep(
   const auto finish_turn = [&request, &result](EngineEvent& event) {
     event.flags |= EngineEventFlagTurnFinished;
     event.finish_reason = result.finish_reason;
+    if (result.finish_reason == GenerationFinishReason::Failed) {
+      event.flags |= EngineEventFlagFailed;
+      event.error_code = EngineErrorCode::GuidanceDeadEnd;
+    }
     if (result.finish_reason == GenerationFinishReason::EosToken) {
       event.terminal_token_id = result.forced_eos_token.value_or(result.token);
     }
@@ -3326,6 +3382,9 @@ std::unique_ptr<ConstrainedLogitsProcessor> Engine::CreateTurnGuidance(
   auto params = std::make_shared<GeneratorParams>(*model_);
   params->search.batch_size = 1;
   params->SetGuidance(options.guidance_type, options.guidance_data, options.guidance_fast_forward);
+  if (backend_capabilities_.supports_greedy_whole_turn_guidance && !backend_capabilities_.supports_guidance) {
+    return CreateGreedyGuidanceMatcher(*model_, *params);
+  }
   return CreateGuidanceLogitsProcessor(std::move(params));
 }
 

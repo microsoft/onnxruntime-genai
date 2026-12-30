@@ -3127,7 +3127,9 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
   auto engine = MakeDoublesEngine(model_, /*capacity=*/2, filler);
-  engine.cache->SetMaxDraftTokensPerStep(kMaxDraftTokensPerStep);
+  // Seven drafts: the verify step publishes them and its bonus token, then the two queued requests fail.
+  constexpr size_t kDrafts = 7;
+  engine.cache->SetMaxDraftTokensPerStep(kDrafts);
   auto abandoned = CreateEngineRequest(engine.engine);
   auto survivor = CreateEngineRequest(engine.engine);
   ExternalRequestReference abandoned_external{*abandoned};
@@ -3572,6 +3574,110 @@ TEST_F(EngineRunTest, DraftDroppedByCapacityPlanningGivesItsTokenToThePrefill) {
     }
   });
   RunOne(*engine.engine);
+}
+
+// The requests that verify together can differ from the ones that drafted together, so the draft limits have to bound the
+// batch the scheduler selects, not only the one that proposed.
+TEST_F(EngineRunTest, DraftLimitsBoundTheBatchTheSchedulerSelects) {
+  model_->config_->model.dflash2.max_verify_rows = 16;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
+  engine.cache->SetMaxDraftTokensPerStep(15);
+  auto alone = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  auto deferred = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  std::array<EngineEvent, 32> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+
+  // Drafts per request of each step, in {alone, deferred} order; -1 for a request that did not run.
+  std::vector<std::array<int, 2>> drafts;
+  engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+    ASSERT_NE(context.plan, nullptr);
+    std::array<int, 2> step{-1, -1};
+    for (const auto& entry : context.plan->requests) {
+      step[entry.request_id == alone.get() ? 0 : 1] = static_cast<int>(entry.draft_token_count);
+      // What the cache reserved covers the drafts that run, not the ones proposed.
+      EXPECT_EQ(entry.target_cache_slots,
+                static_cast<size_t>(entry.request->ProcessedSequenceLength()) + 1 + entry.draft_token_count);
+    }
+    drafts.push_back(step);
+  });
+  const std::vector<int32_t> proposal(15, 11);
+  const std::span<const int32_t> seven = std::span<const int32_t>{proposal}.first(7);
+
+  // Two requests draft 7 tokens each. One of them is deferred, so the other one runs and then drafts 15 alone.
+  alone->SetDraftTokens(seven);
+  deferred->SetDraftTokens(seven);
+  engine.cache->SetCapacityDeferredRequest(deferred);
+  ASSERT_EQ(engine.engine->Run(events), 1u);
+  ASSERT_EQ(deferred->PendingDraftTokenCount(), 7u);
+  alone->SetDraftTokens(proposal);
+
+  // Together they hold 24 rows for a limit of 16, so each verifies 7 of its drafts and emits them with a bonus token.
+  engine.cache->SetCapacityDeferredRequest(nullptr);
+  engine.executor->SetForcedToken(11);
+  EXPECT_EQ(engine.engine->Run(events), 16u);
+  EXPECT_EQ(drafts, (std::vector<std::array<int, 2>>{{7, -1}, {7, 7}}));
+  EXPECT_EQ(engine.executor->decoded_token_counts.back(), 16u);
+  EXPECT_EQ(alone->PendingDraftTokenCount(), 0u);
+}
+
+// Neither limit defers a request: past max_drafting_requests, or with more anchor rows than max_verify_rows, every
+// decoding request still runs its anchor row, and the tokens its drafts would have taken go to a prompt.
+TEST_F(EngineRunTest, DraftLimitsKeepEveryAnchorRowAndGiveTheirTokensToThePrompt) {
+  struct Limits {
+    int max_drafting_requests;
+    int max_verify_rows;
+  };
+  for (const auto& limits : {Limits{2, 0}, Limits{0, 2}}) {
+    SCOPED_TRACE(::testing::Message() << limits.max_drafting_requests << " / " << limits.max_verify_rows);
+    auto model = LoadDummyDecoderModel();
+    model->config_->engine.dynamic_batching = Config::Engine::DynamicBatching{};
+    model->config_->engine.dynamic_batching->max_scheduled_tokens = 12;
+    model->config_->model.dflash2.max_drafting_requests = limits.max_drafting_requests;
+    model->config_->model.dflash2.max_verify_rows = limits.max_verify_rows;
+    auto engine = MakeDoublesEngine(model, /*capacity=*/8, /*forced_token=*/5);
+    engine.cache->SetMaxDraftTokensPerStep(3);
+    std::vector<std::shared_ptr<Request>> decoding;
+    for (const int32_t seed : {10, 20, 30}) decoding.push_back(CreateRequestWithPrompt(engine.engine, Prompt(seed)));
+    std::array<EngineEvent, 16> events;
+    ASSERT_EQ(engine.engine->Run(events), 3u);
+    for (const auto& request : decoding) request->SetDraftTokens(std::array<int32_t, 3>{11, 12, 13});
+    auto prompt = CreateRequestWithPrompt(engine.engine, SequentialPrompt(20));
+
+    engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+      ASSERT_NE(context.plan, nullptr);
+      ASSERT_EQ(context.plan->requests.size(), 4u);
+      for (const auto& entry : context.plan->requests) {
+        EXPECT_EQ(entry.draft_token_count, 0u);
+        EXPECT_EQ(entry.unprocessed_token_count, entry.request_id == prompt.get() ? 9u : 1u);
+      }
+    });
+    EXPECT_EQ(engine.engine->Run(events), 3u);
+  }
+}
+
+// A tree cut by the limits keeps its first, shallowest nodes, whose parents are all kept. A child that was cut can still
+// be the next token: it comes from its parent's row instead.
+TEST_F(EngineRunTest, DraftLimitsCutATreeToItsShallowestNodes) {
+  model_->config_->model.dflash2.max_verify_rows = 8;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
+  engine.cache->SetMaxDraftTokensPerStep(5);
+  auto tree = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  auto peer = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  std::array<EngineEvent, 8> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+
+  // Nodes 1-3 are the root's children 11, 15 and 12; nodes 4 and 5 (token 14, below node 3) do not fit in 8 / 2 rows.
+  tree->SetDraftTree(std::array<int32_t, 5>{11, 15, 12, 13, 14}, std::array<int32_t, 6>{-1, 0, 0, 0, 1, 3},
+                     std::array<int32_t, 6>{0, 1, 1, 1, 2, 2});
+  engine.executor->SetVerifyRowTokens({12, 30, 30, 14, 7});  // the tree's root and three nodes, then the peer
+  ASSERT_EQ(engine.engine->Run(events), 3u);
+  EXPECT_EQ(events[0].token, 12);
+  EXPECT_EQ(events[1].token, 14);
+  EXPECT_EQ(events[2].request, peer);
+  EXPECT_EQ(events[2].token, 7);
+  ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->tree_commits[0].step_tokens, 4u);
+  EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 3}));
 }
 
 TEST_F(EngineRunTest, SpeculativeRunKeepsAcceptedPrefixAndEmitsAllTokens) {
@@ -7407,6 +7513,246 @@ TEST_P(DraftTreeCompositeCommitTest, CommitsNonContiguousPagedKvAndFixedState) {
   engine.executor->SetForcedToken(eos);
   EXPECT_EQ(RunOne(*engine.engine).request, request);
   EXPECT_TRUE(checked_replayed_inputs);
+}
+
+TEST_F(EngineRunTest, Fp16TransactionShortcutMatchesFp32FallbackAcrossDraftOutcomes) {
+  model_->config_->search.max_length = 64;
+  model_->config_->model.eos_token_id = {0};
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+  constexpr bool kExpectFp16FastPath = true;
+#else
+  constexpr bool kExpectFp16FastPath = false;
+#endif
+
+  struct Outcome {
+    std::vector<std::pair<int, int32_t>> emitted;  // (request_index, token)
+    std::vector<uint32_t> flags;
+    std::vector<GenerationFinishReason> finish_reasons;
+    std::vector<int32_t> terminal_tokens;
+    std::vector<std::vector<int32_t>> committed_tokens;
+    std::vector<std::pair<size_t, size_t>> prefix_commits;  // (step_tokens, kept_tokens)
+    int verify_process_logits_calls{0};
+  };
+
+  auto expect_parity = [](const Outcome& fp32, const Outcome& fp16) {
+    EXPECT_EQ(fp16.emitted, fp32.emitted);
+    EXPECT_EQ(fp16.flags, fp32.flags);
+    EXPECT_EQ(fp16.finish_reasons, fp32.finish_reasons);
+    EXPECT_EQ(fp16.terminal_tokens, fp32.terminal_tokens);
+    EXPECT_EQ(fp16.committed_tokens, fp32.committed_tokens);
+    EXPECT_EQ(fp16.prefix_commits, fp32.prefix_commits);
+  };
+
+  // 1) Mixed draft counts in one batch (3 drafts full accept + 1 draft partial/rejected),
+  //    plus a second mixed step with partial accept on request 0 and full accept on request 1.
+  {
+    auto run = [&](bool expose_fp16) {
+      Outcome out;
+      auto engine = MakeDoublesEngine(model_, /*capacity=*/16, filler);
+      engine.cache->SetMaxDraftTokensPerStep(3);
+      engine.executor->EnableCpuFp16Logits(expose_fp16);
+
+      auto req0 = CreateRequestWithPrompt(engine.engine, Prompt(10));
+      auto req1 = CreateRequestWithPrompt(engine.engine, Prompt(20));
+      std::array<EngineEvent, 8> init_events;
+      EXPECT_EQ(engine.engine->Run(init_events), 2u);
+
+      const int process_logits_before = engine.executor->process_logits_calls;
+      req0->SetDraftTokens(std::vector<int32_t>{11, 12, 13});  // 3 drafts -> all accepted + bonus 14
+      req1->SetDraftTokens(std::vector<int32_t>{21});          // 1 draft -> rejected -> correction 22
+      engine.executor->SetVerifyRowTokens({11, 12, 13, 14, 22, 29});
+
+      std::array<EngineEvent, 8> events;
+      const size_t n1 = engine.engine->Run(events);
+      for (size_t i = 0; i < n1; ++i) {
+        out.emitted.emplace_back(events[i].request == req0 ? 0 : 1, events[i].token);
+        out.flags.push_back(events[i].flags);
+        out.finish_reasons.push_back(events[i].finish_reason);
+        out.terminal_tokens.push_back(events[i].terminal_token_id);
+      }
+
+      // Second step: req0 has 2 drafts with 1 accepted (partial), req1 has 2 drafts all accepted.
+      req0->SetDraftTokens(std::vector<int32_t>{15, 16});
+      req1->SetDraftTokens(std::vector<int32_t>{23, 24});
+      engine.executor->SetVerifyRowTokens({15, 19, 28, 23, 24, 25});
+      const size_t n2 = engine.engine->Run(events);
+      for (size_t i = 0; i < n2; ++i) {
+        out.emitted.emplace_back(events[i].request == req0 ? 0 : 1, events[i].token);
+        out.flags.push_back(events[i].flags);
+        out.finish_reasons.push_back(events[i].finish_reason);
+        out.terminal_tokens.push_back(events[i].terminal_token_id);
+      }
+
+      out.verify_process_logits_calls = engine.executor->process_logits_calls - process_logits_before;
+      out.committed_tokens.emplace_back(req0->TokensCpu().begin(), req0->TokensCpu().end());
+      out.committed_tokens.emplace_back(req1->TokensCpu().begin(), req1->TokensCpu().end());
+      for (const auto& commit : engine.cache->prefix_commits) {
+        out.prefix_commits.emplace_back(commit.step_tokens, commit.kept_tokens);
+      }
+      return out;
+    };
+
+    const auto fp32 = run(false);
+    const auto fp16 = run(true);
+    expect_parity(fp32, fp16);
+    EXPECT_EQ(fp32.verify_process_logits_calls, 2);
+    EXPECT_EQ(fp16.verify_process_logits_calls, kExpectFp16FastPath ? 0 : 2);
+    ASSERT_EQ(fp16.prefix_commits.size(), 4u);
+    EXPECT_EQ(fp16.prefix_commits[0], (std::pair<size_t, size_t>{4u, 4u}));
+    EXPECT_EQ(fp16.prefix_commits[1], (std::pair<size_t, size_t>{2u, 1u}));
+    EXPECT_EQ(fp16.prefix_commits[2], (std::pair<size_t, size_t>{3u, 2u}));
+    EXPECT_EQ(fp16.prefix_commits[3], (std::pair<size_t, size_t>{3u, 3u}));
+  }
+
+  // 2) Stop/EOS completion: accepted EOS draft in req0 and turn-limit stop in req1.
+  {
+    auto run = [&](bool expose_fp16) {
+      Outcome out;
+      auto engine = MakeDoublesEngine(model_, /*capacity=*/16, filler);
+      engine.cache->SetMaxDraftTokensPerStep(3);
+      engine.executor->EnableCpuFp16Logits(expose_fp16);
+
+      auto req0 = CreateRequestWithPrompt(engine.engine, Prompt(10));
+      TurnOptions capped;
+      capped.max_generated_tokens = 3;  // 1 at prefill + 2 more tokens max
+      auto req1 = CreateRequestWithPrompt(engine.engine, Prompt(20), capped);
+      std::array<EngineEvent, 8> init_events;
+      EXPECT_EQ(engine.engine->Run(init_events), 2u);
+
+      const int process_logits_before = engine.executor->process_logits_calls;
+      req0->SetDraftTokens(std::vector<int32_t>{11, eos, 13});
+      req1->SetDraftTokens(std::vector<int32_t>{21, 22, 23});
+      engine.executor->SetVerifyRowTokens({11, eos, 13, 14, 21, 22, 23, 24});
+
+      std::array<EngineEvent, 8> events;
+      const size_t n = engine.engine->Run(events);
+      for (size_t i = 0; i < n; ++i) {
+        out.emitted.emplace_back(events[i].request == req0 ? 0 : 1, events[i].token);
+        out.flags.push_back(events[i].flags);
+        out.finish_reasons.push_back(events[i].finish_reason);
+        out.terminal_tokens.push_back(events[i].terminal_token_id);
+      }
+      out.verify_process_logits_calls = engine.executor->process_logits_calls - process_logits_before;
+      out.committed_tokens.emplace_back(req0->TokensCpu().begin(), req0->TokensCpu().end());
+      out.committed_tokens.emplace_back(req1->TokensCpu().begin(), req1->TokensCpu().end());
+      for (const auto& commit : engine.cache->prefix_commits) {
+        out.prefix_commits.emplace_back(commit.step_tokens, commit.kept_tokens);
+      }
+      EXPECT_TRUE(req0->IsTurnComplete());
+      EXPECT_TRUE(req1->IsTurnComplete());
+      EXPECT_EQ(req0->FinishReason(), GenerationFinishReason::EosToken);
+      EXPECT_EQ(req1->FinishReason(), GenerationFinishReason::TurnLimit);
+      return out;
+    };
+
+    const auto fp32 = run(false);
+    const auto fp16 = run(true);
+    expect_parity(fp32, fp16);
+    EXPECT_EQ(fp32.verify_process_logits_calls, 1);
+    EXPECT_EQ(fp16.verify_process_logits_calls, kExpectFp16FastPath ? 0 : 1);
+  }
+
+  // 3) Retryable execution failure rollback followed by clean retry.
+  {
+    auto run = [&](bool expose_fp16) {
+      Outcome out;
+      auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+      engine.cache->SetMaxDraftTokensPerStep(3);
+      engine.executor->EnableCpuFp16Logits(expose_fp16);
+
+      auto req = CreateRequestWithPrompt(engine.engine, Prompt(10));
+      EXPECT_EQ(RunOne(*engine.engine).request, req);
+      const auto before_rollback = req->Snapshot();
+
+      req->SetDraftTokens(std::vector<int32_t>{11, 12});
+      engine.executor->SetVerifyRowTokens({11, 12, 13});
+      engine.executor->SetNextFailure(ScriptedExecutionFailure::RetryableDuringExecution);
+      const auto rolled_back = RunOne(*engine.engine);
+      EXPECT_EQ(rolled_back.flags, EngineEventFlagRetryable);
+      EXPECT_EQ(req->CurrentSequenceLength(), before_rollback.current_sequence_length);
+      EXPECT_EQ(req->ProcessedSequenceLength(), before_rollback.processed_sequence_length);
+      EXPECT_EQ(req->PendingDraftTokenCount(), 2u);
+      EXPECT_TRUE(engine.cache->prefix_commits.empty());
+
+      const int process_logits_before = engine.executor->process_logits_calls;
+      std::array<EngineEvent, 4> events;
+      const size_t n = engine.engine->Run(events);
+      for (size_t i = 0; i < n; ++i) {
+        out.emitted.emplace_back(0, events[i].token);
+        out.flags.push_back(events[i].flags);
+        out.finish_reasons.push_back(events[i].finish_reason);
+        out.terminal_tokens.push_back(events[i].terminal_token_id);
+      }
+      out.verify_process_logits_calls = engine.executor->process_logits_calls - process_logits_before;
+      out.committed_tokens.emplace_back(req->TokensCpu().begin(), req->TokensCpu().end());
+      for (const auto& commit : engine.cache->prefix_commits) {
+        out.prefix_commits.emplace_back(commit.step_tokens, commit.kept_tokens);
+      }
+      return out;
+    };
+
+    const auto fp32 = run(false);
+    const auto fp16 = run(true);
+    expect_parity(fp32, fp16);
+    EXPECT_EQ(fp32.verify_process_logits_calls, 1);
+    EXPECT_EQ(fp16.verify_process_logits_calls, kExpectFp16FastPath ? 0 : 1);
+  }
+
+  // 4) EOS-floor fallback: CommittedSequenceLength() < TurnEosFloor() must bypass the FP16
+  //    shortcut, run ProcessLogits(), mask EOS, and match the FP32 fallback identically.
+  {
+    auto run = [&](bool expose_fp16) {
+      Outcome out;
+      auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+      engine.cache->SetMaxDraftTokensPerStep(2);
+      engine.executor->EnableCpuFp16Logits(expose_fp16);
+
+      TurnOptions floor_opts;
+      floor_opts.min_generated_tokens = 4;  // prompt + 4 > committed length after prefill
+      auto req = CreateRequestWithPrompt(engine.engine, Prompt(10), floor_opts);
+      EXPECT_EQ(RunOne(*engine.engine).request, req);
+      EXPECT_LT(req->TurnGeneratedTokens(), *floor_opts.min_generated_tokens);
+
+      const size_t vocab = static_cast<size_t>(model_->config_->model.vocab_size);
+      const int32_t second_best = (eos == 7 || filler == 7) ? 8 : 7;
+      std::vector<float> eos_peak(vocab, -10.0f);
+      eos_peak[static_cast<size_t>(eos)] = 50.0f;
+      eos_peak[static_cast<size_t>(second_best)] = 10.0f;
+      std::vector<float> bonus_row(vocab, -10.0f);
+      bonus_row[15] = 50.0f;
+
+      const int process_logits_before = engine.executor->process_logits_calls;
+      req->SetDraftTokens(std::vector<int32_t>{second_best});
+      engine.executor->SetVerifyRowLogits({eos_peak, bonus_row});
+
+      std::array<EngineEvent, 4> events;
+      const size_t n = engine.engine->Run(events);
+      for (size_t i = 0; i < n; ++i) {
+        out.emitted.emplace_back(0, events[i].token);
+        out.flags.push_back(events[i].flags);
+        out.finish_reasons.push_back(events[i].finish_reason);
+        out.terminal_tokens.push_back(events[i].terminal_token_id);
+      }
+      out.verify_process_logits_calls = engine.executor->process_logits_calls - process_logits_before;
+      out.committed_tokens.emplace_back(req->TokensCpu().begin(), req->TokensCpu().end());
+      for (const auto& commit : engine.cache->prefix_commits) {
+        out.prefix_commits.emplace_back(commit.step_tokens, commit.kept_tokens);
+      }
+      EXPECT_FALSE(req->IsTurnComplete());
+      return out;
+    };
+
+    const auto fp32 = run(false);
+    const auto fp16 = run(true);
+    expect_parity(fp32, fp16);
+    EXPECT_EQ(fp32.verify_process_logits_calls, 1);
+    EXPECT_EQ(fp16.verify_process_logits_calls, 1);
+    ASSERT_EQ(fp16.emitted.size(), 2u);
+    EXPECT_NE(fp16.emitted[0].second, eos);
+    EXPECT_EQ(fp16.emitted[1].second, 15);
+  }
 }
 
 }  // namespace

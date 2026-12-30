@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import importlib.util
 import json
 import os
@@ -1338,3 +1339,150 @@ def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Pa
     assert "package_graphs_sha256" in proto
     assert "k8v4" in proto["package_graphs_sha256"]
     assert "onnxruntime/capi/libonnxruntime.so.1.24" in proto["binaries_sha256"]
+
+
+def _write_kv_eval_source(root: Path) -> Path:
+    source = root / "pkg"
+    source.mkdir(parents=True)
+    offload = {"session.moe.offload.mode": "auto"}
+    config = {
+        "model": {"decoder": {"filename": "model_int8kv.onnx", "session_options": {}}},
+        "runtime_profiles": [
+            {
+                "id": "gpu-24g-256k-int8kv-offload",
+                "overlay": {"model": {"decoder": {"session_options": offload}}},
+            }
+        ],
+    }
+    (source / "genai_config.json").write_text(json.dumps(config), encoding="utf-8")
+    (source / "model.onnx").write_bytes(b"fp16 graph")
+    (source / "model_int8kv.onnx").write_bytes(b"int8 graph")
+    return source
+
+
+def _install_variant_tool(monkeypatch: pytest.MonkeyPatch, tool) -> None:
+    module = ModuleType("onnxruntime.tools.kv_cache_format_variant")
+    module.make_kv_cache_format_variant = tool
+    tools = ModuleType("onnxruntime.tools")
+    tools.kv_cache_format_variant = module
+    package = ModuleType("onnxruntime")
+    package.tools = tools
+    for name, value in (
+        ("onnxruntime", package),
+        ("onnxruntime.tools", tools),
+        ("onnxruntime.tools.kv_cache_format_variant", module),
+    ):
+        monkeypatch.setitem(sys.modules, name, value)
+
+
+def test_kv_eval_packages_fail_before_creating_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    kv = _load_tool_module("inkling2_kv_eval_preflight", "build_kv_eval_packages.py")
+    source = _write_kv_eval_source(tmp_path)
+    out = tmp_path / "out"
+
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools.kv_cache_format_variant", None)
+    with pytest.raises(RuntimeError, match=r"not available .*048b64ed7f13"):
+        kv.build_packages(source, out)
+    assert not out.exists()
+
+    def without_model_path(model, kv_format=None, layer_formats=None, strict=True, target_providers=None):
+        raise AssertionError("an incompatible tool must not run")
+
+    _install_variant_tool(monkeypatch, without_model_path)
+    with pytest.raises(RuntimeError, match="does not accept model_path"):
+        kv.build_packages(source, out)
+    assert not out.exists()
+
+    def rejects_k8v4(model, kv_format=None, *, model_path=None):
+        if kv_format == "k8v4":
+            raise RuntimeError("cannot apply k8v4")
+        return b"variant"
+
+    _install_variant_tool(monkeypatch, rejects_k8v4)
+    with pytest.raises(RuntimeError, match="cannot apply k8v4"):
+        kv.build_packages(source, out)
+    assert not out.exists()
+
+    # A failure while writing packages removes the ones this run created, so the same command can be retried.
+    _install_variant_tool(monkeypatch, lambda model, kv_format=None, *, model_path=None: b"variant")
+    with monkeypatch.context() as patch:
+        write_package = kv.write_package
+
+        def fail_on_bf16(source, destination, variant, *args):
+            write_package(source, destination, variant, *args)
+            if variant == "bf16":
+                raise OSError("disk full")
+
+        patch.setattr(kv, "write_package", fail_on_bf16)
+        with pytest.raises(OSError, match="disk full"):
+            kv.build_packages(source, out, ("fp16", "bf16"))
+    assert list(out.iterdir()) == []
+    assert (source / "model.onnx").read_bytes() == b"fp16 graph"
+    assert set(kv.build_packages(source, out)) == set(kv.VARIANTS)
+
+
+def test_kv_eval_manifest_hashes_the_selected_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    kv = _load_tool_module("inkling2_kv_eval_manifest", "build_kv_eval_packages.py")
+    source = _write_kv_eval_source(tmp_path)
+
+    def tool(model, kv_format=None, *, model_path=None):
+        assert model_path == str(source / "model.onnx")
+        return None if kv_format == "bf16" else model + b" " + kv_format.encode()
+
+    _install_variant_tool(monkeypatch, tool)
+    packages = kv.build_packages(source, tmp_path / "out", ("fp16", "int8", "bf16", "k8v4"))
+    expected = {
+        "fp16": ("model.onnx", b"fp16 graph", "exported graph", False),
+        "int8": ("model_int8kv.onnx", b"int8 graph", "exported graph", False),
+        "bf16": ("model.onnx", b"fp16 graph", "source graph (the format leaves it unchanged)", True),
+        "k8v4": ("model_k8v4.onnx", b"fp16 graph k8v4", "graph variant", False),
+    }
+    for variant, (filename, graph, selection, unchanged) in expected.items():
+        package = Path(packages[variant])
+        manifest = json.loads((package / "package_manifest.json").read_text(encoding="utf-8"))
+        config = json.loads((package / "genai_config.json").read_text(encoding="utf-8"))
+        assert config["model"]["decoder"]["filename"] == manifest["target_graph"] == filename
+        assert (package / filename).read_bytes() == graph
+        assert manifest["target_graph_sha256"] == hashlib.sha256(graph).hexdigest()
+        assert manifest["target_format_selection"] == selection
+        assert manifest["source_graph_unchanged"] is unchanged
+
+
+def test_kv_eval_packages_with_the_installed_variant_tool(tmp_path: Path):
+    pytest.importorskip("onnxruntime.tools.kv_cache_format_variant")
+    onnx = pytest.importorskip("onnx")
+    kv = _load_tool_module("inkling2_kv_eval_real_tool", "build_kv_eval_packages.py")
+    source = _write_kv_eval_source(tmp_path)
+    helper, fp16, int32 = onnx.helper, onnx.TensorProto.FLOAT16, onnx.TensorProto.INT32
+    cache = ["blocks", 16, 2, 64]
+    node = helper.make_node(
+        "PagedAttention",
+        ["q", "k", "v", "past_key_values.0.key", "past_key_values.0.value", "seqlens", "past_lens", "block_table"],
+        ["y", "present.0.key", "present.0.value"],
+        domain="com.microsoft",
+        num_heads=2,
+        kv_num_heads=2,
+    )
+    graph = helper.make_graph(
+        [node],
+        "paged",
+        [helper.make_tensor_value_info(name, fp16, ["tokens", 128]) for name in ("q", "k", "v")]
+        + [helper.make_tensor_value_info(f"past_key_values.0.{side}", fp16, cache) for side in ("key", "value")]
+        + [
+            helper.make_tensor_value_info("seqlens", int32, ["batch"]),
+            helper.make_tensor_value_info("past_lens", int32, ["batch"]),
+            helper.make_tensor_value_info("block_table", int32, ["batch", "max_blocks"]),
+        ],
+        [helper.make_tensor_value_info("y", fp16, ["tokens", 128])]
+        + [helper.make_tensor_value_info(f"present.0.{side}", fp16, cache) for side in ("key", "value")],
+    )
+    opsets = [helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+    onnx.save(helper.make_model(graph, opset_imports=opsets, ir_version=10), source / "model.onnx")
+
+    packages = kv.build_packages(source, tmp_path / "out", ("k8v4",))
+    variant = onnx.load(Path(packages["k8v4"]) / "model_k8v4.onnx")
+    inputs = {value.name: value.type.tensor_type.elem_type for value in variant.graph.input}
+    assert inputs["past_key_values.0.key"] == onnx.TensorProto.FLOAT8E4M3FN
+    assert "past_key_values.0.key_side" in inputs
+    attributes = {attribute.name for attribute in variant.graph.node[0].attribute}
+    assert {"k_cache_format", "v_cache_format"} <= attributes

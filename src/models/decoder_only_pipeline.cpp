@@ -11,33 +11,27 @@
 
 namespace Generators {
 
-void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(const Config::Model::Decoder::PipelineModel& stage,
-                                                          OrtSession& session) const {
-  OrtSessionOptions* options = GetSessionOptions(stage.model_id);
-  if (!options) return;
+void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(OrtSession& session) const {
   SessionInfo stage_info;
   stage_info.Add(session);
-  const std::span<const Config::NamedString> stage_entries =
-      stage.session_options ? std::span<const Config::NamedString>{stage.session_options->config_entries}
-                            : std::span<const Config::NamedString>{};
-  const std::vector<int> owned_layers = PipelineStageKvCacheLayers(*config_, stage_info, stage_entries);
-  if (owned_layers.empty()) return;
-  auto generated_entries = kv_cache_kind_only_layer_entries_;
-  if (stage.session_options) {
-    if (!stage.inherit_session_options) {
-      generated_entries.clear();
-    } else {
-      for (const auto& entry : stage.session_options->config_entries) generated_entries.erase(entry.first);
+  const auto& decoder = config_->model.decoder;
+  std::vector<int> owned_layers;
+  for (const int lid : PagedKeyValueLayerIds(*config_)) {
+    const auto past_k = ComposeKeyValueName(decoder.inputs.past_key_names, lid);
+    const auto past_v = ComposeKeyValueName(decoder.inputs.past_value_names, lid);
+    if (stage_info.HasInput(past_k) || stage_info.HasInput(past_v)) {
+      owned_layers.push_back(lid);
     }
   }
-  ValidateEffectiveKvCacheLayouts(*config_, stage_info, owned_layers, *options, generated_entries);
+  if (owned_layers.empty()) return;
+  ValidateEffectiveKvCacheLayouts(*config_, stage_info, owned_layers);
 }
 
 DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)}, ort_env_{ort_env} {
   for (const auto& model : config_->model.decoder.pipeline) {
     auto session = CreateSession(ort_env, model.filename, GetSessionOptions(model.model_id));
-    ValidateStageKvCacheLayout(model, *session);
+    if (config_->model.decoder.kv_cache.has_value()) ValidateStageKvCacheLayout(*session);
     sessions_.emplace_back(std::move(session));
   }
 
@@ -47,27 +41,17 @@ DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> confi
   if (config_->model.decoder.state_groups) {
     ModelStateManifest{config_->model.decoder}.ValidateSession(session_info_);
   }
+  // Every stage checks the layers it owns; a layer an override names explicitly must be owned by some stage.
   if (config_->model.decoder.kv_cache.has_value() && config_->model.decoder.kv_cache->format.strict) {
     const auto& decoder = config_->model.decoder;
     for (const auto& ov : decoder.kv_cache->format.overrides) {
       for (const int lid : ov.layers) {
-        const auto past_k = ComposeKeyValueName(decoder.inputs.past_key_names, lid);
-        const auto past_v = ComposeKeyValueName(decoder.inputs.past_value_names, lid);
-        const std::string layer_key = "session.kv_cache.layer_format." + past_k;
-        const bool any_strict_stage_requests_layer = std::any_of(
-            decoder.pipeline.begin(), decoder.pipeline.end(),
-            [&](const Config::Model::Decoder::PipelineModel& stage) {
-              OrtSessionOptions* opts = GetSessionOptions(stage.model_id);
-              return opts != nullptr && HasStrictKvCacheSessionEntry(*opts, layer_key);
-            });
-        if (!any_strict_stage_requests_layer) continue;
-        if (!session_info_.HasInput(past_k)) {
-          throw std::runtime_error("kv_cache.format.overrides selects layer " + std::to_string(lid) +
-                                   ", but the decoder pipeline has no KV cache input '" + past_k + "'");
-        }
-        if (!session_info_.HasInput(past_v)) {
-          throw std::runtime_error("kv_cache.format.overrides selects layer " + std::to_string(lid) +
-                                   ", but the decoder pipeline has no KV cache input '" + past_v + "'");
+        for (const auto& name : {ComposeKeyValueName(decoder.inputs.past_key_names, lid),
+                                 ComposeKeyValueName(decoder.inputs.past_value_names, lid)}) {
+          if (!session_info_.HasInput(name)) {
+            throw std::runtime_error("kv_cache.format.overrides selects layer " + std::to_string(lid) +
+                                     ", but the decoder pipeline has no KV cache input '" + name + "'");
+          }
         }
       }
     }
@@ -129,7 +113,7 @@ DeviceSpan<float> IntermediatePipelineState::Run(int total_length, DeviceSpan<in
     auto session =
         model->CreateSession(model_.ort_env_, stage.filename, model_.GetSessionOptions(stage.model_id),
                              /*is_session_recreation=*/true);
-    model->ValidateStageKvCacheLayout(stage, *session);
+    if (model_.config_->model.decoder.kv_cache.has_value()) model->ValidateStageKvCacheLayout(*session);
     model->sessions_[id_] = std::move(session);
   }
 

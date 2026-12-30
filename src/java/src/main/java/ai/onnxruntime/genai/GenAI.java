@@ -118,6 +118,8 @@ public final class GenAI {
       detectedArch = "aarch64";
     } else if (arch.startsWith("ppc64")) {
       detectedArch = "ppc64";
+    } else if (arch.startsWith("riscv64")) {
+      detectedArch = "riscv64";
     } else if (isAndroid()) {
       detectedArch = arch;
     } else {

@@ -309,9 +309,10 @@ struct TableRowCompactionDesc {
 // Version 35: DeviceInterface gained GetKeyValueCacheBlockSize.
 // Version 36: DeviceInterface gained UsesInitSessionAllocator, shifting the virtual slots that follow
 //             ShapeInitSessionProviderOptions.
-// The preemption branch independently used versions 22-25 and 29-36 for different Config layouts.
-// Version 37: Combines the main ABI through version 36 with experimental Engine preemption's batching and profiles.
-inline constexpr uint32_t kDeviceInterfaceVersion = 37;
+// Version 37: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
+// The preemption branch independently used versions 22-25 and 29-37 for different Config layouts.
+// Version 38: Combines the main ABI through version 37 with experimental Engine preemption's batching and profiles.
+inline constexpr uint32_t kDeviceInterfaceVersion = 38;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

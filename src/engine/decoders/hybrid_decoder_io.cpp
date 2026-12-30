@@ -13,10 +13,12 @@ HybridDecoderIO::HybridDecoderIO(std::shared_ptr<DecoderOnly_Model> model,
                                  const ExecutionContext& execution_context,
                                  VarlenGraphBuffers* graph_buffers,
                                  size_t position_planes,
-                                 CpuEmbedding::Workspace* embedding_workspace)
+                                 CpuEmbedding::Workspace* embedding_workspace,
+                                 VarlenDecodeWorkspace* decode_workspace)
     : DecoderIO(model, scheduled_requests, cache_manager),
       varlen_io_{model, scheduled_requests, cache_manager,
-                 &execution_context, graph_buffers, position_planes, embedding_workspace} {
+                 &execution_context, graph_buffers, position_planes,
+                 embedding_workspace, decode_workspace} {
   input_names_ = varlen_io_.input_names_;
   inputs_ = varlen_io_.inputs_;
   output_names_ = varlen_io_.output_names_;

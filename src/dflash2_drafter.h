@@ -68,6 +68,11 @@ inline void Dflash2SampleLatticePath(const Dflash2Lattice& lattice, size_t steps
   BlockDrafterSampleLatticePath(lattice, steps, temperature, top_k, top_p, rng, tokens, distributions);
 }
 
+inline void Dflash2LatticeGreedyConfidence(const Dflash2Lattice& lattice, size_t steps,
+                                           std::vector<float>& confidence) {
+  BlockDrafterLatticeGreedyConfidence(lattice, steps, confidence);
+}
+
 inline std::unique_ptr<Config> CreateDflash2Config(const Config& config) {
   return CreateBlockDrafterConfig(config);
 }

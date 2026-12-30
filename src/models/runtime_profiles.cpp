@@ -365,6 +365,14 @@ RuntimeProfileDeviceMemory ResolveRuntimeProfileDeviceMemory(
 
 void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& device) {
   if (config.runtime_profiles.empty()) return;
+  // ORTGENAI_ENABLE_RUNTIME_PROFILE=none keeps the base config, which has none of the device restrictions below.
+  if (GetEnv("ORTGENAI_ENABLE_RUNTIME_PROFILE") == "none" &&
+      std::none_of(config.runtime_profiles.begin(), config.runtime_profiles.end(),
+                   [](const Config::RuntimeProfile& profile) { return profile.id == "none"; })) {
+    ApplyRuntimeProfile(config, RuntimeProfileDeviceFacts{});  // validates the profiles and logs the selection
+    config.runtime_profiles.clear();
+    return;
+  }
   if (device.GetType() != DeviceType::CUDA) {
     throw std::runtime_error(
         "runtime_profiles require CUDA to be the primary execution provider");

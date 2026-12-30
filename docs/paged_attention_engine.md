@@ -10,21 +10,57 @@ The `Engine` can use either static batching or dynamic batching. This document f
 
 The dynamic path manages paged KV decoder state together with per-request search and sampler state. When the decoder manifest also declares `fixed_conv` or `fixed_recurrent` state groups, `PagedCacheManager` owns a `FixedStatePool` and reserves, stages, and commits its per-request slots inside the same transaction as the paged blocks. `HybridDecoderIO` binds those fixed tensors alongside the existing packed variable-length contract. Execution is selected from manifest capabilities rather than model names, and every Engine-owned mutable state participates in the same transaction boundary.
 
-`model.decoder.kv_cache.format` is resolved after automatic runtime-profile selection.
-With `strict=true` (the default), session creation checks the effective tensor storage
-types, packed head extents, and side-plane types and extents. Qwen4 checks the selected
-target graph, including both dual-GPU partitions and recreated sessions, against each
-partition's own paged layers. These are **layout checks, not codec attestation**: ORT's
-session tensor metadata does not expose the effective attention codec or rotation,
-so equal-layout codecs such as rotated and unrotated INT8 cannot be distinguished.
-Use an ORT build supporting the requested codec and validate inference numerically;
-`strict=false` additionally permits fallback to an incompatible exported layout.
+`model.decoder.kv_cache.format` declares the KV cache format the decoder graph stores. The
+format is part of the model (the attention nodes' `k_cache_format` / `v_cache_format` attributes,
+the cache storage types, and the side planes); ONNX Runtime does not change it when it creates a
+session, and GenAI rejects `session.kv_cache.*` session options. A package ships each format as a
+graph variant written by `python -m onnxruntime.tools.kv_cache_format_variant` next to the shared
+weights, and a runtime profile selects a variant and declares its format together
+(`overlay.model.decoder.filename` and `overlay.model.decoder.kv_cache`). Writing a variant needs an
+ONNX Runtime Python package built from `main` at or after commit `048b64ed7f13`; the 1.32 wheels do
+not include the tool. Running one needs the CUDA plugin execution provider from the same revision or
+later, built with the format's kernels.
+
+Profiles do not switch the graphs of a decoder pipeline: each `model.decoder.pipeline` stage names
+its own file, so a pipeline needs a separate `genai_config.json` for each set of stage variants.
+Selecting a profile that sets `decoder.filename` or `decoder.kv_cache` for a pipeline fails. When
+`qwen4_graph.prefill.dense.filename` names the base decoder graph (unified prefill), it follows the
+profile's decoder graph, so prefill stays unified.
+
+The declaration is resolved after automatic runtime-profile selection. With `strict=true` (the
+default), session creation checks it against the session's tensor storage types, packed head
+extents, and side-plane types and extents. The side plane it checks is the one the paged cache
+binds: `<cache>_side`, or the configured scale cache, which a variant can keep under its original
+name and in rank 3. Qwen4 checks the selected target graph, including both dual-GPU partitions and
+recreated sessions, against each partition's own paged layers. Qwen4 runs another graph of the
+package in place of the decoder graph (a context tier, an MTP draft count, or an offload target)
+only when that graph is known to store the decoder graph's KV cache formats, so a variant a profile
+selected stays in effect. The comparison covers storage types and legacy quantization as well as the
+format attributes, so an INT8 graph exported without them is kept too. It does not compare the
+values of static scales, because the chosen graph writes and reads its caches with its own. Only an
+undeclared native decoder graph can be replaced by a graph with another format. Graphs whose
+sessions share the MTP head cache (the fold target and `fold.head_r2`, or the S=1 and S=2 heads)
+must store it in the same format and, for a format with static scales (`PER_TENSOR` or
+`PER_CHANNEL`), with equal key scales and equal value scales. The scales are read from the FP32
+initializers of the graphs, inline or external; a shared cache whose scales cannot be read, or whose
+scale initializer the weight pool or a GGUF mapping replaces, is refused. The scales in
+`prefill.constants` must likewise equal those of the target graph, whose caches the separate prefill
+quantizes. When an Engine on another thread takes over a model, the sessions are recreated from the
+package files, which must keep the formats, static scales and cache tensors of the graphs the model
+was created with, including graphs the caller supplied from memory. The strict declaration checks
+are **layout checks, not codec attestation**: ORT's session tensor metadata does not expose the
+effective attention codec or rotation, so equal-layout codecs such as rotated and unrotated INT8
+cannot be distinguished. `strict=false` accepts a graph whose layout differs from the declaration;
+Qwen4 then treats a graph it cannot read as possibly CPTC.
+Preset names that the shared grammar parks (`bf16k_fp16v`, `int8_token_head`, `int4_token_head`,
+`sealkv_*`) still declare their formats.
 
 Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
 dual-GPU target. Each side-plane output shares its corresponding input allocation
 across ring phases and subsequent decode calls; it does not rotate with recurrent
 state banks. Separate dense prefill (`FastHandoff`) does not support packed or
-side-plane KV caches and rejects them at load time; use unified prefill or set
+side-plane KV caches and rejects them at load time, for the target's caches and
+for the MTP head cache that `prefill.head_kv` fills; use unified prefill or set
 `prefill.enabled=false` instead.
 
 > **Experimental low-level API:** An Engine creates model-bound Requests. `BeginTurn()` queues both
@@ -197,6 +233,46 @@ When `model->config_->engine.dynamic_batching` is present:
 Dynamic batching limits scheduled rows with `max_batch_size` and limits the total
 query tokens in one model run with `max_scheduled_tokens`. The token limit defaults
 to 2048. Both limits are positive and independent.
+
+For standalone MLX sessions, set `ORTGENAI_MLX_PAGED_HOST_VIEWS=1` before loading the model to opt in to
+binding a smaller view of host KV storage. It does not resize the allocation
+or change physical block IDs. The view covers the highest referenced block
+and grows in power-of-two buckets by default, up to the full pool. To refine
+the growth step when `ORTGENAI_MLX_PAGED_HOST_VIEWS=1` is active, set either
+`ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS=1` (32-block steps above 32 blocks) or
+`ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS=1` (exact highest-referenced block count);
+the two options are mutually exclusive. This is limited to
+file-backed primary decoder ONNX graphs up to 16 MiB that consume each KV pair exclusively
+through validated PagedAttention bindings with a dynamic block axis (including static
+per-tensor INT8 KV scale initializers). External
+weight files are not subject to the graph-size limit. Decoder `session_options`
+must also disable CPU EP fallback by setting `"session.disable_cpu_ep_fallback": "1"`
+(and `ORT_LOAD_CONFIG_FROM_MODEL` must not be `"1"`). Prefix
+caching, windowed caches, symlinked graphs, and unsupported graphs retain full bindings. When
+GenAI warnings are enabled, an unsupported opt-in is logged at engine creation along with
+the specific fallback reason.
+All three `ORTGENAI_MLX_PAGED_HOST_*` flags are validated eagerly at model load when dynamic batching is configured; invalid or mutually exclusive values throw `std::invalid_argument`.
+
+### macOS direct-disk Engram fast path
+
+On Apple platforms, dynamic-batching decoders with a file-backed CPU Engram
+submodel (`NGramHashMapping` + `GatherBlockQuantized` + `Cast` on an external
+2D `FLOAT8E4M3FN` table, producing `FLOAT16` embeddings) default to a direct
+`F_NOCACHE` `pread` fast path instead of loading an ONNX Runtime Engram session:
+
+- `ORTGENAI_FAST_ENGRAM`: Boolean environment variable (default `true`; accepts
+  case-sensitive `"1"`, `"true"`, `"0"`, or `"false"`). Set to `0` or `false` to
+  force the ONNX Runtime Engram session; any other non-empty value throws
+  `std::invalid_argument`.
+- `ORTGENAI_ENGRAM_CACHE_ROWS`: Optional non-negative integer overriding the
+  2-way set-associative hot-row cache capacity in rows. When unset, the cache
+  targets a 32 MiB byte budget (`32 MiB / row_width_bytes`), capped at the
+  table's row count, 4,194,304 rows, and 512 MiB. Set to `0` to disable caching;
+  malformed non-empty values throw `std::invalid_argument`.
+
+Models that use in-memory assets, non-CPU providers, custom ops, explicit run
+options, or unsupported graph wiring fall back to the ONNX Runtime Engram
+session and log the fallback reason when GenAI warning logging is enabled.
 
 ### Device-memory budget and conservative headroom
 
@@ -2541,38 +2617,95 @@ named by `model.dflash2.main_aux_hidden_states` or `model.dspark.main_aux_hidden
 appear in one configuration. DFlash 2 uses `block_size - 1` draft rows because its first row is an
 anchor; DSpark predicts from all `block_size` rows.
 
-For a single greedy Engine request whose next proposal may use all seven configured draft
-tokens, adaptive drafting selects two, four, or seven proposals; DFlash 2 additionally
-requires `selector_top_k >= 8`. Requests limited to fewer drafts, sampled requests
-(including `sampled_proposal: "greedy_path"`), and batches keep the full-width proposal.
+For a single Engine request whose next proposal may use every configured draft token, adaptive
+drafting cuts the proposal to one of three widths by the drafter's per-step confidence and the
+measured cost of each verification width: two, four, or seven of seven drafts, or three, seven,
+or fifteen of fifteen drafts (four-, eight-, and sixteen-row verification; on H200 eight rows cost
+about 1.3 ms less per round than sixteen). DFlash 2 additionally requires `selector_top_k >= 8`.
+Greedy requests adapt both geometries. Sampled requests adapt fifteen-draft blocks of the default
+`sampled_proposal: "lattice"`. Their width comes from the confidences along the lattice's greedy walk
+and is fixed before any candidate is sampled. A width that read the sampled path would keep a draft
+depending on its own value and bias the verified distribution. Other sampled requests (including
+`"greedy_path"`), requests limited to fewer drafts, and batches keep the full-width proposal.
 The Engine opts each proposal in explicitly, so other block-drafter hosts, such as the
-Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
-The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
-graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
-before process startup to disable the respective controller. DFlash 2 confidence calibration
-uses exponent 1.25 below 16K context and 1.0 at or above 16K; `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`
-overrides the exponent at every context length. If the override cannot be read, DFlash 2
-uses the default exponents and attempts to emit one warning per process when warning logging
-is enabled. The Engine whose adaptive proposal observed the failure logs it at the end of
-`Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
-never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all
-of the step's events, the warning waits for the later `Run` that drains the last queued event.
-While the callback runs, a `Run` on the Engine that is logging the warning is rejected. The
-guard is per Engine, so the callback can still run a different Engine.
-Callback log streams are isolated per thread, but callbacks can run concurrently on different
-Engine threads. Synchronize any shared state used by the callback, and configure logging before
-starting those threads.
-DFlash 2 keeps separate online verification costs for each width below and at or above 16K,
-using the same context length as confidence calibration: processed tokens plus the anchor,
-before any drafted rows. Unseen widths use the priors, scaled only by a measured width in
-the same context class. A timing sample covers an untruncated, single-request adaptive
-verification and its next adaptive proposal after the target step commits. The Engine
-excludes steps crossing 16K and the eager warmup and capture runs for each target or drafter
-CUDA graph ID. Backend prewarm calls do not record Engine timing samples. DSpark keeps its
-existing context-independent calibration and shared per-width cost estimates. Sampled and
-batched partial steps do not gain adaptive-bucket graph eligibility merely because the model
-enables it. The Engine's `dflash2_adaptive_width_{2,4,7}` counters count published DFlash 2
-choices, separately from timing samples.
+Nemotron Bolt and Qwen3.8 graph executors, always receive all of their drafts. The corresponding
+target verification buckets can reuse CUDA graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or
+`ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0` before process startup to disable the respective controller, or
+`ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_DRAFT=0` to keep sampled requests at full width. DFlash 2
+confidence calibration uses exponent 1.25 below 16K context and 1.0 at or above 16K;
+`ORTGENAI_DFLASH2_ADAPTIVE_GAMMA` overrides the exponent at every context length, and
+`ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_GAMMA` overrides it for sampled requests. If the override cannot
+be read, DFlash 2 uses the default exponents and attempts to emit one warning per process when
+warning logging is enabled. The Engine whose adaptive proposal observed the failure logs it at the
+end of `Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
+never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all of
+the step's events, the warning waits for the later `Run` that drains the last queued event. While
+the callback runs, a `Run` on the Engine that is logging the warning is rejected. The guard is per
+Engine, so the callback can still run a different Engine. Callback log streams are isolated per
+thread, but callbacks can run concurrently on different Engine threads. Synchronize any shared state
+used by the callback, and configure logging before starting those threads. DFlash 2 keeps separate
+online verification costs for each width below and at or above 16K, using the same context length as
+confidence calibration: processed tokens plus the anchor, before any drafted rows. Unseen widths use
+the priors, scaled only by a measured width in the same context class. A timing sample covers an
+untruncated, single-request adaptive verification and its next adaptive proposal after the target
+step commits. The Engine excludes budget-truncated tails, steps crossing 16K and the eager warmup
+and capture runs for each target or drafter CUDA graph ID, which would otherwise price their width
+out for good. Backend prewarm calls do not record Engine timing samples. DSpark keeps its existing
+context-independent calibration and shared per-width cost estimates. Batched partial steps do not
+gain adaptive-bucket graph eligibility merely because the model enables it. The Engine's
+`dflash2_adaptive_width_{2,3,4,7,15}` counters count published DFlash 2 choices, separately from
+timing samples.
+
+Concurrent requests can bound their speculation with `model.dflash2.max_drafting_requests` and
+`model.dflash2.max_verify_rows` (0, the default, means no limit; the environment variables
+`ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS` and `ORTGENAI_DFLASH2_MAX_VERIFY_ROWS` override them). A
+step with more decoding requests than `max_drafting_requests` drafts nothing, and otherwise each
+request drafts at most `max_verify_rows / requests - 1` tokens. That keeps a step's target
+projections in the short-row GEMV range rather than a full GEMM. The capped verification width is
+the steady width of its batch size, so it is graph-captured. The Engine applies the limits when it
+drafts, for the requests of the step that just finished, and the scheduler applies them again to the
+batch it selects for the next step, before it assigns the token budget and reserves cache blocks.
+Those batches can differ: a request deferred for capacity keeps its proposal while another one
+drafts alone. The scheduler then cuts each proposal to the cap of the new batch (a chain to its first
+tokens, a tree to its shallowest nodes) and offers the freed tokens to prompt chunks. The limits only
+remove drafts and never defer a request. Every decoding request verifies its anchor row, so a step
+with more than `max_verify_rows` decoding requests runs one row per request and exceeds
+`max_verify_rows` by those rows alone. Both limits also bound draft trees
+(`tree_budget > 0`): a tree request verifies at most `max_verify_rows / requests - 1` nodes, where
+it would otherwise verify its full tree. Muse Glimmer DFlash 2 trees on H200 at 2 / 4 / 8 / 16
+requests: 590 / 762 / 1,049 / 1,573 tok/s with the limits, 553 / 723 / 859 / 895 without. The drafter still ingests every
+request's context while no request drafts. With `model.dflash2.context_only_steps` (environment
+override `ORTGENAI_DFLASH2_CONTEXT_ONLY_STEPS`), such a step runs the drafter on the context rows
+alone. Without it, the step borrows one request's 16-row query block, whose output it then drops.
+A context-only step's block-row path (attention output, MLP, head, selector) runs on zero rows, so
+the drafter graph's ops must accept zero block rows. ONNX Runtime's `VarlenCausalConvWithState`
+does so from the empty-batch change onward. Graphs with a `q_row_map` or `anchor_row_index` input,
+and fixed single-request drafters, keep the borrowed block.
+
+A drafting request costs a whole query block however few of its drafts the step verifies. So a
+draft limit of one token per request loses to no drafting once context-only steps are available.
+On H200 with Muse Glimmer (conversation, structured-output and prose prompts, `max_verify_rows` 16):
+- 6 requests: 755 tok/s with one draft each, 818 without drafting.
+- 8 requests: 956 vs. 1,051.
+
+The builder therefore writes `max_drafting_requests: 5` with `context_only_steps: true`.
+
+A drafter that steps aside still costs its context-only pass, so that drafting can resume when requests
+finish. Steady decoding on H200 (ONNX Runtime main, `max_drafting_requests` 5), for one Muse Glimmer
+package with and without its drafter, as the mean of four pairs of runs on a GPU without other processes:
+
+| Decoding requests | With the drafter | Without | Remaining cost (range of the pairs) |
+|---:|---:|---:|---:|
+| 6 | 6.13 ms, 980 tok/s | 5.81 ms, 1,034 tok/s | 0.32 ms (0.26 to 0.38), 5% of the step |
+| 8 | 6.29 ms, 1,273 tok/s | 5.96 ms, 1,342 tok/s | 0.32 ms (0.26 to 0.40), 5% |
+| 16 | 7.65 ms, 2,097 tok/s | 7.15 ms, 2,239 tok/s | 0.50 ms (0.40 to 0.60), 7% |
+
+Most of it is the drafter graph, which projects the auxiliary hidden states and runs the K/V projection
+and an attention kernel in each drafter layer. The rest is the second graph launch and the copy of the
+context rows. A deployment that always serves more than
+`max_drafting_requests` requests avoids the whole cost with an empty `model.dflash2.filename` in
+`genai_config.json` or in a config overlay (a runtime profile cannot set an empty one). The step then
+takes as long as with a package built without a drafter.
 
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only
@@ -3119,7 +3252,10 @@ while engine.has_pending_requests():
         if event.flags & og.EngineEventFlags.FAILED:
             if (
                 event.request is None
-                or event.error_code != og.EngineErrorCode.REQUEST_UNSERVICEABLE
+                or event.error_code not in (
+                    og.EngineErrorCode.REQUEST_UNSERVICEABLE,
+                    og.EngineErrorCode.GUIDANCE_DEAD_END,
+                )
             ):
                 raise RuntimeError(
                     f"Engine failure: flags={event.flags}, error_code={event.error_code}"

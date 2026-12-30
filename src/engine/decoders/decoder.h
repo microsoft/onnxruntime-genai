@@ -60,6 +60,11 @@ struct DecoderIO : ModelIO {
   // the model was not exported with aux_hidden_state_layers. Row order matches HiddenStates().
   virtual Tensor* AuxHiddenStates() const { return nullptr; }
 
+  // Optional zero-copy view of CPU-resident FP16 verification logits rows in ProcessLogits() order.
+  virtual bool TryGetCpuFp16LogitsRows(std::vector<std::span<const uint16_t>>& /*rows*/) const {
+    return false;
+  }
+
  protected:
   // A device that cannot perform the cast must fail: continuing would feed an uninitialized
   // destination buffer to sampling or to the model.

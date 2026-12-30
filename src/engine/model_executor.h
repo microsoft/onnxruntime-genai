@@ -71,6 +71,7 @@ struct ModelExecutor {
    */
   virtual bool SelectsOwnTokens() const { return false; }
   virtual bool SupportsSampling() const { return !SelectsOwnTokens(); }
+  virtual bool SupportsGreedyWholeTurnGuidance() const { return false; }
 
   /**
    * @brief Rejects, before any Request mutation, a turn this executor cannot serve.

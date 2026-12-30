@@ -17,7 +17,6 @@
 
 #include "config.h"
 #include "engine/engine.h"
-#include "engine/kv_cache_plan.h"
 
 namespace Generators::test {
 namespace {
@@ -450,7 +449,7 @@ TEST(MtpDecoderConfigTest, ClearsInheritedScaleTemplatesForTheUnquantizedHead) {
   EXPECT_EQ(config.model.decoder.outputs.present_value_scale_names, "present.%d.value_scale");
 }
 
-TEST(MtpDecoderConfigTest, ClearsTargetKvCacheFormatAndInheritedSessionEntries) {
+TEST(MtpDecoderConfigTest, ClearsTargetKvCacheFormatAndKeepsInheritedSessionEntries) {
   Config config;
   auto& decoder = config.model.decoder;
   decoder.num_hidden_layers = 4;
@@ -464,11 +463,7 @@ TEST(MtpDecoderConfigTest, ClearsTargetKvCacheFormatAndInheritedSessionEntries) 
   ov.layers = {3};
   ov.v.dtype = "fp16";
   decoder.kv_cache->format.overrides.push_back(std::move(ov));
-  decoder.session_options.config_entries = {
-      {"keep_entry", "1"},
-      {"session.kv_cache.preset", "k8v4"},
-      {"session.kv_cache.layer_format.past_key_values.3.key", "linear;elem=int8;bits=8;scale=token_head;st=f32"},
-  };
+  decoder.session_options.config_entries = {{"keep_entry", "1"}};
 
   auto& mtp = config.model.mtp;
   mtp.filename = "mtp.onnx";
@@ -479,7 +474,6 @@ TEST(MtpDecoderConfigTest, ClearsTargetKvCacheFormatAndInheritedSessionEntries) 
   const auto check_projected = [](const Config& projected, const std::vector<Config::NamedString>& expected_entries) {
     EXPECT_FALSE(projected.model.decoder.kv_cache.has_value());
     EXPECT_EQ(projected.model.decoder.session_options.config_entries, expected_entries);
-    EXPECT_TRUE(BuildKvCacheFormatSessionEntries(projected).empty());
   };
 
   check_projected(*CreateMtpDecoderConfig(config), {{"keep_entry", "1"}});

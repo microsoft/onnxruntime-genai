@@ -47,6 +47,7 @@ enum class PyEngineErrorCode : uint32_t {
   RequestUnserviceable = OgaErrorCode_RequestUnserviceable,
   EngineContractFailure = OgaErrorCode_EngineContractFailure,
   EngineExecutionFailure = OgaErrorCode_EngineExecutionFailure,
+  GuidanceDeadEnd = OgaErrorCode_GuidanceDeadEnd,
 };
 
 enum class PyExperimentalEnginePolicy : uint32_t {
@@ -300,7 +301,8 @@ pybind11::dict ToSpeculativeStatsDict(const OgaSpeculativeStats& stats) {
                           "adaptive_k_probes", "cooldown_entries", "cooldown_steps",
                           "cooldown_remaining", "standard_fallback_steps", "mtp_failures",
                           "dflash2_failures", "dflash2_disables", "dflash2_admission_misses",
-                          "dflash2_adaptive_width_2", "dflash2_adaptive_width_4", "dflash2_adaptive_width_7",
+                          "dflash2_adaptive_width_2", "dflash2_adaptive_width_3", "dflash2_adaptive_width_4",
+                          "dflash2_adaptive_width_7", "dflash2_adaptive_width_15",
                           "full_accept_rounds", "partial_accept_rounds", "zero_accept_rounds",
                           "target_verify_forward_passes", "target_reanchor_forward_passes",
                           "target_reconciliation_forward_passes", "ngram_lookup_hits",
@@ -988,7 +990,8 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .value("RETRYABLE_EXECUTION", PyEngineErrorCode::RetryableExecution)
       .value("REQUEST_UNSERVICEABLE", PyEngineErrorCode::RequestUnserviceable)
       .value("ENGINE_CONTRACT_FAILURE", PyEngineErrorCode::EngineContractFailure)
-      .value("ENGINE_EXECUTION_FAILURE", PyEngineErrorCode::EngineExecutionFailure);
+      .value("ENGINE_EXECUTION_FAILURE", PyEngineErrorCode::EngineExecutionFailure)
+      .value("GUIDANCE_DEAD_END", PyEngineErrorCode::GuidanceDeadEnd);
 
   pybind11::enum_<PyEngineEventFlags>(m, "EngineEventFlags", pybind11::arithmetic())
       .value("NONE", PyEngineEventFlags::None)
