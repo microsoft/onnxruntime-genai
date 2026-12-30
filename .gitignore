@@ -55,6 +55,8 @@ examples/csharp/ModelChat/models
 !/test/models/nemotron-omni/
 !test/models/nemotron-omni/*
 !test/models/phi3-v/*
+!/test/models/pipeline-lora/
+!test/models/pipeline-lora/*
 !test/models/pipeline-model/*.json
 !test/models/qwen2-5-vl/*
 !test/models/qwen3-5/*

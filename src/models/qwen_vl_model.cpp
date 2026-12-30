@@ -225,7 +225,7 @@ void Qwen2_5_VL_PipelineState::SetExtraInputs(const std::vector<ExtraInput>& ext
 }
 
 void Qwen2_5_VL_PipelineState::SetRunOption(const char* key, const char* value) {
-  State::SetRunOption(key, value);
+  DecoderOnlyPipelineState::SetRunOption(key, value);
   ApplyRunOption(*vision_run_options_, key, value);
 }
 
