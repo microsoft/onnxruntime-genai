@@ -756,7 +756,9 @@ def _calibrate_kv_scales(
     quantile of ``|x|``) or ``mse`` (the clip point minimizing the round-trip quantization
     error, see :func:`_mse_threshold`; not available for FP8). ``percentile`` and ``mse`` buffer
     up to ``sample_budget`` token rows per layer, strided evenly across every calibration
-    sequence so the estimate is not biased towards early positions. BF16 and FP32 cache outputs
+    sequence so the estimate is not biased towards early positions. Per-tensor schemes estimate
+    thresholds over all sampled channels together, rather than reducing independently optimized
+    per-channel thresholds. BF16 and FP32 cache outputs
     retain FP32 sample storage so finite values outside FP16 range remain calibratable.
 
     ``k_rotary_envelope`` calibrates the K threshold on the rotation-invariant pair norm
@@ -1078,29 +1080,28 @@ def _calibrate_kv_scales(
             "Baseline model produced non-finite present.*.key/value values; cannot calibrate KV scales."
         )
 
-    k_thr = k_amax.copy()
-    v_thr = v_amax.copy()
+    k_thr = k_amax.copy() if per_channel else k_amax.max(axis=1, keepdims=True)
+    v_thr = v_amax.copy() if per_channel else v_amax.max(axis=1, keepdims=True)
     if need_samples:
         for i in range(num_layers):
             ks = np.concatenate(k_buf[i], axis=0).astype(np.float32)
             vs = np.concatenate(v_buf[i], axis=0).astype(np.float32)
             if not np.isfinite(ks).all() or not np.isfinite(vs).all():
                 raise ValueError("Calibration sample buffers contain non-finite cache values.")
+            if not per_channel:
+                ks = ks.reshape(-1, 1)
+                vs = vs.reshape(-1, 1)
             if method == "percentile":
                 k_thr[i] = np.percentile(np.abs(ks), percentile, axis=0)
                 v_thr[i] = np.percentile(np.abs(vs), percentile, axis=0)
             else:
-                k_thr[i] = _mse_threshold(ks, k_amax[i], qmax, qneg, qpos)
-                v_thr[i] = _mse_threshold(vs, v_amax[i], qmax, qneg, qpos)
+                k_thr[i] = _mse_threshold(ks, k_thr[i], qmax, qneg, qpos)
+                v_thr[i] = _mse_threshold(vs, v_thr[i], qmax, qneg, qpos)
 
     # Fraction of channels whose observed abs-max exceeds the calibrated threshold, i.e. the
     # channels where `percentile`/`mse` chose to clip the tail. Not the fraction of clipped values.
     k_clipped_channels = float(np.mean(k_amax > k_thr * 1.0001))
     v_clipped_channels = float(np.mean(v_amax > v_thr * 1.0001))
-
-    if not per_channel:
-        k_thr = k_thr.max(axis=1, keepdims=True)
-        v_thr = v_thr.max(axis=1, keepdims=True)
 
     k_scales = np.maximum(k_thr, 1e-6) / qmax
     v_scales = np.maximum(v_thr, 1e-6) / qmax
