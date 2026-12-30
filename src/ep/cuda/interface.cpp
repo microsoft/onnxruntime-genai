@@ -771,8 +771,9 @@ struct CudaInterfaceImplBase : DeviceInterface {
   void ShapeInitSessionProviderOptions(Config::ProviderOptions& init_options,
                                        const Config::ProviderOptions* user_options) const override {
     if (!user_options) return;
+    // The arena of this session holds the Engine's caches and step buffers. It grows by the same rules as the model's arena.
     for (const auto& [name, value] : user_options->options) {
-      if (name == "device_id") {
+      if (name == "device_id" || name == "arena_extend_strategy" || name == "max_power_of_two_extend_bytes") {
         init_options.options.emplace_back(name, value);
       }
     }

@@ -344,6 +344,13 @@ Budgeted key/value payloads use allocator `Reserve` storage, following the scale
 cache ownership pattern, rather than growing the shared arena in larger chunks.
 The default allocation path is unchanged when the budget is omitted.
 
+The target, the drafter and the Engine's own buffers and caches each have an arena in ONNX Runtime. By default, an arena doubles
+its extensions up to 1 GB, and much of the last one can stay unused. The CUDA provider option `max_power_of_two_extend_bytes`, for
+example `"134217728"`, limits the extensions; the value of the decoder also applies to the Engine's own buffers.
+`arena_extend_strategy: "kSameAsRequested"` wastes nothing while the sizes repeat. But when prompts get longer one by one, the
+next buffer never fits into the last one, and every prompt adds a region. The Engine's buffers of Muse Glimmer 1.5 30B with 60
+prompts of 50 to 2,233 tokens: 5.2 GB that way, 1.2 GB with the limit of 128 MB.
+
 Headroom covers additional peak usage not already counted in the startup delta
 or pending reservations, including lazy inference workspace, allocator growth,
 and any initialization overhead excluded by the baseline. Do not charge already
