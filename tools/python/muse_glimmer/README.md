@@ -118,10 +118,11 @@ libraries bundled with those clash with the plugin's otherwise. Environment vari
 | Target only | 0.0161 | 86.0% | - | 162 (151 after a 32K prompt) | 124.7 tok/s | 19.2 GiB (CPU embedding) / 21.8 GiB (GPU) |
 | Target + DFlash 2, 16-row verification | same target | 85.0% | 90.9% | 417 - 655 on reasoning | 255 tok/s | 25.3 GiB under a 30 GiB limit |
 
-Quality differences between the two rows are within the sampling error of the benchmarks; speculative decoding keeps
-the target's distribution. The v1 recipe (INT8 LM head, no fused SwiGLU) scores KLD 0.0153, MMLU-Pro 85.5% and
-LiveCodeBench 91.4% and decodes at 156 tok/s on the same runtime; with 8-row verification its drafter package reached
-228 tok/s on SPEED-Bench.
+The benchmark scores are one run each. Both rows run the same target, whose distribution speculative decoding keeps, so
+their two MMLU-Pro questions of difference (172 and 170 of 200) do not rank the packages. The v1 recipe (INT8 LM head, no
+fused SwiGLU) scored KLD 0.0153, MMLU-Pro 85.5% (171 of 200) and LiveCodeBench 91.4% (160 of 175 problems, against 159
+for the package above), and decodes at 156 tok/s on the same runtime; with 8-row verification its drafter package
+reached 228 tok/s on SPEED-Bench.
 
 ### Draft trees
 
