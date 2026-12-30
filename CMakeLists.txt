@@ -419,12 +419,10 @@ if(USE_DML)
   )
 
   add_custom_target(
-    RESTORE_PACKAGES ALL
+    RESTORE_PACKAGES
     DEPENDS
     ${DXC_PACKAGE_DIR}/build/native/bin/x64/dxc.exe
   )
-
-  add_dependencies(${ORTGENAI_COMPILE_TARGET} RESTORE_PACKAGES)
 endif()
 
 if(ANDROID)
