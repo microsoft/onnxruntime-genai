@@ -86,7 +86,7 @@ public class SimpleGenAI implements AutoCloseable {
             Generator generator = new Generator(model, generatorParams)) {
           // iterate (which calls computeLogits, generateNextToken, getLastTokenInSequence and
           // isDone)
-          generator.appendTokenSequences(tokenizer.encode(prompt));
+          appendPrompt(generator, prompt);
           for (int token_id : generator) {
             // decode and call listener
             String token = stream.decode(token_id);
@@ -99,7 +99,7 @@ public class SimpleGenAI implements AutoCloseable {
         }
       } else {
         try (Generator generator = new Generator(model, generatorParams)) {
-          generator.appendTokenSequences(tokenizer.encode(prompt));
+          appendPrompt(generator, prompt);
           for (int token_id : generator) {
             // do nothing
           }
@@ -115,6 +115,12 @@ public class SimpleGenAI implements AutoCloseable {
     }
 
     return result;
+  }
+
+  private void appendPrompt(Generator generator, String prompt) throws GenAIException {
+    try (Sequences sequences = tokenizer.encode(prompt)) {
+      generator.appendTokenSequences(sequences);
+    }
   }
 
   @Override
