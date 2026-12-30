@@ -801,6 +801,48 @@ TEST(NemotronBolt, RejectsUnsupportedPackageDraftCountBeforeLoadingSessions) {
   }
 }
 
+TEST(NemotronBolt, RejectsLegacyPreemptionBeforeNormalizingBatching) {
+  for (const bool parsed : {false, true}) {
+    auto config = std::make_unique<Config>();
+    config->model.type = "nemotron_bolt";
+    config->model.decoder.filename = "must-not-load.onnx";
+    config->speculative.max_draft_tokens = 0;
+    config->engine.dynamic_batching.emplace();
+    config->engine.dynamic_batching->max_batch_size = 1;
+    if (parsed) {
+      OverlayConfig(*config, R"({"engine":{"dynamic_batching":{"enable_recompute_preemption":true}}})");
+    } else {
+      config->engine.dynamic_batching->enable_recompute_preemption = true;
+    }
+    try {
+      NemotronBoltModel model{std::move(config), GetOrtEnv()};
+      FAIL() << "Native Bolt must not discard an enabled preemption policy.";
+    } catch (const std::runtime_error& error) {
+      EXPECT_STREQ(error.what(), "nemotron_bolt: recompute preemption is unsupported for model-managed caches");
+    }
+  }
+}
+
+TEST(NemotronBolt, DefaultAndExplicitPreemptionOptOutReachNormalDeviceValidation) {
+  for (const bool explicit_opt_out : {false, true}) {
+    auto config = std::make_unique<Config>();
+    config->model.type = "nemotron_bolt";
+    config->model.decoder.filename = "must-not-load.onnx";
+    config->speculative.max_draft_tokens = 0;
+    config->engine.dynamic_batching.emplace();
+    config->engine.dynamic_batching->max_batch_size = 1;
+    if (explicit_opt_out) {
+      OverlayConfig(*config, R"({"engine":{"dynamic_batching":{"enable_recompute_preemption":false}}})");
+    }
+    try {
+      NemotronBoltModel model{std::move(config), GetOrtEnv()};
+      FAIL() << "The CPU fixture must not load a native Bolt session.";
+    } catch (const std::runtime_error& error) {
+      EXPECT_STREQ(error.what(), "nemotron_bolt: a CUDA execution provider is required");
+    }
+  }
+}
+
 TEST(NemotronBolt, ParsesTargetOnlyRegardlessOfJsonMemberOrder) {
   for (const auto document : {
            R"({"speculative":{"max_draft_tokens":0},"model":{"type":"nemotron_bolt","context_length":16,"vocab_size":128}})",

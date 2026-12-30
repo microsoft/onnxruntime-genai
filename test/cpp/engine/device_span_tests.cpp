@@ -62,6 +62,21 @@ TEST(DeviceInterfaceVersionTest, IsPastTheQwen4GraphMaxBatchSizeConfigLayout) {
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheMaxBatchSize);
 }
 
+TEST(DeviceInterfaceVersionTest, IsPastTheRecomputePreemptionConfigLayouts) {
+  constexpr uint32_t kVersionOfThePreemptionFields = 20;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfThePreemptionFields);
+}
+
+TEST(DeviceInterfaceVersionTest, IsPastTheBudgetAndPreemptionConfigLayouts) {
+  constexpr uint32_t kVersionOfEitherUncombinedParent = 20;
+  EXPECT_GT(kDeviceInterfaceVersion, kVersionOfEitherUncombinedParent);
+}
+
+TEST(DeviceInterfaceVersionTest, IsPastTheMediaAndPreemptionConfigLayouts) {
+  constexpr uint32_t kVersionOfEitherUncombinedParent = 21;
+  EXPECT_GT(kDeviceInterfaceVersion, kVersionOfEitherUncombinedParent);
+}
+
 // Config::Model::Qwen4Graph::Prefill gained max_chunk and the runtime-profile model overlay gained qwen4_graph_prefill,
 // moving the offsets of the Config members after them. The host must reject an add-on built before that layout (which
 // reports at most 25) as well as one built after a later bump, and accept only its own version.
