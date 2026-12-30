@@ -302,23 +302,24 @@ def run_benchmark(args, batch_size, prompt_length, generation_length, max_length
     # full capacity (prompt + generation tokens).  This ensures the KV cache is
     # large enough for all subsequent iterations.
     if args.use_random_tokens:
-        # use random tokens instead of generating a prompt using the model and then tokenizing it
+        # Keep prompt_length per sequence; throughput calculations already account for batch_size.
         _random_tokens = np.random.randint(100, size=(batch_size, prompt_length))
         tokens = _random_tokens
-        text = [tokenizer.decode(tokens[0])] * batch_size
-        prompt = f"{args.chat_template.format(input=text)}"
-        prompt_length = batch_size * prompt_length
+        prompts = [args.chat_template.format(input=tokenizer.decode(tokens[0]))] * batch_size
     elif args.use_prompt_set:
-        text = [get_prompt_by_length(prompt_length)] * batch_size
-        prompt = f"{args.chat_template.format(input=text)}"
-        tokens = tokenizer.encode(prompt)
+        # Apply the template to one text, then encode identical sequences as a batch.
+        prompts = [args.chat_template.format(input=get_prompt_by_length(prompt_length))] * batch_size
+        tokens = tokenizer.encode_batch(prompts)
+        prompt_length = tokens.shape()[-1]
+        if not args.max_lengths:
+            max_length = prompt_length + generation_length
     else:
         # We will generate the prompt using a generator below;
         # prompt_length is already known from the args.
-        prompt = None
+        prompts = None
         tokens = None
 
-    need_generate_prompt = prompt is None
+    need_generate_prompt = prompts is None
     do_sample = args.top_k > 1 or (args.top_p != 1.0 and args.top_p > 0.0)
 
     # Create GeneratorParams with the target max_length (prompt + generation).
@@ -367,10 +368,9 @@ def run_benchmark(args, batch_size, prompt_length, generation_length, max_length
         generated_text = tokenizer.decode(gen.get_sequence(0))
         if not args.reuse_generator:
             del gen
-        text = [generated_text] * batch_size
-        prompt = f"{args.chat_template.format(input=text)}"
-        tokens = tokenizer.encode(prompt)
-        prompt_length = len(tokens)
+        prompts = [args.chat_template.format(input=generated_text)] * batch_size
+        tokens = tokenizer.encode_batch(prompts)
+        prompt_length = tokens.shape()[-1]
         max_length = prompt_length + generation_length
 
     if args.verbose:
@@ -415,7 +415,7 @@ def run_benchmark(args, batch_size, prompt_length, generation_length, max_length
 
         # Measure tokenization
         tokenize_start_time = time.perf_counter()
-        tokens = tokenizer.encode(prompt)
+        tokens = tokenizer.encode_batch(prompts)
         tokenize_end_time = time.perf_counter()
         tokenize_times.append(tokenize_end_time - tokenize_start_time)
 
