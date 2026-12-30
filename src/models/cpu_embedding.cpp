@@ -30,7 +30,7 @@ std::optional<bool> ReadGpuEmbeddingOverride() {
 
 // The graph file and its external data, 0 if they cannot be read.
 size_t TableBytes(const Model& model) {
-  const fs::path graph = model.config_->config_path / model.config_->model.embedding.filename;
+  const fs::path graph = model.config_->config_path / fs::path(model.config_->model.embedding.filename);
   size_t bytes = 0;
   for (const fs::path& path : {graph, fs::path(graph.string() + ".data")}) {
     std::ifstream file = path.open(std::ios::binary | std::ios::ate);
