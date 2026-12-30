@@ -1735,6 +1735,8 @@ struct Dflash2_Element : JSON::Element {
     } else if (name == "max_verify_rows") {
       v_.max_verify_rows = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.max_verify_rows < 0) throw std::out_of_range("max_verify_rows must be >= 0");
+    } else if (name == "shared_tree_budget") {
+      v_.shared_tree_budget = JSON::Get<bool>(value);
     } else if (name == "context_only_steps") {
       v_.context_only_steps = JSON::Get<bool>(value);
     } else if (name == "mask_token_id") {
@@ -1902,6 +1904,9 @@ struct Dflash2_Element : JSON::Element {
         (v_.adaptive_tree_budget >= v_.tree_budget || !(v_.adaptive_tree_cost_ratio > 0.0f))) {
       throw std::runtime_error(
           "adaptive_tree_budget must be smaller than tree_budget and needs adaptive_tree_cost_ratio > 0");
+    }
+    if (v_.shared_tree_budget && (v_.tree_budget <= 0 || v_.max_verify_rows <= 0)) {
+      throw std::runtime_error("shared_tree_budget needs tree verification (tree_budget > 0) and max_verify_rows > 0");
     }
   }
 

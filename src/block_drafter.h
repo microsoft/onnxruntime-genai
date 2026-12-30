@@ -49,8 +49,8 @@ size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
                               size_t sequence_length_after_step, size_t sequence_limit,
                               size_t remaining_turn_tokens_after_step);
 
-// Rows of the draft block that a causal drafter computes for at most `max_drafts` draft tokens: the first 4 or 8 rows if
-// they hold the anchor and these tokens, else all `block_size` rows.
+// Rows of the draft block that a causal drafter computes for at most `max_drafts` draft tokens: the first 4, 6, 8 or 12 rows
+// if they hold the anchor and these tokens, else all `block_size` rows. Every length has its own captured graphs.
 size_t BlockDrafterBlockRows(size_t block_size, size_t max_drafts) noexcept;
 
 size_t BlockDrafterGraphBlockTableColumnLimit(size_t context_length, size_t paged_block_size,
@@ -111,6 +111,10 @@ float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept;
 // selected for that budget.
 void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
                         std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores);
+
+// Divides `nodes` over the trees of several requests, given BuildUbTreeProposal's scores of each: every tree keeps its best node,
+// and the others are the best ones over all trees. Sets counts[i] to the size that TrimUbTreeProposal cuts tree i to.
+void ShareUbTreeNodes(std::span<const std::vector<float>> scores, size_t nodes, std::vector<size_t>& counts);
 
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
 

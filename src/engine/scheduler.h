@@ -173,6 +173,8 @@ struct DynamicBatchScheduler : Scheduler {
   // Dflash2ConcurrencyLimits: bounds the drafts of the batch a step selects.
   int max_drafting_requests_{};
   int max_verify_rows_{};
+  // Rows of every step whose requests share one tree budget (model.dflash2.shared_tree_budget), else 0.
+  size_t shared_tree_rows_{};
 };
 
 std::unique_ptr<Scheduler> CreateScheduler(std::shared_ptr<Model> model, std::shared_ptr<CacheManager> cache_manager);

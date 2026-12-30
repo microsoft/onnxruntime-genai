@@ -2666,6 +2666,11 @@ the drafter graph's ops must accept zero block rows. ONNX Runtime's `VarlenCausa
 does so from the empty-batch change onward. Graphs with a `q_row_map` or `anchor_row_index` input,
 and fixed single-request drafters, keep the borrowed block.
 
+With `model.dflash2.shared_tree_budget` the requests of such a step share its rows by probability instead of equally: each
+request drafts a tree that is 1.5 times as deep as its equal share, every tree keeps its best node, and the other rows go to the
+most probable nodes over all trees. A request that copies text then verifies more drafts than one that is hard to predict. The
+total stays `max_verify_rows`, and one captured graph serves every distribution of the rows.
+
 A drafting request costs a whole query block however few of its drafts the step verifies. So a
 draft limit of one token per request loses to no drafting once context-only steps are available.
 On H200 with Muse Glimmer (conversation, structured-output and prose prompts, `max_verify_rows` 16):

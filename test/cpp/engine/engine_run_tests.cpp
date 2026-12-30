@@ -3620,6 +3620,34 @@ TEST_F(EngineRunTest, DraftLimitsBoundTheBatchTheSchedulerSelects) {
   EXPECT_EQ(alone->PendingDraftTokenCount(), 0u);
 }
 
+// Requests that share the verified rows (shared_tree_budget) hold different numbers of drafts. The limit bounds their sum, not each
+// one's equal share, and a batch above it takes nodes from the largest trees.
+TEST_F(EngineRunTest, SharedTreeBudgetBoundsTheRowsOfTheBatch) {
+  model_->config_->model.dflash2.max_verify_rows = 16;
+  model_->config_->model.dflash2.shared_tree_budget = true;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
+  engine.cache->SetMaxDraftTokensPerStep(15);
+  auto first = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  auto second = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  std::array<EngineEvent, 32> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+
+  std::vector<std::array<size_t, 2>> drafts;
+  engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+    ASSERT_NE(context.plan, nullptr);
+    std::array<size_t, 2> step{};
+    for (const auto& entry : context.plan->requests) step[entry.request_id == first.get() ? 0 : 1] = entry.draft_token_count;
+    drafts.push_back(step);
+  });
+  const std::vector<int32_t> proposal(15, 11);
+  for (const auto& [a, b] : {std::pair<size_t, size_t>{12, 2}, {15, 4}, {15, 15}}) {
+    first->SetDraftTokens(std::span<const int32_t>{proposal}.first(a));
+    second->SetDraftTokens(std::span<const int32_t>{proposal}.first(b));
+    ASSERT_GE(engine.engine->Run(events), 2u);
+  }
+  EXPECT_EQ(drafts, (std::vector<std::array<size_t, 2>>{{12, 2}, {10, 4}, {7, 7}}));
+}
+
 // Neither limit defers a request: past max_drafting_requests, or with more anchor rows than max_verify_rows, every
 // decoding request still runs its anchor row, and the tokens its drafts would have taken go to a prompt.
 TEST_F(EngineRunTest, DraftLimitsKeepEveryAnchorRowAndGiveTheirTokensToThePrompt) {

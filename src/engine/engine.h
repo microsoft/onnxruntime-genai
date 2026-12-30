@@ -293,6 +293,9 @@ struct Engine : std::enable_shared_from_this<Engine>,
   void RunDflash2Proposal(ScheduledRequests& scheduled_requests);
   void PublishDflash2PrefixCheckpoints();
   void ReleaseConsumedDflash2Checkpoints() noexcept;
+  // Builds the tree of every drafting request and keeps the best dflash2_shared_nodes_ nodes over all of them. Leaves the trees
+  // in dflash2_shared_trees_ and their sizes in dflash2_draft_widths_.
+  void ShareDflash2TreeBudget();
   void PublishDflash2DraftResults();
   // Accounts for a recoverable DFlash 2 failure and decides whether the drafter stays enabled.
   void RecordDflash2Failure(std::exception_ptr error, bool contract_error);
@@ -404,6 +407,14 @@ struct Engine : std::enable_shared_from_this<Engine>,
   struct Dflash2TrimmedTree {
     std::vector<int32_t> tokens, parent_ids, depths;
   } dflash2_tree_trimmed_;
+  // Draft nodes that the requests of the current step share (Config::Model::Dflash2::shared_tree_budget), 0: each has its own.
+  size_t dflash2_shared_nodes_{};
+  struct Dflash2SharedTree {
+    std::vector<int32_t> tokens, parent_ids, depths;
+    std::vector<float> log_probs;
+  };
+  std::vector<Dflash2SharedTree> dflash2_shared_trees_;
+  std::vector<std::vector<float>> dflash2_shared_scores_;
   std::vector<std::pair<Request*, std::mt19937>> dflash2_rng_checkpoints_;
   size_t dflash2_consecutive_failures_{};
   bool dflash2_disabled_{};

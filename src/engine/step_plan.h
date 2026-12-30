@@ -64,6 +64,23 @@ inline size_t Dflash2ConcurrencyDraftCap(size_t decoding_requests, int max_draft
   return std::numeric_limits<size_t>::max();
 }
 
+// The draft nodes that `decoding_requests` requests share with model.dflash2.shared_tree_budget: all rows of the step but the one
+// that every request verifies anyway. 0 when there is nothing to share.
+inline size_t SharedTreeNodes(size_t decoding_requests, int max_drafting_requests, int max_verify_rows) {
+  if (decoding_requests < 2 || max_verify_rows <= 0 ||
+      Dflash2ConcurrencyDraftCap(decoding_requests, max_drafting_requests, max_verify_rows) == 0) {
+    return 0;
+  }
+  return static_cast<size_t>(max_verify_rows) - decoding_requests;
+}
+
+// The depth that every request drafts for a shared tree budget: one and a half times its equal share of the rows. Sharing gains
+// little without room for a deeper tree.
+inline size_t SharedTreeDepth(size_t decoding_requests, int max_verify_rows) {
+  const size_t rows = static_cast<size_t>(max_verify_rows);
+  return (3 * rows + 2 * decoding_requests - 1) / (2 * decoding_requests) - 1;
+}
+
 // A non-negative integer from the environment variable `name`, else `fallback`.
 inline int EnvLimitOr(const char* name, int fallback) {
   const char* v = std::getenv(name);
@@ -155,6 +172,11 @@ struct StepPlan {
   size_t proposed_block_table_columns{};
   FixedStateResourcePlan fixed_state;
   bool graph_capture_eligible{};
+  // Set for a step whose requests share one tree budget (model.dflash2.shared_tree_budget): its rows over all requests, and the
+  // most that one request can have. How many each request verifies changes from step to step, so a captured graph may depend on
+  // these two only.
+  size_t shared_rows{};
+  size_t max_shared_rows_per_request{};
 
   bool Empty() const { return requests.empty(); }
 };

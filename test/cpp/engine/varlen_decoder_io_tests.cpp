@@ -395,6 +395,28 @@ TEST(VarlenDecoderIOTest, GraphStepTakesItsQueryBoundFromTheStep) {
   EXPECT_EQ(metadata.max_kv_len_bound, 2048);
 }
 
+TEST(VarlenDecoderIOTest, SharedTreeStepsHaveOneQueryBoundAndOneGraph) {
+  StepPlan plan;
+  RequestStepPlan first;
+  first.unprocessed_token_count = 5;
+  first.target_cache_slots = 600;
+  RequestStepPlan second;
+  second.unprocessed_token_count = 3;
+  second.target_cache_slots = 700;
+  plan.requests = {first, second};
+  plan.token_count = plan.shared_rows = 8;
+  plan.max_shared_rows_per_request = 7;
+
+  const auto metadata =
+      GetAttentionMetadataForGraphStep(plan, /*block_table_columns=*/16, /*block_size=*/128);
+
+  // Another step of this graph may give one request seven of the eight rows.
+  EXPECT_EQ(metadata.max_query_len_bound, 7);
+  const auto shared = DecodeGraphKey(2, 7, 16, 0, 0, nullptr, false, 0, /*shared_rows=*/8);
+  EXPECT_NE(shared, DecodeGraphKey(2, 7, 16, 0));
+  EXPECT_NE(shared, DecodeGraphKey(2, 7, 16, 0, 0, nullptr, false, 0, /*shared_rows=*/14));
+}
+
 TEST(VarlenDecoderIOTest, SelectsOnlyConsumedLogitsRowsInRequestOrder) {
   StepPlan plan;
   RequestStepPlan verified;

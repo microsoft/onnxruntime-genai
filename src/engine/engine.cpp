@@ -374,8 +374,14 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
   for (size_t i = 0; i < plan.requests.size(); ++i) {
     if (results[i].token_appended && !results[i].done) ++decoding_requests;
   }
+  dflash2_shared_nodes_ =
+      tree_mode && dflash2_cfg.shared_tree_budget
+          ? SharedTreeNodes(decoding_requests, dflash2_max_drafting_requests_, dflash2_max_verify_rows_)
+          : 0;
   const size_t concurrency_cap =
-      Dflash2ConcurrencyDraftCap(decoding_requests, dflash2_max_drafting_requests_, dflash2_max_verify_rows_);
+      dflash2_shared_nodes_ > 0
+          ? dflash2_shared_nodes_
+          : Dflash2ConcurrencyDraftCap(decoding_requests, dflash2_max_drafting_requests_, dflash2_max_verify_rows_);
   dflash2_feeds_.clear();
   dflash2_feeds_.reserve(plan.requests.size());
   dflash2_draft_widths_.clear();
@@ -490,7 +496,11 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
                    : BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(),
                                                           greedy, width));
     feed.anchor_token = results[i].token;
-    if (tree_mode) feed.max_drafts = width;
+    if (tree_mode) {
+      feed.max_drafts = dflash2_shared_nodes_ > 0
+                            ? std::min(width, SharedTreeDepth(decoding_requests, dflash2_max_verify_rows_))
+                            : width;
+    }
     dflash2_feeds_.push_back(feed);
     dflash2_draft_widths_.push_back(width);
   }
@@ -565,8 +575,34 @@ void Engine::ReleaseConsumedDflash2Checkpoints() noexcept {
   }
 }
 
+void Engine::ShareDflash2TreeBudget() {
+  const auto& config = model_->config_->model.dflash2;
+  const size_t count = dflash2_feeds_.size();
+  dflash2_shared_trees_.resize(std::max(dflash2_shared_trees_.size(), count));
+  dflash2_shared_scores_.resize(count);
+  for (size_t i = 0; i < count; ++i) {
+    auto& tree = dflash2_shared_trees_[i];
+    auto& scores = dflash2_shared_scores_[i];
+    if (i < dflash2_lattices_.size() && dflash2_lattices_[i].top_k != 0) {
+      BuildUbTreeProposal(dflash2_lattices_[i], dflash2_feeds_[i].anchor_token, dflash2_draft_widths_[i],
+                          static_cast<size_t>(config.supertree_width), config.tree_depth_bonus, tree.tokens,
+                          tree.parent_ids, tree.depths, config.tree_temperature, &tree.log_probs, &scores);
+    } else {
+      scores.clear();
+    }
+  }
+  ShareUbTreeNodes(dflash2_shared_scores_, dflash2_shared_nodes_, dflash2_draft_widths_);
+  for (size_t i = 0; i < count; ++i) {
+    if (dflash2_shared_scores_[i].empty()) continue;
+    auto& tree = dflash2_shared_trees_[i];
+    TrimUbTreeProposal(dflash2_draft_widths_[i], tree.tokens, tree.parent_ids, tree.depths, tree.log_probs,
+                       dflash2_shared_scores_[i]);
+  }
+}
+
 void Engine::PublishDflash2DraftResults() {
   dflash2_rng_checkpoints_.clear();
+  if (dflash2_shared_nodes_ > 0) ShareDflash2TreeBudget();
   try {
     for (size_t i = 0; i < dflash2_feeds_.size(); ++i) {
       auto& drafts = dflash2_drafts_[i];
@@ -596,6 +632,13 @@ void Engine::PublishDflash2DraftResults() {
         const size_t supertree_width = static_cast<size_t>(dflash2_cfg.supertree_width);
         size_t budget = dflash2_draft_widths_[i];
         bool built = false;  // drafts / tree_parents / tree_depths hold the deterministic tree of `budget` nodes
+        if (dflash2_shared_nodes_ > 0) {
+          auto& tree = dflash2_shared_trees_[i];
+          drafts.swap(tree.tokens);
+          tree_parents.swap(tree.parent_ids);
+          tree_depths.swap(tree.depths);
+          built = true;
+        }
         if (dflash2_feeds_[i].adaptive_draft_width) {
           // The deterministic tree decides, before a sampled tree draws anything: the full tree is verified only when
           // its expected tokens per round exceed those of its best adaptive_tree_budget nodes by more than their
@@ -623,7 +666,7 @@ void Engine::PublishDflash2DraftResults() {
             }
           }
         }
-        if (sample_tree) {
+        if (sample_tree && budget > 0) {
           dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
           SampleUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
                                dflash2_cfg.tree_depth_bonus,

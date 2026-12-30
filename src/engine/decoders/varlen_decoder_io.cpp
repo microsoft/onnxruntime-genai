@@ -147,8 +147,11 @@ AttentionMetadataValues GetAttentionMetadataForGraphStep(
 
 AttentionMetadataValues GetAttentionMetadataForGraphStep(
     const StepPlan& plan, size_t block_table_columns, size_t block_size) {
-  return GetAttentionMetadataForGraphStep(
-      GetAttentionMetadataForPlan(plan), block_table_columns, block_size);
+  auto metadata = GetAttentionMetadataForPlan(plan);
+  if (plan.shared_rows != 0) {
+    metadata.max_query_len_bound = CheckedMetadataLength(plan.max_shared_rows_per_request, "Query length");
+  }
+  return GetAttentionMetadataForGraphStep(metadata, block_table_columns, block_size);
 }
 
 std::array<int32_t, kAttentionMetadataElementCount> PackAttentionMetadata(
@@ -424,7 +427,8 @@ std::optional<GraphAnnotationIds::Key> DecodeGraphKey(size_t batch_size, size_t 
                                                       size_t state_binding_domain,
                                                       const OrtSession* decoder_session,
                                                       bool indexshare_decode,
-                                                      size_t extra_binding_layout_key) {
+                                                      size_t extra_binding_layout_key,
+                                                      size_t shared_rows) {
   if (batch_size == 0 || tokens_per_request == 0 || block_table_columns == 0) {
     return std::nullopt;
   }
@@ -438,7 +442,8 @@ std::optional<GraphAnnotationIds::Key> DecodeGraphKey(size_t batch_size, size_t 
   }
   return GraphAnnotationIds::Key{batch_size, tokens_per_request, columns_bucket, state_binding_key,
                                  state_binding_domain, reinterpret_cast<size_t>(decoder_session),
-                                 static_cast<size_t>(indexshare_decode), extra_binding_layout_key};
+                                 static_cast<size_t>(indexshare_decode), extra_binding_layout_key,
+                                 shared_rows};
 }
 
 Tensor* VarlenDecodeWorkspace::AcquireSlot(std::unique_ptr<Tensor>& slot,

@@ -567,6 +567,39 @@ TEST_F(SchedulerContractTest, MediaPrefillKeepsItsBlockBoundaryWhenADroppedDraft
   EXPECT_EQ(plan.token_count, 14u);
 }
 
+TEST_F(SchedulerContractTest, SharedTreeBudgetMakesUnevenVerifyStepsCapturable) {
+  // Two requests, 8 rows: 2 + 6 and 5 + 3 are steps of one graph; an incomplete budget runs eagerly.
+  struct Case {
+    bool shared;
+    size_t first, second;
+    size_t shared_rows;
+  };
+  model_->config_->model.dflash2.max_verify_rows = 8;
+  model_->config_->engine.dynamic_batching->max_scheduled_tokens = 64;
+  for (const auto& test : {Case{true, 1, 5, 8}, Case{true, 4, 2, 8}, Case{true, 1, 4, 0}, Case{false, 1, 3, 0}}) {
+    model_->config_->model.dflash2.shared_tree_budget = test.shared;
+    auto cache = std::make_shared<RecordingCacheManager>(model_, 8);
+    cache->SetMaxDraftTokensPerStep(7);
+    DynamicBatchScheduler scheduler(model_, cache);
+    auto drafting = MakeDoublesEngine(model_, /*capacity=*/8, EosToken(*model_));
+    drafting.cache->SetMaxDraftTokensPerStep(7);
+    for (const size_t drafts : {test.first, test.second}) {
+      auto request = CreateRequestWithPrompt(drafting.engine, Prompt(20));
+      MakeDecodeResident(scheduler, *cache, request);
+      request->SetDraftTokens(std::vector<int32_t>(drafts, 5));
+    }
+    StepPlan plan;
+
+    ASSERT_TRUE(scheduler.PlanStep(plan).executable);
+
+    ASSERT_EQ(plan.requests.size(), 2u);
+    EXPECT_EQ(plan.token_count, 2 + test.first + test.second);
+    EXPECT_EQ(plan.graph_capture_eligible, test.shared_rows != 0);
+    EXPECT_EQ(plan.shared_rows, test.shared_rows);
+    EXPECT_EQ(plan.max_shared_rows_per_request, test.shared_rows != 0 ? 7u : 0u);
+  }
+}
+
 TEST_F(SchedulerContractTest, DisabledResolvedPrefixCachingDoesNotAlignMediaPrefills) {
   for (const bool windowed : {false, true}) {
     for (const size_t image_rows : {size_t{1}, size_t{7}}) {
