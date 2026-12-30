@@ -11,7 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <span>
+
+#include "span.h"
 
 namespace Generators {
 
