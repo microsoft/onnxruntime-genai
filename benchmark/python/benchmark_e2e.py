@@ -111,6 +111,14 @@ def aggregate_measurements(measurements, aggregation):
     raise ValueError(f"Unsupported aggregation: {aggregation}")
 
 
+def wall_clock_throughput(times, token_counts, aggregation):
+    if aggregation == "mean":
+        return sum(token_counts) / sum(times)
+    # Normalize each repetition by its own token count before taking the median duration.
+    seconds_per_token = [elapsed / count for elapsed, count in zip(times, token_counts, strict=True)]
+    return 1 / aggregate_measurements(seconds_per_token, aggregation)
+
+
 def save_results(args, results, filename, print_memory_usage=False):
     columns = [
         "Batch Size",
@@ -408,6 +416,7 @@ def run_benchmark(args, batch_size, prompt_length, generation_length, max_length
     token_gen_times = []
     sampling_times = []
     wall_clock_times = []
+    wall_clock_token_counts = []
     if args.verbose:
         print(f"Running benchmark for batch size = {batch_size}, prompt length = {prompt_length}")
     for _ in tqdm(range(num_repetitions)):
@@ -453,6 +462,7 @@ def run_benchmark(args, batch_size, prompt_length, generation_length, max_length
 
         wall_clock_end_time = time.time()
         wall_clock_times.append(wall_clock_end_time - wall_clock_start_time)
+        wall_clock_token_counts.append(batch_size * gen.token_count())
         if args.print_model_output:
             print(tokenizer.decode(gen.get_sequence(0)))
         if not args.reuse_generator:
@@ -524,7 +534,7 @@ def run_benchmark(args, batch_size, prompt_length, generation_length, max_length
 
     # Calculate wall clock time
     wall_clock_time = aggregate_measurements(wall_clock_times, args.aggregation)
-    wall_clock_thrpt = batch_size * (max_length / wall_clock_time)
+    wall_clock_thrpt = wall_clock_throughput(wall_clock_times, wall_clock_token_counts, args.aggregation)
     print(f"{aggregation_label} Wall Clock Time: {wall_clock_time} s")
     print(f"{aggregation_label} Wall Clock Throughput: {wall_clock_thrpt} tps")
 
