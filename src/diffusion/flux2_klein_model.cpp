@@ -22,7 +22,6 @@ constexpr int kSteps = 4;
 constexpr int64_t kStride = 16;
 constexpr int64_t kChannels = 128;
 constexpr int64_t kContext = 512;
-constexpr int64_t kConditioningWidth = 7680;
 constexpr std::array<int64_t, 1> kScalarShape{1};
 constexpr std::array<int64_t, 2> kTextShape{1, kContext};
 
@@ -75,13 +74,13 @@ void RequireTensor(const OrtSession& session, const char* component, const char*
 }
 
 void ValidateComponents(const OrtSession& text, const OrtSession& denoiser, const OrtSession& vae,
-                        const OrtSession& euler) {
+                        const OrtSession& euler, int64_t conditioning_width) {
   for (const char* port : {"input_ids", "attention_mask"})
     RequireTensor(text, "Klein text encoder", port, true, kInt64, {1, kContext});
-  RequireTensor(text, "Klein text encoder", "encoder_hidden_states", false, kBf16, {1, kContext, kConditioningWidth});
+  RequireTensor(text, "Klein text encoder", "encoder_hidden_states", false, kBf16, {1, kContext, conditioning_width});
   RequireTensor(denoiser, "Klein denoiser", "hidden_states", true, kBf16, {1, -1, kChannels});
   RequireTensor(denoiser, "Klein denoiser", "timestep", true, kBf16, {1});
-  RequireTensor(denoiser, "Klein denoiser", "encoder_hidden_states", true, kBf16, {1, kContext, kConditioningWidth});
+  RequireTensor(denoiser, "Klein denoiser", "encoder_hidden_states", true, kBf16, {1, kContext, conditioning_width});
   RequireTensor(denoiser, "Klein denoiser", "txt_ids", true, kInt64, {1, kContext, 4});
   RequireTensor(denoiser, "Klein denoiser", "img_ids", true, kInt64, {1, -1, 4});
   RequireTensor(denoiser, "Klein denoiser", "noise_prediction", false, kBf16, {1, -1, kChannels});
@@ -119,7 +118,8 @@ class KleinModel final : public DiffusionModel {
     vae_ = LoadComponent(env_, "vae_decoder.onnx");
     // Keep the checkpoint's BF16 rounding boundary between the multiply and add.
     euler_ = LoadComponent(env_, "scheduler_step.onnx", true);
-    ValidateComponents(*text_, *denoiser_, *vae_, *euler_);
+    const int64_t conditioning_width = config_->diffusion->architecture == "flux2-klein-9b" ? 12288 : 7680;
+    ValidateComponents(*text_, *denoiser_, *vae_, *euler_, conditioning_width);
     allocator_ = Ort::Allocator::Create(*denoiser_, *p_device_->GetMemoryInfo());
 
     constexpr std::array<int64_t, 3> shape{1, kContext, 4};

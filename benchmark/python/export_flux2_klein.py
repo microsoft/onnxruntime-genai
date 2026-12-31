@@ -112,7 +112,7 @@ def export_component(model, args, names, output, directory, dynamic_shapes=None,
 
 @torch.no_grad()
 def export_components(checkpoint, destination):
-    validate_pinned_checkpoint(checkpoint)
+    variant = validate_pinned_checkpoint(checkpoint)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +133,7 @@ def export_components(checkpoint, destination):
             (
                 torch.zeros((1, 256, 128), dtype=torch.bfloat16),
                 torch.ones(1, dtype=torch.bfloat16),
-                torch.zeros((1, 512, 7680), dtype=torch.bfloat16),
+                torch.zeros((1, 512, variant.conditioning_width), dtype=torch.bfloat16),
                 torch.zeros((1, 512, 4), dtype=torch.long),
                 torch.zeros((1, 256, 4), dtype=torch.long),
             ),
@@ -152,7 +152,7 @@ def export_components(checkpoint, destination):
             staged,
             ({1: height, 2: width},),
         )
-        write_export_manifest(staged)
+        write_export_manifest(staged, variant.revision)
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(destination)
         staged.rename(destination)

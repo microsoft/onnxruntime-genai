@@ -40,7 +40,7 @@ std::unique_ptr<State> DiffusionModel::CreateState(DeviceSpan<int32_t>, const Ge
 std::shared_ptr<Model> CreateModel(std::unique_ptr<Config> config, OrtEnv& env) {
   if (config->diffusion->architecture == "stable-diffusion-v1-5")
     return CreateSd15Model(std::move(config), env);
-  if (config->diffusion->architecture == "flux2-klein-4b")
+  if (config->diffusion->architecture == "flux2-klein-4b" || config->diffusion->architecture == "flux2-klein-9b")
     return CreateFlux2KleinModel(std::move(config), env);
   throw std::invalid_argument("Unsupported diffusion architecture: " + config->diffusion->architecture);
 }

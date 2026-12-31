@@ -1,13 +1,14 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Package distilled FLUX.2 Klein 4B ONNX components for GenAI."""
+"""Package distilled FLUX.2 Klein ONNX components for GenAI."""
 
 import argparse
 import hashlib
 import json
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import onnx_ir as ir
@@ -16,6 +17,13 @@ from transformers import AutoTokenizer
 from .builders.base import Model
 from .diffusion import load_diffusion_component
 from .loaders.component import ComponentModelLoader
+
+
+@dataclass(frozen=True)
+class KleinCheckpoint:
+    architecture: str
+    revision: str
+    conditioning_width: int
 
 
 class KleinEulerModel(Model):
@@ -40,9 +48,6 @@ def validate_checkpoint(checkpoint):
     index = json.loads((checkpoint / "model_index.json").read_text(encoding="utf-8"))
     if index.get("_class_name") != "Flux2KleinPipeline" or index.get("is_distilled") is not True:
         raise ValueError("Expected the distilled FLUX.2 Klein checkpoint.")
-    transformer = json.loads((checkpoint / "transformer" / "config.json").read_text(encoding="utf-8"))
-    if transformer.get("in_channels") != 128 or transformer.get("joint_attention_dim") != 7680:
-        raise ValueError("Expected the FLUX.2 Klein 4B transformer.")
     scheduler = json.loads((checkpoint / "scheduler" / "scheduler_config.json").read_text(encoding="utf-8"))
     required = {
         "_class_name": "FlowMatchEulerDiscreteScheduler",
@@ -76,14 +81,14 @@ def validate_checkpoint(checkpoint):
 
 
 def validate_pinned_checkpoint(checkpoint, *, verify_weights=True):
+    transformer = json.loads((checkpoint / "transformer" / "config.json").read_text(encoding="utf-8"))
+    width = transformer.get("joint_attention_dim")
+    if transformer.get("in_channels") != 128 or width not in (7680, 12288):
+        raise ValueError("Expected a pinned distilled FLUX.2 Klein 4B or 9B transformer.")
     expected = {
         "model_index.json": "51a76cb1cf3ed37423a1128c79c22faee8e6fbe7f5aaeb737f0a258930dbaac0",
         "scheduler/scheduler_config.json": "067afb012cef64553a763447d1efd93daeffcc0123ca7e25b09f8de20b90762e",
-        "text_encoder/config.json": "214b4c29a0d975e9fddf9994a5673f22cb2c4c5750352f9227c2c3251ebeab40",
         "text_encoder/generation_config.json": "4347b1aeed2b2b78bc059920a0b7f5fec71482e1344952b76d7665d638d71f13",
-        "text_encoder/model.safetensors.index.json": "06b3d5319b6d76d1a4a2433419180016cfd54ed62d086a5e6567a809f8c82634",
-        "text_encoder/model-00001-of-00002.safetensors": "8c0506e7f4936fa7e26183a4fd8da4e2bdbc5990ba64ae441f965d51228f36ea",
-        "text_encoder/model-00002-of-00002.safetensors": "82f2bd839378541b0557bfabaf37c7d3d637071fdcb73302dedd7cf61162ce07",
         "tokenizer/added_tokens.json": "c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680",
         "tokenizer/chat_template.jinja": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
         "tokenizer/merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
@@ -91,11 +96,38 @@ def validate_pinned_checkpoint(checkpoint, *, verify_weights=True):
         "tokenizer/tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
         "tokenizer/tokenizer_config.json": "443bfa629eb16387a12edbf92a76f6a6f10b2af3b53d87ba1550adfcf45f7fa0",
         "tokenizer/vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
-        "transformer/config.json": "09733c74a3da6d17dd0a0472a091a8950c7c6935889c32c16cc800ede05029de",
-        "transformer/diffusion_pytorch_model.safetensors": "9f29f9edcfdae452a653ffb51a534ca4decd389952c225724ff3b94042612a6e",
         "vae/config.json": "0d6dfb69ae95a5e2ac9836284bbb63d8b38ce67b25ba2dff380752b2a10ab948",
         "vae/diffusion_pytorch_model.safetensors": "ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04",
     }
+    if width == 7680:
+        variant = KleinCheckpoint("flux2-klein-4b", "e7b7dc27f91deacad38e78976d1f2b499d76a294", width)
+        expected.update(
+            {
+                "text_encoder/config.json": "214b4c29a0d975e9fddf9994a5673f22cb2c4c5750352f9227c2c3251ebeab40",
+                "text_encoder/model.safetensors.index.json": "06b3d5319b6d76d1a4a2433419180016cfd54ed62d086a5e6567a809f8c82634",
+                "text_encoder/model-00001-of-00002.safetensors": "8c0506e7f4936fa7e26183a4fd8da4e2bdbc5990ba64ae441f965d51228f36ea",
+                "text_encoder/model-00002-of-00002.safetensors": "82f2bd839378541b0557bfabaf37c7d3d637071fdcb73302dedd7cf61162ce07",
+                "transformer/config.json": "09733c74a3da6d17dd0a0472a091a8950c7c6935889c32c16cc800ede05029de",
+                "transformer/diffusion_pytorch_model.safetensors": "9f29f9edcfdae452a653ffb51a534ca4decd389952c225724ff3b94042612a6e",
+            }
+        )
+    else:
+        variant = KleinCheckpoint("flux2-klein-9b", "1498bcb8aaebb230bae82c34b02ecc4087beebac", width)
+        expected.update(
+            {
+                "LICENSE.md": "468d9f4332c0c895e9132c035982a40a12750092603a2e910913cb49aa887d3b",
+                "text_encoder/config.json": "57866e90a1d6328a7ed53eca732bce106f86c76ab99d7629e01f0a319fa57998",
+                "text_encoder/model.safetensors.index.json": "e7e4bdc58d3302c97357f27979b270987dd620cf0cd9b1c130e3a51c9d64df95",
+                "text_encoder/model-00001-of-00004.safetensors": "c0dc64934ae0f730ddc80d99af44968d01a89e8454df07d762096ea1356446bc",
+                "text_encoder/model-00002-of-00004.safetensors": "d58533b468c31caa0222540a8aefddea1d74dc6e1fee928da8556d3d85729d6e",
+                "text_encoder/model-00003-of-00004.safetensors": "74927fec432e050365bf757bb30348f560a44394efac89f492680b7c910b64fd",
+                "text_encoder/model-00004-of-00004.safetensors": "cb73f466fade5716702bda38d4e3b321c9358c39889e46fb9d613fb038bfcb2f",
+                "transformer/config.json": "e82d0d325aff03c3b3b33a1634c47a5f88867478f53071b9c9a39c99010c5d46",
+                "transformer/diffusion_pytorch_model.safetensors.index.json": "96fe598b12bdfa266f54c2a6027dedc6e87016cce7e19cb2821a8b7deaf9deb9",
+                "transformer/diffusion_pytorch_model-00001-of-00002.safetensors": "cb942a7072865a1d06e47a3361f9ba8746e68ad207c8499083bcb735869f5102",
+                "transformer/diffusion_pytorch_model-00002-of-00002.safetensors": "ca568a31d19c03ddbcfd8b2d4ec7dbd16dcefbaa50b7aef1b8ceefd6e6eb0970",
+            }
+        )
     for role in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
         for file in (checkpoint / role).iterdir():
             relative = f"{role}/{file.name}"
@@ -105,7 +137,8 @@ def validate_pinned_checkpoint(checkpoint, *, verify_weights=True):
         if not verify_weights and path.endswith(".safetensors"):
             continue
         if sha256(checkpoint / path) != digest:
-            raise ValueError(f"{path} does not match the pinned distilled FLUX.2 Klein 4B checkpoint.")
+            raise ValueError(f"{path} does not match the pinned checkpoint for {variant.architecture}.")
+    return variant
 
 
 def sha256(path):
@@ -113,7 +146,7 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def export_manifest(source):
+def export_manifest(source, revision):
     files = {}
     for role in ("text_encoder", "denoiser", "vae_decoder"):
         graph = source / f"{role}.onnx"
@@ -123,16 +156,17 @@ def export_manifest(source):
         if {str(tensor.location) for tensor in tensors} != {data}:
             raise ValueError(f"{graph.name} must use its own {data} file.")
         files.update({name: sha256(source / name) for name in (graph.name, data)})
-    return {"checkpoint_revision": "e7b7dc27f91deacad38e78976d1f2b499d76a294", "sha256": files}
+    return {"checkpoint_revision": revision, "sha256": files}
 
 
-def write_export_manifest(source):
-    (source / "klein_export.json").write_text(json.dumps(export_manifest(source), indent=2) + "\n", encoding="utf-8")
+def write_export_manifest(source, revision):
+    manifest = export_manifest(source, revision)
+    (source / "klein_export.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def validate_export_manifest(source):
+def validate_export_manifest(source, revision):
     path = source / "klein_export.json"
-    if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != export_manifest(source):
+    if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != export_manifest(source, revision):
         raise ValueError(
             "Klein ONNX components do not match the export manifest. Export them together from the pinned checkpoint."
         )
@@ -143,12 +177,12 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
     checkpoint = checkpoint.resolve(strict=True)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Destination already exists: {destination}")
-    validate_pinned_checkpoint(checkpoint, verify_weights=False)
+    variant = validate_pinned_checkpoint(checkpoint, verify_weights=False)
     tokenizer = validate_checkpoint(checkpoint)
-    validate_export_manifest(source)
+    validate_export_manifest(source, variant.revision)
     bf16, ints, fp32 = (ir.DataType.BFLOAT16,), (ir.DataType.INT64,), (ir.DataType.FLOAT,)
     text = (ints, (1, 512))
-    condition = (bf16, (1, 512, 7680))
+    condition = (bf16, (1, 512, variant.conditioning_width))
     latent = (bf16, (1, None, 128))
     components = (
         ("text_encoder", {"input_ids": text, "attention_mask": text}, ("encoder_hidden_states", *condition)),
@@ -178,7 +212,7 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
             if license_file.is_file():
                 shutil.copyfile(license_file, staged / license_file.name)
         (staged / "genai_config.json").write_text(
-            json.dumps({"diffusion": {"version": 1, "architecture": "flux2-klein-4b"}}, indent=2) + "\n",
+            json.dumps({"diffusion": {"version": 1, "architecture": variant.architecture}}, indent=2) + "\n",
             encoding="utf-8",
         )
         if destination.exists() or destination.is_symlink():
