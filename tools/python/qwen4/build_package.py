@@ -50,6 +50,7 @@ import graph_builder as gb
 import numpy as np
 import onnx
 import torch
+from fused_kernels import SINGLE_REQUEST_PROFILE, apply_fused_kernels
 from onnx import TensorProto, helper, numpy_helper
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section
 from package_io import (
@@ -3203,21 +3204,21 @@ def _stage_package_output(out_pkg: Path, cleanup: ExitStack) -> Path:
 
 def _publish_package_output(staged: Path, out_pkg: Path) -> None:
     if not (out_pkg.exists() or out_pkg.is_symlink()):
-        staged.rename(out_pkg)
+        _rename_path(staged, out_pkg)
         return
     # Keep the backup outside staging cleanup in case rollback itself fails.
     backup_dir = Path(tempfile.mkdtemp(prefix=".qwen4-previous-", dir=out_pkg.parent))
     backup = backup_dir / out_pkg.name
     try:
-        out_pkg.rename(backup)
+        _rename_path(out_pkg, backup)
     except OSError:
         backup_dir.rmdir()
         raise
     try:
-        staged.rename(out_pkg)
-    except OSError:
+        _rename_path(staged, out_pkg)
+    except BaseException:
         try:
-            backup.rename(out_pkg)
+            _rename_path(backup, out_pkg)
         except OSError as error:
             raise RuntimeError(f"Could not restore {out_pkg}; the previous package is at {backup}") from error
         backup_dir.rmdir()
@@ -4574,6 +4575,18 @@ def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
     )
 
 
+def _rename_path(src: Path, dst: Path) -> None:
+    """Rename `src` to `dst`, retrying briefly on Windows where scanners can momentarily lock a new directory."""
+    for attempt in range(10):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 9:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def export_clean_package(
     src_pkg: Path,
     out_pkg: Path,
@@ -4591,6 +4604,7 @@ def export_clean_package(
     consolidate_data_files: bool = True,
     ple_num_files: int | None = None,
     runtime_profiles_json: Path | None = None,
+    fused_kernels: bool = False,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4599,6 +4613,9 @@ def export_clean_package(
     Export profiles take precedence over source profiles with duplicate IDs or overlapping eligibility.
     Excludes `provider/*`, `*.tsv`, `*.lock`, `bank_metadata.json`, `qmoe_bank_metadata.json`,
     `package_manifest.json`, and `generation_config.json`.
+
+    `fused_kernels` rewrites the exported graphs for the fused CUDA kernels (see `fused_kernels.apply_fused_kernels`). Such
+    an export keeps the Engine section of the source package and, without `runtime_profiles_json`, its runtime profiles.
     """
     t0 = time.time()
     src_root = Path(src_pkg).expanduser().resolve()
@@ -4622,6 +4639,8 @@ def export_clean_package(
     if not src_cfg_path.is_file():
         raise FileNotFoundError(f"Missing genai_config.json in {src_root}")
     src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+    if fused_kernels and runtime_profiles_json is None and src_cfg.get("runtime_profiles"):
+        runtime_profiles_json = src_cfg_path
     src_model_sec = src_cfg.get("model", {})
     dec_filename = package_relative_name(
         src_model_sec.get("decoder", {}).get("filename", "model.onnx"), "model.decoder.filename"
@@ -4825,35 +4844,57 @@ def export_clean_package(
             raise ValueError(f"package asset {rel!r} would be written outside {out_resolved}")
     src_stats = {rel: (src_p.stat().st_size, src_p.stat().st_mtime_ns) for rel, src_p in src_files.items()}
 
-    if out_resolved.exists() or out_resolved.is_symlink():
-        if out_resolved.is_symlink() or out_resolved.is_file():
-            out_resolved.unlink()
-        else:
-            shutil.rmtree(out_resolved)
-    out_resolved.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        staging_dir = _stage_package_output(out_resolved, cleanup)
+        staging_dir.mkdir()
+        for rel in sorted(copied_text_rel_paths):
+            dst_p = staging_dir / rel
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_files[rel], dst_p)
 
-    for rel in sorted(copied_text_rel_paths):
-        dst_p = out_resolved / rel
-        dst_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_files[rel], dst_p)
+        for rel in sorted(linked_rel_paths):
+            link_file(src_files[rel], staging_dir / rel, copy=copy)
 
-    for rel in sorted(linked_rel_paths):
-        link_file(src_files[rel], out_resolved / rel, copy=copy)
+        if fused_kernels:
+            fused = apply_fused_kernels(staging_dir, config)
+            # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
+            if "engine" in src_cfg:
+                config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
+            # The runtime rejects a package in which the eligibilities of two profiles overlap.
+            conflicts = [
+                current["id"]
+                for current in config["runtime_profiles"]
+                if current["id"] == SINGLE_REQUEST_PROFILE["id"]
+                or _profile_eligibilities_intersect(current["eligibility"], SINGLE_REQUEST_PROFILE["eligibility"])
+            ]
+            if not conflicts:
+                config["runtime_profiles"].append(json.loads(json.dumps(SINGLE_REQUEST_PROFILE)))
+            elif conflicts != [SINGLE_REQUEST_PROFILE["id"]]:
+                print(
+                    f"Not adding runtime profile {SINGLE_REQUEST_PROFILE['id']!r}: its eligibility overlaps "
+                    f"{', '.join(repr(c) for c in conflicts)}",
+                    flush=True,
+                )
+            print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
 
-    (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    apply_external_data_layout(
-        out_resolved,
-        external_data_layout=external_data_layout,
-        consolidate_data_files=bool(consolidate_data_files),
-        ple_num_files=ple_num_files,
-        include_bank_metadata=False,
-    )
-    finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
-    changed = sorted(
-        rel for rel, src_p in src_files.items() if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
-    )
-    if changed:
-        raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
+        (staging_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        apply_external_data_layout(
+            staging_dir,
+            external_data_layout=external_data_layout,
+            consolidate_data_files=bool(consolidate_data_files),
+            ple_num_files=ple_num_files,
+            include_bank_metadata=False,
+        )
+        finalize_clean_package_dir(staging_dir, tactic_cache_dir=tactic_cache_dir)
+        changed = sorted(
+            rel
+            for rel, src_p in src_files.items()
+            if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
+        )
+        if changed:
+            raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
+
+        _publish_package_output(staging_dir, out_resolved)
 
     if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)
@@ -5078,6 +5119,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export a clean runtime-only model package directly from an existing built package folder into --out (implies --clean-package)",
     )
     ap.add_argument(
+        "--fused-kernels",
+        action="store_true",
+        help="With --clean-from: rewrite the exported Qwen4-35B-A3B package for the fused CUDA kernels (recurrence, shared "
+        "expert and drafter operators, a smaller drafter head). The result needs an ONNX Runtime with these operators; see "
+        "README.md, section 3",
+    )
+    ap.add_argument(
         "--runtime-profiles",
         type=Path,
         default=None,
@@ -5172,6 +5220,9 @@ def main(argv: list[str] | None = None) -> int:
             "--clean-package / --clean-from excludes bundled provider binaries; omit --provider-lib, --ort-lib-dir, and --plane-lib"
         )
 
+    if args.fused_kernels and args.clean_from is None:
+        parser.error("--fused-kernels rewrites an existing package; pass it with --clean-from")
+
     if args.clean_from is not None:
         if args.out is None:
             parser.error("--out is required with --clean-from")
@@ -5215,6 +5266,7 @@ def main(argv: list[str] | None = None) -> int:
                 consolidate_data_files=pcfg.consolidate_data_files,
                 ple_num_files=pcfg.ple_num_files,
                 runtime_profiles_json=args.runtime_profiles,
+                fused_kernels=args.fused_kernels,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
