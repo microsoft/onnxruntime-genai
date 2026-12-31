@@ -4575,6 +4575,18 @@ def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
     )
 
 
+def _rename_path(src: Path, dst: Path) -> None:
+    """Rename `src` to `dst`, retrying briefly on Windows where scanners can momentarily lock a new directory."""
+    for attempt in range(10):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 9:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def export_clean_package(
     src_pkg: Path,
     out_pkg: Path,
@@ -4832,24 +4844,20 @@ def export_clean_package(
             raise ValueError(f"package asset {rel!r} would be written outside {out_resolved}")
     src_stats = {rel: (src_p.stat().st_size, src_p.stat().st_mtime_ns) for rel, src_p in src_files.items()}
 
-    if out_resolved.exists() or out_resolved.is_symlink():
-        if out_resolved.is_symlink() or out_resolved.is_file():
-            out_resolved.unlink()
-        else:
-            shutil.rmtree(out_resolved)
-    out_resolved.mkdir(parents=True, exist_ok=True)
-
-    for rel in sorted(copied_text_rel_paths):
-        dst_p = out_resolved / rel
-        dst_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_files[rel], dst_p)
-
-    for rel in sorted(linked_rel_paths):
-        link_file(src_files[rel], out_resolved / rel, copy=copy)
-
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{out_resolved.name}.staging.", dir=out_resolved.parent))
+    backup_path = staging_dir.with_name(f"{staging_dir.name}.old")
     try:
+        for rel in sorted(copied_text_rel_paths):
+            dst_p = staging_dir / rel
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_files[rel], dst_p)
+
+        for rel in sorted(linked_rel_paths):
+            link_file(src_files[rel], staging_dir / rel, copy=copy)
+
         if fused_kernels:
-            fused = apply_fused_kernels(out_resolved, config)
+            fused = apply_fused_kernels(staging_dir, config)
             # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
             if "engine" in src_cfg:
                 config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
@@ -4870,15 +4878,15 @@ def export_clean_package(
                 )
             print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
 
-        (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        (staging_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         apply_external_data_layout(
-            out_resolved,
+            staging_dir,
             external_data_layout=external_data_layout,
             consolidate_data_files=bool(consolidate_data_files),
             ple_num_files=ple_num_files,
             include_bank_metadata=False,
         )
-        finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
+        finalize_clean_package_dir(staging_dir, tactic_cache_dir=tactic_cache_dir)
         changed = sorted(
             rel
             for rel, src_p in src_files.items()
@@ -4886,10 +4894,28 @@ def export_clean_package(
         )
         if changed:
             raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
+
+        replaced_existing = out_resolved.exists() or out_resolved.is_symlink()
+        if replaced_existing:
+            _rename_path(out_resolved, backup_path)
+        try:
+            _rename_path(staging_dir, out_resolved)
+        except BaseException:
+            if (
+                replaced_existing
+                and (backup_path.exists() or backup_path.is_symlink())
+                and not (out_resolved.exists() or out_resolved.is_symlink())
+            ):
+                _rename_path(backup_path, out_resolved)
+            raise
     except BaseException:
-        if fused_kernels:  # a failed rewrite leaves no package behind
-            shutil.rmtree(out_resolved)
+        shutil.rmtree(staging_dir, ignore_errors=True)
         raise
+    else:
+        if backup_path.is_symlink() or backup_path.is_file():
+            backup_path.unlink()
+        elif backup_path.exists():
+            shutil.rmtree(backup_path)
 
     if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)

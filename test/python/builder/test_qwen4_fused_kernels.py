@@ -154,13 +154,26 @@ def _drafter(package, block, change=""):
     package.ints("shape", [-1, HIDDEN])
     package.ints("start", [0])
     package.ints("end", [-2 if change == "shift by two rows" else -1])
-    package.value("zero_row", np.zeros((1, HIDDEN)))
-    package.value("first_rows", np.ones((1, block, 4, 1, 1)))
+    zero = (
+        np.ones((1, HIDDEN), dtype=np.float32)
+        if change == "nonzero pad row"
+        else np.zeros((1, HIDDEN), dtype=np.float32)
+    )
+    package.value("zero_row", zero)
+    tap_mask = np.ones((1, block, 4, 1, 1), dtype=np.float32)
+    tap_mask[0, 0, 1, 0, 0] = 0.0
+    tap_mask[0, 0, 3, 0, 0] = 0.0
+    if change == "changed tap":
+        tap_mask[0, 0, 1, 0, 0] = 1.0
+    elif change == "changed later tap":
+        tap_mask[0, 1, 1, 0, 0] = 0.0
+    package.value("first_rows", tap_mask)
 
     def mix(name, x, factors):
         package.node("Mul", [x, factors[0]], [f"{name}.a"])
         package.node("Slice", [x, "start", "end", "start"], [f"{name}.rows"])
-        package.node("Concat", ["zero_row", f"{name}.rows"], [f"{name}.shifted"], axis=0)
+        concat_inputs = [f"{name}.rows", "zero_row"] if change == "shift up" else ["zero_row", f"{name}.rows"]
+        package.node("Concat", concat_inputs, [f"{name}.shifted"], axis=0)
         package.node("Mul", [f"{name}.shifted", factors[1]], [f"{name}.b"])
         package.node("Sub" if change == f"subtract in {name}" else "Add", [f"{name}.a", f"{name}.b"], [name])
         return name
@@ -174,7 +187,9 @@ def _drafter(package, block, change=""):
         package.node("Sub" if change == "subtract the base" else "Add", [f"base{i}", f"factors{i}"], [f"based{i}"])
         package.node("Mul", [f"based{i}", "first_rows"], [f"masked{i}"])
         package.node("Reshape", [f"masked{i}", "shape"], [f"all{i}"])
-        package.node("Split", [f"all{i}"], [f"split{i}.{j}" for j in range(4)], axis=1)
+        package.node(
+            "Split", [f"all{i}"], [f"split{i}.{j}" for j in range(4)], axis=0 if change == "wrong split axis" else 1
+        )
         for j in range(4):
             package.node("Reshape", [f"split{i}.{j}", "shape"], [f"factor{i}.{j}"])
         prepared = mix(f"prepare{i}", f"normed{i}", [f"factor{i}.0", f"factor{i}.1"])
@@ -210,7 +225,19 @@ def test_drafter_sublayers_become_transitions(tool, tmp_path):
 
 @pytest.mark.parametrize(
     "change",
-    ["subtract the base", "subtract in prepare0", "subtract in finish1", "shift by two rows", "another reader", ""],
+    [
+        "subtract the base",
+        "subtract in prepare0",
+        "subtract in finish1",
+        "shift by two rows",
+        "shift up",
+        "nonzero pad row",
+        "changed tap",
+        "changed later tap",
+        "wrong split axis",
+        "another reader",
+        "",
+    ],
 )
 def test_other_drafter_layouts_are_rejected(tool, tmp_path, change):
     model = _drafter(_Package(tmp_path), block=4, change=change)
@@ -271,7 +298,21 @@ def test_the_configured_graphs_are_rewritten(tool, package):
     assert config["model"]["decoder"]["session_options"] == tool.FUSED_SESSION_OPTIONS
 
 
-@pytest.mark.parametrize("problem", ["profile", "companion", "tree", "file"])
+def test_configured_weight_pool_manifest_is_updated(tool, package):
+    path, config, _ = package
+    (path / "weights_pool.txt").unlink()
+    custom = path / "shared" / "custom_pool.txt"
+    custom.parent.mkdir(parents=True, exist_ok=True)
+    custom.write_text("session target head 5\nsession dflash2 head 5\nsession dflash2 cos 6\n")
+    config["model"]["qwen4_graph"] = {"prefill": {"weights_pool": "shared/custom_pool.txt"}}
+    tool.apply_fused_kernels(path, config)
+    assert custom.read_text() == "session target head 5\nsession dflash2 cos 6\n"
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["profile", "companion", "tree", "file", "pipeline_base", "pipeline_profile"],
+)
 def test_packages_that_cannot_be_rewritten_are_rejected(tool, package, problem):
     path, config, _ = package
     error, message = ValueError, "one target graph and a DFlash2 drafter"
@@ -284,6 +325,12 @@ def test_packages_that_cannot_be_rewritten_are_rejected(tool, package, problem):
         model.graph.input.append(helper.make_tensor_value_info("tree_parent_ids", TensorProto.INT32, None))
         (path / "target" / "decoder.onnx").write_bytes(model.SerializeToString())
         message = "verifies trees"
+    elif problem == "pipeline_base":
+        config["model"]["qwen4_graph"] = {"pipeline_devices": "0,1"}
+        message = "split target"
+    elif problem == "pipeline_profile":
+        config["runtime_profiles"][0]["overlay"]["model"]["qwen4_graph"] = {"pipeline_devices": "auto"}
+        message = "split target"
     else:
         # The source package may have a weight file of this name, and the export links to it.
         (path / "fused_drafter.data").write_bytes(b"source")
@@ -292,6 +339,13 @@ def test_packages_that_cannot_be_rewritten_are_rejected(tool, package, problem):
         tool.apply_fused_kernels(path, config)
     if problem == "file":
         assert (path / "fused_drafter.data").read_bytes() == b"source"
+
+
+@pytest.mark.parametrize("spec", ["", "off", "none", "single", " OFF "])
+def test_disabled_pipeline_devices_is_allowed(tool, package, spec):
+    path, config, _ = package
+    config["model"]["qwen4_graph"] = {"pipeline_devices": spec}
+    tool.apply_fused_kernels(path, config)
 
 
 @pytest.mark.parametrize("complete", [True, False])

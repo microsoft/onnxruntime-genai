@@ -76,10 +76,14 @@ class _Index:
         consumers = self.consumers.get(name, [])
         return consumers[0] if len(consumers) == 1 and name not in self.outputs else None
 
-    def ints(self, name):
+    def tensor(self, name):
         tensor = self.initializers.get(name)
         if tensor is None and name in self.producer and self.producer[name].op_type == "Constant":
             tensor = _attributes(self.producer[name]).get("value")
+        return tensor
+
+    def ints(self, name):
+        tensor = self.tensor(name)
         if tensor is None or tensor.data_location == TensorProto.EXTERNAL:
             return None
         return numpy_helper.to_array(tensor).tolist()
@@ -325,7 +329,31 @@ def shrink_draft_head(model, weights, tokens=DRAFT_HEAD_TOKENS, special_tokens=D
     return 1
 
 
-def fuse_draft_transitions(model, block_length):
+def _float_values(tensor, weights=None):
+    """Returns a float32 array for a floating-point tensor (inline or external), or None if unreadable."""
+    shape = list(tensor.dims)
+    dtype = tensor.data_type
+    if dtype == TensorProto.BFLOAT16:
+        if tensor.data_location == TensorProto.EXTERNAL:
+            if weights is None:
+                return None
+            u16 = weights.rows(tensor, np.uint16).reshape(shape)
+        elif tensor.raw_data:
+            u16 = np.frombuffer(tensor.raw_data, dtype=np.uint16).reshape(shape)
+        else:
+            u16 = np.array(tensor.int32_data, dtype=np.uint16).reshape(shape)
+        return (u16.astype(np.uint32) << 16).view(np.float32)
+    np_dtypes = {TensorProto.FLOAT: np.float32, TensorProto.FLOAT16: np.float16, TensorProto.DOUBLE: np.float64}
+    if dtype not in np_dtypes:
+        return None
+    if tensor.data_location == TensorProto.EXTERNAL:
+        if weights is None:
+            return None
+        return weights.rows(tensor, np_dtypes[dtype]).reshape(shape).astype(np.float32)
+    return numpy_helper.to_array(tensor).reshape(shape).astype(np.float32)
+
+
+def fuse_draft_transitions(model, block_length, *, weights=None):
     """Fuses norm, mix projection and shifted gating between the projections of a DFlash2 drafter.
 
     A sublayer is norm -> prepare mix -> projections -> finish mix, where mix(x, a, b) = x * a + (x one row down) * b. One
@@ -333,6 +361,9 @@ def fuse_draft_transitions(model, block_length):
     """
     graph = model.graph
     index = _Index(graph)
+    expected_mask = np.ones((1, block_length, 4, 1, 1), dtype=np.float32)
+    expected_mask[0, 0, 1, 0, 0] = 0.0
+    expected_mask[0, 0, 3, 0, 0] = 0.0
 
     def unexpected(name):
         return ValueError(f"unexpected drafter layout at {name}")
@@ -353,13 +384,25 @@ def fuse_draft_transitions(model, block_length):
         total = reader(term_a.output[0], "Add")
         x, shifted = other_input(term_a, a), other_input(term_b, b)
         concat = index.producer.get(shifted)
-        rows = index.producer.get(concat.input[1]) if concat is not None and concat.op_type == "Concat" else None
+        rows = (
+            index.producer.get(concat.input[1])
+            if concat is not None and concat.op_type == "Concat" and len(concat.input) == 2
+            else None
+        )
+        zero = index.tensor(concat.input[0]) if rows is not None else None
+        zero_values = _float_values(zero, weights) if zero is not None else None
+        slice_args = [index.ints(name) for name in rows.input[1:]] if rows is not None else None
         if (
             rows is None
             or rows.op_type != "Slice"
             or rows.input[0] != x
-            or [index.ints(name) for name in rows.input[1:]] != [[0], [-1], [0]]
-            or _attributes(concat)["axis"] != 0
+            or slice_args not in ([[0], [-1], [0]], [[0], [-1], [0], [1]])
+            or _attributes(concat).get("axis") != 0
+            or zero_values is None
+            or zero_values.ndim != 2
+            or zero_values.shape[0] != 1
+            or zero_values.shape[1] <= 0
+            or not np.all(zero_values == 0)
             or reader(rows.output[0], "Concat") is not concat
             or reader(shifted, "Mul") is not term_b
             or reader(term_b.output[0], "Add") is not total
@@ -394,11 +437,26 @@ def fuse_draft_transitions(model, block_length):
             mask = reader(add.output[0], "Mul")
             split = reader(reader(mask.output[0], "Reshape").output[0], "Split")
             base = index.initializers.get(other_input(add, factors))
-            first_rows = index.initializers.get(other_input(mask, add.output[0]))
-            if base is None or first_rows is None or len(split.output) != 4 or len(readers) != 3:
+            first_rows = index.tensor(other_input(mask, add.output[0]))
+            split_sizes = index.ints(split.input[1]) if len(split.input) == 2 else None
+            if (
+                base is None
+                or first_rows is None
+                or len(split.output) != 4
+                or _attributes(split).get("axis", 0) != 1
+                or (len(split.input) == 2 and split_sizes != [1, 1, 1, 1])
+                or len(readers) != 3
+            ):
                 raise unexpected(split.output[0])
             if list(first_rows.dims[:3]) != [1, block_length, 4]:
                 raise ValueError(f"the drafter does not compute blocks of {block_length} rows")
+            mask_values = _float_values(first_rows, weights)
+            if (
+                list(first_rows.dims) != [1, block_length, 4, 1, 1]
+                or mask_values is None
+                or not np.array_equal(mask_values, expected_mask)
+            ):
+                raise unexpected(first_rows.name)
             normalized, prepared = mix(split.output[:2])
             finish = mix(split.output[2:])
             if normalized != norm.output[0] or norm.output[0] in index.outputs:
@@ -463,12 +521,64 @@ def _unbind_pooled_weights(manifest, session, names):
         write_text_replacing(manifest, "\n".join(kept) + "\n")
 
 
+_DISABLED_PIPELINE_DEVICES = {"", "off", "none", "single"}
+
+
+def _reject_split_pipeline_devices(config):
+    """Rejects configs whose pipeline_devices would split the target across GPUs at load time."""
+    models = [
+        ("base config", config["model"]),
+        *(
+            (f"runtime profile {p.get('id', '?')!r}", p.get("overlay", {}).get("model", {}))
+            for p in config.get("runtime_profiles", [])
+        ),
+    ]
+    for source, model_sec in models:
+        for key in ("qwen4_graph", "qwen38_graph"):
+            section = model_sec.get(key)
+            if not isinstance(section, dict) or "pipeline_devices" not in section:
+                continue
+            spec = section["pipeline_devices"]
+            if spec is None:
+                continue
+            if not isinstance(spec, str) or spec.strip().lower() not in _DISABLED_PIPELINE_DEVICES:
+                raise ValueError(
+                    f"{source} sets {key}.pipeline_devices={spec!r}; "
+                    "the engine cannot defer state updates on a split target"
+                )
+
+
+def _weight_pool_manifests(package, config):
+    """Returns configured weights_pool manifest paths (or weights_pool.txt if none is configured)."""
+    root = package.resolve()
+    models = [config["model"], *(p.get("overlay", {}).get("model", {}) for p in config.get("runtime_profiles", []))]
+    manifests = []
+    for model_sec in models:
+        for key in ("qwen4_graph", "qwen38_graph"):
+            section = model_sec.get(key)
+            prefill = section.get("prefill") if isinstance(section, dict) else None
+            name = prefill.get("weights_pool") if isinstance(prefill, dict) else None
+            if isinstance(name, str) and name.strip():
+                path = (root / name.strip()).resolve()
+                if not path.is_relative_to(root):
+                    raise ValueError(f"weights_pool path escapes package directory: {name!r}")
+                if path not in manifests:
+                    manifests.append(path)
+    if not manifests:
+        default_manifest = root / "weights_pool.txt"
+        if default_manifest.is_file():
+            manifests.append(default_manifest)
+    return manifests
+
+
 def apply_fused_kernels(package, config):
     """Rewrites the package in place, and its config, for the fused CUDA kernels. Weight files are only added.
 
     Raises ValueError when a part of the package does not have the expected form, so that the result is never half fused.
     """
     package = Path(package)
+    _reject_split_pipeline_devices(config)
+    manifests = _weight_pool_manifests(package, config)
     target, drafter = _graph_files(package, config)
     rows = config["model"]["dflash2"]["block_size"]
     counts = {}
@@ -487,7 +597,7 @@ def apply_fused_kernels(package, config):
     draft_weights = _Weights(drafter.parent)
     draft_model = onnx.load(drafter, load_external_data=False)
     counts["draft heads"] = shrink_draft_head(draft_model, draft_weights)
-    counts["draft transitions"] = fuse_draft_transitions(draft_model, rows)
+    counts["draft transitions"] = fuse_draft_transitions(draft_model, rows, weights=draft_weights)
     if missing := [name for name, count in counts.items() if count == 0]:
         raise ValueError(f"the package has no {', '.join(missing)}; is it a Qwen4 package without fused kernels?")
 
@@ -495,7 +605,8 @@ def apply_fused_kernels(package, config):
     _replace_model(model, target)
     draft_weights.save(draft_model.graph, drafter.parent, "fused_drafter.data")
     _replace_model(draft_model, drafter)
-    _unbind_pooled_weights(package / "weights_pool.txt", "dflash2", draft_weights.new)
+    for manifest in manifests:
+        _unbind_pooled_weights(manifest, "dflash2", draft_weights.new)
 
     config["model"]["decoder"]["session_options"].update(FUSED_SESSION_OPTIONS)
     return counts

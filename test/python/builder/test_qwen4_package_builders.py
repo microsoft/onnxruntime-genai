@@ -5621,11 +5621,24 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
     def fail(*args, **kwargs):
         raise ValueError("another package")
 
+    # A failed export targeting an existing package preserves the previous export intact.
+    before = snapshot(out)
     for stage in ("apply_external_data_layout", "apply_fused_kernels"):
-        monkeypatch.setattr(pkg, stage, fail)
-        with pytest.raises(SystemExit):
-            pkg.main(args)
-        assert not out.exists()
+        with monkeypatch.context() as mp:
+            mp.setattr(pkg, stage, fail)
+            with pytest.raises(SystemExit):
+                pkg.main(args)
+        assert snapshot(out) == before
+
+    # A failed export targeting a fresh path leaves nothing behind.
+    fresh = tmp_path / "fresh_fused"
+    fresh_args = ["--clean-from", str(src), "--out", str(fresh), "--fused-kernels", "--copy"]
+    for stage in ("apply_external_data_layout", "apply_fused_kernels"):
+        with monkeypatch.context() as mp:
+            mp.setattr(pkg, stage, fail)
+            with pytest.raises(SystemExit):
+                pkg.main(fresh_args)
+        assert not fresh.exists()
 
 
 def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
