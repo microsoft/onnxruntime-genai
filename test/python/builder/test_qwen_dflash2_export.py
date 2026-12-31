@@ -962,7 +962,7 @@ def make_precision_checkpoint(tmp_path, num_layers):
     return draft_dir
 
 
-@pytest.mark.parametrize("ep", ["webgpu", "cuda"])
+@pytest.mark.parametrize("ep", ["webgpu", "mlx", "cuda"])
 @pytest.mark.parametrize("num_layers", [1, 3])
 def test_dflash2_residual_precision_graph(tmp_path, ep, num_layers):
     builder = DFlash2Builder(
@@ -976,15 +976,16 @@ def test_dflash2_residual_precision_graph(tmp_path, ep, num_layers):
     )
     builder.make_model()
     model = ir.serde.serialize_model(builder.model)
-    activation = ir.DataType.FLOAT16 if ep == "webgpu" else ir.DataType.BFLOAT16
-    residual = ir.DataType.FLOAT if ep == "webgpu" else activation
+    uses_fp16_fp32_residuals = ep in {"webgpu", "mlx"}
+    activation = ir.DataType.FLOAT16 if uses_fp16_fp32_residuals else ir.DataType.BFLOAT16
+    residual = ir.DataType.FLOAT if uses_fp16_fp32_residuals else activation
     norms = [node for node in builder.graph if node.op_type == "SkipSimplifiedLayerNormalization"]
     assert len(norms) == 2 * num_layers
     for node in norms:
         assert all(value.dtype == residual for value in node.inputs)
         assert all(value.dtype == residual for value in node.outputs if value.name)
         assert builder.graph.initializers[node.name[1:].replace("/", ".") + ".weight"].dtype == activation
-        if ep == "webgpu":
+        if uses_fp16_fp32_residuals:
             cast = next(n for n in builder.graph if n.name == node.name + "/Cast")
             assert cast.inputs[0] is node.outputs[0]
             assert cast.outputs[0].dtype == activation
@@ -1013,7 +1014,7 @@ def test_dflash2_residual_precision_graph(tmp_path, ep, num_layers):
         "draft_scores",
         *(f"present.{i}.{kind}" for i in range(num_layers) for kind in ("key", "value")),
     }
-    if ep == "webgpu":
+    if uses_fp16_fp32_residuals:
         reference = DFlash2Builder(
             builder.draft_dir,
             str(tmp_path),
@@ -1031,6 +1032,34 @@ def test_dflash2_residual_precision_graph(tmp_path, ep, num_layers):
         }
         assert list(model.graph.input) == list(original.graph.input)
         assert list(model.graph.output) == list(original.graph.output)
+
+
+def test_mlx_dflash2_legacy_bf16_target_defaults_compute_dtype_to_fp16(tmp_path):
+    draft_dir = _draft_checkpoint(tmp_path)
+    model = _composite(ep="mlx")
+    model.make_dflash2_init(io_dtype=ir.DataType.BFLOAT16, extra_options={"dflash2_path": draft_dir})
+    assert model.dflash2_attrs["compute_dtype"] == ir.DataType.FLOAT16
+
+    override = types.SimpleNamespace(to_onnx_dtypes=lambda: (ir.DataType.BFLOAT16, ir.DataType.BFLOAT16))
+    model.make_dflash2_init(
+        io_dtype=ir.DataType.BFLOAT16,
+        extra_options={"dflash2_path": draft_dir, "_drafter_quant_config": override},
+    )
+    assert model.dflash2_attrs["compute_dtype"] == ir.DataType.BFLOAT16
+
+
+def test_mlx_dflash2_bf16_override_keeps_bf16_residuals(tmp_path):
+    builder = DFlash2Builder(
+        _draft_checkpoint(tmp_path),
+        str(tmp_path),
+        ir.DataType.FLOAT16,
+        256,
+        128,
+        ep="mlx",
+        compute_dtype=ir.DataType.BFLOAT16,
+    )
+    assert builder.io_dtype == ir.DataType.BFLOAT16
+    assert builder.layernorm_attrs["residual_dtype"] == ir.DataType.BFLOAT16
 
 
 @pytest.mark.parametrize("ep,io_dtype", [("cpu", ir.DataType.FLOAT), ("webgpu", ir.DataType.FLOAT)])

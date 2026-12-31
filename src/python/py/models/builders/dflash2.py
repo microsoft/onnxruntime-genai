@@ -71,9 +71,9 @@ class DFlash2Builder(BlockDrafterBuilder):
         self.io_dtype = compute_dtype or (ir.DataType.BFLOAT16 if ep == "cuda" else io_dtype)
         self.external_dtype = io_dtype
         self.layernorm_attrs = {
-            # WebGPU lacks BF16; widen residual-producing paths until after normalization.
+            # FP16 drafters widen residual-producing paths until after normalization on WebGPU and MLX.
             "residual_dtype": ir.DataType.FLOAT
-            if ep == "webgpu" and io_dtype == ir.DataType.FLOAT16
+            if ep in {"webgpu", "mlx"} and self.io_dtype == ir.DataType.FLOAT16
             else self.io_dtype,
         }
         if quant is not None:

@@ -11,12 +11,14 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import math
 import os
 import subprocess
 from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import torch
 import transformers
@@ -204,6 +206,7 @@ class Model:
                 "profile": "hip",
                 "enable_graph_capture": "0",
             },
+            "mlx": {},
             "webgpu": {
                 "enableGraphCapture": "1" if extra_options.get("enable_webgpu_graph", False) else "0",
                 "validationMode": "disabled" if extra_options.get("enable_webgpu_graph", False) else "basic",
@@ -780,6 +783,8 @@ class Model:
             ("cuda", ir.DataType.BFLOAT16),
             ("dml", ir.DataType.FLOAT16),
             ("amdgpu", ir.DataType.FLOAT16),
+            ("mlx", ir.DataType.FLOAT16),
+            ("mlx", ir.DataType.BFLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
             ("webgpu", ir.DataType.FLOAT),
             ("trt-rtx", ir.DataType.FLOAT16),
@@ -827,18 +832,20 @@ class Model:
         valid_paged_configurations = {
             ("cuda", ir.DataType.FLOAT16),
             ("cuda", ir.DataType.BFLOAT16),
+            ("mlx", ir.DataType.FLOAT16),
+            ("mlx", ir.DataType.BFLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
             ("amdgpu", ir.DataType.FLOAT16),
         }
         if (self.ep, self.io_dtype) not in valid_paged_configurations:
             raise NotImplementedError(
-                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16, WebGPU with FP16, "
-                f"or AMDGPU with FP16, not ({self.ep}, {self.io_dtype})."
+                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16, MLX with FP16/BF16, "
+                f"WebGPU with FP16, or AMDGPU with FP16, not ({self.ep}, {self.io_dtype})."
             )
-        if self.ep == "amdgpu":
-            self.validate_amdgpu_paged_block_count()
-            if self.attention_attrs["softcap"] != 0:
-                raise NotImplementedError("AMDGPU paged attention does not support nonzero softcap.")
+        if self.ep in {"amdgpu", "mlx"}:
+            self.validate_explicit_paged_block_count()
+        if self.ep == "amdgpu" and self.attention_attrs["softcap"] != 0:
+            raise NotImplementedError("AMDGPU paged attention does not support nonzero softcap.")
         block_size = int(self.extra_options.get("paged_block_size", 256))
         self.attention_attrs["paged_block_size"] = block_size
         if "multi_cache" in self.rope_attrs and self.original_context_length % block_size != 0:
@@ -915,11 +922,22 @@ class Model:
             # Return early if invalid op is used
             raise ValueError("Quantized KV cache requires GroupQueryAttention or PagedAttention.")
 
-        if self.ep not in {"cpu", "cuda"}:
+        if self.ep not in {"cpu", "cuda", "mlx"}:
             # Return early if selected EP is not supported with quantized KV caches
             raise ValueError(
-                "Quantized KV cache is only supported for the CPU and CUDA execution providers. "
+                "Quantized KV cache is only supported for the CPU, CUDA, and MLX execution providers. "
                 f"Got execution_provider='{self.ep}'."
+            )
+        if self.ep == "mlx" and self.kv_cache_attrs["quant_scheme"] not in {
+            "int8_per_tensor",
+            "int8_per_channel",
+            "int4_per_tensor",
+            "int4_per_channel",
+        }:
+            raise ValueError(
+                "MLX quantized KV cache supports static integer schemes only "
+                "(int8_per_tensor, int8_per_channel, int4_per_tensor, int4_per_channel). "
+                f"Got '{self.kv_cache_attrs['quant_scheme']}'."
             )
 
         cache_dtype = (
@@ -1393,21 +1411,45 @@ class Model:
             # instead of running one at a time.
             genai_config["search"]["chunk_size"] = int(self.extra_options["paged_chunk_size"])
 
-    def validate_amdgpu_paged_block_count(self):
-        if int(self.extra_options.get("num_blocks", 0)) <= 0:
-            raise ValueError("AMDGPU paged export requires an explicit positive num_blocks.")
+    def validate_explicit_paged_block_count(self):
+        runtime_config = self.extra_options.get("_runtime_config")
+        runtime_engine = runtime_config.get("engine") if isinstance(runtime_config, dict) else None
+        runtime_batching = runtime_engine.get("dynamic_batching") if isinstance(runtime_engine, dict) else None
+        if not isinstance(runtime_batching, dict):
+            runtime_batching = {}
+        if "num_blocks" in runtime_batching:
+            num_blocks = runtime_batching["num_blocks"]
+        elif "gpu_utilization_factor" in runtime_batching:
+            num_blocks = 0
+        else:
+            num_blocks = self.extra_options.get("num_blocks", 0)
+        try:
+            valid = (
+                not isinstance(num_blocks, bool)
+                and int(num_blocks) > 0
+                and str(int(num_blocks)) == str(num_blocks).strip()
+            )
+        except (TypeError, ValueError):
+            valid = False
+        if not valid:
+            label = "AMDGPU" if self.ep == "amdgpu" else "MLX"
+            raise ValueError(f"{label} paged export requires an explicit positive num_blocks.")
+        return int(num_blocks)
 
     def make_paged_engine_config(self, genai_config):
         if self.use_paged_attention:
-            if self.ep == "amdgpu":
-                self.validate_amdgpu_paged_block_count()
+            explicit_num_blocks = None
+            if self.ep in {"amdgpu", "mlx"}:
+                explicit_num_blocks = self.validate_explicit_paged_block_count()
             dynamic_batching = {
                 "block_size": self.attention_attrs["paged_block_size"],
                 "max_batch_size": int(self.extra_options.get("max_batch_size", 100)),
             }
             if self.has_windowed_paged_layers():
                 dynamic_batching["prefix_caching"] = False
-            if "num_blocks" in self.extra_options:
+            if explicit_num_blocks is not None:
+                dynamic_batching["num_blocks"] = explicit_num_blocks
+            elif "num_blocks" in self.extra_options:
                 dynamic_batching["num_blocks"] = int(self.extra_options["num_blocks"])
             else:
                 dynamic_batching["gpu_utilization_factor"] = float(
@@ -1572,9 +1614,16 @@ class Model:
         self.make_paged_window_config(genai_config)
 
         if self.ep != "cpu":
-            ep_name = {"trt-rtx": "NvTensorRtRtx", "amdgpu": "AMDGPU"}.get(self.ep, self.ep)
+            ep_name = {
+                "trt-rtx": "NvTensorRtRtx",
+                "amdgpu": "AMDGPU",
+                "mlx": "MLXExecutionProvider",
+            }.get(self.ep, self.ep)
             ep_options = {ep_name: self.ep_attrs[self.ep]}
             genai_config["model"]["decoder"]["session_options"]["provider_options"].append(ep_options)
+        if self.ep == "mlx" and self.use_paged_attention and "logits_indices" in inputs:
+            # MLX supports empty logits_indices during intermediate prefill chunks so the LM head can be skipped.
+            genai_config["model"]["decoder"]["allow_zero_selected_logits"] = True
 
         session_options = genai_config["model"]["decoder"]["session_options"]
         if self.ep == "cuda" and (
@@ -2036,6 +2085,10 @@ class Model:
                             f"exact quantization override for '{name}' produced {attributes['bits'].i} bits, expected {bits}"
                         )
 
+        # Repack 4-bit GatherBlockQuantized initializers to packed UINT8 for MLX EP before
+        # building the IR model so adopted drafter graphs inherit the same UINT8 layout.
+        self.repack_mlx_gather_block_quantized(model_proto)
+
         # Offline CUDA weight prepacking is a pure weight *layout* conversion for the
         # fpA_intB mixed-GEMM kernel and is independent of the quantization method or bit
         # width above, so it is applied here as an orthogonal post-pass over the quantized
@@ -2043,6 +2096,139 @@ class Model:
         model = ir.from_proto(model_proto)
         self.prepack_matmulnbits_weights(model)
         return model
+
+    def repack_mlx_gather_block_quantized(self, model_proto):
+        """MLX-only post-pass that repacks 4-bit GatherBlockQuantized initializers into packed UINT8.
+
+        MatMulNBitsQuantizer emits 4-bit quantized Gather weights as TensorProto.INT4 (symmetric)
+        or TensorProto.UINT4 (asymmetric), whereas onnxruntime-ep-mlx's GatherBlockQuantized op
+        claims packed UINT8 data (and UINT8 zero_points when present) along the trailing axis.
+        XORing symmetric INT4 bytes with 0x88 shifts signed nibbles [-8, 7] to unsigned [0, 15],
+        preserving exact dequantization against GatherBlockQuantized's implicit zero_point of 8
+        when zero_points is omitted.
+        """
+        if self.ep != "mlx":
+            return
+
+        initializers = {init.name: init for init in model_proto.graph.initializer}
+        consumer_ops = {}
+        for node in model_proto.graph.node:
+            for input_name in node.input:
+                if input_name in initializers:
+                    consumer_ops.setdefault(input_name, set()).add((node.domain, node.op_type))
+
+        def read_packed_bytes(tensor):
+            if tensor.data_location == onnx.TensorProto.EXTERNAL:
+                return None
+            if tensor.raw_data:
+                return np.frombuffer(tensor.raw_data, dtype=np.uint8).copy()
+            if tensor.int32_data:
+                return np.asarray(tensor.int32_data, dtype=np.uint8)
+            return None
+
+        def unpack_nibbles_flat(packed, total_elems):
+            low = packed & np.uint8(0x0F)
+            high = (packed >> np.uint8(4)) & np.uint8(0x0F)
+            nibbles = np.empty(packed.size * 2, dtype=np.uint8)
+            nibbles[0::2] = low
+            nibbles[1::2] = high
+            return nibbles[:total_elems]
+
+        def pack_uint8_last_axis(nibbles, dims):
+            last_dim = int(dims[-1])
+            outer = int(math.prod(dims[:-1])) if len(dims) > 1 else 1
+            rows = nibbles.reshape(outer, last_dim)
+            if last_dim % 2 != 0:
+                rows = np.pad(rows, ((0, 0), (0, 1)), mode="constant", constant_values=0)
+            packed = rows[:, 0::2] | (rows[:, 1::2] << np.uint8(4))
+            new_dims = [*dims[:-1], (last_dim + 1) // 2]
+            return packed.astype(np.uint8).tobytes(), new_dims
+
+        repacked = set()
+        for node in model_proto.graph.node:
+            if node.domain != "com.microsoft" or node.op_type != "GatherBlockQuantized":
+                continue
+            attrs = {attr.name: attr for attr in node.attribute}
+            bits = attrs["bits"].i if "bits" in attrs else 4
+            if bits != 4 or not node.input:
+                continue
+
+            data_name = node.input[0]
+            data_init = initializers.get(data_name)
+            if data_init is None or data_name in repacked:
+                continue
+            if consumer_ops.get(data_name) != {("com.microsoft", "GatherBlockQuantized")}:
+                continue
+            dims = list(data_init.dims)
+            if not dims or dims[-1] % 2 != 0:
+                continue
+            quantize_axis = attrs["quantize_axis"].i if "quantize_axis" in attrs else len(dims) - 1
+            if quantize_axis < 0:
+                quantize_axis += len(dims)
+            if quantize_axis != len(dims) - 1:
+                continue
+
+            has_zero_points = len(node.input) >= 4 and bool(node.input[3])
+            expected_bytes = math.prod(dims[:-1]) * (dims[-1] // 2)
+            if data_init.data_type == onnx.TensorProto.INT4:
+                if has_zero_points:
+                    continue
+                raw = read_packed_bytes(data_init)
+                if raw is None or raw.size != expected_bytes:
+                    continue
+                repacked_bytes = np.bitwise_xor(raw, np.uint8(0x88)).tobytes()
+                new_dims = [*dims[:-1], dims[-1] // 2]
+                data_init.data_type = onnx.TensorProto.UINT8
+                del data_init.dims[:]
+                data_init.dims.extend(new_dims)
+                del data_init.int32_data[:]
+                data_init.raw_data = repacked_bytes
+                repacked.add(data_name)
+            elif data_init.data_type == onnx.TensorProto.UINT4:
+                raw = read_packed_bytes(data_init)
+                if raw is None or raw.size != expected_bytes:
+                    continue
+                zp_update = None
+                if has_zero_points:
+                    zp_name = node.input[3]
+                    zp_init = initializers.get(zp_name)
+                    if zp_init is None:
+                        continue
+                    if zp_init.data_type == onnx.TensorProto.UINT4:
+                        if zp_name not in repacked:
+                            if consumer_ops.get(zp_name) != {("com.microsoft", "GatherBlockQuantized")}:
+                                continue
+                            zp_dims = list(zp_init.dims)
+                            if not zp_dims:
+                                continue
+                            zp_raw = read_packed_bytes(zp_init)
+                            total_zp = math.prod(zp_dims)
+                            if zp_raw is None or zp_raw.size != (total_zp + 1) // 2:
+                                continue
+                            if zp_dims[-1] % 2 == 0:
+                                zp_bytes = zp_raw.tobytes()
+                                new_zp_dims = [*zp_dims[:-1], zp_dims[-1] // 2]
+                            else:
+                                zp_nibbles = unpack_nibbles_flat(zp_raw, total_zp)
+                                zp_bytes, new_zp_dims = pack_uint8_last_axis(zp_nibbles, zp_dims)
+                            zp_update = (zp_name, zp_init, new_zp_dims, zp_bytes)
+                    elif zp_init.data_type != onnx.TensorProto.UINT8:
+                        continue
+                if zp_update is not None:
+                    zp_name, zp_init, new_zp_dims, zp_bytes = zp_update
+                    zp_init.data_type = onnx.TensorProto.UINT8
+                    del zp_init.dims[:]
+                    zp_init.dims.extend(new_zp_dims)
+                    del zp_init.int32_data[:]
+                    zp_init.raw_data = zp_bytes
+                    repacked.add(zp_name)
+                new_dims = [*dims[:-1], dims[-1] // 2]
+                data_init.data_type = onnx.TensorProto.UINT8
+                del data_init.dims[:]
+                data_init.dims.extend(new_dims)
+                del data_init.int32_data[:]
+                data_init.raw_data = raw.tobytes()
+                repacked.add(data_name)
 
     def prepack_matmulnbits_weights(self, model):
         """CUDA-only post-pass that converts eligible MatMulNBits weights to the fpA_intB layout.
@@ -2334,12 +2520,14 @@ class Model:
                 if os.path.exists(staged_path):
                     os.remove(staged_path)
 
-    def save_model(self, out_dir):
+    def save_model(self, out_dir, *, nbits_model=None):
         print(f"Saving ONNX model in {out_dir}")
 
         # Skip quantizing `MatMul` in `DequantizeLinear --> Transpose --> MatMul` path
         already_quantized_in_qdq_format = self.quant_type is not None and self.quant_attrs["use_qdq"]
-        if self.onnx_dtype in {ir.DataType.INT4, ir.DataType.UINT4, ir.DataType.INT8, ir.DataType.UINT8} and not already_quantized_in_qdq_format:
+        if nbits_model is not None:
+            model = nbits_model
+        elif self.onnx_dtype in {ir.DataType.INT4, ir.DataType.UINT4, ir.DataType.INT8, ir.DataType.UINT8} and not already_quantized_in_qdq_format:
             model = self.to_nbits()
         else:
             model = self.model
@@ -5991,15 +6179,24 @@ class Model:
             else:
                 axis, left, right = tensor
                 name = f"{fused_name[1:].replace('/', '.')}.input_{index}"
-                arr = np.concatenate((left.const_value.numpy(), right.const_value.numpy()), axis=axis)
-                if left.dtype == ir.DataType.FLOAT8E4M3FN:
-                    self.make_initializer(
-                        torch.from_numpy(arr.view(np.uint8)).view(torch.float8_e4m3fn),
-                        name,
-                        to=ir.DataType.FLOAT8E4M3FN,
-                    )
+                if self.ep == "mlx" and not nbits and not fp8_block and left.dtype != ir.DataType.FLOAT8E4M3FN:
+                    shape = list(left.shape)
+                    shape[axis] += right.shape[axis]
+
+                    def concatenate(lhs=left.const_value, rhs=right.const_value, dim=axis):
+                        return ir.tensor(np.concatenate((lhs.numpy(), rhs.numpy()), axis=dim))
+
+                    self.make_initializer(ir.LazyTensor(concatenate, left.dtype, ir.Shape(shape), name=name), name)
                 else:
-                    self.make_initializer(arr, name)
+                    arr = np.concatenate((left.const_value.numpy(), right.const_value.numpy()), axis=axis)
+                    if left.dtype == ir.DataType.FLOAT8E4M3FN:
+                        self.make_initializer(
+                            torch.from_numpy(arr.view(np.uint8)).view(torch.float8_e4m3fn),
+                            name,
+                            to=ir.DataType.FLOAT8E4M3FN,
+                        )
+                    else:
+                        self.make_initializer(arr, name)
                 inputs.append(name)
         attributes = {name: attribute.value for name, attribute in gate.attributes.items()}
         if nbits:

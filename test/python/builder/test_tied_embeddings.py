@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import functools
 import importlib.util
 import sys
 import types
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import onnxruntime as ort
 import pytest
 import torch
+from onnx import TensorProto, helper, numpy_helper
 
 BUILDERS_DIR = Path(__file__).parents[3] / "src" / "python" / "py" / "models" / "builders"
 sys.path.insert(0, str(BUILDERS_DIR.parent))
@@ -855,3 +858,198 @@ def test_nbits_matmul_emits_matmul_nbits_when_model_already_quantized():
     assert any(op_type == "MatMulNBits" for op_type, _ in model._nodes)
     assert any(name == "lm_head.MatMulNBits.qweight" for name, _, _ in model._initializers)
     assert any(name == "lm_head.MatMulNBits.scales" for name, _, _ in model._initializers)
+
+
+def _make_gbq_proto(
+    *, data_type, data_dims, data_bytes, scales, zp_type=None, zp_dims=None, zp_bytes=None, extra_consumer=False
+):
+    inits = [
+        helper.make_tensor("data", data_type, data_dims, data_bytes, raw=True),
+        numpy_helper.from_array(scales.astype(np.float16), name="scales"),
+    ]
+    node_inputs = ["data", "indices", "scales"]
+    if zp_type is not None:
+        inits.append(helper.make_tensor("zp", zp_type, zp_dims, zp_bytes, raw=True))
+        node_inputs.append("zp")
+    nodes = [
+        helper.make_node(
+            "GatherBlockQuantized",
+            inputs=node_inputs,
+            outputs=["output"],
+            domain="com.microsoft",
+            bits=4,
+            block_size=32,
+            gather_axis=0,
+            quantize_axis=1,
+        )
+    ]
+    out_width = data_dims[1] * 2 if data_type == TensorProto.UINT8 else data_dims[1]
+    outputs = [helper.make_tensor_value_info("output", TensorProto.FLOAT16, [None, out_width])]
+    if extra_consumer:
+        nodes.append(helper.make_node("Identity", inputs=["data"], outputs=["alias"]))
+        outputs.append(helper.make_tensor_value_info("alias", data_type, data_dims))
+    graph = helper.make_graph(
+        nodes,
+        "gbq_test",
+        [helper.make_tensor_value_info("indices", TensorProto.INT64, [None])],
+        outputs,
+        initializer=inits,
+    )
+    return helper.make_model(
+        graph,
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+
+
+def test_mlx_repack_gather_block_quantized_symmetric_int4_matches_ort_cpu():
+    rng = np.random.default_rng(7)
+    vocab, hidden = 5, 64
+    raw_bytes = rng.integers(0, 256, size=(vocab, hidden // 2), dtype=np.uint8).tobytes()
+    scales = rng.uniform(0.05, 0.5, size=(vocab, hidden // 32)).astype(np.float16)
+    proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.INT4,
+        data_dims=[vocab, hidden],
+        data_bytes=raw_bytes,
+        scales=scales,
+    )
+    indices = np.array([0, 2, 4, 1], dtype=np.int64)
+    expected = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": indices}
+    )[0]
+
+    model = Model.__new__(Model)
+    model.ep = "mlx"
+    model.repack_mlx_gather_block_quantized(proto)
+
+    data_init = next(init for init in proto.graph.initializer if init.name == "data")
+    assert data_init.data_type == onnx.TensorProto.UINT8
+    assert list(data_init.dims) == [vocab, hidden // 2]
+    assert data_init.raw_data == np.bitwise_xor(np.frombuffer(raw_bytes, dtype=np.uint8), np.uint8(0x88)).tobytes()
+
+    actual = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": indices}
+    )[0]
+    np.testing.assert_array_equal(actual, expected)
+
+
+@functools.cache
+def _ort_cpu_gbq_uint8_supports_odd_row_padded_zp() -> bool:
+    """Detect whether the installed ORT CPU GatherBlockQuantized indexes uint8 zero_points per row.
+
+    The Windows DirectML CI pipeline pins ``onnxruntime-directml==1.25.0.dev20260125001``
+    (in ``test/python/directml/ort/requirements.txt``), which predates
+    microsoft/onnxruntime#28530 (May 2026). Pre-#28530 ORT CPU builds index uint8
+    ``zero_points`` with a flat ``scale_idx >> 1`` offset that crosses row boundaries
+    whenever ``num_blocks`` is odd.
+    """
+    probe = _make_gbq_proto(
+        data_type=onnx.TensorProto.UINT8,
+        data_dims=[2, 16],
+        data_bytes=bytes(2 * 16),
+        scales=np.ones((2, 1), dtype=np.float16),
+        zp_type=onnx.TensorProto.UINT8,
+        zp_dims=[2, 1],
+        zp_bytes=bytes([1, 5]),
+    )
+    out = ort.InferenceSession(probe.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": np.array([1], dtype=np.int64)}
+    )[0]
+    return float(out[0, 0]) == -5.0
+
+
+@pytest.mark.parametrize("num_blocks", [2, 3])
+def test_mlx_repack_gather_block_quantized_asymmetric_uint4_matches_ort_cpu(num_blocks):
+    rng = np.random.default_rng(13 + num_blocks)
+    vocab = 5
+    hidden = num_blocks * 32
+    raw_bytes = rng.integers(0, 256, size=(vocab, hidden // 2), dtype=np.uint8).tobytes()
+    scales = rng.uniform(0.05, 0.5, size=(vocab, num_blocks)).astype(np.float16)
+    zp_nibbles = rng.integers(0, 16, size=(vocab * num_blocks,), dtype=np.uint8)
+    padded = zp_nibbles if zp_nibbles.size % 2 == 0 else np.append(zp_nibbles, np.uint8(0))
+    zp_bytes = (padded[0::2] | (padded[1::2] << np.uint8(4))).astype(np.uint8).tobytes()
+
+    proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.UINT4,
+        data_dims=[vocab, hidden],
+        data_bytes=raw_bytes,
+        scales=scales,
+        zp_type=onnx.TensorProto.UINT4,
+        zp_dims=[vocab, num_blocks],
+        zp_bytes=zp_bytes,
+    )
+    indices = np.array([4, 0, 3, 2, 1], dtype=np.int64)
+    expected = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": indices}
+    )[0]
+
+    model = Model.__new__(Model)
+    model.ep = "mlx"
+    model.repack_mlx_gather_block_quantized(proto)
+
+    inits = {init.name: init for init in proto.graph.initializer}
+    assert inits["data"].data_type == onnx.TensorProto.UINT8
+    assert list(inits["data"].dims) == [vocab, hidden // 2]
+    assert inits["data"].raw_data == raw_bytes
+    assert inits["zp"].data_type == onnx.TensorProto.UINT8
+    assert list(inits["zp"].dims) == [vocab, (num_blocks + 1) // 2]
+
+    expected_zp_rows = zp_nibbles.reshape(vocab, num_blocks)
+    if num_blocks % 2 != 0:
+        expected_zp_rows = np.pad(expected_zp_rows, ((0, 0), (0, 1)), mode="constant", constant_values=0)
+    expected_zp_bytes = (
+        (expected_zp_rows[:, 0::2] | (expected_zp_rows[:, 1::2] << np.uint8(4))).astype(np.uint8).tobytes()
+    )
+    assert inits["zp"].raw_data == expected_zp_bytes
+
+    data_packed = np.frombuffer(inits["data"].raw_data, dtype=np.uint8).reshape(vocab, hidden // 2)
+    q = np.empty((vocab, hidden), dtype=np.float32)
+    q[:, 0::2] = data_packed & np.uint8(0x0F)
+    q[:, 1::2] = (data_packed >> np.uint8(4)) & np.uint8(0x0F)
+    zp_packed = np.frombuffer(inits["zp"].raw_data, dtype=np.uint8).reshape(vocab, (num_blocks + 1) // 2)
+    zp_unpacked = np.empty((vocab, zp_packed.shape[1] * 2), dtype=np.float32)
+    zp_unpacked[:, 0::2] = zp_packed & np.uint8(0x0F)
+    zp_unpacked[:, 1::2] = (zp_packed >> np.uint8(4)) & np.uint8(0x0F)
+    zp_full = np.repeat(zp_unpacked[:, :num_blocks], 32, axis=1)
+    scales_full = np.repeat(scales.astype(np.float32), 32, axis=1)
+    repacked_ref = ((q - zp_full) * scales_full).astype(np.float16)[indices]
+    np.testing.assert_array_equal(repacked_ref, expected)
+
+    # Only run the odd-num_blocks ORT CPU execution check when the installed ORT runtime
+    # indexes row-padded uint8 zero_points per row (fixed in microsoft/onnxruntime#28530;
+    # older pinned wheels such as onnxruntime-directml==1.25.0.dev20260125001 misread odd
+    # rows). The exact byte and NumPy dequantization assertions above still validate the
+    # repacked output unconditionally across all CI pipelines.
+    if num_blocks % 2 == 0 or _ort_cpu_gbq_uint8_supports_odd_row_padded_zp():
+        actual = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+            None, {"indices": indices}
+        )[0]
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_mlx_repack_gather_block_quantized_skips_non_mlx_and_shared_initializers():
+    raw_bytes = bytes([0x12] * (3 * 16))
+    scales = np.ones((3, 1), dtype=np.float16)
+
+    non_mlx_proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.INT4,
+        data_dims=[3, 32],
+        data_bytes=raw_bytes,
+        scales=scales,
+    )
+    non_mlx = Model.__new__(Model)
+    non_mlx.ep = "cuda"
+    non_mlx.repack_mlx_gather_block_quantized(non_mlx_proto)
+    assert next(i for i in non_mlx_proto.graph.initializer if i.name == "data").data_type == onnx.TensorProto.INT4
+
+    shared_proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.INT4,
+        data_dims=[3, 32],
+        data_bytes=raw_bytes,
+        scales=scales,
+        extra_consumer=True,
+    )
+    mlx = Model.__new__(Model)
+    mlx.ep = "mlx"
+    mlx.repack_mlx_gather_block_quantized(shared_proto)
+    assert next(i for i in shared_proto.graph.initializer if i.name == "data").data_type == onnx.TensorProto.INT4

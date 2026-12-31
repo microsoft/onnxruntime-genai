@@ -455,6 +455,8 @@ class Qwen35MoEModel(MTPModel):
         drafter_io_dtype = (
             drafter_quant_config.to_onnx_dtypes()[0]
             if drafter_quant_config is not None
+            else ir.DataType.FLOAT16
+            if self.decoder.ep == "mlx"
             else io_dtype if self.decoder.ep == "webgpu" else ir.DataType.BFLOAT16
         )
         if self.decoder.ep == "webgpu" and drafter_io_dtype != ir.DataType.FLOAT16:

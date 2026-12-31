@@ -530,7 +530,7 @@ class QuantConfig:
             symmetric=is_symmetric,
             method=base_method,
             accuracy_level=int(
-                extra_options.get("accuracy_level", 4 if execution_provider in ("cpu", "webgpu") else 0)
+                extra_options.get("accuracy_level", 4 if execution_provider in ("cpu", "webgpu", "mlx") else 0)
             ),
             op_types=tuple(extra_options.get("op_types_to_quantize", ("MatMul",))),
             overrides=overrides,

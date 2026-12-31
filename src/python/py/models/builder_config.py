@@ -933,7 +933,7 @@ def normalize_drafter_quant_config(
     defaults = {
         "io_dtype": (
             "fp16"
-            if drafter_type == "dflash2" and execution_provider == "webgpu"
+            if drafter_type == "dflash2" and execution_provider in {"webgpu", "mlx"}
             else "bf16" if drafter_type in ("dflash2", "dspark") else target_io_dtype
         ),
         "checkpoint_policy": "preserve",

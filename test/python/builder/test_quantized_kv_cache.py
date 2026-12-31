@@ -644,8 +644,21 @@ def test_quantized_kv_cache_allowed_on_cpu_and_cuda(execution_provider):
 
 @pytest.mark.parametrize("execution_provider", ["webgpu", "dml", "rocm"])
 def test_quantized_kv_cache_rejected_on_unsupported_ep(execution_provider):
-    with pytest.raises(ValueError, match="only supported for the CPU and CUDA"):
+    with pytest.raises(ValueError, match="only supported for the CPU, CUDA, and MLX"):
         _check_extra_options({"kv_cache_quant_scheme": "int8_per_tensor"}, "fp16", execution_provider)
+
+
+@pytest.mark.parametrize("scheme", ["int8_per_tensor", "int8_per_channel", "int4_per_tensor", "int4_per_channel"])
+def test_mlx_accepts_static_integer_kv_cache_schemes(scheme):
+    kv = {"kv_cache_quant_scheme": scheme}
+    _check_extra_options(kv, "fp16", "mlx")
+    assert kv["kv_cache_quant_scheme"] == scheme
+
+
+@pytest.mark.parametrize("scheme", ["fp8_per_tensor", "fp8_per_channel", "int8_per_token", "int4_per_token"])
+def test_mlx_rejects_non_static_integer_kv_cache_schemes(scheme):
+    with pytest.raises(ValueError, match="MLX quantized KV cache supports static integer schemes only"):
+        _check_extra_options({"kv_cache_quant_scheme": scheme}, "fp16", "mlx")
 
 
 @pytest.mark.parametrize("execution_provider", ["webgpu", "dml", "cpu", "cuda"])
@@ -763,7 +776,48 @@ def test_quantized_kv_cache_init_rejects_unsupported_ep(ep):
     # `check_extra_options` only guards the CLI path, so the builder itself must also reject
     # unsupported EPs for direct `create_model()` callers.
     model = _make_kv_model(kv_cache_quant_type="int8_per_tensor", ep=ep)
-    with pytest.raises(ValueError, match="only supported for the CPU and CUDA"):
+    with pytest.raises(ValueError, match="only supported for the CPU, CUDA, and MLX"):
+        _initialize_kv_cache(model)
+
+
+@pytest.mark.parametrize(
+    "quant_type, expected_dtype, expected_last_dim",
+    [
+        ("int8_per_tensor", ir.DataType.INT8, 16),
+        ("int8_per_channel", ir.DataType.INT8, 16),
+        ("int4_per_tensor", ir.DataType.UINT8, 8),
+        ("int4_per_channel", ir.DataType.UINT8, 8),
+    ],
+)
+def test_mlx_paged_kv_cache_init_supports_static_integer_schemes(quant_type, expected_dtype, expected_last_dim):
+    model = _make_kv_model(
+        kv_cache_quant_type=quant_type,
+        ep="mlx",
+        op_type="PagedAttention",
+        use_paged_attention=True,
+    )
+    _initialize_kv_cache(model)
+    assert model.input_types["past_key_values.key"] == expected_dtype
+    assert model.input_shapes["past_key_values.key"][-1] == expected_last_dim
+
+
+@pytest.mark.parametrize(
+    "quant_type, message",
+    [
+        ("fp8_per_tensor", "MLX quantized KV cache supports static integer schemes only"),
+        ("fp8_per_channel", "MLX quantized KV cache supports static integer schemes only"),
+        ("int8_per_token", "Per-token KV quantization requires CUDA PagedAttention"),
+        ("int4_per_token", "Per-token KV quantization requires CUDA PagedAttention"),
+    ],
+)
+def test_mlx_kv_cache_init_rejects_unsupported_schemes(quant_type, message):
+    model = _make_kv_model(
+        kv_cache_quant_type=quant_type,
+        ep="mlx",
+        op_type="PagedAttention",
+        use_paged_attention=True,
+    )
+    with pytest.raises(ValueError, match=message):
         _initialize_kv_cache(model)
 
 

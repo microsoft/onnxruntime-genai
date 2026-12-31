@@ -2,9 +2,11 @@
 # Licensed under the MIT License
 
 import math
+import tempfile
 
 import onnx_ir as ir
 import torch
+from quantization.streamed_nbits import quantize_streamed
 
 from ..base import Model
 from ..expansions.standard import Standard
@@ -13,9 +15,26 @@ from ..expansions.standard import Standard
 class Qwen35TextModel(Model):
     make_l2_normalize = Standard.make_l2_normalize
 
+    def save_model(self, out_dir):
+        if (
+            self.ep != "mlx"
+            or self.onnx_dtype not in {ir.DataType.INT4, ir.DataType.UINT4}
+            or self.quantization_algo != "default"
+            or self.quant_attrs["use_qdq"]
+            or getattr(self, "int4_customized_weight_config", None)
+            or getattr(self, "exact_quant_override_names", None)
+            or any(value.const_value is None for value in self.model.graph.initializers.values())
+            or self.model.functions
+            or any(self.model.graph.subgraphs())
+        ):
+            return super().save_model(out_dir)
+        with tempfile.TemporaryDirectory(dir=out_dir) as directory:
+            model = quantize_streamed(self.model, directory, self.quant_attrs, self.repack_mlx_gather_block_quantized)
+            return super().save_model(out_dir, nbits_model=model)
+
     def validate_gated_delta_net_options(self, state_window, ep):
-        if self.use_paged_attention and ep not in {"cuda", "webgpu", "amdgpu"}:
-            raise ValueError("Paged GatedDeltaNet exports require the CUDA, WebGPU or AMDGPU execution provider")
+        if self.use_paged_attention and ep not in {"cuda", "webgpu", "amdgpu", "mlx"}:
+            raise ValueError("Paged GatedDeltaNet exports require the CUDA, WebGPU, AMDGPU or MLX execution provider")
         if ep == "webgpu":
             supported_dtypes = (
                 (ir.DataType.FLOAT16,) if self.use_paged_attention else (ir.DataType.FLOAT16, ir.DataType.FLOAT)
@@ -32,13 +51,16 @@ class Qwen35TextModel(Model):
         if state_window and self.context_length_attrs["state_update_capacity"] not in (0, state_window - 1):
             raise ValueError("state_update_capacity must equal state_window - 1 when both are specified")
         effective_capacity = self.context_length_attrs["state_update_capacity"]
-        if state_window and ep in {"cuda", "webgpu", "amdgpu"}:
+        if state_window and ep in {"cuda", "webgpu", "amdgpu", "mlx"}:
             effective_capacity = state_window - 1
-        if ep not in {"cuda", "webgpu", "amdgpu"} and self.context_length_attrs["state_update_capacity"]:
-            raise ValueError("Compact recurrent state capture requires the CUDA, WebGPU or AMDGPU execution provider")
+        if ep not in {"cuda", "webgpu", "amdgpu", "mlx"} and self.context_length_attrs["state_update_capacity"]:
+            raise ValueError("Compact recurrent state capture requires the CUDA, WebGPU, AMDGPU or MLX execution provider")
+        if ep in {"amdgpu", "mlx"} and effective_capacity and not self.use_paged_attention:
+            label = "AMDGPU" if ep == "amdgpu" else "MLX"
+            raise ValueError(f"{label} compact recurrent state capture requires paged attention")
+        if ep == "mlx" and effective_capacity > 8:
+            raise ValueError("MLX compact state_update_capacity must not exceed 8")
         if ep == "amdgpu":
-            if effective_capacity and not self.use_paged_attention:
-                raise ValueError("AMDGPU compact recurrent state capture requires paged attention")
             if effective_capacity > 7:
                 raise ValueError("AMDGPU compact state_update_capacity must not exceed 7")
             if self.use_paged_attention and (
@@ -82,7 +104,7 @@ class Qwen35TextModel(Model):
             self.context_length_attrs["state_window"],
             self.ep,
         )
-        if self.context_length_attrs["state_window"] and self.ep in {"cuda", "webgpu", "amdgpu"}:
+        if self.context_length_attrs["state_window"] and self.ep in {"cuda", "webgpu", "amdgpu", "mlx"}:
             self.context_length_attrs["state_update_capacity"] = self.context_length_attrs["state_window"] - 1
 
         if self.use_paged_attention:
@@ -96,7 +118,7 @@ class Qwen35TextModel(Model):
             self.linear_value_head_dim,
             self.linear_key_head_dim,
         ]
-        if self.ep in {"cuda", "webgpu"} or (self.ep == "amdgpu" and self.use_paged_attention):
+        if self.ep in {"cuda", "webgpu"} or (self.ep in {"amdgpu", "mlx"} and self.use_paged_attention):
             self.input_types["past.recurrent"] = ir.DataType.FLOAT
             self.input_shapes["past.recurrent"] = recurrent_shape
             self.output_types["present.recurrent"] = ir.DataType.FLOAT
