@@ -26,6 +26,8 @@
 //    published only by the Runs that serve that slot, and what a prompt Run publishes is computed from that Run alone
 //    (Qwen4PromptRunHints), never kept or merged across Runs. Slots that ingest their prompts in interleaved chunks, or
 //    that decode in one batched Run while another is prefilling, therefore never see each other's values.
+// The worker threads of an engine run during its Runs and do not take the lock, so they must not read the environment. The
+// plane reads the settings of its PLE workers when a table is registered (PleGatherSettings in qwen4_plane.cu).
 // The lock does not protect against threads outside the engines (other ORT sessions in the process) that read the
 // environment while a Run publishes, nor against ORT's own writes (it resets the one-shot notices itself) racing such
 // readers; only the per-run config entries remove that.
