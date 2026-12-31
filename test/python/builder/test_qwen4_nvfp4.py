@@ -147,14 +147,17 @@ def fp8_checkpoint(checkpoint):
     path = checkpoint / "model.safetensors"
     with safe_open(path, framework="pt", device="cpu") as handle:
         tensors = {name: handle.get_tensor(name).clone() for name in list(handle.keys())}
-    for name in list(tensors):
+    for offset, name in enumerate(list(tensors)):
         if ".mlp.experts." not in name or name.startswith("mtp."):
             continue
         if name.endswith((".weight_scale", ".weight_scale_2")):
             del tensors[name]
         elif name.endswith(".weight"):
-            tensors[name] = torch.arange(256).reshape(16, 16).to(torch.float8_e4m3fn)
-            tensors[f"{name.removesuffix('.weight')}.weight_scale_inv"] = torch.tensor([[0.3125]], dtype=torch.bfloat16)
+            # Distinguish experts and projections when a deferred stack reads them back.
+            tensors[name] = torch.arange(256).roll(offset).reshape(16, 16).to(torch.float8_e4m3fn)
+            tensors[f"{name.removesuffix('.weight')}.weight_scale_inv"] = torch.tensor(
+                [[(offset + 1) / 256]], dtype=torch.bfloat16
+            )
     save_file(tensors, path)
     return checkpoint
 
@@ -217,7 +220,8 @@ def test_official_fp8_loader_preserves_native_tensors(fp8_checkpoint, monkeypatc
 
 @pytest.mark.parametrize("builder_class", [Qwen4ExpTextModel, Qwen4ExpMTPTextModel])
 @pytest.mark.parametrize("ep", ["cuda", "webgpu"])
-def test_official_fp8_serialized_experts_preserve_bits(fp8_checkpoint, builder_class, ep):
+@pytest.mark.parametrize("external", [False, True])
+def test_official_fp8_serialized_experts_preserve_bits(fp8_checkpoint, builder_class, ep, external, tmp_path):
     loader = load_fp8(fp8_checkpoint)
     layer = loader.layers[0] if builder_class is Qwen4ExpTextModel else loader.load_mtp().layers[0]
     builder = object.__new__(builder_class)
@@ -226,9 +230,20 @@ def test_official_fp8_serialized_experts_preserve_bits(fp8_checkpoint, builder_c
     builder.values = {}
     builder.model = ir.Model(ir.Graph([], [], nodes=[], opset_imports={"": 21, "com.microsoft": 1}), ir_version=10)
     builder.make_moe_preprocessing(0, layer.mlp, "hidden")
-    proto = ir.to_proto(builder.model)
-    initializers = {tensor.name: tensor for tensor in proto.graph.initializer}
     names = builder.make_moe_expert_names(0)
+    if external:
+        path = tmp_path / "experts.onnx"
+        builder.save_onnx_model(builder.model, path)
+        # The first save must restore the deferred initializers for the next export.
+        for name in (names["gate_up_weight"], builder.moe_attrs["up_projection_names"][0], names["down_weight"]):
+            weight = builder.model.graph.initializers[name].const_value
+            if not isinstance(weight, ir.LazyTensor) or weight.cache:
+                pytest.fail(f"{name} retained a stacked copy of the experts")
+        builder.save_onnx_model(builder.model, path)
+        proto = onnx.load(path)
+    else:
+        proto = ir.to_proto(builder.model)
+    initializers = {tensor.name: tensor for tensor in proto.graph.initializer}
     for name, weight_name, scale_name in (
         ("gate_proj", names["gate_up_weight"], names["gate_up_scales"]),
         ("up_proj", *builder.moe_attrs["up_projection_names"]),
@@ -608,16 +623,20 @@ def test_native_mtp_expert_initializers_preserve_checkpoint_bytes(checkpoint, ep
     assert model.moe_attrs["quant_type"] == "fp8"
     assert model.moe_attrs["activation_type"] == "silu"
     assert model.moe_attrs["swiglu_fusion"] == 0
-    assert captured[names["gate_up_weight"]].dtype == torch.float8_e4m3fn
+    assert captured[names["gate_up_weight"]].dtype == ir.DataType.FLOAT8E4M3FN
     assert captured[names["gate_up_scales"]].shape == (2, 1, 1)
     assert captured[names["gate_up_scales"]].dtype == torch.bfloat16
-    expert = getattr(mtp.layers[0].mlp.experts, "0")
-    assert torch.equal(
-        captured[names["gate_up_weight"]][0, :16].view(torch.uint8), expert.gate_proj.weight.view(torch.uint8)
-    )
-    assert torch.equal(captured[names["down_weight"]][0].view(torch.uint8), expert.down_proj.weight.view(torch.uint8))
+    experts = mtp.layers[0].mlp.experts
     up_weight, up_scales = model.moe_attrs["up_projection_names"]
-    assert torch.equal(captured[up_weight][0].view(torch.uint8), expert.up_proj.weight.view(torch.uint8))
+    for weight_name, projection in (
+        (names["gate_up_weight"], "gate_proj"),
+        (up_weight, "up_proj"),
+        (names["down_weight"], "down_proj"),
+    ):
+        weight = captured[weight_name]
+        expected = torch.stack([getattr(getattr(experts, str(i)), projection).weight for i in range(2)])
+        assert weight.tobytes() == expected.view(torch.uint8).numpy().tobytes()
+    expert = getattr(experts, "0")
     assert torch.equal(captured[up_scales][0], expert.up_proj.weight_scale_inv)
     assert names["gate_up_bias"] == names["down_bias"] == ""
     model.moe_attrs.update(
