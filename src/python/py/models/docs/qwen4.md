@@ -71,8 +71,9 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   (0.5 and 1.1) fit UBTree; a DSpine2 drafter accepts most at 0.7 and 1.4.
 - The experimental multi-slot UBTree path on one GPU requires unified folded prefill, GPU-accessible PLE,
   compact state update captures and a stateless KV format. Greedy parity with serial execution is not guaranteed
-  across CUDA settings and quantization variants. DSpine2, staged PLE and drafters that directly read target KV still
-  require one slot.
+  across CUDA settings and quantization variants. DSpine2 and staged PLE still require one slot. A drafter that reads the KV
+  cache of the target works with several slots when its graph has the int32 input `target_kv_base` (`[batch_size]`): the row
+  of the cache where the first KV head of a request begins.
   Tree verification needs a `sampled_proposal` other than
   `none` (sampled turns draft their tree from the features prefill saves for the proposal), and does not support KV
   hot-cache streaming: the builders set `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. `build_ubtree_package.py` also leaves
@@ -91,8 +92,14 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   context. Each runtime profile is resolved with the settings it inherits first: a profile that already served one slot from
   the base `num_blocks` gets those blocks written out.
 - `speculative.max_draft_tokens` limits the tree nodes of a step below `tree_budget`. A target pass over several
-  request slots verifies `model.qwen4_graph.tree_batch_rows` rows in total (16 to 64, default 16), split evenly: with 16,
-  four slots get 4 rows each and eight get 2. A runtime profile can set it. When the target has `pending_state_update`
+  request slots verifies `model.qwen4_graph.tree_batch_rows` rows in total (16 to 64, default 16); a runtime profile can set
+  it. The rows go to the draft nodes with the best scores of all requests, at most 8 to each: a request whose
+  continuation is easy to foresee gets more of them. That needs a target whose operators take `row_offsets`
+  (GatedDeltaNetMixer, EngramInjection and DynamicSparseAttention), wired to `cumulative_sequence_lengths` and announced by
+  the metadata entry `com.microsoft.genai.tree_row_offsets` = `1`. For other targets, or with
+  `model.qwen4_graph.share_tree_rows` set to `false`, the rows are split evenly: with 16, four slots get 4 rows each and
+  eight get 2. The number of rows of a pass never changes, so captured graphs serve every split. With INT4 experts on an
+  H200, eight requests are fastest with 32 rows and four with 24. When the target has `pending_state_update`
   inputs, each slot's next pass applies its accepted recurrent and convolution updates instead of a separate replay.
   Guided turns decode without drafts: a single-slot engine uses linear rows and a multi-slot engine uses a root-only tree.
 - A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible. The walk
@@ -115,7 +122,8 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   (`ep.cuda.defer_graph_submission`). Without hardware-accelerated GPU scheduling, Windows gives the GPU only the next
   submission in advance: a step of several short ones waits about 40 us at most of them.
 - A sampled turn whose policy has a `top_k` of 2 to 128 reads only the `top_k` largest BFLOAT16 logits of every verify row
-  (`top_logits`), which the GPU selects. Every other sampled turn reads the rows as a whole.
+  (`top_logits`), which the GPU selects. Every other sampled turn reads the rows as a whole. With several slots and
+  `shared_noise`, the GPU also samples the rows of all requests of a pass (`sample_pass`).
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
   committed length and root context. Each row's context follows its parent. What the call batches is host work: it
   gathers the table rows of all tree rows together through the decode PLE cache, and on Windows it prefetches the pages of

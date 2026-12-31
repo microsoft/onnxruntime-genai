@@ -5210,6 +5210,15 @@ TEST(Dflash2ConfigTest, TrimmedUbTreeEqualsTheTreeBuiltForTheSmallerBudget) {
   EXPECT_NEAR(UbTreeExpectedTokens(std::vector<float>{0.0f, std::log(0.5f)}), 2.5f, 1e-6f);
 }
 
+TEST(Dflash2ConfigTest, SharedNodesGoToTheBestScoresOfAllTrees) {
+  const std::vector<std::vector<float>> scores{{-0.1f, -2.0f, -3.0f}, {-1.0f, -1.5f}, {}, {-5.0f, -2.0f}};
+  EXPECT_EQ(ShareUbTreeNodes(scores, 3), (std::vector<size_t>{1, 2, 0, 0}));
+  EXPECT_EQ(ShareUbTreeNodes(scores, 4), (std::vector<size_t>{2, 2, 0, 0}));  // of equal scores, the first
+  EXPECT_EQ(ShareUbTreeNodes(scores, 5), (std::vector<size_t>{2, 2, 0, 1}));
+  EXPECT_EQ(ShareUbTreeNodes(scores, 50), (std::vector<size_t>{3, 2, 0, 2}));
+  EXPECT_EQ(ShareUbTreeNodes(scores, 0), (std::vector<size_t>{0, 0, 0, 0}));
+}
+
 TEST(Dflash2ConfigTest, UbTreeBudgetWeighsTheExpectedTokensAgainstTheRowCost) {
   // In order of their score, the nodes add 0.8, 0.5, 0.2 and 0.05 tokens.
   const std::vector<float> scores{std::log(0.5f), std::log(0.8f), std::log(0.05f), std::log(0.2f)};

@@ -9503,6 +9503,70 @@ TEST_F(Qwen4PlaneTreeCommitTest, SampleRowsDrawsFromThePolicyOfTheTurn) {
             1 /*cudaErrorInvalidValue*/);
 }
 
+// Every request of a target pass draws what sample_rows draws for its rows alone, and other rows keep their tokens.
+TEST_F(Qwen4PlaneTreeCommitTest, SamplePassSamplesTheRowsOfEveryRequest) {
+  ASSERT_TRUE(plane_->sample_pass != nullptr) << "the plane library has no qwen4_plane_sample_pass";
+  constexpr int kRows = 32;
+  constexpr int kVocab = 3000;
+  std::mt19937 rng{7};
+  std::normal_distribution<float> value{0.0f, 2.0f};
+  std::vector<uint16_t> logits(static_cast<size_t>(kRows * kVocab));
+  for (uint16_t& bits : logits) {
+    const float v = value(rng);
+    uint32_t wide;
+    std::memcpy(&wide, &v, sizeof(wide));
+    bits = static_cast<uint16_t>(wide >> 16);
+  }
+  const PlaneBuffer d_logits = Upload(logits);
+  const PlaneBuffer workspace{*plane_, QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(kRows), stream_->get()};
+  const PlaneBuffer d_top{*plane_, kRows * sizeof(Qwen4TopLogits), stream_->get()};
+  auto* const top = reinterpret_cast<Qwen4TopLogits*>(d_top.data());
+  ASSERT_EQ(plane_->top_logits(stream_->get(), d_logits.data(), kRows, kVocab, 40, workspace.data(), top), 0);
+
+  // Four requests with 1 to 8 rows; rows 9 to 11 and the last ones belong to a request without sampling, or to none.
+  const std::vector<int32_t> first_rows{0, 1, 12, 20};
+  const std::vector<int32_t> rows{1, 8, 5, 3}, top_k{20, 40, 1, 7};
+  std::vector<Qwen4RowSampler> samplers(first_rows.size());
+  std::vector<int64_t> expected(kRows, -7);
+  const PlaneBuffer d_tokens = Upload(expected), d_alone = Upload(expected);
+  for (size_t i = 0; i < samplers.size(); ++i) {
+    auto& sampler = samplers[i];
+    sampler.noise_key = 0x9e3779b97f4a7c15ull * (i + 1);
+    sampler.root_position = 1000 * static_cast<int64_t>(i);
+    sampler.temperature = 0.7f + 0.3f * static_cast<float>(i);
+    sampler.top_p = i % 2 ? 0.9f : 1.0f;
+    sampler.top_k = top_k[i];
+    sampler.rows = rows[i];
+    for (int r = 0; r < rows[i]; ++r) sampler.depths[r] = (r + 1) / 2;
+    auto* const alone = reinterpret_cast<int64_t*>(d_alone.data());
+    ASSERT_EQ(plane_->sample_rows(stream_->get(), &sampler, nullptr, top + first_rows[i], alone), 0);
+    const std::vector<int64_t> tokens = Read<int64_t>(d_alone);
+    std::copy_n(tokens.begin(), rows[i], expected.begin() + first_rows[i]);
+  }
+  auto* const tokens = reinterpret_cast<int64_t*>(d_tokens.data());
+  const int count = static_cast<int>(samplers.size());
+  ASSERT_EQ(plane_->sample_pass(stream_->get(), samplers.data(), first_rows.data(), count, top, tokens), 0);
+  EXPECT_EQ(Read<int64_t>(d_tokens), expected);
+
+  std::vector<int32_t> outside = first_rows;
+  outside.back() = QWEN4_PLANE_MAX_PASS_ROWS - 2;
+  EXPECT_EQ(plane_->sample_pass(stream_->get(), samplers.data(), outside.data(), count, top, tokens), 1 /*cudaErrorInvalidValue*/);
+}
+
+TEST_F(Qwen4PlaneTreeCommitTest, StoreWordsWritesTheGivenWordsOnly) {
+  ASSERT_TRUE(plane_->store_words != nullptr) << "the plane library has no qwen4_plane_store_words";
+  std::vector<int32_t> expected(40, -1);
+  const PlaneBuffer d_words = Upload(expected);
+  std::vector<int32_t> words(QWEN4_PLANE_MAX_STORE_WORDS);
+  std::iota(words.begin(), words.end(), 100);
+  for (const int count : {25, QWEN4_PLANE_MAX_STORE_WORDS}) {
+    ASSERT_EQ(plane_->store_words(stream_->get(), d_words.data(), words.data(), count), 0);
+    std::copy_n(words.begin(), count, expected.begin());
+    EXPECT_EQ(Read<int32_t>(d_words), expected);
+  }
+  EXPECT_NE(plane_->store_words(stream_->get(), d_words.data(), words.data(), QWEN4_PLANE_MAX_STORE_WORDS + 1), 0);
+}
+
 TEST_F(Qwen4PlaneTreeCommitTest, TopLogitsListsTheLargestValuesOfEveryRow) {
   ASSERT_TRUE(plane_->top_logits != nullptr) << "the plane library has no qwen4_plane_top_logits";
   constexpr int kRows = 4;

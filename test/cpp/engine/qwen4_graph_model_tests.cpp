@@ -397,6 +397,17 @@ TEST(Qwen4GraphConfigTest, ARuntimeProfileCanSetTheTreeBatchRows) {
   }
 }
 
+TEST(Qwen4GraphConfigTest, TheSharingOfTreeRowsCanBeTurnedOff) {
+  Config config;
+  OverlayConfig(config, R"({"model":{"type":"qwen4_graph"},"runtime_profiles":[{
+      "id":"consumer-gpu-32gb",
+      "eligibility":{"minimum_total_device_memory_bytes":30000000000},
+      "overlay":{"model":{"qwen4_graph":{"share_tree_rows":false}}}}]})");
+  EXPECT_TRUE(config.model.qwen4_graph.share_tree_rows);
+  ApplyRuntimeProfile(config, 32000000000ULL);
+  EXPECT_FALSE(config.model.qwen4_graph.share_tree_rows);
+}
+
 TEST(Qwen4GraphConfigTest, ARuntimeProfileCanKeepTheEmbeddingInHostMemory) {
   // The overlay of a profile may consist of the setting alone, and `false` is a setting too.
   const auto config_for = [](const char* model, const char* overlay) {
