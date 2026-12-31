@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>  // for memcmp
 #include <filesystem>
 #include <map>
@@ -99,6 +100,55 @@ TEST(SamplingTests, BeamSearchVocabSizeTooSmallThrowsCpu) {
     EXPECT_NE(std::string(e.what()).find("vocab_size"), std::string::npos)
         << "Unexpected error message: " << e.what();
   }
+}
+
+// Whether a batch entry's beam search may stop depends only on that entry's own candidates.
+// Entries 0 and 1 have flat, low-scoring logits. Entry 2 picks token 1 (p = 0.6) or EOS (p = 0.4)
+// at every step, and its best hypothesis is the one that keeps going until max_length.
+static void TestBatchedBeamSearchStopsPerEntry(OgaConfig& config) {
+  constexpr int vocab_size = 1000;
+  constexpr int batch_size = 3;
+  constexpr int num_beams = 2;
+  constexpr int eos_token_id = 5;
+  config.Overlay(R"({ "model": { "eos_token_id" : 5 } })");
+
+  auto model = OgaModel::Create(config);
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 8);
+  params->SetSearchOption("batch_size", batch_size);
+  params->SetSearchOption("num_beams", num_beams);
+  params->SetSearchOption("length_penalty", 1.0f);
+  params->SetSearchOptionBool("early_stopping", false);
+
+  std::vector<float> logits(static_cast<size_t>(batch_size) * num_beams * vocab_size, 0.0f);
+  for (int row = 0; row < batch_size * num_beams; row++) {
+    auto row_logits = std::span<float>(logits).subspan(static_cast<size_t>(row) * vocab_size, vocab_size);
+    if (row < 2 * num_beams) {
+      row_logits[eos_token_id] = -50.0f;
+    } else {
+      std::fill(row_logits.begin(), row_logits.end(), -50.0f);
+      row_logits[1] = std::log(0.6f);
+      row_logits[eos_token_id] = std::log(0.4f);
+    }
+  }
+
+  auto generator = OgaGenerator::Create(*model, *params);
+  const std::vector<int32_t> input_ids{7, 7, 7, 7, 7, 7};
+  generator->AppendTokens(input_ids);
+  while (!generator->IsDone()) {
+    std::ignore = generator->GetLogits();
+    generator->SetLogits(*OgaTensor::Create(logits.data(), std::array<int64_t, 2>{batch_size * num_beams, vocab_size}));
+    generator->GenerateNextToken();
+  }
+
+  const std::vector<int32_t> expected{7, 7, 1, 1, 1, 1, 1, 1};
+  auto sequence = generator->GetSequence(2);
+  EXPECT_EQ(std::vector<int32_t>(sequence.begin(), sequence.end()), expected);
+}
+
+TEST(SamplingTests, BatchedBeamSearchStopsPerEntryCpu) {
+  auto config = OgaConfig::Create(MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  TestBatchedBeamSearchStopsPerEntry(*config);
 }
 
 // eos_token_id must stay within [0, vocab_size).
@@ -720,6 +770,13 @@ TEST(SamplingTests, NoRepeatNgramEncoderDecoderIgnoresPromptTokensCpu) {
 }
 
 #if USE_CUDA
+TEST(SamplingTests, BatchedBeamSearchStopsPerEntryCuda) {
+  auto config = OgaConfig::Create(MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32-cuda");
+  config->ClearProviders();
+  config->AppendProvider("cuda");
+  TestBatchedBeamSearchStopsPerEntry(*config);
+}
+
 TEST(SamplingTests, BatchedSamplingTopPCuda) {
   std::vector<int32_t> input_ids{0, 1, 2, 3};
   std::vector<int32_t> expected_output{1, 2, 3, 4};
