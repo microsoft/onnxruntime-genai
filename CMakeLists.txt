@@ -138,12 +138,6 @@ target_include_directories(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} ${
 target_include_directories(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} ${onnxruntime_extensions_SOURCE_DIR}/shared/api)
 target_include_directories(${ORTGENAI_COMPILE_TARGET} PRIVATE ${GENERATORS_ROOT})
 target_link_libraries(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} onnxruntime_extensions)
-target_link_libraries(${ORTGENAI_COMPILE_TARGET} PRIVATE "$<LINK_ONLY:utf8proc>")
-get_target_property(UTF8PROC_INCLUDE_DIR utf8proc SOURCE_DIR)
-set_source_files_properties("${GENERATORS_ROOT}/diffusion/sd15_tokenizer.cpp" PROPERTIES
-  INCLUDE_DIRECTORIES "${UTF8PROC_INCLUDE_DIR}"
-  COMPILE_DEFINITIONS UTF8PROC_STATIC
-)
 target_link_directories(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} ${ORT_LIB_DIR})
 target_link_libraries(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} Threads::Threads)
 
