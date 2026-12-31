@@ -30,12 +30,18 @@ class EngramWeights:
 
         if not weight.is_floating_point():
             raise ValueError(f"Engram embedding weight must be floating point, got {weight.dtype}.")
-        max_abs = weight.abs().max().float()
+        smallest, largest = torch.aminmax(weight)
+        max_abs = torch.maximum(smallest.abs(), largest.abs()).float()
         if not torch.isfinite(max_abs):
             raise ValueError("Engram embedding weight contains non-finite values.")
         fp8_max = torch.finfo(torch.float8_e4m3fn).max
         scale = max_abs / fp8_max if max_abs > 0 else torch.ones((), dtype=torch.float32)
-        quantized_weight = (weight / scale).clamp(min=-fp8_max, max=fp8_max).to(torch.float8_e4m3fn)
+        # A full precision copy of the vocabulary-sized PLE table can cost tens of GiB.
+        quantized_weight = torch.empty_like(weight, dtype=torch.float8_e4m3fn)
+        rows_per_chunk = max(1, (8 << 20) // (weight.shape[1] * weight.element_size()))
+        for start in range(0, weight.shape[0], rows_per_chunk):
+            rows = slice(start, start + rows_per_chunk)
+            quantized_weight[rows].copy_((weight[rows] / scale).clamp_(min=-fp8_max, max=fp8_max))
         return quantized_weight, scale.reshape(1)
 
 
