@@ -3204,21 +3204,21 @@ def _stage_package_output(out_pkg: Path, cleanup: ExitStack) -> Path:
 
 def _publish_package_output(staged: Path, out_pkg: Path) -> None:
     if not (out_pkg.exists() or out_pkg.is_symlink()):
-        staged.rename(out_pkg)
+        _rename_path(staged, out_pkg)
         return
     # Keep the backup outside staging cleanup in case rollback itself fails.
     backup_dir = Path(tempfile.mkdtemp(prefix=".qwen4-previous-", dir=out_pkg.parent))
     backup = backup_dir / out_pkg.name
     try:
-        out_pkg.rename(backup)
+        _rename_path(out_pkg, backup)
     except OSError:
         backup_dir.rmdir()
         raise
     try:
-        staged.rename(out_pkg)
-    except OSError:
+        _rename_path(staged, out_pkg)
+    except BaseException:
         try:
-            backup.rename(out_pkg)
+            _rename_path(backup, out_pkg)
         except OSError as error:
             raise RuntimeError(f"Could not restore {out_pkg}; the previous package is at {backup}") from error
         backup_dir.rmdir()
@@ -4844,10 +4844,9 @@ def export_clean_package(
             raise ValueError(f"package asset {rel!r} would be written outside {out_resolved}")
     src_stats = {rel: (src_p.stat().st_size, src_p.stat().st_mtime_ns) for rel, src_p in src_files.items()}
 
-    out_resolved.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(tempfile.mkdtemp(prefix=f".{out_resolved.name}.staging.", dir=out_resolved.parent))
-    backup_path = staging_dir.with_name(f"{staging_dir.name}.old")
-    try:
+    with ExitStack() as cleanup:
+        staging_dir = _stage_package_output(out_resolved, cleanup)
+        staging_dir.mkdir()
         for rel in sorted(copied_text_rel_paths):
             dst_p = staging_dir / rel
             dst_p.parent.mkdir(parents=True, exist_ok=True)
@@ -4895,27 +4894,7 @@ def export_clean_package(
         if changed:
             raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
 
-        replaced_existing = out_resolved.exists() or out_resolved.is_symlink()
-        if replaced_existing:
-            _rename_path(out_resolved, backup_path)
-        try:
-            _rename_path(staging_dir, out_resolved)
-        except BaseException:
-            if (
-                replaced_existing
-                and (backup_path.exists() or backup_path.is_symlink())
-                and not (out_resolved.exists() or out_resolved.is_symlink())
-            ):
-                _rename_path(backup_path, out_resolved)
-            raise
-    except BaseException:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-    else:
-        if backup_path.is_symlink() or backup_path.is_file():
-            backup_path.unlink()
-        elif backup_path.exists():
-            shutil.rmtree(backup_path)
+        _publish_package_output(staging_dir, out_resolved)
 
     if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)
