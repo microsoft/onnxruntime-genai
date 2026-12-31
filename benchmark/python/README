@@ -12,6 +12,10 @@ Prerequisites:
 Example call to benchmarking script
 python benchmark_e2e.py -i {model folder} -b 1 -l 128 -g 256 -r 100 -w 10 -k 5 -o {output csv file name}
 
+Wall-clock throughput counts prompt and generated token positions across the batch, not the configured maximum length.
+Mean throughput is total tokens divided by total measured time. Median throughput is the reciprocal of the median
+seconds per token across repetitions. Warmup runs are excluded.
+
 Engine guidance benchmark
 
 Build with guidance and run paired guided and unguided requests to compare setup latency, time to first token, inter-token latency, decode throughput, and schema compliance:

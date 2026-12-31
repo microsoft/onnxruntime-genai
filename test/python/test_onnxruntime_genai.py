@@ -30,6 +30,7 @@ def run_onnxruntime_genai_api_tests(
         "test_adapter_graph_capture.py",
         "test_non_generative_runtime.py",
         "test_component_session_native.py",
+        "test_benchmark_wall_clock.py",
         "builder",
         "models",
         "--test_models",
