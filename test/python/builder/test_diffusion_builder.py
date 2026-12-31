@@ -4,18 +4,43 @@
 import sys
 from pathlib import Path
 
+import ml_dtypes
 import numpy as np
 import onnx
 import onnx_ir as ir
 import onnxruntime as ort
 import pytest
+from onnx.reference import ReferenceEvaluator
 
 sys.path.insert(0, str(Path(__file__).parents[3] / "src/python/py"))
 
 from models.builders.base import Model
 from models.builders.sd15_safety import Sd15SafetyCheckerModel
 from models.diffusion import Sd15UpdateModel, load_sd15_component
+from models.flux2_klein import KleinEulerModel
 from models.loaders.sd15_safety import Sd15SafetyHead
+
+
+def test_klein_euler_preserves_bf16_increment_rounding(tmp_path):
+    step = KleinEulerModel()
+    path = tmp_path / "scheduler_step.onnx"
+    step.save_onnx_model(step.model, path, inline_small_initializers=True)
+    sample = np.zeros((1, 1, 128), dtype=np.uint16)
+    prediction = np.zeros_like(sample)
+    # Pinned last-step values where an all-FP32 update produces different BF16 bits.
+    sample.flat[:8] = [0x3D6C, 0xBEFE, 0x3F7D, 0xBEF4, 0x3F32, 0xBE0B, 0x3E28, 0x3F12]
+    prediction.flat[:8] = [0x3F50, 0x3F27, 0x4042, 0xBF5D, 0x3F5D, 0xBF78, 0xBF26, 0x3F25]
+    dtype = ml_dtypes.bfloat16
+    (result,) = ReferenceEvaluator(str(path)).run(
+        None,
+        {
+            "sample": sample.view(dtype),
+            "prediction": prediction.view(dtype),
+            "sigma_delta": np.array([0xBF34], dtype=np.uint16).view(dtype),
+        },
+    )
+    expected = [0xBF03, 0xBF74, 0xBF92, 0x3E04, 0x3DB8, 0x3F0B, 0x3F1E, 0x3DF0]
+    np.testing.assert_array_equal(result.view(np.uint16).flat[:8], expected)
 
 
 @pytest.mark.parametrize("shape", [[2, 4, 64, 64], ["batch", "channels", "height", "width"]])

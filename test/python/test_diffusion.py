@@ -49,6 +49,28 @@ def test_diffusion_disables_cuda_graph_and_rejects_text_engine(cuda_plugin):
     assert cuda_plugin.Diffuser(model).generate("A stone bridge", width=256, height=256, steps=2).width == 256
 
 
+def test_klein_uses_shared_diffuser_api(cuda_plugin):
+    package = os.environ.get("ORTGENAI_TEST_KLEIN_CUDA_PACKAGE")
+    if not package:
+        pytest.skip("Set ORTGENAI_TEST_KLEIN_CUDA_PACKAGE for CUDA Klein tests.")
+    diffuser = cuda_plugin.Diffuser(cuda_plugin.Model(cuda_plugin.Config(package)))
+    request = dict(prompt="A stone bridge at dawn", width=256, height=256, seed=0)
+
+    def cancel_after_step(completed, total, preview):
+        assert (completed, total, preview) == (1, 4, None)
+        return False
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        diffuser.generate(**request, on_progress=cancel_after_step)
+    with pytest.raises((ValueError, RuntimeError), match="requires four steps"):
+        diffuser.generate(**request, guidance_scale=7.5)
+    image = diffuser.generate(**request)
+    assert image.pixels.shape == (256, 256, 3)
+    assert image.seed == 0
+    with pytest.raises(RuntimeError, match="no image checker"):
+        diffuser.check(image)
+
+
 def test_preview_preserves_final_image_and_owns_pixels(sd15):
     og, model, fp16 = sd15
     diffuser = og.Diffuser(model)

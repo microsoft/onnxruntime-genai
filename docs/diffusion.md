@@ -55,3 +55,18 @@ Build the GenAI CUDA add-on with `python build.py --config Release --use_cuda --
 Qualification uses `benchmark/python/reference_sd15_images.py` to prepare fixed-latent RGB fixtures. Pass `--component-fixtures` to also write FP32 tensors for CLIP, the first UNet evaluation, every PNDM update, and the final VAE decode. Use `benchmark/python/qualify_diffusion_component.py` to check tensor parity and placement. Set `ORTGENAI_TEST_SD15_CUDA_PACKAGE` (FP32), `ORTGENAI_TEST_SD15_FP16_PACKAGE`, and `ORTGENAI_TEST_SD15_REFERENCES`, and pass the absolute `--ep_dir` containing the standalone plugin to the native test runners. Python GPU tests additionally read `ORTGENAI_TEST_CUDA_PLUGIN` (the exact library path).
 
 Use `benchmark/python/benchmark_sd15.py "$package" "$plugin" --ort-source "$ort_source" --cuda-home "$cuda_home"` to measure first-image and warm latency with recorded artifact hashes. Set `ORT_LIB_PATH` explicitly, and pass `--cudnn-home "$cudnn_home"` if cuDNN is installed separately. Use separate runs for `--profile-prefix`, `--sample-vram`, or optional checker and preview costs (`--checker` and `--preview-interval`). The VRAM result is a sampled per-process peak, not an allocation trace or a supported minimum. Run client hardware measurements separately from engineering GPU tests.
+
+## FLUX.2 [klein] 4B (distilled)
+
+The initial CUDA path uses the same `Config`, `Model`, and `Diffuser` APIs. It supports text-to-image with the standalone CUDA plugin, four FlowMatch Euler steps, guidance scale 1.0, and no negative prompt. The default size is 512×512; dimensions must be multiples of 16 between 256 and 1024. The package has no image checker. No quantization, editing, batch generation, or other execution providers are supported by this path.
+
+Package pre-exported ONNX components alongside the original local `black-forest-labs/FLUX.2-klein-4B` checkpoint at revision `e7b7dc27f91deacad38e78976d1f2b499d76a294`:
+
+```bash
+PYTHONPATH=src/python/py python -m models.flux2_klein \
+    --input "$klein_components" --checkpoint "$klein_snapshot" --output "$klein_package"
+```
+
+The component directory must contain `text_encoder.onnx` (Qwen conditioning from IDs and the attention mask, including padded positions), `denoiser.onnx` (BF16 joint denoising with text and image position IDs), and `vae_decoder.onnx` (packed latent grid to FP32 RGB in the range [−1, 1], with checkpoint normalization and unpatchifying in the graph). Keep external data next to each source graph. The packager validates the I/O, gives each component its own weight file, and emits the BF16 Euler update. This command imports ONNX; it does not convert the original checkpoint to ONNX.
+
+Use the matched CUDA build above for qualification. Generate the 256×256 and 320×256 fixed-latent fixtures with `python benchmark/python/reference_flux2_klein.py "$klein_snapshot" "$fixtures"` in the Diffusers 0.38.0 reference environment. Set `ORTGENAI_TEST_KLEIN_CUDA_PACKAGE` and `ORTGENAI_TEST_KLEIN_REFERENCES`, and run `engine_unit_tests --ep_dir "$ep_dir" --gtest_filter=DiffusionImageTests.KleinCudaMatchesPinnedReference`.

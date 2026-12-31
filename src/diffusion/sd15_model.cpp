@@ -6,11 +6,9 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <initializer_list>
 #include <mutex>
 #include <random>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 #include "image_generation.h"
@@ -28,28 +26,6 @@ namespace {
 constexpr auto kFloat32 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 constexpr auto kFloat16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
 
-bool IsCudaGraphOption(std::string_view name) {
-  return name == "enable_cuda_graph" || name == "ep.cuda.enable_cuda_graph";
-}
-
-void CheckCancellation(const std::function<bool()>& is_cancelled) {
-  if (is_cancelled && is_cancelled())
-    throw Cancelled{};
-}
-
-using Binding = std::pair<const char*, OrtValue*>;
-
-void RunBound(OrtSession& session, OrtIoBinding& binding, std::initializer_list<Binding> inputs,
-              std::initializer_list<Binding> outputs) {
-  binding.ClearBoundInputs();
-  binding.ClearBoundOutputs();
-  for (const auto& [name, value] : inputs)
-    binding.BindInput(name, *value);
-  for (const auto& [name, value] : outputs)
-    binding.BindOutput(name, *value);
-  session.Run(nullptr, binding);
-}
-
 void Copy(const OrtEnv& env, const OrtValue& src, OrtValue& dst) {
   if (src.GetTensorMemoryInfo().GetDeviceType() == OrtMemoryInfoDeviceType_CPU &&
       dst.GetTensorMemoryInfo().GetDeviceType() == OrtMemoryInfoDeviceType_CPU) {
@@ -59,37 +35,6 @@ void Copy(const OrtEnv& env, const OrtValue& src, OrtValue& dst) {
   } else {
     env.CopyTensors({&src}, {&dst});
   }
-}
-
-std::vector<uint8_t> PackRgb(const OrtValue& pixels, int width, int height) {
-  const auto info = pixels.GetTensorTypeAndShapeInfo();
-  if (info->GetShape() != std::vector<int64_t>{1, 3, height, width})
-    throw std::runtime_error("Image decoder did not produce the requested RGB dimensions.");
-  const auto area = static_cast<size_t>(width) * height;
-  std::vector<uint8_t> rgb(area * 3);
-  const auto convert = [&](const auto* data) {
-    for (size_t channel = 0; channel < 3; ++channel) {
-      for (size_t i = 0; i < area; ++i) {
-        const auto value = data[channel * area + i];
-        const float fp32 = [&] {
-          if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Ort::Float16_t>)
-            return ToFloat32(value);
-          else
-            return value;
-        }();
-        if (!std::isfinite(fp32))
-          throw std::runtime_error("Image decoder produced a non-finite pixel.");
-        rgb[i * 3 + channel] = static_cast<uint8_t>(std::lround(255 * std::clamp(fp32 * 0.5f + 0.5f, 0.0f, 1.0f)));
-      }
-    }
-  };
-  if (info->GetElementType() == kFloat32)
-    convert(pixels.GetTensorData<float>());
-  else if (info->GetElementType() == kFloat16)
-    convert(pixels.GetTensorData<Ort::Float16_t>());
-  else
-    throw std::runtime_error("Image decoder returned an unsupported pixel type.");
-  return rgb;
 }
 
 ONNXTensorElementDataType ComponentType(const OrtSession& session, const char* name, bool is_input) {
@@ -120,40 +65,11 @@ class Sd15Model final : public DiffusionModel {
  public:
   Sd15Model(std::unique_ptr<Config> config, OrtEnv& env)
       : DiffusionModel{std::move(config)}, env_{env}, tokenizer_(config_->ResolvePath("tokenizer")) {
-    if (Ort::api_version < 28)
-      throw std::runtime_error("Image generation requires ONNX Runtime 1.28 or later.");
-    auto options = config_->diffusion->session_options;
-    NormalizeSessionOptionsProviderNames(options);
-    if (options.providers.size() != 1 || options.providers.front() != "cuda")
-      throw std::invalid_argument("Diffusion models currently require CUDA as the only configured provider.");
-    if (FindRegisteredEpDevices("CUDAExecutionProvider").empty())
-      throw std::runtime_error("Image generation requires a registered standalone CUDA plugin.");
-    for (auto& provider : options.provider_options) {
-      auto& entries = provider.options;
-      entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto& entry) {
-                      return IsCudaGraphOption(entry.first);
-                    }),
-                    entries.end());
-    }
-    auto& entries = options.config_entries;
-    entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto& entry) {
-                    return IsCudaGraphOption(entry.first);
-                  }),
-                  entries.end());
-    entries.emplace_back("ep.cuda.enable_cuda_graph", "0");
-    if (!options.intra_op_num_threads)
-      options.intra_op_num_threads = 1;
-    profile_prefix_ = std::move(options.enable_profiling);
-    options.enable_profiling.reset();
-    session_options_ = OrtSessionOptions::Create();
-    p_device_ = CreateSessionOptionsFromConfig(options, *session_options_, true, true);
-    if (p_device_->GetType() != DeviceType::CUDA)
-      throw std::runtime_error("Diffusion sessions must use CUDA.");
-
-    text_ = LoadComponent("text_encoder.onnx");
-    unet_ = LoadComponent("unet.onnx");
-    update_ = LoadComponent("scheduler_step.onnx");
-    vae_ = LoadComponent("vae_decoder.onnx");
+    ConfigureCudaSessions(config_->diffusion->session_options);
+    text_ = LoadComponent(env_, "text_encoder.onnx");
+    unet_ = LoadComponent(env_, "unet.onnx");
+    update_ = LoadComponent(env_, "scheduler_step.onnx");
+    vae_ = LoadComponent(env_, "vae_decoder.onnx");
     unet_type_ = ComponentType(*unet_, "sample", true);
     timestep_type_ = ComponentType(*unet_, "timestep", true);
     vae_type_ = ComponentType(*vae_, "latent_sample", true);
@@ -178,23 +94,13 @@ class Sd15Model final : public DiffusionModel {
     if (!std::filesystem::exists(path.c_str()))
       return std::nullopt;
     std::call_once(checker_once_, [&] {
-      checker_ = ImageSafetyChecker::Create(LoadComponent("safety_checker.onnx"));
+      checker_ = ImageSafetyChecker::Create(LoadComponent(env_, "safety_checker.onnx"));
     });
     return checker_->IsFlagged(image);
   }
 
  private:
   friend class Sd15State;
-
-  std::unique_ptr<OrtSession> LoadComponent(const char* filename) const {
-    const auto path = config_->ResolvePath(filename);
-    if (!profile_prefix_)
-      return OrtSession::Create(env_, path.c_str(), session_options_.get());
-    auto options = session_options_->Clone();
-    const fs::path prefix{*profile_prefix_ + "_" + filename};
-    options->EnableProfiling(prefix.c_str());
-    return OrtSession::Create(env_, path.c_str(), options.get());
-  }
 
   std::unique_ptr<OrtValue> Encode(const ImageRequest& request, Ort::Allocator& cpu) const {
     const auto prompt_ids = [&] {
@@ -212,7 +118,6 @@ class Sd15Model final : public DiffusionModel {
   }
 
   OrtEnv& env_;
-  std::optional<std::string> profile_prefix_;
   std::unique_ptr<OrtSession> text_;
   std::unique_ptr<OrtSession> unet_;
   std::unique_ptr<OrtSession> update_;
