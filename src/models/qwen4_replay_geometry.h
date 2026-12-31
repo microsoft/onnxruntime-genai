@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -104,6 +105,26 @@ void RequireQwen4ReplayCoverage(const std::vector<std::string>& bank_names,
 // the plane still replays those.
 void RequireQwen4DeferredRecurrentStates(const std::vector<std::string>& state_update_names,
                                          const std::vector<std::string>& deferred_names);
+
+// One state_update.<layer>.<kind> output of a compact-replay target and whether the target defers it via
+// pending_state_update.<layer>.<kind>.
+struct Qwen4StateUpdateSpec {
+  std::string name;
+  std::vector<int64_t> shape;
+  bool deferred{false};
+};
+
+// Resolved verify step width and per-output capture capacities for a compact-replay target. A deferred output (or any
+// output in tree mode) captures all `verify_rows` transitions; a non-deferred replay-only output needs `verify_rows - 1`
+// transitions (and may also declare `verify_rows`).
+struct Qwen4StateUpdatePlan {
+  int verify_rows{0};
+  std::map<std::string, int> capacities;
+};
+
+// Resolves `verify_rows` and each state_update.* output's capture capacity from `specs`. Throws std::runtime_error on
+// inconsistent or out-of-range capture dimensions.
+Qwen4StateUpdatePlan ResolveQwen4StateUpdatePlan(const std::vector<Qwen4StateUpdateSpec>& specs, bool tree_mode);
 
 // A compact replay needs a verify step that is as wide as the update capacity: the replay reads `capacity` captured
 // transitions of a step. Only the fold stack runs a verify step of capacity + 1 rows; the non-fold path runs S=1 and S=2 steps,

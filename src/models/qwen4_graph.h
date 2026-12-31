@@ -25,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1446,14 +1447,18 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::map<std::string, std::unique_ptr<DevTensor>> state_update_tensors_;  // compact state_update.* outputs
   // Deferred state updates: a target with the inputs pending_state_update.<layer>.* and pending_state_update_count
   // applies the accepted transitions of a verify step at the start of the next one instead of having the plane replay
-  // them. The captures of these states alternate between two buffers (state_update_tensors_ for bank 0, these for bank
-  // 1).
+  // them. Only single-slot runs (max_batch_ == 1) defer updates and allocate alternating capture buffers
+  // (state_update_tensors_ for bank 0, state_update_alternate_tensors_ for bank 1). Batched runs (max_batch_ > 1) never
+  // defer and share a single non-overlapping scratch buffer (`pending_state_update_dummy_`) across all pending inputs.
+  std::set<std::string> deferred_state_update_names_;
   std::map<std::string, std::unique_ptr<DevTensor>> state_update_alternate_tensors_;
+  PlaneBuffer pending_state_update_dummy_;
   // int32 words: the count the decode graph reads, -1, 0, 1, .., kMaxVerifyRows, then -1 for every slot.
   PlaneBuffer pending_counts_;
-  bool deferred_state_updates_{false};    // the target has the pending inputs
-  bool deferral_active_{false};           // the running decode defers its updates
-  int replay_deferred_generic_count_{0};  // trailing generic descriptors that deferral makes unnecessary
+  bool deferred_state_updates_{false};      // the target has the pending inputs
+  bool deferral_active_{false};             // the running decode defers its updates
+  int replay_deferred_generic_count_{0};    // trailing generic descriptors that deferral makes unnecessary
+  std::map<std::string, int> su_capacity_;  // per state_update.* capture capacity
   std::map<std::string, size_t> store_slot_bytes_;
   std::map<std::string, size_t> shared_slot_bytes_;
   std::map<std::string, size_t> bank_slot_bytes_;
