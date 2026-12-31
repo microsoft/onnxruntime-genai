@@ -13,7 +13,7 @@ import torch
 from diffusers import AutoencoderKLFlux2, Flux2KleinPipeline, Flux2Transformer2DModel
 from diffusers.models.upsampling import Upsample2D
 from diffusers.pipelines.flux2.pipeline_flux2 import format_input
-from models.flux2_klein import PROMPT_TEMPLATE, validate_pinned_checkpoint, write_export_manifest
+from models.flux2_klein import dev_prompt_template_filename, validate_pinned_checkpoint, write_export_manifest
 from onnxscript import FLOAT
 from onnxscript import opset23 as op
 from transformers import AutoProcessor, Mistral3ForConditionalGeneration, Qwen3ForCausalLM
@@ -226,7 +226,7 @@ def export_components(checkpoint, destination):
             shapes += (None,)
             processor = AutoProcessor.from_pretrained(checkpoint / "tokenizer", local_files_only=True)
             template = processor.apply_chat_template(format_input(["{prompt}"]), tokenize=False)
-            (staged / PROMPT_TEMPLATE).write_text(template[0], encoding="utf-8", newline="\n")
+            (staged / dev_prompt_template_filename()).write_text(template[0], encoding="utf-8", newline="\n")
         export_component(
             Denoising(checkpoint),
             args,

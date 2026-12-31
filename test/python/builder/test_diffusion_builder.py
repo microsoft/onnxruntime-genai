@@ -19,9 +19,9 @@ from models.builders.base import Model
 from models.builders.sd15_safety import Sd15SafetyCheckerModel
 from models.diffusion import Sd15UpdateModel, load_sd15_component
 from models.flux2_klein import (
-    DEV_REVISION,
-    PROMPT_TEMPLATE,
     KleinEulerModel,
+    dev_checkpoint,
+    dev_prompt_template_filename,
     package_flux2_klein,
     validate_export_manifest,
     validate_pinned_checkpoint,
@@ -65,7 +65,7 @@ def test_dev_package_requires_pinned_license(tmp_path, license_content):
     assert not destination.exists()
 
 
-@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", PROMPT_TEMPLATE])
+@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()])
 def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     def save(role, value):
         source = Model(graph_name=role, graph_opset=23)
@@ -76,9 +76,10 @@ def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     for role in ("text_encoder", "denoiser", "vae_decoder"):
         save(role, 1)
     revision = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
-    if replacement == PROMPT_TEMPLATE:
-        revision = DEV_REVISION
-        (tmp_path / PROMPT_TEMPLATE).write_text("<s>[SYSTEM_PROMPT]Reference[/SYSTEM_PROMPT][INST]{prompt}[/INST]")
+    template = dev_prompt_template_filename()
+    if replacement == template:
+        revision = dev_checkpoint().revision
+        (tmp_path / template).write_text("<s>[SYSTEM_PROMPT]Reference[/SYSTEM_PROMPT][INST]{prompt}[/INST]")
     write_export_manifest(tmp_path, revision)
     validate_export_manifest(tmp_path, revision)
     path = tmp_path / replacement
@@ -88,7 +89,7 @@ def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
         graph = onnx.load(path, load_external_data=False)
         graph.doc_string = "replacement graph"
         onnx.save(graph, path)
-    elif replacement == PROMPT_TEMPLATE:
+    elif replacement == template:
         path.write_text("<s>[SYSTEM_PROMPT]Different[/SYSTEM_PROMPT][INST]{prompt}[/INST]")
     else:
         path.write_bytes(bytes(path.stat().st_size))

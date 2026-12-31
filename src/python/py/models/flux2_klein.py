@@ -18,16 +18,20 @@ from .builders.base import Model
 from .diffusion import load_diffusion_component
 from .loaders.component import ComponentModelLoader
 
-DEV_REVISION = "e8af80c9dd820ab07ee4171d024f03e5c4b3024b"
-DEV_LICENSE = "LICENSE.md"
-PROMPT_TEMPLATE = "prompt_template.txt"
-
 
 @dataclass(frozen=True)
 class Flux2Checkpoint:
     architecture: str
     revision: str
     conditioning_width: int
+
+
+def dev_checkpoint():
+    return Flux2Checkpoint("flux2-dev", "e8af80c9dd820ab07ee4171d024f03e5c4b3024b", 15360)
+
+
+def dev_prompt_template_filename():
+    return "prompt_template.txt"
 
 
 class KleinEulerModel(Model):
@@ -48,12 +52,12 @@ class KleinEulerModel(Model):
         self.graph.outputs.append(self.values["next_sample"])
 
 
-def _validate_dev_checkpoint(checkpoint, verify_weights):
-    license_path = checkpoint / DEV_LICENSE
+def validate_dev_checkpoint(checkpoint, verify_weights):
+    license_path = checkpoint / "LICENSE.md"
     if not license_path.is_file() or sha256(license_path) != (
         "468d9f4332c0c895e9132c035982a40a12750092603a2e910913cb49aa887d3b"
     ):
-        raise ValueError(f"{DEV_LICENSE} does not match the pinned FLUX.2 dev checkpoint.")
+        raise ValueError(f"{license_path.name} does not match the pinned FLUX.2 dev checkpoint.")
     assets = [checkpoint / "model_index.json"]
     for role in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
         assets.extend((checkpoint / role).iterdir())
@@ -67,7 +71,7 @@ def _validate_dev_checkpoint(checkpoint, verify_weights):
         verify_weights and weights.hexdigest() != "6ed39d5c940291fb294646a6184712575517ad2a2f0b8141a5e59f7368f4770d"
     ):
         raise ValueError("Expected the pinned FLUX.2 dev checkpoint.")
-    return Flux2Checkpoint("flux2-dev", DEV_REVISION, 15360)
+    return dev_checkpoint()
 
 
 def validate_checkpoint(checkpoint):
@@ -110,7 +114,7 @@ def validate_pinned_checkpoint(checkpoint, *, verify_weights=True):
     transformer = json.loads((checkpoint / "transformer" / "config.json").read_text(encoding="utf-8"))
     width = transformer.get("joint_attention_dim")
     if width == 15360:
-        return _validate_dev_checkpoint(checkpoint, verify_weights)
+        return validate_dev_checkpoint(checkpoint, verify_weights)
     if transformer.get("in_channels") != 128 or width not in (7680, 12288):
         raise ValueError("Expected a pinned distilled FLUX.2 Klein 4B or 9B transformer.")
     expected = {
@@ -184,8 +188,9 @@ def export_manifest(source, revision):
         if {str(tensor.location) for tensor in tensors} != {data}:
             raise ValueError(f"{graph.name} must use its own {data} file.")
         files.update({name: sha256(source / name) for name in (graph.name, data)})
-    if revision == DEV_REVISION:
-        files[PROMPT_TEMPLATE] = sha256(source / PROMPT_TEMPLATE)
+    if revision == dev_checkpoint().revision:
+        template = dev_prompt_template_filename()
+        files[template] = sha256(source / template)
     return {"checkpoint_revision": revision, "sha256": files}
 
 
@@ -212,7 +217,8 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
     tokenizer = None if dev else validate_checkpoint(checkpoint)
     validate_export_manifest(source, variant.revision)
     if dev:
-        template = (source / PROMPT_TEMPLATE).read_text(encoding="utf-8")
+        template_path = source / dev_prompt_template_filename()
+        template = template_path.read_text(encoding="utf-8")
         if template.count("{prompt}") != 1 or not template.startswith("<s>[SYSTEM_PROMPT]") or "\0" in template:
             raise ValueError("Invalid FLUX.2 dev prompt template.")
     bf16, ints, fp32 = (ir.DataType.BFLOAT16,), (ir.DataType.INT64,), (ir.DataType.FLOAT,)
@@ -245,8 +251,8 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
             (staged / "tokenizer").mkdir()
             for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
                 shutil.copyfile(checkpoint / "tokenizer" / name, staged / "tokenizer" / name)
-            shutil.copyfile(source / PROMPT_TEMPLATE, staged / PROMPT_TEMPLATE)
-            shutil.copyfile(checkpoint / DEV_LICENSE, staged / DEV_LICENSE)
+            shutil.copyfile(template_path, staged / template_path.name)
+            shutil.copyfile(checkpoint / "LICENSE.md", staged / "LICENSE.md")
         else:
             tokenizer.save_pretrained(staged / "tokenizer")
             for license_file in checkpoint.glob("LICENSE*"):

@@ -147,7 +147,8 @@ class Flux2Model final : public DiffusionModel {
     vae_ = LoadComponent(env_, "vae_decoder.onnx");
     // Keep the checkpoint's BF16 rounding boundary between the multiply and add.
     euler_ = LoadComponent(env_, "scheduler_step.onnx", true);
-    const int64_t width = dev_ ? 15360 : config_->diffusion->architecture == "flux2-klein-9b" ? 12288 : 7680;
+    const int64_t width = dev_ ? 15360 : config_->diffusion->architecture == "flux2-klein-9b" ? 12288
+                                                                                              : 7680;
     ValidateComponents(*text_, *denoiser_, *vae_, *euler_, width, dev_);
     allocator_ = Ort::Allocator::Create(*denoiser_, *p_device_->GetMemoryInfo());
 

@@ -16,7 +16,7 @@ from export_flux2_klein import (
     dev_text_attention_bias,
     dev_text_fp32_attention,
 )
-from models.flux2_klein import DEV_REVISION, Flux2Checkpoint
+from models.flux2_klein import dev_checkpoint
 from onnx.reference import ReferenceEvaluator
 from reference_flux2_klein import write_references
 
@@ -40,7 +40,7 @@ def test_dev_text_attention_preserves_fully_masked_rows():
 
 def test_dev_reference_rejects_cpu_before_writing_fixtures(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        "reference_flux2_klein.validate_pinned_checkpoint", lambda _: Flux2Checkpoint("flux2-dev", DEV_REVISION, 15360)
+        "reference_flux2_klein.validate_pinned_checkpoint", lambda _: dev_checkpoint()
     )
     destination = tmp_path / "references"
     with pytest.raises(ValueError, match="requires CUDA with cuDNN SDPA"):
