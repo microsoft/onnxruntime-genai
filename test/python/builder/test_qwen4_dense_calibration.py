@@ -336,7 +336,7 @@ def test_the_session_finds_the_files_of_the_package(tools, tmp_path):
             session({"custom_ops_library": "escaped.dll"}, allow_custom_ops=True)
 
     # The embedding session enforces the exact same permission and trusted-path checks.
-    (pkg / "embed.onnx").touch()
+    onnx.save(_model(onnx.helper.make_graph([], "e", [], [])), pkg / "embed.onnx")
     (pkg / "genai_config.json").write_text(
         json.dumps(
             {
@@ -448,3 +448,155 @@ def test_texts_are_chats_plain_text_or_tokens(tools, tmp_path):
     path.write_text("\n", encoding="utf-8")
     with pytest.raises(ValueError, match="has no texts"):
         tools.calibrate.read_texts(path, tokenizer, 5)
+
+
+def test_calibration_validates_package_paths_and_file_ranges(tools, tmp_path, monkeypatch):
+    rng = np.random.default_rng(0)
+    pkg = tmp_path / "pkg"
+    (pkg / "decoder").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_onnx = outside / "outside.onnx"
+    outside_data = outside / "outside.data"
+    outside_data.write_bytes(b"\x00" * 4096)
+    table, projection = (rng.standard_normal(shape, dtype=np.float32) for shape in ((16, 128), (128, 64)))
+    onnx.save(_target_graph(table, projection, "inputs_embeds"), outside_onnx)
+    target_path = pkg / "decoder" / "model.onnx"
+    onnx.save(_target_graph(table, projection, "inputs_embeds"), target_path)
+    embed_path = pkg / "embed.onnx"
+    gather = onnx.helper.make_node("Gather", ["table", "ids"], ["embeddings"])
+    ids, embeddings = _tensor("ids", INT64, ["tokens"]), _tensor("embeddings", FLOAT, ["tokens", 128])
+    onnx.save(
+        _model(
+            onnx.helper.make_graph(
+                [gather], "e", [ids], [embeddings], [onnx.numpy_helper.from_array(table, "table")]
+            )
+        ),
+        embed_path,
+    )
+    _ngram_table(pkg, "int8", 60, rng)
+    texts = outside / "texts.jsonl"
+    texts.write_text(json.dumps({"tokens": [1, 2, 3, 4]}) + "\n", encoding="utf-8")
+    out = outside / "stats.npz"
+    tokenizers = types.SimpleNamespace(from_pretrained=lambda path: None)
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(AutoTokenizer=tokenizers))
+
+    base_cfg = {
+        "model": {
+            "decoder": {"filename": "decoder/model.onnx"},
+            "embedding": {
+                "filename": "embed.onnx",
+                "inputs": {"input_ids": "ids"},
+                "outputs": {"embeddings": "embeddings"},
+            },
+            "qwen4_graph": {"ple_table": "ple_table.txt"},
+        }
+    }
+
+    def write_cfg(cfg):
+        (pkg / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    # Caller-supplied --texts and --out outside the package remain allowed.
+    write_cfg(base_cfg)
+    tools.calibrate.calibrate_package(pkg, texts, out, device="cpu")
+    assert out.is_file()
+
+    # Metadata paths that escape the package (relative traversal or absolute paths) are rejected.
+    for section, key, bad in (
+        ("decoder", "filename", "../outside/outside.onnx"),
+        ("decoder", "filename", str(outside_onnx)),
+        ("embedding", "filename", "../outside/outside.onnx"),
+        ("embedding", "filename", str(outside_onnx)),
+        ("qwen4_graph", "ple_table", "../outside/ple_table.txt"),
+    ):
+        cfg = json.loads(json.dumps(base_cfg))
+        cfg["model"][section][key] = bad
+        write_cfg(cfg)
+        with pytest.raises(ValueError, match="package-relative path"):
+            tools.calibrate.calibrate_package(pkg, texts, out, device="cpu")
+
+    # Symlinks inside the package pointing outside are rejected for decoder, embedding, external data, and shards.
+    def make_symlink(link: Path, dst: Path) -> bool:
+        try:
+            link.symlink_to(dst)
+        except OSError:
+            return False
+        return True
+
+    write_cfg(base_cfg)
+    escaped_dec = pkg / "escaped_decoder.onnx"
+    if make_symlink(escaped_dec, outside_onnx):
+        cfg = json.loads(json.dumps(base_cfg))
+        cfg["model"]["decoder"]["filename"] = "escaped_decoder.onnx"
+        write_cfg(cfg)
+        with pytest.raises(ValueError, match="must resolve inside"):
+            tools.calibrate.calibrate_package(pkg, texts, out, device="cpu")
+        escaped_dec.unlink()
+
+    escaped_emb = pkg / "escaped_embed.onnx"
+    if make_symlink(escaped_emb, outside_onnx):
+        cfg = json.loads(json.dumps(base_cfg))
+        cfg["model"]["embedding"]["filename"] = "escaped_embed.onnx"
+        write_cfg(cfg)
+        with pytest.raises(ValueError, match="must resolve inside"):
+            tools.calibrate.calibrate_package(pkg, texts, out, device="cpu")
+        escaped_emb.unlink()
+
+    # External tensor files: escaping path, negative offset/length, truncated range, and omitted length past EOF.
+    def external_target(location, offset=0, length=None, dims=(16, 2, 32)):
+        model = _target_graph(table, projection, "inputs_embeds")
+        tensor = next(t for t in model.graph.initializer if t.name == "lm_head.weight_t.qweight")
+        tensor.ClearField("raw_data")
+        del tensor.dims[:], tensor.external_data[:]
+        tensor.data_location = onnx.TensorProto.EXTERNAL
+        tensor.dims.extend(dims)
+        items = [("location", location), ("offset", str(offset))]
+        if length is not None:
+            items.append(("length", str(length)))
+        for k, v in items:
+            entry = tensor.external_data.add()
+            entry.key, entry.value = k, v
+        return model
+
+    (pkg / "decoder" / "weights.data").write_bytes(b"\x00" * 16)
+    write_cfg(base_cfg)
+    for model, match in (
+        (external_target("../../outside/outside.data", 0, 16), "package-relative path"),
+        (external_target("weights.data", -4, 16), "negative offset"),
+        (external_target("weights.data", 0, -4), "negative length"),
+        (external_target("weights.data", 8, 16), "exceeds"),
+        (external_target("weights.data", 0, None, dims=(16, 2, 32)), "exceeds"),
+    ):
+        onnx.save(model, target_path)
+        with pytest.raises(ValueError, match=match):
+            tools.calibrate.calibrate_package(pkg, texts, out, device="cpu")
+    onnx.save(_target_graph(table, projection, "inputs_embeds"), target_path)
+
+    # N-gram shards: escaping path, negative offset, non-positive rows, and range exceeding shard file size.
+    for shard_line, match in (
+        ("shard ../outside/outside.data 0 10", "package-relative path"),
+        ("shard a.data -1 10", "Invalid n-gram shard range"),
+        ("shard a.data 0 0", "Invalid n-gram shard range"),
+        ("shard b.data 0 99999", "exceeds"),
+    ):
+        ple = pkg / "ple_table.txt"
+        ple.write_text(
+            "\n".join(
+                [
+                    "qwen4_ple_table 1",
+                    "n_heads 4",
+                    "head_dim 32",
+                    "heads_per_ngram 2",
+                    "eos 9",
+                    "mult 1 2 3 4",
+                    "vocab 11 13 17 19",
+                    "offset 0 11 24 41",
+                    "scale -0.5",
+                    shard_line,
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=match):
+            tools.calibrate.NgramTable(ple, package_root=pkg)

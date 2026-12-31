@@ -79,6 +79,7 @@ from package_io import (
     package_relative_name,
     qwen4_dflash2_aux_blocks,
     qwen4_num_blocks,
+    resolve_inside_root as _resolve_inside_root,
     resolve_runtime_profile_graphs,
     set_runtime_profiles_popularity_file,
 )
@@ -4398,13 +4399,6 @@ def _build_rc5_package(
 def build_rc5_package(out_pkg: Path, base_pkg: Path | None = None, **kwargs) -> dict:
     with ExitStack() as cleanup:
         return _build_rc5_package(out_pkg, base_pkg, _output_cleanup=cleanup, **kwargs)
-
-
-def _resolve_inside_root(root: Path, rel_path: str, label: str) -> Path:
-    candidate = (root / rel_path).resolve()
-    if candidate == root or not candidate.is_relative_to(root):
-        raise ValueError(f"{label} ({rel_path!r}) must resolve inside {root}")
-    return candidate
 
 
 def _infer_qmoe_recipe_from_model(model: onnx.ModelProto) -> tuple[int, int, int, int, int, int]:

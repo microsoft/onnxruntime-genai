@@ -21,13 +21,13 @@ Weights that change go to new files. The result needs an ONNX Runtime with these
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import onnx
 from gdn_mixer import _topological_sort, fuse_gated_delta_net_mixer
 from onnx import TensorProto, helper, numpy_helper
-from package_io import write_text_replacing
+from package_io import package_relative_name, resolve_inside_root, write_text_replacing
 
 _MS = "com.microsoft"
 _ALIGNMENT = 4096
@@ -229,8 +229,9 @@ def _set_external(tensor, location, offset, length):
 class _Weights:
     """The external weights of a package and the new ones of the rewritten graph."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, package_root=None):
         self.directory, self.new = Path(directory), {}
+        self.package_root = Path(package_root).resolve() if package_root is not None else None
         self.replaced = {}  # (location, offset) of a replaced weight -> its name
 
     def rows(self, tensor, dtype):
@@ -239,9 +240,41 @@ class _Weights:
         if tensor.data_location != TensorProto.EXTERNAL:
             return np.frombuffer(tensor.raw_data, dtype).reshape(tensor.dims[0], -1)
         entries = {e.key: e.value for e in tensor.external_data}
+        location = entries.get("location", "")
+        label = f"external data of {tensor.name!r}"
+        rel_location = package_relative_name(location, label)
+        if self.package_root is not None:
+            graph_dir = self.directory.resolve()
+            if not graph_dir.is_relative_to(self.package_root):
+                raise ValueError(f"graph directory {graph_dir} escapes package root {self.package_root}")
+            base_rel = graph_dir.relative_to(self.package_root).as_posix()
+            combined = rel_location if base_rel == "." else (PurePosixPath(base_rel) / rel_location).as_posix()
+            path = resolve_inside_root(self.package_root, package_relative_name(combined, label), label)
+        else:
+            path = resolve_inside_root(self.directory, rel_location, label)
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing external data file for {tensor.name!r}: {rel_location}")
+        if any(d < 0 for d in tensor.dims):
+            raise ValueError(f"External tensor {tensor.name!r} has negative dimension")
         offset = int(entries.get("offset", 0))
-        path = self.directory / entries["location"]
-        return np.fromfile(path, dtype, int(np.prod(tensor.dims)), offset=offset).reshape(tensor.dims[0], -1)
+        if offset < 0:
+            raise ValueError(f"External tensor {tensor.name!r} has negative offset {offset}")
+        count = int(np.prod(tensor.dims))
+        nbytes = count * np.dtype(dtype).itemsize
+        file_size = path.stat().st_size
+        if "length" in entries:
+            length = int(entries["length"])
+            if length < 0 or nbytes > length or offset + length > file_size:
+                raise ValueError(
+                    f"External tensor {tensor.name!r} range [{offset}, {offset + length}) exceeds {rel_location} "
+                    f"({file_size} bytes)"
+                )
+        if offset + nbytes > file_size:
+            raise ValueError(
+                f"External tensor {tensor.name!r} read [{offset}, {offset + nbytes}) exceeds {rel_location} "
+                f"({file_size} bytes)"
+            )
+        return np.fromfile(path, dtype, count, offset=offset).reshape(tensor.dims[0], -1)
 
     def add(self, graph, name, rows, data_type, dims):
         self.new[name] = rows

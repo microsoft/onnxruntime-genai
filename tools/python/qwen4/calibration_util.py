@@ -108,10 +108,19 @@ def create_embedding_session(
     ep_dirs: Iterable[Path] = (),
     trusted_dirs: Iterable[Path] = (),
 ):
+    import onnx  # noqa: PLC0415
+    from package_io import package_relative_name, resolve_inside_root, validate_model_external_data  # noqa: PLC0415
+
     pkg = Path(pkg).resolve()
     graph = json.loads((pkg / "genai_config.json").read_text())["model"].get("embedding", {})
     if not graph.get("filename"):
         raise ValueError("inputs_embeds calibration requires model.embedding.filename")
+    emb_rel = package_relative_name(graph["filename"], "model.embedding.filename")
+    emb_path = resolve_inside_root(pkg, emb_rel, "model.embedding.filename")
+    if not emb_path.is_file():
+        raise FileNotFoundError(f"Missing embedding graph in {pkg}: {emb_rel}")
+    emb_model = onnx.load(str(emb_path), load_external_data=False)
+    validate_model_external_data(pkg, emb_model, emb_rel)
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     so.enable_cpu_mem_arena = False
@@ -124,7 +133,7 @@ def create_embedding_session(
         trusted_dirs=trusted_dirs,
     ):
         so.register_custom_ops_library(str(library))
-    session = ort.InferenceSession(str(pkg / graph["filename"]), sess_options=so, providers=["CPUExecutionProvider"])
+    session = ort.InferenceSession(str(emb_path), sess_options=so, providers=["CPUExecutionProvider"])
     return (
         session,
         graph.get("inputs", {}).get("input_ids", "input_ids"),

@@ -22,7 +22,7 @@ import argparse
 import json
 import os
 from collections.abc import Callable, Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import onnx
@@ -32,7 +32,12 @@ from dense_calibration import save_moments, weight_digest
 from fused_kernels import _remove_unused_initializers, _replace_nodes, _Weights, dense_projections
 from onnx import TensorProto
 from package_config import normalize_qwen4_graph_section
-from package_io import read_ple_table_spec
+from package_io import (
+    package_relative_name,
+    read_ple_table_spec,
+    resolve_inside_root,
+    validate_model_external_data,
+)
 
 _TYPES = {
     "tensor(int64)": (torch.int64, TensorProto.INT64),
@@ -48,7 +53,13 @@ _IQ4_NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53,
 class NgramTable:
     """The n-gram embeddings of a package, which the engine looks up for the graph (`ple_table.txt`)."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, package_root: Path | None = None):
+        path = Path(path).resolve()
+        root = Path(package_root).resolve() if package_root is not None else path.parent
+        table_dir = path.parent
+        if not table_dir.is_relative_to(root):
+            raise ValueError(f"ple_table ({path}) must resolve inside {root}")
+        table_base = table_dir.relative_to(root).as_posix()
         spec = read_ple_table_spec(path)
         self.heads, self.width, self.eos = spec["n_heads"], spec["head_dim"], spec["eos"]
         self.heads_per_ngram = spec["heads_per_ngram"]
@@ -61,10 +72,22 @@ class NgramTable:
         blocks = self.width // 32
         row_bytes = {"fp8": self.width, "int8": self.width, "iq4_nl": blocks * 18, "q8_0": blocks * 34}[self.format]
         self.shards, self.first_rows = [], [0]
-        for _, name, offset, rows in (parts for parts in lines if parts[0] == "shard"):
-            shape = (int(rows), row_bytes)
-            self.shards.append(np.memmap(path.parent / name, np.uint8, "r", int(offset), shape))
-            self.first_rows.append(self.first_rows[-1] + int(rows))
+        for _, name, offset_str, rows_str in (parts for parts in lines if parts[0] == "shard"):
+            label = f"ple_table {path.name} shard"
+            shard_name = package_relative_name(name, label)
+            shard_rel = shard_name if table_base == "." else (PurePosixPath(table_base) / shard_name).as_posix()
+            shard_path = resolve_inside_root(root, package_relative_name(shard_rel, label), label)
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing n-gram shard in {root}: {shard_rel}")
+            offset, rows = int(offset_str), int(rows_str)
+            if offset < 0 or rows <= 0:
+                raise ValueError(f"Invalid n-gram shard range for {shard_rel}: offset={offset}, rows={rows}")
+            file_size = shard_path.stat().st_size
+            end = offset + rows * row_bytes
+            if end > file_size:
+                raise ValueError(f"N-gram shard range exceeds {shard_rel} ({end} > {file_size} bytes)")
+            self.shards.append(np.memmap(shard_path, np.uint8, "r", offset, (rows, row_bytes)))
+            self.first_rows.append(self.first_rows[-1] + rows)
 
     def _decode(self, rows: np.ndarray) -> np.ndarray:
         if self.format == "fp8":
@@ -286,14 +309,21 @@ def calibrate_package(
     import onnxruntime as ort  # noqa: PLC0415
     from transformers import AutoTokenizer  # noqa: PLC0415
 
+    package = Path(package).resolve()
     config = json.loads((package / "genai_config.json").read_text(encoding="utf-8"))
     normalize_qwen4_graph_section(config["model"])
     decoder = decoder_config(config, profile)
-    target = package / decoder["filename"]
+    decoder_rel = package_relative_name(decoder["filename"], "model.decoder.filename")
+    target = resolve_inside_root(package, decoder_rel, "model.decoder.filename")
+    if not target.is_file():
+        raise FileNotFoundError(f"Missing target decoder graph in {package}: {decoder_rel}")
+    ple_rel = package_relative_name(config["model"]["qwen4_graph"]["ple_table"], "model.qwen4_graph.ple_table")
+    ple_path = resolve_inside_root(package, ple_rel, "model.qwen4_graph.ple_table")
     sequences = read_texts(texts, AutoTokenizer.from_pretrained(str(package)), max_tokens)
 
     model = onnx.load(target, load_external_data=False)
-    weights, tensors = _Weights(target.parent), {t.name: t for t in model.graph.initializer}
+    validate_model_external_data(package, model, decoder_rel)
+    weights, tensors = _Weights(target.parent, package_root=package), {t.name: t for t in model.graph.initializer}
     sources, widths, digests = {}, {}, {}
     for node, _ in dense_projections(model.graph):
         weight, scales = (tensors[name] for name in node.input[1:3])
@@ -307,7 +337,7 @@ def calibrate_package(
     print(f"{len(sources)} projections, {len(sequences)} texts, {count} tokens", flush=True)
 
     capture_graph(model, list(widths))
-    ngrams = NgramTable(package / config["model"]["qwen4_graph"]["ple_table"])
+    ngrams = NgramTable(ple_path, package_root=package)
     lookups = {i.name: ngrams.embeddings for i in model.graph.input if i.name.startswith("ple_embeddings.")}
     ep_dirs = (provider.resolve().parent,) if provider is not None else ()
     if any(i.name == "inputs_embeds" for i in model.graph.input):
