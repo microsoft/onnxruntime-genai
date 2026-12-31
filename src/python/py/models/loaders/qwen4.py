@@ -89,12 +89,19 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
         self.get_tensor("lm_head.weight")
         return self.handle_keys[self.single_file]
 
-    def make_namespace(self, prefix):
+    def close(self):
+        self.auxiliary_names = None
+        super().close()
+
+    def make_namespace(self, prefix, names=None):
         root = SimpleNamespace()
-        for name in self.tensor_names():
-            if not name.startswith(f"{prefix}."):
+        prefix += "."
+        if names is None:
+            names = self.tensor_names()
+        for name in names:
+            if not name.startswith(prefix):
                 continue
-            parts = name[len(prefix) + 1 :].split(".")
+            parts = name[len(prefix) :].split(".")
             owner = root
             for part in parts[:-1]:
                 if not hasattr(owner, part):
@@ -120,10 +127,14 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
     def make_layer(self, layer_id, prefix=None):
         prefix = prefix or f"model.language_model.layers.{layer_id}"
         layer = super().make_layer(layer_id, prefix)
-        layer.attn_hyper_connection = self.make_namespace(f"{prefix}.attn_hyper_connection")
-        layer.mlp_hyper_connection = self.make_namespace(f"{prefix}.mlp_hyper_connection")
+        if getattr(self, "auxiliary_names", None) is None:
+            self.auxiliary_names = [
+                name for name in self.tensor_names() if "_hyper_connection." in name or ".self_attn.indexer." in name
+            ]
+        layer.attn_hyper_connection = self.make_namespace(f"{prefix}.attn_hyper_connection", self.auxiliary_names)
+        layer.mlp_hyper_connection = self.make_namespace(f"{prefix}.mlp_hyper_connection", self.auxiliary_names)
         if layer.self_attn is not None:
-            layer.self_attn.indexer = self.make_namespace(f"{prefix}.self_attn.indexer")
+            layer.self_attn.indexer = self.make_namespace(f"{prefix}.self_attn.indexer", self.auxiliary_names)
         if layer_id + 1 in self.text_config.get("ple_layer_ids", []):
             layer.ple = self.make_ple(f"{prefix}.ple")
         return layer
