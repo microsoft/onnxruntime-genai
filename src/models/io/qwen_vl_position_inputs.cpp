@@ -175,7 +175,7 @@ void Qwen2VLPositionInputs::AddAttentionMask() {
 }
 
 template <typename T>
-void Qwen2VLPositionInputs::CreateAndInitialize3DPositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 3> shape) {
+std::unique_ptr<OrtValue> Qwen2VLPositionInputs::Compute3DPositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 3> shape) {
   // Replicates the logic from HuggingFace's `get_rope_index`
   // `shape` is [3, batch_size, seq_len] (before beam expansion)
   // `next_tokens` is [batch_size, seq_len]
@@ -360,6 +360,12 @@ void Qwen2VLPositionInputs::CreateAndInitialize3DPositionIDs(DeviceSpan<int32_t>
     }
     rope_deltas_.push_back(max_pos_for_batch + 1 - seq_len);
   }
+  return position_ids;
+}
+
+template <typename T>
+void Qwen2VLPositionInputs::CreateAndInitialize3DPositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 3> shape) {
+  auto position_ids = Compute3DPositionIDs<T>(next_tokens, shape);
 
   UpdateRotaryHistory(*position_ids, 0, state_.params_->search.num_beams);
   // Move tensor to GPU and expand by num_beams
@@ -414,6 +420,38 @@ void Qwen2VLPositionInputs::Update3DPositionIDs(int base_pos) {
   SetPositionIDs(std::move(position_ids), 1);  // Already expanded over beams.
 }
 
+void Qwen2VLPositionInputs::PrepareChunkedPrompt(DeviceSpan<int32_t> prompt) {
+  if (state_.params_->BatchBeamSize() != 1) {
+    throw std::runtime_error("Chunked mRoPE prompts require a batch and beam size of one.");
+  }
+  if (!has_posid_input_ || rotary_source_) {
+    return;
+  }
+  const std::array<int64_t, 3> shape{3, 1, static_cast<int64_t>(prompt.size())};
+  DispatchOnType(type_, [&]<typename T>() { prompt_position_ids_ = Compute3DPositionIDs<T>(prompt, shape); });
+  prompt_ = prompt;
+}
+
+void Qwen2VLPositionInputs::UpdateFromPromptPositions(int total_length, int new_length) {
+  const int64_t prompt_length = prompt_position_ids_->GetTensorTypeAndShapeInfo()->GetShape()[2];
+  const int64_t start = total_length - new_length;
+  if (start < 0 || total_length > prompt_length) {
+    throw std::runtime_error("Prefill chunk exceeds the prepared prompt.");
+  }
+
+  auto position_ids = OrtValue::CreateTensor(model_.allocator_cpu_, position_ids_shape_, type_);
+  DispatchOnType(type_, [&]<typename T>() {
+    const auto* source = prompt_position_ids_->GetTensorData<T>();
+    auto* data = position_ids->GetTensorMutableData<T>();
+    for (int64_t dim = 0; dim < 3; ++dim) {
+      std::copy_n(source + dim * prompt_length + start, new_length, data + dim * new_length);
+    }
+  });
+
+  UpdateRotaryHistory(*position_ids, static_cast<size_t>(start), 1);
+  SetPositionIDs(std::move(position_ids), 1);
+}
+
 void Qwen2VLPositionInputs::SetPositionIDs(std::unique_ptr<OrtValue> position_ids, int num_beams) {
   position_buffer_->Assign(*position_ids_, model_, position_ids, num_beams);
   state_.inputs_[posid_input_index_] = position_ids_->GetOrtTensor();
@@ -429,6 +467,8 @@ void Qwen2VLPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
     position_ids_shape_[2] = new_length;
     if (rotary_source_) {
       UpdateFromRotarySource(total_length, new_length);
+    } else if (prompt_position_ids_) {
+      UpdateFromPromptPositions(total_length, new_length);
     } else if (is_first_update_) {
       DispatchOnType(type_, InitPositionIdsFunctor{this, next_tokens, position_ids_shape_});
     } else {
@@ -437,7 +477,11 @@ void Qwen2VLPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
   }
 
   if (has_mask_input_) {
-    if (is_first_update_) {
+    if (prompt_position_ids_) {
+      // UpdateAttentionMask() would unmask the prompt's padding.
+      attention_mask_shape_[1] = total_length;
+      DispatchOnType(type_, InitAttentionMaskFunctor{this, prompt_.subspan(0, total_length), attention_mask_shape_});
+    } else if (is_first_update_) {
       attention_mask_shape_[1] = new_length;
       DispatchOnType(type_, InitAttentionMaskFunctor{this, next_tokens, attention_mask_shape_});
     } else {
@@ -445,10 +489,19 @@ void Qwen2VLPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
     }
   }
 
+  if (prompt_position_ids_ && static_cast<size_t>(total_length) == prompt_.size()) {
+    ReleaseChunkedPrompt();
+  }
   is_first_update_ = false;
 }
 
+void Qwen2VLPositionInputs::ReleaseChunkedPrompt() {
+  prompt_position_ids_.reset();
+  prompt_ = {};
+}
+
 void Qwen2VLPositionInputs::RewindTo(size_t index) {
+  ReleaseChunkedPrompt();
   if (index == 0) {
     is_first_update_ = true;
     position_ids_shape_[1] = state_.params_->search.batch_size;

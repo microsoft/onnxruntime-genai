@@ -114,6 +114,25 @@ def test_multimodal_prefill_chunking_matches_unchunked_generation(test_data_path
         np.testing.assert_array_equal(actual, expected)
 
 
+def test_multimodal_prefill_chunking_applies_to_image_prompts(test_data_path):
+    """An mRoPE prompt with an image is chunked, including through the image's tokens."""
+    model = og.Model(os.fspath(Path(test_data_path) / "qwen3-5"))
+    processor = model.create_multimodal_processor()
+    image = os.fspath((Path(test_data_path).parent / "images" / "cars.jpg").resolve())
+    prompt = "<|vision_start|><|image_pad|><|vision_end|>Describe this image."
+    num_tokens = processor(prompt, images=og.Images.open(image))["input_ids"].as_numpy().shape[1]
+
+    # The fixture's logits go up by one with each decoder run.
+    logits = {}
+    for chunk_size in (0, 7):
+        params = og.GeneratorParams(model)
+        params.set_search_options(do_sample=False, max_length=num_tokens + 4, chunk_size=chunk_size)
+        generator = og.Generator(model, params)
+        generator.set_inputs(processor(prompt, images=og.Images.open(image)))
+        logits[chunk_size] = generator.get_logits().flat[0]
+    assert logits[7] - logits[0] == (num_tokens - 1) // 7
+
+
 def test_multimodal_prefill_chunking_falls_back_for_batched_prompts(test_data_path):
     """A batch of embeddings is non-contiguous per sequence and must not be sliced."""
     model_path = os.fspath(Path(test_data_path) / "multimodal-decoder-with-input-ids")

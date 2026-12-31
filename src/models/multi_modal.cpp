@@ -1047,7 +1047,7 @@ DeviceSpan<float> DecoderState::Run(int current_length, DeviceSpan<int32_t>& nex
   return logits_.Get();
 }
 
-bool DecoderState::SupportsPrefillChunking(bool has_multimodal_content) const {
+bool DecoderState::SupportsPrefillChunking() const {
   // Chunking slices the pre-computed embeddings along the sequence dimension, which is only
   // contiguous for a single sequence. Continuous decoding of position ids/attention mask in
   // DefaultPositionInputs is likewise restricted to a batch-beam size of one.
@@ -1058,11 +1058,9 @@ bool DecoderState::SupportsPrefillChunking(bool has_multimodal_content) const {
   if (dynamic_cast<const DefaultPositionInputs*>(position_inputs_.get()) != nullptr)
     return true;
 
-  // Qwen-VL's 3D mRoPE position ids diverge from sequential positions only when vision/audio
-  // content shifts the rope deltas. A text-only prompt reduces to sequential positions, so
-  // chunking is safe; with multimodal content the ids must be produced in a single full pass.
+  // Qwen-VL's 3D mRoPE position ids are computed from the whole prompt before the first chunk.
   if (dynamic_cast<const Qwen2VLPositionInputs*>(position_inputs_.get()) != nullptr)
-    return !has_multimodal_content;
+    return true;
 
   // Any other position-input type (e.g. WindowedPositionInputs) keeps the conservative
   // single-pass prefill behavior.
@@ -1087,6 +1085,9 @@ DeviceSpan<float> DecoderState::RunPrefillWithChunking(int current_length, Devic
   size_t processed_tokens = 0;
   int length = current_length - static_cast<int>(num_tokens);
   std::future<void> next_engram;
+
+  if (auto* qwen_pos_inputs = dynamic_cast<Qwen2VLPositionInputs*>(position_inputs_.get()))
+    qwen_pos_inputs->PrepareChunkedPrompt(next_tokens);
 
   while (processed_tokens < num_tokens) {
     const size_t current_chunk_size = std::min(chunk_size, num_tokens - processed_tokens);
@@ -1386,10 +1387,9 @@ DeviceSpan<float> MultiModalPipelineState::Run(int current_length, DeviceSpan<in
   // prompt embeddings in several smaller runs to bound peak memory usage.
   const size_t num_tokens = next_tokens.size();
   auto chunk_size = params_->search.chunk_size.value_or(0);
-  const bool has_multimodal_content = num_image_tokens_ != 0 || num_audio_tokens_ != 0;
   const bool chunk_prefill =
       is_prompt_ && chunk_size > 0 && num_tokens > chunk_size &&
-      decoder_state_->SupportsPrefillChunking(has_multimodal_content);
+      decoder_state_->SupportsPrefillChunking();
 
   if (chunk_prefill) {
     decoder_state_->PrepareEmbeddingsForPrefill(num_tokens);
