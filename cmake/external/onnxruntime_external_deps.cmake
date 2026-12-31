@@ -77,6 +77,13 @@ FetchContent_Declare(
 set(OCOS_BUILD_PRESET ort_genai)
 onnxruntime_fetchcontent_makeavailable(onnxruntime_extensions)
 
+if(MSVC AND TARGET pcre2-8-static)
+  # PCRE2 bounds availableK by newsizeK before assigning it to uint32_t.
+  get_target_property(pcre2_source_dir pcre2-8-static SOURCE_DIR)
+  set_property(SOURCE "${pcre2_source_dir}/src/pcre2_dfa_match.c" TARGET_DIRECTORY pcre2-8-static
+    APPEND PROPERTY COMPILE_OPTIONS /wd4267)
+endif()
+
 list(APPEND EXTERNAL_LIBRARIES
   onnxruntime_extensions
   ocos_operators
