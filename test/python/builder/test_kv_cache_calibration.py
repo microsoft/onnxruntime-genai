@@ -673,14 +673,26 @@ def test_detect_kv_shape_raises_when_undetectable(tmp_path):
 
 
 @pytest.mark.parametrize("rope_context_input", [None, "rope_context_length", "custom_context_length"])
-def test_calibrate_kv_scales_feeds_model_metadata_and_writes_scales(tmp_path, monkeypatch, rope_context_input):
+@pytest.mark.parametrize(
+    "method,rotary,quant_type",
+    [
+        ("minmax", False, "int8_per_channel"),
+        ("minmax", True, "int8_per_channel"),
+        ("percentile", True, "int8_per_channel"),
+        ("percentile", True, "int8_per_tensor"),
+        ("mse", True, "int8_per_channel"),
+    ],
+)
+def test_calibrate_kv_scales_feeds_model_metadata_and_writes_scales(
+    tmp_path, monkeypatch, rope_context_input, method, rotary, quant_type
+):
     target_seq = 4
     inputs = [
         _FakeInput("input_ids", ["batch", "sequence"], "tensor(int64)"),
         _FakeInput("attention_mask", ["batch", "total_sequence"], "tensor(int64)"),
         _FakeInput("position_ids", ["batch", "sequence"], "tensor(int64)"),
-        _FakeInput("past_key_values.3.key", ["batch", 1, "past_sequence", 4], "tensor(float)"),
-        _FakeInput("past_key_values.3.value", ["batch", 1, "past_sequence", 4], "tensor(float)"),
+        _FakeInput("past_key_values.3.key", ["batch", 2, "past_sequence", 4], "tensor(float)"),
+        _FakeInput("past_key_values.3.value", ["batch", 2, "past_sequence", 4], "tensor(float)"),
         _FakeInput("past_key_values.1.conv_state", ["batch", 8, 3], "tensor(float16)"),
         _FakeInput("past_key_values.1.recurrent_state", ["batch", 2, 4, 4], "tensor(float)"),
     ]
@@ -702,14 +714,16 @@ def test_calibrate_kv_scales_feeds_model_metadata_and_writes_scales(tmp_path, mo
         np.testing.assert_array_equal(feeds["position_ids"], np.arange(target_seq).reshape(1, target_seq))
         assert feeds["past_key_values.3.key"].dtype == np.float32
         assert feeds["past_key_values.3.value"].dtype == np.float32
-        assert feeds["past_key_values.3.key"].shape == (1, 1, 0, 4)
-        assert feeds["past_key_values.3.value"].shape == (1, 1, 0, 4)
+        assert feeds["past_key_values.3.key"].shape == (1, 2, 0, 4)
+        assert feeds["past_key_values.3.value"].shape == (1, 2, 0, 4)
         np.testing.assert_array_equal(feeds["past_key_values.1.conv_state"], np.zeros((1, 8, 3), dtype=np.float16))
         np.testing.assert_array_equal(
             feeds["past_key_values.1.recurrent_state"], np.zeros((1, 2, 4, 4), dtype=np.float32)
         )
-        shape = (1, 1, target_seq, 4)
-        return [np.full(shape, 2.0, dtype=np.float32), np.full(shape, 4.0, dtype=np.float32)]
+        keys = np.array([[3, 5, 4, 12], [8, 7, 15, 24]], dtype=np.float32)
+        values = np.arange(1, 9, dtype=np.float32).reshape(2, 4)
+        amplitudes = np.array([1, 1, 1, 2], dtype=np.float32).reshape(1, 1, target_seq, 1)
+        return [x[None, :, None, :] * amplitudes for x in (keys, values)]
 
     session = _FakeSession(inputs, outputs, run, metadata)
     session_options = types.SimpleNamespace(log_severity_level=None)
@@ -734,14 +748,15 @@ def test_calibrate_kv_scales_feeds_model_metadata_and_writes_scales(tmp_path, mo
         model_path="model.onnx",
         tokenizer_path="tokenizer",
         out_json=str(output_path),
-        quant_type="int8_per_channel",
-        method="minmax",
+        quant_type=quant_type,
+        percentile=50,
+        method=method,
         target_seq=target_seq,
         num_seqs=1,
         num_layers=1,
-        num_kv_heads=1,
+        num_kv_heads=2,
         head_size=4,
-        k_rotary_envelope=False,
+        k_rotary_envelope=rotary,
     )
 
     assert result == str(output_path.resolve())
@@ -751,8 +766,14 @@ def test_calibrate_kv_scales_feeds_model_metadata_and_writes_scales(tmp_path, mo
     assert scale_data["layer_ids"] == [3]
     assert scale_data["qmax"] == 128.0
     scales = scale_data["scales"]
-    np.testing.assert_allclose(scales["k_scales"], [[2.0 / 128.0] * 4])
-    np.testing.assert_allclose(scales["v_scales"], [[4.0 / 128.0] * 4])
+    expected_keys = [5, 13, 5, 13, 17, 25, 17, 25] if rotary else [3, 5, 4, 12, 8, 7, 15, 24]
+    expected_values = list(range(1, 9))
+    if quant_type == "int8_per_tensor":
+        expected_keys = [max(expected_keys)]
+        expected_values = [max(expected_values)]
+    amplitude = 1 if method == "percentile" else 2
+    np.testing.assert_allclose(scales["k_scales"], np.array([expected_keys]) * amplitude / 128.0)
+    np.testing.assert_allclose(scales["v_scales"], np.array([expected_values]) * amplitude / 128.0)
 
 
 @pytest.mark.parametrize("target_seq", [7, 8, 9])
