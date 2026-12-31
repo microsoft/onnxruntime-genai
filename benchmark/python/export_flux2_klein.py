@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 from diffusers import AutoencoderKLFlux2, Flux2KleinPipeline, Flux2Transformer2DModel
+from diffusers.models.upsampling import Upsample2D
 from models.flux2_klein import validate_pinned_checkpoint, write_export_manifest
 from transformers import Qwen3ForCausalLM
 
@@ -53,6 +54,26 @@ class Denoising(torch.nn.Module):
         )[0]
 
 
+class Fp32ResizeUpsample(torch.nn.Module):
+    def __init__(self, source: Upsample2D):
+        super().__init__()
+        if (
+            not isinstance(source, Upsample2D)
+            or not source.interpolate
+            or source.norm is not None
+            or source.use_conv_transpose
+            or not source.use_conv
+            or source.name != "conv"
+        ):
+            raise ValueError("Expected the pinned Klein VAE's nearest-neighbor upsampler followed by convolution.")
+        self.conv = source.conv
+
+    def forward(self, hidden_states):
+        # The standalone CUDA plugin does not support BF16 Resize.
+        resized = torch.nn.functional.interpolate(hidden_states.float(), scale_factor=2.0, mode="nearest")
+        return self.conv(resized.to(hidden_states.dtype))
+
+
 class Decoding(torch.nn.Module):
     def __init__(self, checkpoint):
         super().__init__()
@@ -61,12 +82,16 @@ class Decoding(torch.nn.Module):
         )
         self.register_buffer("mean", vae.bn.running_mean.view(1, -1, 1, 1).clone())
         self.register_buffer("std", (vae.bn.running_var + vae.config.batch_norm_eps).sqrt().view(1, -1, 1, 1))
-        # Keep reference normalization in BF16; use the qualified FP32 CUDA decoder path.
-        self.vae = vae.float()
+        upsamplers = [block.upsamplers for block in vae.decoder.up_blocks if block.upsamplers is not None]
+        if len(upsamplers) != 3 or any(len(layers) != 1 for layers in upsamplers):
+            raise ValueError("Expected three nearest-neighbor upsamplers in the pinned Klein VAE decoder.")
+        for layers in upsamplers:
+            layers[0] = Fp32ResizeUpsample(layers[0])
+        self.vae = vae
 
     def forward(self, latent_sample):
         normalized = latent_sample.permute(0, 3, 1, 2) * self.std + self.mean
-        return self.vae.decode(Flux2KleinPipeline._unpatchify_latents(normalized).float(), return_dict=False)[0]
+        return self.vae.decode(Flux2KleinPipeline._unpatchify_latents(normalized), return_dict=False)[0].float()
 
 
 def export_component(model, args, names, output, directory, dynamic_shapes=None, *, optimize=True):
