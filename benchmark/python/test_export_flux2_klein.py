@@ -4,11 +4,19 @@
 import os
 from pathlib import Path
 
+import ml_dtypes
 import onnx
 import pytest
 import torch
 from diffusers.models.upsampling import Upsample2D
-from export_flux2_klein import Fp32ResizeUpsample
+from export_flux2_klein import (
+    FlatLinear,
+    Fp32ResizeUpsample,
+    Fp32Silu,
+    dev_text_attention_bias,
+    dev_text_fp32_attention,
+)
+from onnx.reference import ReferenceEvaluator
 
 
 @torch.no_grad()
@@ -17,6 +25,66 @@ def test_vae_upsampler_matches_diffusers():
     upsample = Fp32ResizeUpsample(source).eval()
     latent = torch.randn((1, 4, 3, 5), generator=torch.Generator().manual_seed(42), dtype=torch.bfloat16)
     torch.testing.assert_close(upsample(latent), source(latent), rtol=0, atol=0)
+
+
+def test_dev_text_attention_preserves_fully_masked_rows():
+    actual = dev_text_attention_bias(torch.tensor([[0, 1, 1]]))
+    excluded = -65536.0
+    expected = torch.tensor(
+        [[[[excluded, excluded, excluded], [excluded, 0, excluded], [excluded, 0, 0]]]], dtype=torch.bfloat16
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_dev_attention_export_retains_scores_for_padding():
+    class Attention(torch.nn.Module):
+        def forward(self, query, key, value, bias):
+            return torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=bias)
+
+    generator = torch.Generator().manual_seed(7)
+    q, k, v = (torch.randn((1, 1, 3, 4), dtype=torch.bfloat16, generator=generator) for _ in range(3))
+    bias = dev_text_attention_bias(torch.tensor([[0, 1, 1]]))
+    args = (q, k, v, bias)
+    model = torch.onnx.export(
+        Attention().eval(),
+        args,
+        opset_version=23,
+        dynamo=True,
+        custom_translation_table={torch.ops.aten.scaled_dot_product_attention.default: dev_text_fp32_attention},
+    ).model_proto
+    inputs = {
+        info.name: arg.float().numpy().astype(ml_dtypes.bfloat16)
+        for info, arg in zip(model.graph.input, args, strict=True)
+    }
+    (result,) = ReferenceEvaluator(model).run(None, inputs)
+    expected = Attention()(*(arg.float() for arg in args)).bfloat16().float()
+    torch.testing.assert_close(torch.from_numpy(result.astype("float32")), expected, rtol=0, atol=0)
+
+
+def test_dev_silu_export_preserves_bf16_rounding():
+    inputs = torch.linspace(-8.0, 8.0, 257).bfloat16()
+    model = torch.onnx.export(
+        Fp32Silu().eval(), (inputs,), opset_version=23, input_names=["input"], dynamo=True
+    ).model_proto
+    result = ReferenceEvaluator(model).run(None, {"input": inputs.float().numpy().astype(ml_dtypes.bfloat16)})[0]
+    torch.testing.assert_close(
+        torch.from_numpy(result.astype("float32")), torch.nn.functional.silu(inputs).float(), rtol=0, atol=0
+    )
+
+
+@torch.no_grad()
+def test_dev_projection_exports_without_transposing_weights():
+    source = torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+    projection = FlatLinear(source).eval()
+    inputs = torch.randn((1, 16, 8), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(7))
+    torch.testing.assert_close(projection(inputs), source(inputs), rtol=0, atol=0)
+
+    graph = torch.onnx.export(projection, (inputs,), opset_version=23, dynamo=True).model_proto.graph
+    (gemm,) = [node for node in graph.node if node.op_type == "Gemm"]
+    weights = next(tensor for tensor in graph.initializer if tensor.name == gemm.input[1])
+    assert tuple(weights.dims) == (4, 8)
+    assert next(attr.i for attr in gemm.attribute if attr.name == "transB") == 1
 
 
 def test_exported_vae_uses_mixed_precision():

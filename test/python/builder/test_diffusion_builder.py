@@ -19,6 +19,8 @@ from models.builders.base import Model
 from models.builders.sd15_safety import Sd15SafetyCheckerModel
 from models.diffusion import Sd15UpdateModel, load_sd15_component
 from models.flux2_klein import (
+    DEV_REVISION,
+    PROMPT_TEMPLATE,
     KleinEulerModel,
     validate_export_manifest,
     validate_pinned_checkpoint,
@@ -47,8 +49,8 @@ def test_klein_checkpoint_rejects_unsharded_weight_override(tmp_path, width, ove
     assert str(error.value).startswith(f"Unexpected checkpoint entry: {override}.")
 
 
-@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data"])
-def test_klein_export_manifest_rejects_mixed_exports(tmp_path, replacement):
+@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", PROMPT_TEMPLATE])
+def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     def save(role, value):
         source = Model(graph_name=role, graph_opset=23)
         source.make_initializer(np.full(1024, value, dtype=np.float32), "weights")
@@ -58,6 +60,9 @@ def test_klein_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     for role in ("text_encoder", "denoiser", "vae_decoder"):
         save(role, 1)
     revision = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
+    if replacement == PROMPT_TEMPLATE:
+        revision = DEV_REVISION
+        (tmp_path / PROMPT_TEMPLATE).write_text("<s>[SYSTEM_PROMPT]Reference[/SYSTEM_PROMPT][INST]{prompt}[/INST]")
     write_export_manifest(tmp_path, revision)
     validate_export_manifest(tmp_path, revision)
     path = tmp_path / replacement
@@ -67,6 +72,8 @@ def test_klein_export_manifest_rejects_mixed_exports(tmp_path, replacement):
         graph = onnx.load(path, load_external_data=False)
         graph.doc_string = "replacement graph"
         onnx.save(graph, path)
+    elif replacement == PROMPT_TEMPLATE:
+        path.write_text("<s>[SYSTEM_PROMPT]Different[/SYSTEM_PROMPT][INST]{prompt}[/INST]")
     else:
         path.write_bytes(bytes(path.stat().st_size))
     with pytest.raises(ValueError, match="do not match the export manifest"):
