@@ -155,8 +155,8 @@ def test_optional_mtp_tensors_are_parsed_into_generic_modules():
 
 
 def test_modelopt_nvfp4_dequantization_stays_in_parser():
-    packed = torch.full((2, 8), 0x21, dtype=torch.uint8)
-    block_scale = torch.ones((2, 1), dtype=torch.float8_e4m3fn)
+    packed = torch.tensor([[0x21] * 8 + [0xAF] * 8, [0xCB] * 8 + [0x5E] * 8], dtype=torch.uint8)
+    block_scale = torch.tensor([[1.0, 2.0], [4.0, 0.5]]).to(torch.float8_e4m3fn)
     model = _make_model({})
 
     actual = model.dequantize_tensor(
@@ -166,8 +166,11 @@ def test_modelopt_nvfp4_dequantization_stays_in_parser():
         "mtp.fc.weight",
     )
 
-    expected_row = torch.tensor([0.25, 0.5] * 8, dtype=torch.bfloat16)
-    torch.testing.assert_close(actual, expected_row.repeat(2, 1), rtol=0, atol=0)
+    expected = torch.tensor(
+        [[0.25, 0.5] * 8 + [-6.0, -1.0] * 8, [-3.0, -4.0] * 8 + [-1.0, 0.75] * 8],
+        dtype=torch.bfloat16,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_modelopt_mtp_layer_preserves_native_quantized_modules():
