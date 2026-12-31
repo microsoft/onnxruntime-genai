@@ -88,6 +88,163 @@ def _rows(directory, model, name, dtype):
     return data.reshape(tensor.dims[0], -1)
 
 
+def test_split_projections_become_one_projection_per_part(tool, tmp_path):
+    # [query | gate per head | key]: the first Split separates the key, the second one the interleaved heads.
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 40, 4)
+    package.ints("sizes", [32, 8])
+    package.node("Split", ["merged", "sizes"], ["query_gate", "key"], axis=-1)
+    package.ints("heads", [0, 0, 2, 16])
+    package.node("Reshape", ["query_gate", "heads"], ["grid"])
+    package.ints("halves", [8, 8])
+    package.node("Split", ["grid", "halves"], ["query_grid", "gate_grid"], axis=-1)
+    package.ints("flat", [0, 0, 16])
+    package.node("Reshape", ["query_grid", "flat"], ["query"])
+    package.node("Reshape", ["gate_grid", "flat"], ["gate"])
+    model = package.model([helper.make_tensor_value_info("x", BF16, [1, 2, HIDDEN])], ["query", "gate", "key"])
+    weight, scales = _rows(tmp_path, model, "merged.w", np.uint8), _rows(tmp_path, model, "merged.s", np.uint16)
+
+    weights = tool._Weights(tmp_path)
+    counts = []
+    while count := tool.separate_split_projections(model, weights):
+        counts.append(count)
+    weights.save(model.graph, tmp_path, "new.data")
+
+    assert counts == [1, 1]
+    nodes = {n.output[0]: n for n in model.graph.node}
+    assert set(nodes) == {"query", "gate", "key"}
+    columns = {"query": [*range(8), *range(16, 24)], "gate": [*range(8, 16), *range(24, 32)], "key": [*range(32, 40)]}
+    for name, chosen in columns.items():
+        node = nodes[name]
+        assert node.op_type == "MatMulNBits" and node.input[0] == "x"
+        assert {a.name: a.i for a in node.attribute}["N"] == len(chosen)
+        # Four columns are packed together, so a part takes whole groups of the packed weight.
+        groups = [c // 4 for c in chosen[::4]]
+        got = _rows(tmp_path, model, node.input[1], np.uint8).reshape(len(groups), -1)
+        np.testing.assert_array_equal(got, weight.reshape(10, -1)[groups])
+        np.testing.assert_array_equal(_rows(tmp_path, model, node.input[2], np.uint16), scales[chosen])
+    assert {t.name for t in model.graph.initializer} == {i for n in model.graph.node for i in n.input[1:]}
+
+
+def test_a_projection_with_another_consumer_stays_merged(tool, tmp_path):
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 16, 4)
+    package.ints("sizes", [8, 8])
+    package.node("Split", ["merged", "sizes"], ["a", "b"], axis=-1)
+    package.node("Identity", ["merged"], ["c"])
+    model = package.model(["x"], ["a", "b", "c"])
+    assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Split", "Identity"]
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_split_on_non_feature_axis_is_not_separated(tool, tmp_path, axis):
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 16, 4)
+    package.ints("sizes", [8, 8])
+    package.node("Split", ["merged", "sizes"], ["a", "b"], axis=axis)
+    model = package.model(
+        [helper.make_tensor_value_info("x", BF16, [1, 16, HIDDEN])],
+        ["a", "b"],
+    )
+    model.graph.value_info.append(helper.make_tensor_value_info("merged", BF16, [1, 16, 16]))
+    assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Split"]
+
+
+@pytest.mark.parametrize(
+    ("lead_shape", "tail_shape"),
+    [
+        ([-1, 2, 16], [0, 0, 16]),  # leading Reshape flattens batch and sequence
+        ([0, 0, 2, 16], [-1, 16]),  # trailing Reshape flattens batch and sequence
+        ([0, 0, 2, 16], [0, 0, 2, 8]),  # trailing Reshape keeps 4D instead of flattening heads
+        ([0, 0, 2, 16], [0, 0, 32]),  # trailing Reshape has unexpected feature width
+    ],
+)
+def test_split_behind_unexpected_reshape_is_not_separated(tool, tmp_path, lead_shape, tail_shape):
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 32, 4)
+    package.ints("heads", lead_shape)
+    package.node("Reshape", ["merged", "heads"], ["grid"])
+    package.ints("halves", [8, 8])
+    package.node("Split", ["grid", "halves"], ["a_grid", "b_grid"], axis=-1)
+    package.ints("flat", tail_shape)
+    package.node("Reshape", ["a_grid", "flat"], ["a"])
+    package.node("Reshape", ["b_grid", "flat"], ["b"])
+    model = package.model(["x"], ["a", "b"])
+    assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Reshape", "Split", "Reshape", "Reshape"]
+
+
+@pytest.mark.parametrize(
+    ("x_shape", "merged_shape"),
+    [
+        ([1, 2, 1, HIDDEN], [1, 2, 1, 16]),  # original output is rank 3 while projection output is rank 4
+        (None, None),  # projection rank cannot be established
+        ([1, 2, HIDDEN], [1, 2, 1, 16]),  # input and output ranks disagree
+    ],
+)
+def test_split_behind_rank_changing_or_unknown_reshape_is_not_separated(tool, tmp_path, x_shape, merged_shape):
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 16, 4)
+    package.ints("heads", [0, 0, 2, 8])
+    package.node("Reshape", ["merged", "heads"], ["grid"])
+    package.ints("halves", [4, 4])
+    package.node("Split", ["grid", "halves"], ["a_grid", "b_grid"], axis=-1)
+    package.ints("flat", [0, 0, 8])
+    package.node("Reshape", ["a_grid", "flat"], ["a"])
+    package.node("Reshape", ["b_grid", "flat"], ["b"])
+    model = package.model([helper.make_tensor_value_info("x", BF16, x_shape)], ["a", "b"])
+    if merged_shape is not None:
+        model.graph.value_info.append(helper.make_tensor_value_info("merged", BF16, merged_shape))
+    assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Reshape", "Split", "Reshape", "Reshape"]
+
+
+def test_pooled_split_projection_is_not_separated_and_updates_pool(tool, tmp_path):
+    model = _package_for_requantization(tmp_path)
+    merged_w = {e.key: e.value for e in model.graph.initializer[0].external_data}
+    pool = tmp_path / "weights_pool.txt"
+    pool_text = (
+        f"pools 1\npool 0 2 {merged_w['offset']} {merged_w['length']} 3 40 2 64 weights.data\nsession target merged 0\n"
+    )
+    pool.write_text(pool_text)
+    weights = tool._Weights(tmp_path)
+    assert tool.requantize_dense_projections(model, weights, _quantizer([]), 4) == 2
+    pooled_names = tool._pooled_weight_names(model.graph, weights, [pool], tmp_path)
+    assert "merged_proj.0.weight_t.qweight" in pooled_names
+    skipped = set()
+    assert tool.separate_split_projections(model, weights, pooled_names, skipped) == 0
+    assert skipped == {"merged_proj.0.out"}
+    weights.save(model.graph, tmp_path, "fused_target.data")
+    weights.update_pool(model.graph, pool, tmp_path)
+    updated = next(t for t in model.graph.initializer if t.name == "merged_proj.0.weight_t.qweight")
+    ext = {e.key: e.value for e in updated.external_data}
+    assert pool.read_text(encoding="utf-8").splitlines()[1] == (
+        f"pool 0 2 {ext['offset']} {ext['length']} 3 32 2 16 fused_target.data"
+    )
+
+    # Removing a replaced pooled weight directly reports a descriptive ValueError instead of KeyError.
+    pool.write_text(pool_text)
+    kept = [t for t in model.graph.initializer if t.name != "merged_proj.0.weight_t.qweight"]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept)
+    with pytest.raises(ValueError, match="'merged_proj.0.weight_t.qweight' is no longer present in the graph"):
+        weights.update_pool(model.graph, pool, tmp_path)
+
+
+def test_requantize_does_not_drop_columns_for_non_feature_split(tool, tmp_path):
+    model = _package_for_requantization(tmp_path)
+    split = next(n for n in model.graph.node if n.op_type == "Split")
+    tool._set_int(split, "axis", 1)
+    model.graph.value_info.append(helper.make_tensor_value_info("merged_proj.0.out", BF16, [1, 40, 40]))
+    weights = tool._Weights(tmp_path)
+    assert tool.requantize_dense_projections(model, weights, _quantizer([]), 4) == 2
+    assert list(split.output) == ["qkv", "z", "b", "a"]
+    merged = next(n for n in model.graph.node if n.output[0] == "merged_proj.0.out")
+    assert {a.name: a.i for a in merged.attribute}["N"] == 40
+
+
 @pytest.mark.parametrize(("bits", "quant_type"), [(8, "nvfp4"), (4, "nvfp4"), (8, "")])
 def test_shared_expert_moves_into_qmoe(tool, tmp_path, bits, quant_type):
     package = _Package(tmp_path)
@@ -103,6 +260,138 @@ def test_shared_expert_moves_into_qmoe(tool, tmp_path, bits, quant_type):
         assert node.op_type == "QMoE" and list(node.output) == ["y"] and len(node.input) == 25
         assert list(node.input[21:]) == ["activation", "shared.w", "shared.s", "gate_weight"]
         assert tool.fuse_shared_experts(model) == 0
+
+
+def _quantizer(calls, wrong_checkpoint=False):
+    """Stands in for the quantizer of build_package.py: every column of a weight has its own bytes."""
+
+    def quantize(names, bits, search_scales):
+        calls.append((tuple(names), bits, search_scales))
+        columns = 16 if names == ["lm_head.weight"] else 40
+        rng = np.random.default_rng(bits + 100 * wrong_checkpoint)
+        blocks = rng.integers(0, 256, (columns, HIDDEN // 32, 4 * bits), dtype=np.uint8)
+        return blocks, rng.integers(0, 65536, (columns, HIDDEN // 32), dtype=np.uint16)
+
+    return quantize
+
+
+def _package_for_requantization(tmp_path):
+    package = _Package(tmp_path)
+    quantize = _quantizer([])
+    for name, source, columns in (("merged_proj.0", "x", 40), ("lm_head", "y", 16)):
+        blocks, scales = quantize(["lm_head.weight"] if columns == 16 else ["in_proj"], 8, False)
+        package.external(f"{name}.weight_t.qweight", blocks, TensorProto.UINT8)
+        package.external(f"{name}.weight_t.scales", scales, BF16)
+        weights = [f"{name}.weight_t.qweight", f"{name}.weight_t.scales"]
+        attributes = {"K": HIDDEN, "N": columns, "bits": 8, "block_size": 32, "weight_prepacked": 1}
+        package.node("MatMulNBits", [source, *weights], [f"{name}.out"], **attributes)
+    # The recurrence's own gate projection made the last two parts unused.
+    package.ints("sizes", [24, 8, 4, 4])
+    package.node("Split", ["merged_proj.0.out", "sizes"], ["qkv", "z", "b", "a"], axis=-1)
+    return package.model(["x", "y"], ["qkv", "z", "lm_head.out"])
+
+
+def test_dense_projections_become_int4_without_unused_columns(tool, tmp_path):
+    model, calls = _package_for_requantization(tmp_path), []
+    head = {e.key: e.value for e in model.graph.initializer[2].external_data}
+    pool = tmp_path / "weights_pool.txt"
+    pool.write_text(f"pools 1\npool 0 2 {head['offset']} {head['length']} 3 16 2 32 weights.data\nsession target h 0\n")
+    weights = tool._Weights(tmp_path)
+    assert tool.requantize_dense_projections(model, weights, _quantizer(calls), 4) == 2
+    weights.save(model.graph, tmp_path, "new.data")
+    weights.update_pool(model.graph, pool)
+
+    inputs = tuple(
+        f"model.language_model.layers.0.linear_attn.in_proj_{part}.weight" for part in ("qkv", "z", "b", "a")
+    )
+    # INT8 first, to compare with the package.
+    assert calls == [
+        (inputs, 8, False),
+        (inputs, 4, True),
+        (("lm_head.weight",), 8, False),
+        (("lm_head.weight",), 4, True),
+    ]
+    nodes = {n.output[0]: n for n in model.graph.node}
+    split = nodes["qkv"]
+    assert list(split.output) == ["qkv", "z"]
+    assert tool._Index(model.graph).ints(split.input[1]) == [24, 8]
+    for name, columns, source in (("merged_proj.0", 32, "in_proj"), ("lm_head", 16, "lm_head.weight")):
+        attributes = {a.name: a.i for a in nodes[f"{name}.out"].attribute}
+        assert (attributes["bits"], attributes["N"]) == (4, columns)
+        blocks, scales = _quantizer([])([source], 4, True)
+        got = _rows(tmp_path, model, f"{name}.weight_t.qweight", np.uint8)
+        np.testing.assert_array_equal(got, blocks[:columns].reshape(columns, -1))
+        np.testing.assert_array_equal(_rows(tmp_path, model, f"{name}.weight_t.scales", np.uint16), scales[:columns])
+    new = next(t for t in model.graph.initializer if t.name == "lm_head.weight_t.qweight")
+    new = {e.key: e.value for e in new.external_data}
+    assert pool.read_text().splitlines()[1] == f"pool 0 2 {new['offset']} {new['length']} 3 16 2 16 new.data"
+
+
+def test_nested_decoder_updates_package_relative_pool_paths_and_reloads(tool, tmp_path):
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    model = _package_for_requantization(target_dir)
+    target_path = target_dir / "decoder.onnx"
+    onnx.save(model, target_path)
+    head = {e.key: e.value for e in model.graph.initializer[2].external_data}
+    pool = tmp_path / "weights_pool.txt"
+    pool.write_text(
+        f"pools 1\npool 0 2 {head['offset']} {head['length']} 3 16 2 32 target/weights.data\nsession target h 0\n"
+    )
+
+    weights = tool._Weights(target_dir)
+    assert tool.requantize_dense_projections(model, weights, _quantizer([]), 4) == 2
+    weights.save(model.graph, target_dir, "fused_target.data")
+    tool._replace_model(model, target_path)
+    weights.update_pool(model.graph, pool, tmp_path)
+
+    new = next(t for t in model.graph.initializer if t.name == "lm_head.weight_t.qweight")
+    new_ext = {e.key: e.value for e in new.external_data}
+    pool_line = pool.read_text(encoding="utf-8").splitlines()[1]
+    assert pool_line == f"pool 0 2 {new_ext['offset']} {new_ext['length']} 3 16 2 16 target/fused_target.data"
+
+    # Verify both the saved pool slice on disk and reloading the nested ONNX model with external data.
+    parts = pool_line.split()
+    pool_bytes = (tmp_path / parts[-1]).read_bytes()[int(parts[3]) : int(parts[3]) + int(parts[4])]
+    expected_blocks, _ = _quantizer([])(["lm_head.weight"], 4, True)
+    assert pool_bytes == np.ascontiguousarray(expected_blocks).tobytes()
+
+    reloaded = onnx.load(target_path, load_external_data=True)
+    reloaded_head = next(t for t in reloaded.graph.initializer if t.name == "lm_head.weight_t.qweight")
+    assert numpy_helper.to_array(reloaded_head).tobytes() == pool_bytes
+
+
+def test_weights_of_another_checkpoint_are_rejected(tool, tmp_path):
+    model = _package_for_requantization(tmp_path)
+    with pytest.raises(ValueError, match="not quantized from the weights of this checkpoint"):
+        tool.requantize_dense_projections(model, tool._Weights(tmp_path), _quantizer([], wrong_checkpoint=True), 4)
+
+
+@pytest.mark.parametrize(("attribute", "value"), [("bits", 4), ("weight_prepacked", 0)])
+def test_packages_without_int8_projections_are_rejected(tool, tmp_path, attribute, value):
+    # The LM head of a package with INT4 projections is INT8, so converting it alone would look like a success.
+    model = _package_for_requantization(tmp_path)
+    tool._set_int(model.graph.node[0], attribute, value)
+    with pytest.raises(ValueError, match="merged_proj.0.weight_t.qweight is not a prepacked INT8 weight"):
+        tool.requantize_dense_projections(model, tool._Weights(tmp_path), _quantizer([]), 4)
+
+
+def test_sensitive_projections_stay_int8(tool):
+    def sources(name):
+        return tool._dense_sources(name, 4)
+
+    assert sources("model.layers.7.self_attn.o_proj.weight_t") == [
+        "model.language_model.layers.7.self_attn.o_proj.weight"
+    ]
+    assert sources("model.layers.11.self_attn.o_proj.weight_t") is None
+    assert sources("model.layers.0.linear_attn.out_proj.weight_t") is None
+    assert sources("model.layers.0.mlp.shared_expert.down_proj") is None
+    assert sources("merged_proj.2.weight_t") is None
+    # Layers 0, 1, 2, 3 have the merged projections 0, 3, 5, 7; layer 3 is a sparse-attention layer.
+    assert sources("merged_proj.3.weight_t")[0] == "model.language_model.layers.1.linear_attn.in_proj_qkv.weight"
+    assert (
+        sources("merged_proj.7.weight_t")[0] == "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"
+    )
 
 
 @pytest.mark.parametrize(("data_type", "dtype"), [(BF16, np.uint16), (TensorProto.FLOAT, np.uint32)])
@@ -303,10 +592,20 @@ def test_configured_weight_pool_manifest_is_updated(tool, package):
     (path / "weights_pool.txt").unlink()
     custom = path / "shared" / "custom_pool.txt"
     custom.parent.mkdir(parents=True, exist_ok=True)
-    custom.write_text("session target head 5\nsession dflash2 head 5\nsession dflash2 cos 6\n")
+    custom.write_text(
+        "pools 1\n"
+        "pool 0 2 0 32 2 4 8 target/weights.data\n"
+        "session target head 5\n"
+        "session dflash2 head 5\n"
+        "session dflash2 cos 6\n"
+    )
     config["model"]["qwen4_graph"] = {"prefill": {"weights_pool": "shared/custom_pool.txt"}}
     tool.apply_fused_kernels(path, config)
-    assert custom.read_text() == "session target head 5\nsession dflash2 cos 6\n"
+    assert custom.read_text() == (
+        "pools 1\npool 0 2 0 16 2 2 8 target/fused_target.data\nsession target head 5\nsession dflash2 cos 6\n"
+    )
+    reloaded = onnx.load(path / "target/decoder.onnx", load_external_data=True)
+    assert numpy_helper.to_array(reloaded.graph.initializer[0]).tolist() == [[1] * 8] * 2
 
 
 @pytest.mark.parametrize(
