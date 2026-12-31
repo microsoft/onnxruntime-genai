@@ -523,5 +523,21 @@ TEST(EngineBackendFactoryTest, StaticMaxRequestLengthIsClampedToModelContextLeng
                std::runtime_error);
 }
 
+#if USE_CUDA
+TEST(CudaInitSessionOptionsTest, ForwardsTheDeviceAndTheGrowthOfTheArena) {
+  auto* device = GetDeviceInterface(DeviceType::CUDA);
+  if (!device) {
+    GTEST_SKIP() << "CUDA is not available";
+  }
+  const Config::ProviderOptions user_options{
+      "cuda", {{"device_id", "0"}, {"enable_cuda_graph", "1"}, {"max_power_of_two_extend_bytes", "134217728"}, {"arena_extend_strategy", "kNextPowerOfTwo"}}};
+  Config::ProviderOptions init_options{"cuda", {}};
+  device->ShapeInitSessionProviderOptions(init_options, &user_options);
+  const std::vector<std::pair<std::string, std::string>> expected{
+      {"device_id", "0"}, {"max_power_of_two_extend_bytes", "134217728"}, {"arena_extend_strategy", "kNextPowerOfTwo"}};
+  EXPECT_EQ(init_options.options, expected);
+}
+#endif
+
 }  // namespace
 }  // namespace Generators::test
