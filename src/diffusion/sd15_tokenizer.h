@@ -5,9 +5,7 @@
 
 #include <array>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <unordered_map>
 
 #include "filesystem.h"
 #include "models/preprocessing/genai_tokenizer.h"
@@ -23,7 +21,6 @@ struct Sd15Tokenizer {
   std::array<int64_t, 2 * kSequenceLength> Encode(std::string_view negative_prompt, std::string_view prompt) const;
 
  private:
-  std::unordered_map<std::string, std::string> html_entities_;
   Tokenizer tokenizer_;
 };
 
