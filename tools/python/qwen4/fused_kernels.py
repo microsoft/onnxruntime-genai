@@ -264,14 +264,9 @@ class _Weights:
     def update_pool(self, graph, path, package_root=None):
         """Points the pools of a weights_pool manifest whose weight was replaced to the saved one."""
         root = Path(package_root).resolve() if package_root is not None else Path(path).resolve().parent
-
-        def package_rel(base, location):
-            resolved = (base / location).resolve()
-            if not resolved.is_relative_to(root):
-                raise ValueError(f"weight path {location!r} escapes package root {root}")
-            return resolved.relative_to(root).as_posix()
-
-        replaced = {(package_rel(self.directory, loc), off): name for (loc, off), name in self.replaced.items()}
+        replaced = {
+            (_package_rel(self.directory, loc, root), off): name for (loc, off), name in self.replaced.items()
+        }
         tensors = {t.name: t for t in graph.initializer}
         lines = Path(path).read_text(encoding="utf-8").splitlines()
         for i, line in enumerate(lines):
@@ -279,12 +274,14 @@ class _Weights:
             parts = line.split()
             if not parts or parts[0] != "pool" or len(parts) < 8:
                 continue
-            name = replaced.get((package_rel(root, parts[-1]), int(parts[3])))
+            name = replaced.get((_package_rel(root, parts[-1], root), int(parts[3])))
             if name is not None:
-                tensor = tensors[name]
+                tensor = tensors.get(name)
+                if tensor is None:
+                    raise ValueError(f"pooled weight {name!r} is no longer present in the graph")
                 entries = {e.key: e.value for e in tensor.external_data}
                 dims = [str(d) for d in tensor.dims]
-                location = package_rel(self.directory, entries["location"])
+                location = _package_rel(self.directory, entries["location"], root)
                 parts[3:] = [entries["offset"], entries["length"], str(len(dims)), *dims, location]
                 lines[i] = " ".join(parts)
         write_text_replacing(path, "\n".join(lines) + "\n")
@@ -320,6 +317,40 @@ def _dense_sources(name, full_attention_interval):
     return [f"{prefix}.{layer}.self_attn.{part}.weight" for part in parts]
 
 
+def _package_rel(base, location, root):
+    resolved = (Path(base) / location).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"weight path {location!r} escapes package root {root}")
+    return resolved.relative_to(root).as_posix()
+
+
+def _pooled_weight_names(graph, weights, manifests, package_root):
+    """Returns graph initializer names referenced (originally or currently) by any pool manifest entry."""
+    root = Path(package_root).resolve()
+    locations = set()
+    for manifest in manifests:
+        if not manifest.is_file():
+            continue
+        for line in Path(manifest).read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if parts and parts[0] == "pool" and len(parts) >= 8:
+                locations.add((_package_rel(root, parts[-1], root), int(parts[3])))
+    if not locations:
+        return set()
+    names = {
+        name
+        for (loc, off), name in weights.replaced.items()
+        if (_package_rel(weights.directory, loc, root), off) in locations
+    }
+    for tensor in graph.initializer:
+        if tensor.data_location == TensorProto.EXTERNAL:
+            entries = {e.key: e.value for e in tensor.external_data}
+            loc = entries.get("location")
+            if loc and (_package_rel(weights.directory, loc, root), int(entries.get("offset", 0))) in locations:
+                names.add(tensor.name)
+    return names
+
+
 def _tensor_rank(graph, name):
     """Returns the tensor rank declared in the graph for `name`, or None if unknown."""
     for vi in (*graph.value_info, *graph.input, *graph.output):
@@ -328,6 +359,15 @@ def _tensor_rank(graph, name):
             if dims:
                 return len(dims)
     return None
+
+
+def _projection_rank(graph, source):
+    """Returns the established rank of a MatMulNBits output, or None if unknown or inconsistent."""
+    out_rank = _tensor_rank(graph, source.output[0])
+    in_rank = _tensor_rank(graph, source.input[0])
+    if out_rank is not None and in_rank is not None and out_rank != in_rank:
+        return None
+    return out_rank if out_rank is not None else in_rank
 
 
 def _is_last_axis(split, rank=None):
@@ -474,11 +514,11 @@ def shrink_draft_head(model, weights, tokens=DRAFT_HEAD_TOKENS, special_tokens=D
     return 1
 
 
-def separate_split_projections(model, weights):
+def separate_split_projections(model, weights, skip_weights=(), skipped=None):
     """Replaces a prepacked INT4 MatMulNBits whose output is only split by one MatMulNBits per part.
 
     The parts are consecutive columns, or a per-head interleaving behind a Reshape to [.., heads, width]. A part may be split
-    again, so call this until it returns 0.
+    again, so call this until it returns 0. Initializers in `skip_weights` (e.g. pooled weights) are left intact.
     """
     graph = model.graph
     index = _Index(graph)
@@ -501,7 +541,10 @@ def separate_split_projections(model, weights):
             ):
                 continue
             heads = shape[-2]
-        rank = len(shape) if shape is not None else _tensor_rank(graph, split.input[0])
+        source_rank = (
+            _projection_rank(graph, source) if source is not None and source.op_type == "MatMulNBits" else None
+        )
+        rank = len(shape) if shape is not None else (_tensor_rank(graph, split.input[0]) or source_rank)
         if (
             sizes is None
             or len(sizes) != len(split.output)
@@ -510,6 +553,8 @@ def separate_split_projections(model, weights):
             or source.op_type != "MatMulNBits"
             or len(source.input) != 3
         ):
+            continue
+        if reshape is not None and (source_rank is None or source_rank != len(shape) - 1):
             continue
         attributes = _attributes(source)
         columns = attributes["N"]
@@ -538,6 +583,10 @@ def separate_split_projections(model, weights):
                     break
             if not valid_consumers:
                 continue
+        if source.input[1] in skip_weights or source.input[2] in skip_weights:
+            if skipped is not None:
+                skipped.add(source.name or source.output[0])
+            continue
         weight, scales = (index.initializers[name] for name in source.input[1:3])
         # The SM80 layout packs four columns together; the scales are [columns, blocks].
         weight_rows = weights.rows(weight, np.uint8).reshape(columns // 4, -1)
@@ -855,16 +904,22 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
     if any(_has_nvfp4_experts(node) for node in model.graph.node):
         counts["shared experts"] = fuse_shared_experts(model)
     order_gate_projections(model)
+    skipped_pooled = set()
     if quantize is not None:
+        pooled_names = _pooled_weight_names(model.graph, weights, manifests, package)
         counts["separated projections"] = 0
-        while separated := separate_split_projections(model, weights):
+        while separated := separate_split_projections(model, weights, pooled_names, skipped_pooled):
             counts["separated projections"] += separated
 
     draft_weights = _Weights(drafter.parent)
     draft_model = onnx.load(drafter, load_external_data=False)
     counts["draft heads"] = shrink_draft_head(draft_model, draft_weights)
     counts["draft transitions"] = fuse_draft_transitions(draft_model, rows, weights=draft_weights)
-    if missing := [name for name, count in counts.items() if count == 0]:
+    if missing := [
+        name
+        for name, count in counts.items()
+        if count == 0 and not (name == "separated projections" and skipped_pooled)
+    ]:
         raise ValueError(f"the package has no {', '.join(missing)}; is it a Qwen4 package without fused kernels?")
 
     weights.save(model.graph, target.parent, "fused_target.data")

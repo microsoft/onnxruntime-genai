@@ -101,7 +101,7 @@ def test_split_projections_become_one_projection_per_part(tool, tmp_path):
     package.ints("flat", [0, 0, 16])
     package.node("Reshape", ["query_grid", "flat"], ["query"])
     package.node("Reshape", ["gate_grid", "flat"], ["gate"])
-    model = package.model(["x"], ["query", "gate", "key"])
+    model = package.model([helper.make_tensor_value_info("x", BF16, [1, 2, HIDDEN])], ["query", "gate", "key"])
     weight, scales = _rows(tmp_path, model, "merged.w", np.uint8), _rows(tmp_path, model, "merged.s", np.uint16)
 
     weights = tool._Weights(tmp_path)
@@ -174,6 +174,63 @@ def test_split_behind_unexpected_reshape_is_not_separated(tool, tmp_path, lead_s
     model = package.model(["x"], ["a", "b"])
     assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
     assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Reshape", "Split", "Reshape", "Reshape"]
+
+
+@pytest.mark.parametrize(
+    ("x_shape", "merged_shape"),
+    [
+        ([1, 2, 1, HIDDEN], [1, 2, 1, 16]),  # original output is rank 3 while projection output is rank 4
+        (None, None),  # projection rank cannot be established
+        ([1, 2, HIDDEN], [1, 2, 1, 16]),  # input and output ranks disagree
+    ],
+)
+def test_split_behind_rank_changing_or_unknown_reshape_is_not_separated(tool, tmp_path, x_shape, merged_shape):
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 16, 4)
+    package.ints("heads", [0, 0, 2, 8])
+    package.node("Reshape", ["merged", "heads"], ["grid"])
+    package.ints("halves", [4, 4])
+    package.node("Split", ["grid", "halves"], ["a_grid", "b_grid"], axis=-1)
+    package.ints("flat", [0, 0, 8])
+    package.node("Reshape", ["a_grid", "flat"], ["a"])
+    package.node("Reshape", ["b_grid", "flat"], ["b"])
+    model = package.model([helper.make_tensor_value_info("x", BF16, x_shape)], ["a", "b"])
+    if merged_shape is not None:
+        model.graph.value_info.append(helper.make_tensor_value_info("merged", BF16, merged_shape))
+    assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Reshape", "Split", "Reshape", "Reshape"]
+
+
+def test_pooled_split_projection_is_not_separated_and_updates_pool(tool, tmp_path):
+    model = _package_for_requantization(tmp_path)
+    merged_w = {e.key: e.value for e in model.graph.initializer[0].external_data}
+    pool = tmp_path / "weights_pool.txt"
+    pool_text = (
+        f"pools 1\npool 0 2 {merged_w['offset']} {merged_w['length']} 3 40 2 64 weights.data\nsession target merged 0\n"
+    )
+    pool.write_text(pool_text)
+    weights = tool._Weights(tmp_path)
+    assert tool.requantize_dense_projections(model, weights, _quantizer([]), 4) == 2
+    pooled_names = tool._pooled_weight_names(model.graph, weights, [pool], tmp_path)
+    assert "merged_proj.0.weight_t.qweight" in pooled_names
+    skipped = set()
+    assert tool.separate_split_projections(model, weights, pooled_names, skipped) == 0
+    assert skipped == {"merged_proj.0.out"}
+    weights.save(model.graph, tmp_path, "fused_target.data")
+    weights.update_pool(model.graph, pool, tmp_path)
+    updated = next(t for t in model.graph.initializer if t.name == "merged_proj.0.weight_t.qweight")
+    ext = {e.key: e.value for e in updated.external_data}
+    assert pool.read_text(encoding="utf-8").splitlines()[1] == (
+        f"pool 0 2 {ext['offset']} {ext['length']} 3 32 2 16 fused_target.data"
+    )
+
+    # Removing a replaced pooled weight directly reports a descriptive ValueError instead of KeyError.
+    pool.write_text(pool_text)
+    kept = [t for t in model.graph.initializer if t.name != "merged_proj.0.weight_t.qweight"]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept)
+    with pytest.raises(ValueError, match="'merged_proj.0.weight_t.qweight' is no longer present in the graph"):
+        weights.update_pool(model.graph, pool, tmp_path)
 
 
 def test_requantize_does_not_drop_columns_for_non_feature_split(tool, tmp_path):
