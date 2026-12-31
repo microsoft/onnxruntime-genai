@@ -48,8 +48,10 @@ Retain the remaining configuration fields and enable `enable_cuda_graph` on the 
 On CUDA, the embedding initially stays on CPU. Automatic GPU promotion is checked
 once at the end of Engine initialization, **after the target/auxiliary
 KV caches, drafter, and initial executor buffers have been allocated**.
-It uses actual free memory on the embedding device and requires at least **3 GiB**
-before loading the embedding table there. This also covers automatically sized
+It uses actual free memory on the embedding device and requires at least **3 GiB**,
+or the size of the embedding files plus 2.25 GiB if that is more, before loading the
+embedding table there: longer prompts and new step shapes still enlarge the workspaces
+afterwards. This also covers automatically sized
 cache pools without duplicating their sizing formulas. Automatic promotion stays
 on CPU when `device_memory_budget_bytes` is configured, because that budget
 does not reserve space for a GPU embedding table. The decision is shared

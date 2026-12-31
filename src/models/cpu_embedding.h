@@ -7,7 +7,9 @@
 
 namespace Generators {
 
-bool HasGpuEmbeddingHeadroom(size_t free_bytes, bool device_budgeted = false);
+// Whether the embedding table may move to the GPU when the Engine has allocated its caches and first buffers. Longer prompts
+// and new step shapes enlarge the workspaces later, so the table must leave room for that.
+bool HasGpuEmbeddingHeadroom(size_t free_bytes, bool device_budgeted = false, size_t table_bytes = 0);
 
 // One separate lookup session shared by the Engine target and its block drafter.
 // Callers own the output buffers, including their CUDA graph lifetimes.

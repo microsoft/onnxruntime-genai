@@ -13,9 +13,10 @@
 
 namespace Generators {
 
-bool HasGpuEmbeddingHeadroom(size_t free_bytes, bool device_budgeted) {
-  constexpr size_t kMinFreeBytes = size_t{3} * 1024 * 1024 * 1024;
-  return !device_budgeted && free_bytes >= kMinFreeBytes;
+bool HasGpuEmbeddingHeadroom(size_t free_bytes, bool device_budgeted, size_t table_bytes) {
+  constexpr size_t kGiB = size_t{1} << 30;
+  constexpr size_t kMinFreeBytes = 3 * kGiB, kWorkspaceBytes = 9 * kGiB / 4;
+  return !device_budgeted && free_bytes >= std::max(kMinFreeBytes, table_bytes + kWorkspaceBytes);
 }
 
 namespace {
@@ -25,6 +26,17 @@ std::optional<bool> ReadGpuEmbeddingOverride() {
   bool enabled = false;
   GetEnv("ORTGENAI_GPU_EMBEDDING", enabled);
   return enabled;
+}
+
+// The graph file and its external data, 0 if they cannot be read.
+size_t TableBytes(const Model& model) {
+  const fs::path graph = model.config_->config_path / fs::path(model.config_->model.embedding.filename);
+  size_t bytes = 0;
+  for (const fs::path& path : {graph, fs::path(graph.string() + ".data")}) {
+    std::ifstream file = path.open(std::ios::binary | std::ios::ate);
+    if (file.is_open()) bytes += static_cast<size_t>(file.tellg());
+  }
+  return bytes;
 }
 
 bool ShouldUseGpuEmbedding(Model& model) {
@@ -42,10 +54,11 @@ bool ShouldUseGpuEmbedding(Model& model) {
   }
   const bool budgeted = model.config_->engine.dynamic_batching &&
                         model.config_->engine.dynamic_batching->device_memory_budget_bytes.has_value();
-  const bool use_gpu = HasGpuEmbeddingHeadroom(free_bytes, budgeted);
+  const size_t table_bytes = TableBytes(model);
+  const bool use_gpu = HasGpuEmbeddingHeadroom(free_bytes, budgeted, table_bytes);
   if (g_log.enabled) {
-    Log("cpu_embedding", "Automatic placement after Engine cache allocation: device=%s, free_bytes=%zu, budgeted=%d",
-        use_gpu ? "CUDA" : "CPU", free_bytes, budgeted);
+    Log("cpu_embedding", "Automatic placement after Engine cache allocation: device=%s, free_bytes=%zu, table_bytes=%zu, budgeted=%d",
+        use_gpu ? "CUDA" : "CPU", free_bytes, table_bytes, budgeted);
   }
   return use_gpu;
 }
