@@ -82,6 +82,35 @@ def test_scales_favor_the_columns_with_large_inputs(tools):
     assert error(codes, scales) < 0.5 * error(plain_codes, plain_scales)
 
 
+def test_zero_statistics_fall_back_to_plain_rounding_and_invalid_matrices_name_projection(tools):
+    weight = _weight(32, 64)
+    zeros = torch.zeros((64, 64), dtype=torch.float32)
+    assert tools.rounding.feedback_factor(zeros, name="proj.zero") is None
+    plain = tools.pkg.fast_quant_prepack_batch(weight, bits=4, device="cpu", search_scales=True)
+    got = tools.pkg.fast_quant_prepack_batch(
+        weight,
+        bits=4,
+        device="cpu",
+        search_scales=True,
+        feedback=tools.rounding.feedback_factor(zeros, name="proj.zero"),
+    )
+    for expected, actual in zip(plain, got, strict=True):
+        assert torch.equal(actual, expected)
+
+    bad_matrices = {
+        "nan_proj": torch.tensor([[1.0, float("nan")], [float("nan"), 1.0]]),
+        "inf_proj": torch.tensor([[float("inf"), 0.0], [0.0, 1.0]]),
+        "neg_diag_proj": torch.tensor([[-1.0, 0.0], [0.0, 2.0]]),
+        "zero_diag_proj": torch.tensor([[0.0, 1.0], [1.0, 0.0]]),
+        "asym_proj": torch.tensor([[1.0, 2.0], [0.0, 1.0]]),
+        "indef_proj": torch.tensor([[1.0, 10.0], [10.0, 1.0]]),
+        "rect_proj": torch.ones((2, 3)),
+    }
+    for name, matrix in bad_matrices.items():
+        with pytest.raises(ValueError, match=name):
+            tools.rounding.feedback_factor(matrix, name=name)
+
+
 def test_statistics_belong_to_the_weights_they_were_collected_with(tools, tmp_path):
     blocks, scales = np.arange(64, dtype=np.uint8).reshape(4, 16), np.arange(8, dtype=np.uint16).reshape(4, 2)
     digest = tools.rounding.weight_digest(blocks, scales)
@@ -227,25 +256,124 @@ def test_the_session_finds_the_files_of_the_package(tools, tmp_path):
         register_custom_ops_library = lambda self, path: self.setdefault("libraries", []).append(path)  # noqa: E731
         add_session_config_entry = dict.__setitem__
 
-    ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=lambda model, options, providers: options)
-    (tmp_path / "ops.dll").touch()
-    target, root = tmp_path / "decoder" / "model.onnx", str(tmp_path / "decoder")
-    options = {"custom_ops_library": "ops.dll", "session.moe.offload.mode": "required", "ep.cuda.x": 1}
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=Options,
+        GraphOptimizationLevel=types.SimpleNamespace(ORT_DISABLE_ALL=0),
+        InferenceSession=lambda model, options=None, sess_options=None, providers=None: options or sess_options,
+    )
+    pkg = tmp_path / "pkg"
+    (pkg / "decoder").mkdir(parents=True)
+    (pkg / "ops.dll").touch()
+    (pkg / "expert-profile.bin").write_bytes(b"STRP")
+    extra_dir = tmp_path / "extra_ops"
+    extra_dir.mkdir()
+    (extra_dir / "ext.dll").touch()
+    outside = tmp_path / "outside.dll"
+    outside.touch()
 
-    def session(options):
-        return dict(tools.calibrate.create_session(ort, tmp_path, target, onnx.ModelProto(), options, "cuda"))
+    target = pkg / "decoder" / "model.onnx"
+    decoder_dir = str(pkg / "decoder")
+    options = {
+        "custom_ops_library": "ops.dll",
+        "session.moe.offload.mode": "required",
+        "session.moe.offload.popularity_file": "expert-profile.bin",
+        "ep.cuda.x": 1,
+    }
 
-    folder = {"session.model_external_initializers_file_folder_path": root}
+    def session(opts, **kwargs):
+        return dict(tools.calibrate.create_session(fake_ort, pkg, target, onnx.ModelProto(), opts, "cuda", **kwargs))
+
+    folder = {"session.model_external_initializers_file_folder_path": decoder_dir}
     assert session({}) == folder
-    assert session(options) == {
+
+    # Offload files resolve from package root while ONNX weights stay relative to the nested decoder folder.
+    offload_only = {k: v for k, v in options.items() if k != "custom_ops_library"}
+    assert session(offload_only) == {
         **folder,
-        "libraries": [str((tmp_path / "ops.dll").resolve())],
         "ep.cuda.x": "1",
         "session.moe.offload.mode": "required",
-        "session.moe.offload.source_root": root,
+        "session.moe.offload.source_root": str(pkg),
+        "session.moe.offload.popularity_file": str((pkg / "expert-profile.bin").resolve()),
     }
-    with pytest.raises(FileNotFoundError, match="decoder custom-op library not found"):
-        session({"custom_ops_libraries": ["missing.dll"]})
+
+    # Package metadata alone cannot load a custom-op library without explicit permission.
+    with pytest.raises(PermissionError, match="not loaded from package metadata alone"):
+        session(options)
+
+    # With --trust-custom-ops, libraries inside the package directory are allowed.
+    assert session(options, allow_custom_ops=True) == {
+        **folder,
+        "libraries": [str((pkg / "ops.dll").resolve())],
+        "ep.cuda.x": "1",
+        "session.moe.offload.mode": "required",
+        "session.moe.offload.source_root": str(pkg),
+        "session.moe.offload.popularity_file": str((pkg / "expert-profile.bin").resolve()),
+    }
+
+    # Traversal, absolute paths outside allowed dirs, and missing files are rejected (all checked before registration).
+    with pytest.raises(ValueError, match="path traversal"):
+        session({"custom_ops_libraries": ["ops.dll", "../outside.dll"]}, allow_custom_ops=True)
+    with pytest.raises(ValueError, match="not within an allowed directory"):
+        session({"custom_ops_library": str(outside)}, allow_custom_ops=True)
+    with pytest.raises(FileNotFoundError, match="was not found in any allowed directory"):
+        session({"custom_ops_libraries": ["missing.dll"]}, allow_custom_ops=True)
+
+    # Extra trusted directories require explicit permission via trusted_dirs.
+    with pytest.raises(ValueError, match="not within an allowed directory"):
+        session({"custom_ops_library": str(extra_dir / "ext.dll")}, allow_custom_ops=True)
+    assert session({"custom_ops_library": "ext.dll"}, trusted_dirs=[extra_dir])["libraries"] == [
+        str((extra_dir / "ext.dll").resolve())
+    ]
+
+    # Symlinks inside the package pointing outside allowed directories are also rejected.
+    link = pkg / "escaped.dll"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        link = None
+    if link is not None:
+        with pytest.raises(ValueError, match="not within an allowed directory"):
+            session({"custom_ops_library": "escaped.dll"}, allow_custom_ops=True)
+
+    # The embedding session enforces the exact same permission and trusted-path checks.
+    (pkg / "embed.onnx").touch()
+    (pkg / "genai_config.json").write_text(
+        json.dumps(
+            {
+                "model": {
+                    "embedding": {
+                        "filename": "embed.onnx",
+                        "session_options": {"custom_ops_library": "ops.dll"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(PermissionError, match="embedding session configures custom-op libraries"):
+        tools.calibrate.create_embedding_session(fake_ort, pkg, allow_custom_ops=False)
+    embed_opts, _, _ = tools.calibrate.create_embedding_session(fake_ort, pkg, allow_custom_ops=True)
+    assert embed_opts["libraries"] == [str((pkg / "ops.dll").resolve())]
+
+    (pkg / "genai_config.json").write_text(
+        json.dumps(
+            {
+                "model": {
+                    "embedding": {
+                        "filename": "embed.onnx",
+                        "session_options": {"custom_ops_library": str(extra_dir / "ext.dll")},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="not within an allowed directory"):
+        tools.calibrate.create_embedding_session(fake_ort, pkg, allow_custom_ops=True)
+    embed_extra, _, _ = tools.calibrate.create_embedding_session(
+        fake_ort, pkg, allow_custom_ops=False, trusted_dirs=[extra_dir]
+    )
+    assert embed_extra["libraries"] == [str((extra_dir / "ext.dll").resolve())]
 
 
 def _decode_fp8(codes):

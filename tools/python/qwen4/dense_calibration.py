@@ -14,6 +14,7 @@ import hashlib
 import json
 import zipfile
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 import torch
@@ -49,6 +50,15 @@ class InputMoments:
         if info.get("format") != _FORMAT:
             raise ValueError(f"{self.path} is not a statistics file of calibrate_qwen4_dense.py")
         self._digests = info["weights"]
+
+    def close(self) -> None:
+        self._file.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def matrix(self, name: str, blocks: np.ndarray, scales: np.ndarray) -> np.ndarray:
         """The matrix of the weight `name`, whose INT8 contents are `blocks` and `scales`."""
@@ -87,15 +97,33 @@ def best_scales(
     return best[1], best[2]
 
 
-def feedback_factor(moments: torch.Tensor, damping: float = 0.01) -> torch.Tensor:
-    """The upper Cholesky factor U of H^-1. Row j holds the proportions in which later columns compensate an error of column j.
+def feedback_factor(moments: torch.Tensor, damping: float = 0.01, *, name: str | None = None) -> torch.Tensor | None:
+    """The upper Cholesky factor U of H^-1, or None when `moments` is all zeros (fall back to plain rounding).
 
+    Row j holds the proportions in which later columns compensate an error of column j.
     `damping` times the mean of the diagonal is added to it: some inputs are almost linear combinations of others.
     """
+    label = f" for {name}" if name else ""
+    if moments.ndim != 2 or moments.shape[0] != moments.shape[1] or moments.shape[0] == 0:
+        raise ValueError(
+            f"invalid calibration matrix{label}: expected non-empty square 2D tensor, got {tuple(moments.shape)}"
+        )
     matrix = moments.double().clone()
-    matrix.diagonal().add_(damping * matrix.diagonal().mean())
-    inverse = torch.cholesky_inverse(torch.linalg.cholesky(matrix))
-    return torch.linalg.cholesky(inverse, upper=True).float()
+    if not torch.isfinite(matrix).all():
+        raise ValueError(f"invalid calibration matrix{label}: contains non-finite values")
+    if torch.count_nonzero(matrix).item() == 0:
+        return None
+    diag = matrix.diagonal()
+    if (diag < 0).any() or diag.mean().item() <= 0:
+        raise ValueError(f"invalid calibration matrix{label}: diagonal must be non-negative with positive mean")
+    if not torch.allclose(matrix, matrix.T, rtol=1e-4, atol=1e-5 * float(matrix.abs().max())):
+        raise ValueError(f"invalid calibration matrix{label}: matrix is not symmetric")
+    matrix.diagonal().add_(damping * diag.mean())
+    try:
+        inverse = torch.cholesky_inverse(torch.linalg.cholesky(matrix))
+        return torch.linalg.cholesky(inverse, upper=True).float()
+    except torch.linalg.LinAlgError as exc:
+        raise ValueError(f"invalid calibration matrix{label}: Cholesky factorization failed ({exc})") from exc
 
 
 @torch.no_grad()

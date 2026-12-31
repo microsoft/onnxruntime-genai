@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -148,15 +148,40 @@ def decoder_config(config: dict, profile: str | None) -> dict:
     return {**decoder, **overlay, "session_options": options}
 
 
-def create_session(ort, package: Path, target: Path, model: onnx.ModelProto, options: dict, device: str):
+def create_session(
+    ort,
+    package: Path,
+    target: Path,
+    model: onnx.ModelProto,
+    options: dict,
+    device: str,
+    *,
+    allow_custom_ops: bool = False,
+    ep_dirs: Iterable[Path] = (),
+    trusted_dirs: Iterable[Path] = (),
+):
     """A session for `model`, which was cut from the graph `target` of the package."""
     session_options = ort.SessionOptions()
-    for library in custom_ops_paths(package, options, "decoder"):
+    for library in custom_ops_paths(
+        package,
+        options,
+        "decoder",
+        allow_custom_ops=allow_custom_ops,
+        ep_dirs=ep_dirs,
+        trusted_dirs=trusted_dirs,
+    ):
         session_options.register_custom_ops_library(str(library))
     entries = {key: str(value) for key, value in options.items() if "." in key}
     entries["session.model_external_initializers_file_folder_path"] = str(target.parent)
     if "session.moe.offload.mode" in entries:
-        entries.setdefault("session.moe.offload.source_root", str(target.parent))
+        source_root = entries.get("session.moe.offload.source_root", "").strip()
+        if not source_root:
+            entries["session.moe.offload.source_root"] = str(package)
+        elif not Path(source_root).is_absolute():
+            entries["session.moe.offload.source_root"] = str((package / source_root).resolve())
+    popularity = entries.get("session.moe.offload.popularity_file", "").strip()
+    if popularity and not Path(popularity).is_absolute():
+        entries["session.moe.offload.popularity_file"] = str((package / popularity).resolve())
     for key, value in entries.items():
         session_options.add_session_config_entry(key, value)
     cuda = ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})
@@ -254,6 +279,9 @@ def calibrate_package(
     profile: str | None = None,
     provider: Path | None = None,
     device: str = "cuda",
+    *,
+    trust_custom_ops: bool = False,
+    trusted_custom_ops_dirs: Iterable[Path] = (),
 ) -> None:
     import onnxruntime as ort  # noqa: PLC0415
     from transformers import AutoTokenizer  # noqa: PLC0415
@@ -281,12 +309,29 @@ def calibrate_package(
     capture_graph(model, list(widths))
     ngrams = NgramTable(package / config["model"]["qwen4_graph"]["ple_table"])
     lookups = {i.name: ngrams.embeddings for i in model.graph.input if i.name.startswith("ple_embeddings.")}
+    ep_dirs = (provider.resolve().parent,) if provider is not None else ()
     if any(i.name == "inputs_embeds" for i in model.graph.input):
-        embedding = create_embedding_session(ort, package)
+        embedding = create_embedding_session(
+            ort,
+            package,
+            allow_custom_ops=trust_custom_ops,
+            ep_dirs=ep_dirs,
+            trusted_dirs=trusted_custom_ops_dirs,
+        )
         lookups["inputs_embeds"] = lambda tokens: run_embeddings(ort, *embedding, tokens[None], device)
     if provider is not None:
         ort.register_execution_provider_library("CUDAExecutionProvider", str(provider))
-    session = create_session(ort, package, target, model, decoder.get("session_options", {}), device)
+    session = create_session(
+        ort,
+        package,
+        target,
+        model,
+        decoder.get("session_options", {}),
+        device,
+        allow_custom_ops=trust_custom_ops,
+        ep_dirs=ep_dirs,
+        trusted_dirs=trusted_custom_ops_dirs,
+    )
     moments = collect_moments(session, widths, sequences, lookups, device)
     out.parent.mkdir(parents=True, exist_ok=True)
     save_moments(out, {name: moments[source] for name, source in sources.items()}, digests, count)
@@ -310,12 +355,34 @@ def main() -> None:
         default=os.environ.get("QWEN_PROVIDER"),
         help="plugin CUDA execution provider library (default: $QWEN_PROVIDER, else that of the onnxruntime package)",
     )
+    parser.add_argument(
+        "--trust-custom-ops",
+        action="store_true",
+        help="allow loading custom-op libraries configured in genai_config.json from the package folder, --provider "
+        "directory, or current working directory",
+    )
+    parser.add_argument(
+        "--allow-custom-ops-dir",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="extra trusted directory from which custom-op libraries configured in genai_config.json may be loaded "
+        "(repeatable)",
+    )
     args = parser.parse_args()
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
     try:
         calibrate_package(
-            args.package.resolve(), args.texts, args.out, args.max_tokens, args.runtime_profile, args.provider
+            args.package.resolve(),
+            args.texts,
+            args.out,
+            args.max_tokens,
+            args.runtime_profile,
+            args.provider,
+            trust_custom_ops=args.trust_custom_ops,
+            trusted_custom_ops_dirs=args.allow_custom_ops_dir,
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

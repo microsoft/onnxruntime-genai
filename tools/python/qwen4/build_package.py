@@ -4618,7 +4618,10 @@ def _checkpoint_quantizer(hf_dir: Path, batch_rows: int = 8192) -> Callable:
         if moments is not None:
             if moments.shape != (weight.shape[1], weight.shape[1]):
                 raise ValueError(f"the statistics for {names[0]} have shape {moments.shape}")
-            feedback = feedback_factor(torch.from_numpy(moments).to("cuda" if torch.cuda.is_available() else "cpu"))
+            feedback = feedback_factor(
+                torch.from_numpy(moments).to("cuda" if torch.cuda.is_available() else "cpu"),
+                name=names[0],
+            )
         batches = [
             fast_quant_prepack_batch(rows, bits=bits, search_scales=search_scales, feedback=feedback)
             for rows in weight.split(batch_rows)
@@ -4893,58 +4896,62 @@ def export_clean_package(
             raise ValueError(f"package asset {rel!r} would be written outside {out_resolved}")
     src_stats = {rel: (src_p.stat().st_size, src_p.stat().st_mtime_ns) for rel, src_p in src_files.items()}
 
-    with ExitStack() as cleanup:
-        staging_dir = _stage_package_output(out_resolved, cleanup)
-        staging_dir.mkdir()
-        for rel in sorted(copied_text_rel_paths):
-            dst_p = staging_dir / rel
-            dst_p.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_files[rel], dst_p)
+    try:
+        with ExitStack() as cleanup:
+            staging_dir = _stage_package_output(out_resolved, cleanup)
+            staging_dir.mkdir()
+            for rel in sorted(copied_text_rel_paths):
+                dst_p = staging_dir / rel
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_files[rel], dst_p)
 
-        for rel in sorted(linked_rel_paths):
-            link_file(src_files[rel], staging_dir / rel, copy=copy)
+            for rel in sorted(linked_rel_paths):
+                link_file(src_files[rel], staging_dir / rel, copy=copy)
 
-        if fused_kernels:
-            quantize = _checkpoint_quantizer(int4_dense_hf_dir) if int4_dense_hf_dir is not None else None
-            fused = apply_fused_kernels(staging_dir, config, quantize, arch.full_attention_interval, moments)
-            # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
-            if "engine" in src_cfg:
-                config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
-            # The runtime rejects a package in which the eligibilities of two profiles overlap.
-            conflicts = [
-                current["id"]
-                for current in config["runtime_profiles"]
-                if current["id"] == SINGLE_REQUEST_PROFILE["id"]
-                or _profile_eligibilities_intersect(current["eligibility"], SINGLE_REQUEST_PROFILE["eligibility"])
-            ]
-            if not conflicts:
-                config["runtime_profiles"].append(json.loads(json.dumps(SINGLE_REQUEST_PROFILE)))
-            elif conflicts != [SINGLE_REQUEST_PROFILE["id"]]:
-                print(
-                    f"Not adding runtime profile {SINGLE_REQUEST_PROFILE['id']!r}: its eligibility overlaps "
-                    f"{', '.join(repr(c) for c in conflicts)}",
-                    flush=True,
-                )
-            print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
+            if fused_kernels:
+                quantize = _checkpoint_quantizer(int4_dense_hf_dir) if int4_dense_hf_dir is not None else None
+                fused = apply_fused_kernels(staging_dir, config, quantize, arch.full_attention_interval, moments)
+                # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
+                if "engine" in src_cfg:
+                    config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
+                # The runtime rejects a package in which the eligibilities of two profiles overlap.
+                conflicts = [
+                    current["id"]
+                    for current in config["runtime_profiles"]
+                    if current["id"] == SINGLE_REQUEST_PROFILE["id"]
+                    or _profile_eligibilities_intersect(current["eligibility"], SINGLE_REQUEST_PROFILE["eligibility"])
+                ]
+                if not conflicts:
+                    config["runtime_profiles"].append(json.loads(json.dumps(SINGLE_REQUEST_PROFILE)))
+                elif conflicts != [SINGLE_REQUEST_PROFILE["id"]]:
+                    print(
+                        f"Not adding runtime profile {SINGLE_REQUEST_PROFILE['id']!r}: its eligibility overlaps "
+                        f"{', '.join(repr(c) for c in conflicts)}",
+                        flush=True,
+                    )
+                print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
 
-        (staging_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-        apply_external_data_layout(
-            staging_dir,
-            external_data_layout=external_data_layout,
-            consolidate_data_files=bool(consolidate_data_files),
-            ple_num_files=ple_num_files,
-            include_bank_metadata=False,
-        )
-        finalize_clean_package_dir(staging_dir, tactic_cache_dir=tactic_cache_dir)
-        changed = sorted(
-            rel
-            for rel, src_p in src_files.items()
-            if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
-        )
-        if changed:
-            raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
+            (staging_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+            apply_external_data_layout(
+                staging_dir,
+                external_data_layout=external_data_layout,
+                consolidate_data_files=bool(consolidate_data_files),
+                ple_num_files=ple_num_files,
+                include_bank_metadata=False,
+            )
+            finalize_clean_package_dir(staging_dir, tactic_cache_dir=tactic_cache_dir)
+            changed = sorted(
+                rel
+                for rel, src_p in src_files.items()
+                if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
+            )
+            if changed:
+                raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
 
-        _publish_package_output(staging_dir, out_resolved)
+            _publish_package_output(staging_dir, out_resolved)
+    finally:
+        if moments is not None:
+            moments.close()
 
     if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)

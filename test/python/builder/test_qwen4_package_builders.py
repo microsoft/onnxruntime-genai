@@ -5639,7 +5639,8 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
     assert pkg.main([*int4, "--dense-calibration", str(statistics)]) == 0
     quantizer = f"quantizer of {tmp_path / 'hf'}"
     assert calls == [(None, None), (None, None), (quantizer, None), (quantizer, statistics)]
-    # Statistics in the directory that the export replaces, or another file, leave that directory as it was.
+    # Statistics in the directory that the export replaces, another file, or a file rejected during rewriting
+    # (for example, a weight-digest mismatch in apply_fused_kernels) leave the existing output directory intact.
     save_moments(inside, {}, {}, 0)
     before = snapshot(tmp_path / "int4")
     for path, message in ((inside, "--dense-calibration"), (src / "genai_config.json", "not a statistics file")):
@@ -5647,6 +5648,16 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
             pkg.main([*int4, "--dense-calibration", str(path)])
         assert message in f"{error.value} {capsys.readouterr().err}"
         assert snapshot(tmp_path / "int4") == before
+
+    def reject_moments(*args):
+        args[4].matrix("lm_head.weight_t", np.zeros((4, 4), dtype=np.uint8), np.zeros((4, 2), dtype=np.uint16))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pkg, "apply_fused_kernels", reject_moments)
+        with pytest.raises(SystemExit) as error:
+            pkg.main([*int4, "--dense-calibration", str(statistics)])
+    assert "no statistics for these contents of lm_head.weight_t" in f"{error.value} {capsys.readouterr().err}"
+    assert snapshot(tmp_path / "int4") == before
 
     def fail(*args, **kwargs):
         raise ValueError("another package")
@@ -5720,8 +5731,16 @@ def test_checkpoint_weights_are_quantized_in_row_batches(builders, tmp_path, mon
         assert np.array_equal(scales, expected_scales.view(torch.uint16).numpy())
         results.append(blocks)
     assert not np.array_equal(results[1], results[2])
+    # All-zero calibration statistics fall back to plain scale-search rounding instead of failing Cholesky.
+    zero_blocks, zero_scales = quantize(list(parts), 4, True, np.zeros((64, 64), dtype=np.float32))
+    plain_blocks, plain_scales = quantize(list(parts), 4, True, None)
+    assert np.array_equal(zero_blocks, plain_blocks) and np.array_equal(zero_scales, plain_scales)
     with pytest.raises(ValueError, match=r"statistics for a.weight have shape \(32, 32\)"):
         quantize(list(parts), 4, True, moments[:32, :32].numpy())
+    bad = np.eye(64, dtype=np.float32)
+    bad[0, 0] = -1.0
+    with pytest.raises(ValueError, match="a.weight"):
+        quantize(list(parts), 4, True, bad)
 
 
 def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
