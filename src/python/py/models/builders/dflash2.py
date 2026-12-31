@@ -830,6 +830,8 @@ class DFlash2Builder(BlockDrafterBuilder):
                         weights["lm_head.weight"] = f.get_tensor(key)
                     elif key in ("lm_head.weight_scale", "lm_head.weight_global_scale"):
                         weights["lm_head.weight_scale"] = f.get_tensor(key)
+                    elif key == "lm_head.weight_scale_inv":
+                        weights["lm_head.weight_scale_inv"] = f.get_tensor(key)
         for required in (
             ("embed_tokens.weight", "lm_head.weight")
             if self.target_model is None and not self.exclude_embeds

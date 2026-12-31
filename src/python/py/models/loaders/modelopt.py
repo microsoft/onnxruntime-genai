@@ -24,7 +24,9 @@ class ModeloptModel(QuantizedModel):
     demand and prepacks routed NVFP4 experts for native QMoE export.
     """
 
-    def __init__(self, quant_type, input_path, quant_attrs, q_size, kv_size, intermediate_size, num_layers):
+    def __init__(
+        self, quant_type, input_path, quant_attrs, q_size, kv_size, intermediate_size, num_layers, *, defer_layers=False
+    ):
         with open(os.path.join(input_path, "config.json")) as f:
             cfg = json.load(f)
         text_config = cfg.get("text_config", cfg)
@@ -61,7 +63,8 @@ class ModeloptModel(QuantizedModel):
             self.single_file = candidates[0]
 
         try:
-            self.layers.extend(self.make_layer(layer_id) for layer_id in range(num_layers))
+            if not defer_layers:
+                self.layers.extend(self.make_layer(layer_id) for layer_id in range(num_layers))
 
             # Globals: embeddings + final norm are BF16; lm_head retains its native NVFP4 tensors.
             self.embedding.weight = self.get_tensor("model.language_model.embed_tokens.weight")
@@ -74,8 +77,7 @@ class ModeloptModel(QuantizedModel):
                 self.lm_head.weight = self.embedding.weight
             self.mtp = self.make_mtp()
         finally:
-            # Every tensor is materialized above; do not hold file descriptors open for
-            # the rest of the export. get_tensor re-opens lazily if it is called again.
+            # get_tensor reopens files as needed for deferred layers.
             self.close()
 
     def close(self):

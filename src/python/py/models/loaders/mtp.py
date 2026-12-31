@@ -24,7 +24,10 @@ class Qwen4MTPLoader:
                     expert = getattr(layer.mlp.experts, str(expert_id))
                     for name in ("gate_proj", "up_proj", "down_proj"):
                         self.validate_fp8_blocks(getattr(expert, name))
-                layer.mlp.experts.quant_type = "fp8_block"
+                if self.quant_attrs.get("compact_fp8_to_int4", False):
+                    layer.mlp.experts = self.pack_compact_experts(layer.mlp.experts, self.num_experts)
+                else:
+                    layer.mlp.experts.quant_type = "fp8_block"
                 layers.append(layer)
             mtp.layers = layers
             mtp.embedding = self.embedding

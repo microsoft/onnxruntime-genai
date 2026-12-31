@@ -1,11 +1,62 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License
 
+import math
+import os
+
+import numpy as np
 import onnx_ir as ir
 import torch
 from loaders.engram import EngramWeights
 
 from .graph import Qwen4ExpGraphModel
+
+
+class ShardedFP8Tensor(ir.TensorProtocol):
+    """Stream sharded FP8 E4M3 rows directly to external data without concatenating them."""
+
+    def __init__(self, shards, name):
+        self.shards = list(shards)
+        self.name = name
+        self.dtype = ir.DataType.FLOAT8E4M3FN
+        self.shape = ir.Shape((sum(shard.shape[0] for shard in self.shards), self.shards[0].shape[1]))
+        self.doc_string = None
+        self.metadata_props = {}
+
+    @property
+    def size(self):
+        return math.prod(self.shape.numpy())
+
+    @property
+    def nbytes(self):
+        return self.size
+
+    @property
+    def raw(self):
+        return self.shards
+
+    def tofile(self, file):
+        for shard in self.shards:
+            shard.detach().cpu().contiguous().view(torch.uint8).numpy().tofile(file)
+
+    def tobytes(self):
+        return b"".join(shard.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes() for shard in self.shards)
+
+    def numpy(self):
+        return np.concatenate(
+            [shard.detach().cpu().contiguous().view(torch.uint8).numpy() for shard in self.shards],
+            axis=0,
+        )
+
+    def __array__(self, dtype=None):
+        array = self.numpy()
+        return array if dtype is None else array.astype(dtype)
+
+    def __dlpack__(self, *, stream=None):
+        raise NotImplementedError
+
+    def __dlpack_device__(self):
+        raise NotImplementedError
 
 
 class Qwen4ExpEngramModel(Qwen4ExpGraphModel):
@@ -66,8 +117,26 @@ class Qwen4ExpEngramModel(Qwen4ExpGraphModel):
         )
 
         table_name = "model.ple.ngram_embedding.weight"
-        quantized_weight, weight_scale = self.prepare_engram_embedding(embedding.ngram_embedding)
-        self.make_initializer(quantized_weight, table_name)
+        table = embedding.ngram_embedding
+        self.weight_shards = getattr(table, "weight_shards", None)
+        if self.weight_shards is None:
+            quantized_weight, weight_scale = self.prepare_engram_embedding(table)
+            self.make_initializer(quantized_weight, table_name)
+        else:
+            if not self.weight_shards or any(
+                w.dtype != torch.float8_e4m3fn or w.ndim != 2 or w.shape[1] != head_dim for w in self.weight_shards
+            ):
+                raise ValueError(
+                    "Engram weight shards must be nonempty 2D FP8 E4M3 tensors matching the embedding head width."
+                )
+            self.make_initializer(ShardedFP8Tensor(self.weight_shards, table_name), table_name)
+            weight_scale = getattr(table, "weight_scale", None)
+            if weight_scale is None:
+                weight_scale = torch.ones(1, dtype=torch.float32)
+            else:
+                weight_scale = torch.as_tensor(weight_scale).detach().cpu()
+            if weight_scale.numel() != 1:
+                raise ValueError(f"Engram FP8 weight scale must be scalar, got shape {tuple(weight_scale.shape)}.")
         self.make_initializer(
             weight_scale.reshape(1, 1),
             "model.ple.ngram_embedding.weight_scale",
@@ -108,4 +177,5 @@ class Qwen4ExpEngramModel(Qwen4ExpGraphModel):
         )
 
     def save_model(self, output_dir):
+        os.makedirs(output_dir, exist_ok=True)
         super().save_model(output_dir)

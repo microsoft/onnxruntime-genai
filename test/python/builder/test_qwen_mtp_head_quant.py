@@ -49,6 +49,13 @@ class FakeComponent:
 class FakeQwen4ExpComponent(FakeComponent):
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options, multimodal_rotary=False):
         super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
+        self.ep = ep
+        self.num_layers = 2
+        self.aux_hidden_state_layers = (
+            [int(layer) for layer in str(extra_options["aux_hidden_state_layers"]).split(",")]
+            if extra_options.get("aux_hidden_state_layers")
+            else []
+        )
         self.multimodal_rotary = multimodal_rotary
         self.model_type = "qwen4_exp"
         self.hidden_size = 8
@@ -75,12 +82,20 @@ class FakeQwen4ExpComponent(FakeComponent):
     [(False, None, 0), (True, None, 1), (False, "drafter", 1)],
 )
 def test_qwen4_exp_builds_standalone_lookup_only_for_a_consumer(
-    monkeypatch, exclude_embeds, dflash2_path, expected_components
+    monkeypatch, tmp_path, exclude_embeds, dflash2_path, expected_components
 ):
     from models.builders.base import Model  # noqa: PLC0415
 
     monkeypatch.setitem(Qwen4ExpModel.__init__.__globals__, "Qwen4ExpTextModel", FakeQwen4ExpComponent)
     options = {"use_paged_attention": True, "exclude_embeds": exclude_embeds, "dflash2_path": dflash2_path}
+    if dflash2_path is not None:
+        drafter_dir = tmp_path / dflash2_path
+        drafter_dir.mkdir()
+        (drafter_dir / "config.json").write_text(
+            json.dumps({"is_causal": True, "dflash_config": {"block_size": 8, "target_layer_ids": [0]}}),
+            encoding="utf-8",
+        )
+        options.update({"dflash2_path": str(drafter_dir), "text_only": True, "aux_hidden_state_layers": "1"})
     config = SimpleNamespace(
         text_config=SimpleNamespace(mtp_num_hidden_layers=0, bos_token_id=0, eos_token_id=1, pad_token_id=0),
         vision_config=SimpleNamespace(out_hidden_size=8),

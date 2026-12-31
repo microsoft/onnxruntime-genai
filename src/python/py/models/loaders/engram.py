@@ -53,9 +53,16 @@ class Qwen4EngramLoader:
             expected = self.text_config.get("split_ngram_parts", len(shard_names))
             if shard_names != [f"shard_{index}" for index in range(expected)] or not shard_names:
                 raise ValueError(f"Incomplete Qwen3.8 PLE embedding shards at '{prefix}'.")
-            table.weight = torch.cat([getattr(table, name).weight for name in shard_names], dim=0)
+            shards = [getattr(table, name).weight for name in shard_names]
+            if (getattr(self, "quant_attrs", None) or {}).get("stream_qwen4_engram") and all(
+                shard.dtype == torch.float8_e4m3fn for shard in shards
+            ):
+                table.weight_shards = shards
+                self.validate_positive_scalar(getattr(table, "weight_scale", None), f"{prefix}.weight_scale")
+            else:
+                table.weight = torch.cat(shards, dim=0)
             for name in shard_names:
                 delattr(table, name)
-        if table.weight.dtype == torch.float8_e4m3fn:
+        if hasattr(table, "weight") and table.weight.dtype == torch.float8_e4m3fn:
             self.validate_positive_scalar(getattr(table, "weight_scale", None), f"{prefix}.weight_scale")
         return ple

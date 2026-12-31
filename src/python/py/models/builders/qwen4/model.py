@@ -8,8 +8,9 @@ import os
 import onnx_ir as ir
 from builder_config import serialize_genai_config
 from huggingface_hub import snapshot_download
+from transformers import CONFIG_MAPPING, PretrainedConfig
 
-from ..mtp import MTPModel
+from ..mtp import BlockDrafterModel
 from .embedding import Qwen4ExpEmbeddingModel
 from .engram import Qwen4ExpEngramModel
 from .mtp import Qwen4ExpMTPTextModel
@@ -17,8 +18,29 @@ from .text import Qwen4ExpTextModel
 from .vision import Qwen4ExpVisionModel, save_image_processor
 
 
-class Qwen4ExpModel(MTPModel):
+class Qwen4ExpModel(BlockDrafterModel):
     """Composite builder that emits Qwen4-Exp vision, embedding, and text graphs."""
+
+    @classmethod
+    def load_config(cls, model_name_or_path, **kwargs):
+        try:
+            config_dict, _ = PretrainedConfig.get_config_dict(model_name_or_path, **kwargs)
+        except Exception:
+            return None
+        if config_dict.get("model_type") != "qwen4_moe":
+            return None
+        if "qwen4_exp" not in CONFIG_MAPPING:
+            return None
+        config_class = CONFIG_MAPPING["qwen4_exp"]
+        config = copy.deepcopy(config_dict)
+        config["model_type"] = "qwen4_exp"
+        if isinstance(config.get("text_config"), dict):
+            config["text_config"]["model_type"] = "qwen4_exp_text"
+        if isinstance(config.get("vision_config"), dict):
+            config["vision_config"]["model_type"] = "qwen4_exp"
+        resolved = config_class.from_dict(config)
+        resolved.name_or_path = model_name_or_path
+        return resolved
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         super().__init__()
@@ -38,7 +60,7 @@ class Qwen4ExpModel(MTPModel):
                 raise ValueError("The Qwen4-Exp vision output width must match the decoder embedding width.")
             if self.mtp_attrs["build"]:
                 raise ValueError("Packed Qwen4-Exp vision does not support MTP; set exclude_mtp=true.")
-            if any(self.extra_options.get(option) for option in ("dflash2_path", "dspark_path")):
+            if any(self.extra_options.get(option) for option in self.block_drafter_options):
                 raise ValueError("Packed Qwen4-Exp vision does not support block drafters.")
         self.mtp = None
         if self.mtp_attrs["build"]:
@@ -47,7 +69,10 @@ class Qwen4ExpModel(MTPModel):
                 last_dim=self.decoder.hyper_connection_attrs["hidden_size"]
             )
             self.make_mtp_model(config, io_dtype, onnx_dtype, ep, cache_dir, decoder_options)
+        self.make_dflash2_init(io_dtype, self.extra_options)
         self.input_path = None
+        self.vision = None
+        self.vision_config = getattr(config, "vision_config", None)
 
         text_config = config.text_config
         self.bos_token_id = text_config.bos_token_id
@@ -70,10 +95,15 @@ class Qwen4ExpModel(MTPModel):
 
     def make_mtp_init(self, config, extra_options):
         decoder_options = super().make_mtp_init(config, extra_options)
+        block_drafter = self.requested_block_drafter(extra_options)
+        if block_drafter and self.is_packed_vision():
+            raise ValueError("Packed Qwen4-Exp vision does not support block drafters.")
+        if block_drafter and (not self.text_only or block_drafter != "dflash2_path"):
+            raise ValueError("Qwen4 block drafter export supports only text-only DFlash 2.")
         num_mtp_layers = getattr(config.text_config, "mtp_num_hidden_layers", 0) or 0
-        self.mtp_attrs["build"] = num_mtp_layers > 0 and not extra_options.get("exclude_mtp", False)
+        self.mtp_attrs["build"] = num_mtp_layers > 0 and not (block_drafter or extra_options.get("exclude_mtp", False))
         self.mtp_attrs["shared_initializer_names"] = {"model.embed_tokens.weight"}
-        self.mtp_attrs["shared_initializer_prefixes"] = ("lm_head.MatMul.",)
+        self.mtp_attrs["shared_initializer_prefixes"] = ("model.embed_tokens.weight_", "lm_head.MatMul.")
         self.mtp_attrs["multimodal_rotary"] = not extra_options.get("text_only", False)
         if not self.mtp_attrs["build"]:
             return decoder_options
@@ -89,6 +119,13 @@ class Qwen4ExpModel(MTPModel):
         decoder_options["include_hidden_states"] = True
         return decoder_options
 
+    def make_dflash2_init(self, io_dtype, extra_options):
+        super().make_dflash2_init(io_dtype, extra_options)
+        if self.dflash2_path:
+            with open(os.path.join(self.dflash2_path, "config.json"), encoding="utf-8") as handle:
+                if not json.load(handle).get("is_causal", False):
+                    raise ValueError("Qwen4 DFlash 2 export requires a causal drafter trained on premix features.")
+
     def make_mtp_model(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         self.mtp_attrs["io_dtype"] = io_dtype
         self.mtp_attrs["onnx_dtype"] = onnx_dtype
@@ -97,11 +134,15 @@ class Qwen4ExpModel(MTPModel):
             getattr(self.decoder, "quant_type", None) in {"modelopt", "compressed-tensors", "fp8"}
             and "mtp_quant_config" not in extra_options
         ):
-            mtp_quant_config = copy.deepcopy(self.decoder.quant_config)
-            mtp_quant_config.weights.type = "none"
-            mtp_quant_config.moe.type = "none"
-            self.mtp_attrs["extra_options"]["_quant_config"] = mtp_quant_config
-            self.mtp_attrs["onnx_dtype"] = io_dtype
+            if getattr(self.decoder, "compact_fp8_export", False):
+                self.mtp_attrs["extra_options"]["_quant_config"] = copy.deepcopy(self.decoder.quant_config)
+                self.mtp_attrs["onnx_dtype"] = onnx_dtype
+            else:
+                mtp_quant_config = copy.deepcopy(self.decoder.quant_config)
+                mtp_quant_config.weights.type = "none"
+                mtp_quant_config.moe.type = "none"
+                self.mtp_attrs["extra_options"]["_quant_config"] = mtp_quant_config
+                self.mtp_attrs["onnx_dtype"] = io_dtype
         self.resolve_mtp_model_config(extra_options)
         mtp_options = self.mtp_attrs["extra_options"]
         for option in (
@@ -120,6 +161,12 @@ class Qwen4ExpModel(MTPModel):
         mtp_options["filename"] = "mtp.onnx"
         mtp_options.pop("include_hidden_states", None)
         mtp_options.pop("exclude_lm_head", None)
+        mtp_options.pop("aux_hidden_state_layers", None)
+        mtp_options.pop("dflash2_path", None)
+        mtp_options.pop("dflash2_num_draft_tokens", None)
+        mtp_options.pop("dspark_path", None)
+        mtp_options.pop("dspark_num_draft_tokens", None)
+        mtp_options.pop("dspark_top_k", None)
         self.mtp = Qwen4ExpMTPTextModel(
             copy.deepcopy(config),
             self.mtp_attrs["io_dtype"],
@@ -155,30 +202,45 @@ class Qwen4ExpModel(MTPModel):
         if self.mtp is not None:
             print("Building Qwen4-Exp MTP (multi-token prediction) head -> mtp.onnx")
             self.mtp.make_model(input_path)
+        if getattr(self, "dflash2_path", None):
+            self.make_dflash2_model(input_path)
 
     def save_model(self, output_dir):
         if self.input_path is None:
             raise RuntimeError("make_model must be called before save_model.")
-        weights = self.decoder.load_weights(self.input_path)
-        language_model = weights.model.language_model
         if len(self.decoder.ple_attrs["layer_ids"]) != 1:
             raise ValueError(
                 f"Qwen4-Exp Engram export requires exactly one PLE layer, got {sorted(self.decoder.ple_attrs['layer_ids'])}."
             )
         ple_layer_id = next(iter(self.decoder.ple_attrs["layer_ids"]))
+        if getattr(self.decoder, "compact_fp8_export", False) and hasattr(self.decoder, "engram_weights"):
+            ple = self.decoder.engram_weights
+        else:
+            weights = self.decoder.load_weights(self.input_path)
+            language_model = weights.model.language_model
+            ple = (
+                weights.load_ple(ple_layer_id)
+                if hasattr(weights, "load_ple")
+                else language_model.layers[ple_layer_id].ple
+            )
         engram_model = Qwen4ExpEngramModel(
-            language_model.layers[ple_layer_id].ple,
+            ple,
             self.config.text_config,
             self.decoder.io_dtype,
             scale_dtype=ir.DataType.FLOAT,
         )
         engram_model.save_model(output_dir)
+        del engram_model, ple
         self.decoder.save_model(output_dir)
+        if getattr(self, "dflash2", None) is not None:
+            self.save_dflash2_model(output_dir)
         if self.mtp is not None:
             self.mtp.save_model(output_dir)
             self.mtp_attrs["shared_initializers"] = self.share_initializers(
                 output_dir, self.decoder.filename, self.mtp.filename
             )
+        if getattr(self.decoder, "compact_fp8_export", False) and hasattr(self.decoder, "engram_weights"):
+            del self.decoder.engram_weights
         if self.text_only:
             return
         if not self.is_packed_vision():
@@ -301,6 +363,9 @@ class Qwen4ExpModel(MTPModel):
             config_file.write(serialize_genai_config(genai_config))
         if self.mtp is not None:
             self.add_mtp_to_genai_config(out_dir)
+        if getattr(self, "dflash2", None) is not None:
+            self.add_dflash2_to_genai_config(out_dir)
+            self.make_block_drafter_search_defaults(out_dir)
 
     def add_mtp_to_genai_config(self, out_dir):
         config_path = os.path.join(out_dir, "genai_config.json")
@@ -366,4 +431,5 @@ class Qwen4ExpModel(MTPModel):
 
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         self.decoder.save_processing(model_name_or_path, extra_kwargs, out_dir)
-        save_image_processor(model_name_or_path, extra_kwargs, out_dir, self.hf_token)
+        if not getattr(self, "text_only", False):
+            save_image_processor(model_name_or_path, extra_kwargs, out_dir, self.hf_token)
