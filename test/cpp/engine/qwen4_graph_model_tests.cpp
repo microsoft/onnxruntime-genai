@@ -1308,14 +1308,24 @@ TEST(Qwen4SessionOptionsTest, CudaPrefillFastPathsDefaultOnButKeepExplicitEntrie
                                    "ep.cuda.hyper_connection_hc8_w8a8_down_prefill",
                                    "ep.cuda.router_gate_up_w8a8_prefill"};
   // The target and the split Stage 0 sessions both start from options the config may already have filled in.
-  for (const char* disabled : kKeys) {
-    auto options = OrtSessionOptions::Create();
-    options->AddConfigEntry(disabled, "0");
-    ApplyQwen4CudaPrefillDefaults(*options);
-    for (const char* key : kKeys) {
-      EXPECT_EQ(entry(*options, key), std::string_view{key} == disabled ? "0" : "1") << key;
+  for (const int compute_major : {0, 8, 9, 12}) {
+    for (const char* disabled : kKeys) {
+      auto options = OrtSessionOptions::Create();
+      options->AddConfigEntry(disabled, "0");
+      ApplyQwen4CudaPrefillDefaults(*options, compute_major);
+      for (const char* key : kKeys) {
+        const bool left_to_ep = compute_major == 9 && std::string_view{key} == kKeys[1];
+        const char* default_value = left_to_ep ? "<unset>" : "1";
+        EXPECT_EQ(entry(*options, key), std::string_view{key} == disabled ? "0" : default_value)
+            << key << " on SM " << compute_major;
+      }
     }
   }
+
+  auto forced = OrtSessionOptions::Create();
+  forced->AddConfigEntry(kKeys[1], "1");
+  ApplyQwen4CudaPrefillDefaults(*forced, 9);
+  EXPECT_EQ(entry(*forced, kKeys[1]), "1");
 }
 
 TEST(Qwen4MultiSlotConfigTest, ARingBankTargetFileIsRefusedForSeveralSlotsBeforeAnyWeightIsUploaded) {
