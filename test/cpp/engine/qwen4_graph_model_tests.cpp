@@ -3545,6 +3545,21 @@ TEST(Qwen4CacheShapeTest, MaterializesSymbolicCacheDimensionsAndPreservesStaticO
             (std::vector<int64_t>{1, 65539, 128}));
 }
 
+TEST(Qwen4CacheShapeTest, PromptRunsBindTheIndexKeysTheyNeed) {
+  const auto blocks = [](int64_t slot_blocks, size_t end) {
+    const auto shape = Qwen4PromptIndexKeyShape({1, slot_blocks, 128}, end);
+    EXPECT_EQ(shape.at(0), 1);
+    EXPECT_EQ(shape.at(2), 128);
+    return shape.at(1);
+  };
+  EXPECT_EQ(blocks(65539, 37), 16384);
+  EXPECT_EQ(blocks(65539, 65535), 16384);
+  EXPECT_EQ(blocks(65539, 65536), 32768);
+  EXPECT_EQ(blocks(65539, 131072), 65536);
+  EXPECT_EQ(blocks(65539, 262144), 65539);
+  EXPECT_EQ(blocks(8259, 33000), 8259);
+}
+
 TEST(Qwen4DynamicBatchingConfigTest, DflashReservationScalesWithConfiguredBlockSizeAndSnapshots) {
   Config config;
   config.model.dflash2.filename = "dflash2.onnx";
