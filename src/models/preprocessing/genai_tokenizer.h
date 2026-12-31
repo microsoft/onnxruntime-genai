@@ -41,6 +41,7 @@ std::vector<int32_t> PadInputs(std::span<std::span<const int32_t>> sequences, in
 
 struct Tokenizer : std::enable_shared_from_this<Tokenizer>, LeakChecked<Tokenizer>, ExternalRefCounted<Tokenizer> {
   Tokenizer(const Config& config);
+  Tokenizer(const fs::path& directory, bool add_special_tokens);
 
   std::unique_ptr<TokenizerStream> CreateStream() const;
 
@@ -68,6 +69,7 @@ struct Tokenizer : std::enable_shared_from_this<Tokenizer>, LeakChecked<Tokenize
   int32_t GetEorTokenId() const;
 
  private:
+  void LoadFromDirectory(const fs::path& directory, bool add_special_tokens);
   std::shared_ptr<const TokenizerMemoryData> memory_data_;
   std::optional<OrtxTokenizerBlob> memory_blob_;
 
@@ -80,9 +82,9 @@ struct Tokenizer : std::enable_shared_from_this<Tokenizer>, LeakChecked<Tokenize
   OrtxWordPieceInfo GetWordPieceInfo(int32_t vocab_id) const;
 
   bool literal_ = false;
-  int32_t bos_token_id_;
+  int32_t bos_token_id_{};
   std::vector<int32_t> eos_token_id_;
-  int32_t pad_token_id_;
+  int32_t pad_token_id_{};
   std::optional<int32_t> bot_token_id_;
   std::optional<int32_t> eot_token_id_;
   std::optional<int32_t> bor_token_id_;

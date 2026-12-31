@@ -56,6 +56,16 @@
       "component": {
         "type": "git",
         "git": {
+          "commitHash": "e5e799221b45bbb90f5fdc5c69b6b8dfbf017e78",
+          "repositoryUrl": "https://github.com/JuliaStrings/utf8proc.git"
+        },
+        "comments": "utf8proc"
+      }
+    },
+    {
+      "component": {
+        "type": "git",
+        "git": {
           "commitHash": "94fa39128ef184ffeda33845f6d333f332a34b4d",
           "repositoryUrl": "https://github.com/microsoft/llguidance.git"
         },

@@ -7,6 +7,7 @@
 #include "../models/onnxruntime_api.h"
 #include "../ort_genai.h"
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -19,6 +20,62 @@ using namespace pybind11::literals;
 template <typename T>
 using ContiguousArray = pybind11::array_t<
     T, pybind11::array::c_style | pybind11::array::forcecast>;
+
+namespace {
+struct ImageCallbacks {
+  pybind11::object progress;
+  pybind11::object cancelled;
+  std::exception_ptr error;
+
+  static bool OGA_API_CALL Progress(void* context, int32_t completed, int32_t total, OgaGeneratedImage* preview) {
+    auto& self = *static_cast<ImageCallbacks*>(context);
+    pybind11::gil_scoped_acquire acquire;
+    std::unique_ptr<OgaGeneratedImage> owned{preview};
+    try {
+      auto result = self.progress(completed, total, std::shared_ptr<OgaGeneratedImage>{std::move(owned)});
+      return result.is_none() || result.cast<bool>();
+    } catch (...) {
+      self.error = std::current_exception();
+      return false;
+    }
+  }
+
+  static bool OGA_API_CALL Cancelled(void* context) {
+    auto& self = *static_cast<ImageCallbacks*>(context);
+    pybind11::gil_scoped_acquire acquire;
+    try {
+      return self.cancelled().cast<bool>();
+    } catch (...) {
+      self.error = std::current_exception();
+      return true;
+    }
+  }
+};
+
+std::shared_ptr<OgaGeneratedImage> GenerateImage(
+    OgaDiffuser& diffuser, const std::string& prompt, const std::string& negative_prompt,
+    int32_t width, int32_t height, int32_t steps, std::optional<float> guidance_scale, std::optional<uint64_t> seed,
+    pybind11::object on_progress, int32_t preview_interval, pybind11::object is_cancelled) {
+  if (prompt.find('\0') != std::string::npos || negative_prompt.find('\0') != std::string::npos)
+    throw std::invalid_argument("Image prompts must not contain embedded nulls.");
+  OgaImageGenerationOptions options{
+      sizeof(OgaImageGenerationOptions), prompt.c_str(), negative_prompt.c_str(), width, height, steps,
+      guidance_scale.value_or(0), seed.value_or(0), guidance_scale.has_value(), seed.has_value(), preview_interval};
+  ImageCallbacks callbacks{std::move(on_progress), std::move(is_cancelled), {}};
+  const auto progress = callbacks.progress.is_none() ? nullptr : &ImageCallbacks::Progress;
+  const auto cancelled = callbacks.cancelled.is_none() ? nullptr : &ImageCallbacks::Cancelled;
+  std::unique_ptr<OgaGeneratedImage> image;
+  try {
+    pybind11::gil_scoped_release release;
+    image = diffuser.Generate(options, progress, cancelled, &callbacks);
+  } catch (...) {
+    if (callbacks.error)
+      std::rethrow_exception(callbacks.error);
+    throw;
+  }
+  return std::shared_ptr<OgaGeneratedImage>{std::move(image)};
+}
+}  // namespace
 
 enum class PyFinishReason : uint32_t {
   None = OgaFinishReason_None,
@@ -817,6 +874,25 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
           "device_type", [](const OgaModel& model) -> std::string { return model.GetDeviceType().p_; }, "The device type the model is running on")
       .def("create_multimodal_processor", [](const OgaModel& model) { return OgaMultiModalProcessor::Create(model); })
       .def("create_streaming_processor", [](OgaModel& model) { return OgaStreamingProcessor::Create(model); }, "Create a StreamingProcessor for mel spectrogram extraction from raw audio.");
+
+  pybind11::class_<OgaGeneratedImage, std::shared_ptr<OgaGeneratedImage>>(m, "GeneratedImage")
+      .def_property_readonly("pixels", [](pybind11::object self) {
+        const auto view = self.cast<const OgaGeneratedImage&>().GetView();
+        pybind11::array_t<uint8_t> rgb({view.height, view.width, 3}, view.pixels, self);
+        rgb.attr("setflags")(false);
+        return rgb;
+      })
+      .def_property_readonly("width", [](const OgaGeneratedImage& image) { return image.GetView().width; })
+      .def_property_readonly("height", [](const OgaGeneratedImage& image) { return image.GetView().height; })
+      .def_property_readonly("seed", [](const OgaGeneratedImage& image) { return image.GetView().seed; });
+
+  pybind11::class_<OgaDiffuser>(m, "Diffuser")
+      .def(pybind11::init([](const OgaModel& model) { return OgaDiffuser::Create(model); }))
+      .def("generate", &GenerateImage, "prompt"_a, pybind11::kw_only(), "negative_prompt"_a = "",
+           "width"_a = 0, "height"_a = 0, "steps"_a = 0, "guidance_scale"_a = pybind11::none(),
+           "seed"_a = pybind11::none(), "on_progress"_a = pybind11::none(), "preview_interval"_a = 0,
+           "is_cancelled"_a = pybind11::none())
+      .def("check", &OgaDiffuser::Check, "image"_a, pybind11::call_guard<pybind11::gil_scoped_release>());
 
   pybind11::class_<PyGenerator>(m, "Generator")
       .def(pybind11::init<const OgaModel&, PyGeneratorParams&>())

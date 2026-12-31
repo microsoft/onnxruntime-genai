@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <random>
 #include "span.h"
 #include "ort_genai_c.h"
 #include "generator/generators.h"
@@ -33,6 +34,7 @@
 #include "telemetry/model_telemetry.h"
 #include "telemetry/telemetry.h"
 #include "dll_load_error.h"
+#include "diffusion/diffusion_model.h"
 
 namespace Generators {
 
@@ -100,6 +102,8 @@ struct OgaGenerator : Generators::Generator, OgaAbstract {};
 struct OgaGeneratorParams : Generators::GeneratorParams, OgaAbstract {};
 struct OgaMtpGenerator : Generators::MtpGenerator, OgaAbstract {};
 struct OgaImages : Generators::Images, OgaAbstract {};
+struct OgaDiffuser : Generators::Diffusion::Diffuser, OgaAbstract {};
+struct OgaGeneratedImage : Generators::Diffusion::ImageResult, OgaAbstract {};
 struct OgaModel : Generators::Model, OgaAbstract {};
 struct OgaMultiModalProcessor : Generators::MultiModalProcessor, OgaAbstract {};
 struct OgaNamedTensors : Generators::NamedTensors, OgaAbstract {};
@@ -633,6 +637,8 @@ OgaResult* OGA_API_CALL OgaModelGetDeviceType(const OgaModel* model, const char*
 
 OgaResult* OGA_API_CALL OgaCreateGeneratorParams(const OgaModel* model, OgaGeneratorParams** out) {
   OGA_TRY
+  if (model->config_->diffusion)
+    throw std::invalid_argument("Diffusion models do not support token generation. Create a diffuser instead.");
   auto params = std::make_shared<Generators::GeneratorParams>(*model);
   *out = ReturnShared<OgaGeneratorParams>(params);
   return nullptr;
@@ -2468,6 +2474,103 @@ void OGA_API_CALL OgaDestroyEngineEventBuffer(OgaEngineEventBuffer* p) {
   delete static_cast<Generators::EngineEventBuffer*>(p);
 }
 void OGA_API_CALL OgaDestroyRequest(OgaRequest* p) { p->ExternalRelease(); }
+
+OgaResult* OGA_API_CALL OgaCreateDiffuser(const OgaModel* model, OgaDiffuser** out) {
+  OGA_TRY
+  if (!out)
+    throw std::invalid_argument("A diffuser output pointer is required.");
+  *out = nullptr;
+  if (!model)
+    throw std::invalid_argument("A model is required.");
+  *out = ReturnUnique<OgaDiffuser>(std::make_unique<Generators::Diffusion::Diffuser>(*model));
+  return nullptr;
+  OGA_CATCH
+}
+
+void OGA_API_CALL OgaDestroyDiffuser(OgaDiffuser* diffuser) {
+  delete static_cast<Generators::Diffusion::Diffuser*>(diffuser);
+}
+
+OgaResult* OGA_API_CALL OgaDiffuserGenerate(
+    OgaDiffuser* diffuser, const OgaImageGenerationOptions* options, OgaImageProgressCallback progress,
+    OgaImageCancellationCallback is_cancelled, void* context, OgaImageStatus* status, OgaGeneratedImage** out) {
+  OGA_TRY
+  namespace diffusion = Generators::Diffusion;
+  if (!out || !status)
+    throw std::invalid_argument("Image and status output pointers are required.");
+  *out = nullptr;
+  *status = OgaImageStatus_Ok;
+  constexpr auto v1_min_size = offsetof(OgaImageGenerationOptions, preview_interval) + sizeof(int32_t);
+  if (!diffuser || !options || options->struct_size < v1_min_size || !options->prompt)
+    throw std::invalid_argument("A diffuser, valid image generation options and prompt are required.");
+  if (options->preview_interval < 0 || (options->preview_interval != 0 && !progress))
+    throw std::invalid_argument("A positive preview interval requires a progress callback.");
+  uint64_t seed = options->seed;
+  if (!options->has_seed) {
+    std::random_device entropy;
+    seed = (uint64_t{entropy()} << 32) | entropy();
+  }
+  diffusion::ImageRequest request{
+      options->prompt, options->negative_prompt ? options->negative_prompt : "",
+      options->width, options->height, options->steps,
+      options->has_guidance_scale ? std::optional<float>{options->guidance_scale} : std::nullopt, seed};
+  diffusion::ImageCallbacks callbacks;
+  callbacks.preview_interval = options->preview_interval;
+  if (is_cancelled)
+    callbacks.is_cancelled = [&] { return is_cancelled(context); };
+  if (progress)
+    callbacks.progress = [&](int completed, int total, diffusion::ImageResult* preview) {
+      auto* owned = preview ? ReturnUnique<OgaGeneratedImage>(std::make_unique<diffusion::ImageResult>(
+                                  std::move(*preview)))
+                            : nullptr;
+      return progress(context, completed, total, owned);
+    };
+  try {
+    auto image = diffuser->Generate(request, callbacks);
+    *out = ReturnUnique<OgaGeneratedImage>(std::make_unique<diffusion::ImageResult>(std::move(image)));
+  } catch (const diffusion::Cancelled&) {
+    *status = OgaImageStatus_Cancelled;
+  } catch (const diffusion::Busy&) {
+    *status = OgaImageStatus_Busy;
+  }
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaDiffuserCheck(OgaDiffuser* diffuser, const OgaGeneratedImage* image,
+                                         OgaImageStatus* status, bool* flagged) {
+  OGA_TRY
+  if (!diffuser || !image || !status || !flagged)
+    throw std::invalid_argument("A diffuser, image, status and flag output are required.");
+  *status = OgaImageStatus_Ok;
+  *flagged = false;
+  try {
+    const auto checked = diffuser->Check(*image);
+    if (!checked)
+      *status = OgaImageStatus_CheckerUnavailable;
+    else
+      *flagged = *checked;
+  } catch (const Generators::Diffusion::Busy&) {
+    *status = OgaImageStatus_Busy;
+  }
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaGeneratedImageGetView(const OgaGeneratedImage* image, OgaRgbImageView* out) {
+  OGA_TRY
+  if (!image || !out)
+    throw std::invalid_argument("An image and view output pointer are required.");
+  *out = {image->rgb.data(), image->rgb.size(), image->width, image->height,
+          static_cast<size_t>(image->width) * 3, image->seed};
+  return nullptr;
+  OGA_CATCH
+}
+
+void OGA_API_CALL OgaDestroyGeneratedImage(OgaGeneratedImage* image) {
+  delete static_cast<Generators::Diffusion::ImageResult*>(image);
+}
+
 void OGA_API_CALL OgaDestroyRequestOptions(OgaRequestOptions* p) {
   delete static_cast<Generators::RequestOptions*>(p);
 }

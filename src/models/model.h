@@ -263,6 +263,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
                                                   bool append_providers = true);
 
  protected:
+  struct WithoutDecoder {};
+  Model(std::unique_ptr<Config> config, WithoutDecoder) : config_{std::move(config)} {}
+
   std::shared_ptr<ThreadPool> GetOrCreatePreprocessingThreadPool() const;
   void CreateSessionOptions();
   void AddSharedInitializers();  // The decoder's, on the model's device

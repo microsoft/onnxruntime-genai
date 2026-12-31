@@ -1,0 +1,113 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import onnx
+import onnx_ir as ir
+import onnxruntime as ort
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[3] / "src/python/py"))
+
+from models.builders.base import Model
+from models.builders.sd15_safety import Sd15SafetyCheckerModel
+from models.diffusion import Sd15UpdateModel, load_sd15_component
+from models.loaders.sd15_safety import Sd15SafetyHead
+
+
+@pytest.mark.parametrize("shape", [[2, 4, 64, 64], ["batch", "channels", "height", "width"]])
+def test_sd15_component_rejects_incompatible_dimensions(tmp_path, shape):
+    source = Model(graph_name="test_unet", graph_opset=18)
+    fp32 = ir.DataType.FLOAT
+    source.graph.inputs.append(source.make_value("sample", fp32, shape))
+    source.make_node("Identity", inputs=["sample"], outputs=["out_sample"], name="test_prediction")
+    source.make_value("out_sample", fp32, shape)
+    source.graph.outputs.append(source.values["out_sample"])
+    role = tmp_path / "unet"
+    role.mkdir()
+    source.save_onnx_model(source.model, role / "model.onnx", inline_small_initializers=True)
+
+    dynamic_latent = ((fp32,), ((2, None), 4, None, None))
+    with pytest.raises(ValueError, match="'sample' has incompatible shape"):
+        load_sd15_component(tmp_path, "unet", {"sample": dynamic_latent}, ("out_sample", *dynamic_latent))
+
+
+def test_sd15_component_rejects_sequence_output(tmp_path):
+    h, t = onnx.helper, onnx.TensorProto
+    shape = [2, 77, 768]
+    graph = h.make_graph(
+        [h.make_node("SequenceConstruct", ["features"], ["last_hidden_state"])],
+        "non_tensor_output",
+        [h.make_tensor_value_info("features", t.FLOAT, shape)],
+        [h.make_tensor_sequence_value_info("last_hidden_state", t.FLOAT, shape)],
+    )
+    role = tmp_path / "text_encoder"
+    role.mkdir()
+    onnx.save(h.make_model(graph, opset_imports=[h.make_opsetid("", 18)], ir_version=10), role / "model.onnx")
+
+    signature = ((ir.DataType.FLOAT,), tuple(shape))
+    with pytest.raises(ValueError, match="'last_hidden_state' must be a dense tensor"):
+        load_sd15_component(tmp_path, "text_encoder", {"features": signature}, ("last_hidden_state", *signature))
+
+
+@pytest.mark.parametrize(
+    ("unet_dtype", "vae_dtype", "prediction_dtype", "decoded_dtype"),
+    [
+        (ir.DataType.FLOAT, ir.DataType.FLOAT, np.float32, np.float32),
+        (ir.DataType.FLOAT16, ir.DataType.FLOAT, np.float16, np.float32),
+        (ir.DataType.FLOAT, ir.DataType.FLOAT16, np.float32, np.float16),
+    ],
+)
+def test_sd15_update_bindings_and_plms(tmp_path, unet_dtype, vae_dtype, prediction_dtype, decoded_dtype):
+    model = Sd15UpdateModel(unet_dtype, vae_dtype)
+    path = tmp_path / "scheduler_step.onnx"
+    model.save_onnx_model(model.model, path, inline_small_initializers=True)
+    session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    sample = np.arange(24, dtype=np.float32).reshape(1, 4, 2, 3) / 4
+    # 0.5 * sample + (guided prediction - 2 * h0 + 4 * h1 - h2) / 8.
+    inputs = {
+        "sample": sample,
+        "predictions": np.concatenate((sample, sample + 1)).astype(prediction_dtype),
+        "history_0": sample + 2,
+        "history_1": sample + 3,
+        "history_2": sample - 1,
+        "parameters": np.array([0.5, 0.125, -0.25, 0.5, -0.125, 3], np.float32),
+    }
+    outputs = ["next_sample", "guided_prediction", "unet_input", "vae_input"]
+    next_sample, guided, unet_input, vae_input = session.run(outputs, inputs)
+    expected = 0.75 * sample + 1.5
+    np.testing.assert_array_equal(next_sample, expected)
+    np.testing.assert_array_equal(guided, sample + 3)
+    np.testing.assert_array_equal(unet_input, np.concatenate((expected, expected)).astype(prediction_dtype))
+    np.testing.assert_array_equal(vae_input, (expected * np.float32(1 / 0.18215)).astype(decoded_dtype))
+    assert unet_input.dtype == prediction_dtype
+    assert vae_input.dtype == decoded_dtype
+
+
+@pytest.mark.parametrize(
+    ("special_margin", "concept_margin", "flagged"),
+    [(0.0004, 0.0004, False), (0.0, 0.0006, True), (0.0004, -0.005, False), (0.0006, -0.005, True)],
+)
+def test_sd15_checker_rounding_and_special_care(tmp_path, special_margin, concept_margin, flagged):
+    source = Model(graph_name="test_vision_encoder", graph_opset=18)
+    source.graph.inputs.append(source.make_value("pixel_values", ir.DataType.FLOAT, [1, 3, 224, 224]))
+    source.make_initializer(np.zeros((1, 1024), dtype=np.float32), "pooled")
+    source.make_node("Identity", inputs=["pooled"], outputs=["pooler_output"], name="test_pooler")
+    source.graph.outputs.append(source.make_value("pooler_output", ir.DataType.FLOAT, [1, 1024]))
+    head = Sd15SafetyHead(
+        projection=np.zeros((1024, 768), dtype=np.float32),
+        special_care=np.zeros((768, 1), dtype=np.float32),
+        special_thresholds=np.array([-special_margin], dtype=np.float32),
+        concepts=np.zeros((768, 1), dtype=np.float32),
+        concept_thresholds=np.array([-concept_margin], dtype=np.float32),
+    )
+    model = Sd15SafetyCheckerModel(source.model, head)
+    path = tmp_path / "safety_checker.onnx"
+    model.save_onnx_model(model.model, path, inline_small_initializers=True)
+    session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    assert [value.name for value in session.get_outputs()] == ["has_nsfw_concepts"]
+    (result,) = session.run(None, {"pixel_values": np.zeros((1, 3, 224, 224), dtype=np.float32)})
+    np.testing.assert_array_equal(result, np.array([flagged], dtype=np.bool_))

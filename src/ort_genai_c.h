@@ -73,6 +73,8 @@ typedef struct OgaTokenizer OgaTokenizer;
 typedef struct OgaTokenizerStream OgaTokenizerStream;
 typedef struct OgaTensor OgaTensor;
 typedef struct OgaImages OgaImages;
+typedef struct OgaDiffuser OgaDiffuser;
+typedef struct OgaGeneratedImage OgaGeneratedImage;
 typedef struct OgaNamedTensors OgaNamedTensors;
 typedef struct OgaMultiModalProcessor OgaMultiModalProcessor;
 typedef struct OgaAudios OgaAudios;
@@ -1881,6 +1883,61 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineGetSpeculativeStats(
  * \param[in] request A Request handle returned by OgaEngineCreateRequest.
  */
 OGA_EXPORT void OGA_API_CALL OgaDestroyRequest(OgaRequest* request);
+
+typedef uint32_t OgaImageStatus;
+#define OgaImageStatus_Ok ((OgaImageStatus)0)
+#define OgaImageStatus_Busy ((OgaImageStatus)1)
+#define OgaImageStatus_Cancelled ((OgaImageStatus)2)
+#define OgaImageStatus_CheckerUnavailable ((OgaImageStatus)3)
+
+/** Zero-initialize and set struct_size to sizeof(OgaImageGenerationOptions). */
+typedef struct OgaImageGenerationOptions {
+  size_t struct_size;
+  const char* prompt;          /**< Required, UTF-8. An empty prompt is allowed. */
+  const char* negative_prompt; /**< Optional, UTF-8. */
+  int32_t width;               /**< Zero uses the model default. */
+  int32_t height;              /**< Zero uses the model default. */
+  int32_t steps;               /**< Zero uses the model default. */
+  float guidance_scale;
+  uint64_t seed;
+  bool has_guidance_scale;
+  bool has_seed;
+  int32_t preview_interval; /**< Zero disables previews; otherwise requires a progress callback. */
+} OgaImageGenerationOptions;
+
+/** Synchronous on the calling thread. Return false to cancel. A non-null preview is owned by the
+ * callback, which must destroy it with OgaDestroyGeneratedImage when done. */
+typedef bool(OGA_API_CALL* OgaImageProgressCallback)(void* context, int32_t completed, int32_t total,
+                                                     OgaGeneratedImage* preview);
+/** Synchronous on the calling thread between stages. Return true to cancel. */
+typedef bool(OGA_API_CALL* OgaImageCancellationCallback)(void* context);
+
+typedef struct OgaRgbImageView {
+  const uint8_t* pixels;
+  size_t byte_count;
+  int32_t width;
+  int32_t height;
+  size_t row_stride;
+  uint64_t seed;
+} OgaRgbImageView;
+
+/** Retains model. Separate diffusers may share the same model. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateDiffuser(const OgaModel* model, OgaDiffuser** out);
+OGA_EXPORT void OGA_API_CALL OgaDestroyDiffuser(OgaDiffuser* diffuser);
+
+/** Generates one owned image. Options, strings and context must remain valid until return.
+ * Busy and cancellation are returned via status with no image and no OgaResult error. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaDiffuserGenerate(
+    OgaDiffuser* diffuser, const OgaImageGenerationOptions* options, OgaImageProgressCallback progress,
+    OgaImageCancellationCallback is_cancelled, void* context, OgaImageStatus* status, OgaGeneratedImage** out);
+
+/** Checks pixels without changing them. Check the status before using flagged. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaDiffuserCheck(OgaDiffuser* diffuser, const OgaGeneratedImage* image,
+                                                    OgaImageStatus* status, bool* flagged);
+
+/** Returns a packed RGB8 view valid until the image is destroyed, independent of the model's lifetime. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaGeneratedImageGetView(const OgaGeneratedImage* image, OgaRgbImageView* out);
+OGA_EXPORT void OGA_API_CALL OgaDestroyGeneratedImage(OgaGeneratedImage* image);
 
 /**
  * \brief Registers an execution provider library with ONNXRuntime API.

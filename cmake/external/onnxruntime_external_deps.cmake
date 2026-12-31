@@ -19,6 +19,19 @@ endforeach()
 
 message("Loading Dependencies ...")
 
+function(ortgenai_add_utf8proc)
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  set(BUILD_SHARED_LIBS OFF)
+  set(UTF8PROC_INSTALL OFF)
+  FetchContent_Declare(
+    utf8proc
+    URL ${DEP_URL_utf8proc}
+    URL_HASH SHA1=${DEP_SHA1_utf8proc}
+  )
+  onnxruntime_fetchcontent_makeavailable(utf8proc)
+endfunction()
+ortgenai_add_utf8proc()
+
 if(ENABLE_PYTHON)
   FetchContent_Declare(
     pybind11_project

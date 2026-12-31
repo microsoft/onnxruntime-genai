@@ -360,15 +360,23 @@ struct DeviceFilteringOptions_Element : JSON::Element {
 };
 
 struct ProviderOptions_Element : JSON::Element {
-  explicit ProviderOptions_Element(Config::ProviderOptions& v) : v_{v} {}
+  explicit ProviderOptions_Element(Config::ProviderOptions& v, bool replace = false) : v_{v}, replace_{replace} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
+    if (replace_) {
+      auto& entries = v_.options;
+      entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto& entry) {
+                      return entry.first == name;
+                    }),
+                    entries.end());
+    }
     v_.options.emplace_back(name, JSON::Get<std::string_view>(value));
   }
 
   JSON::Element& OnObject(std::string_view name) override {
     if (name == "device_filtering_options") {
-      v_.device_filtering_options = Config::DeviceFilteringOptions{};
+      if (!replace_ || !v_.device_filtering_options)
+        v_.device_filtering_options.emplace();
       device_filtering_options_element_ = std::make_unique<DeviceFilteringOptions_Element>(*v_.device_filtering_options);
       return *device_filtering_options_element_;
     }
@@ -377,33 +385,39 @@ struct ProviderOptions_Element : JSON::Element {
 
  private:
   Config::ProviderOptions& v_;
+  bool replace_;
   std::unique_ptr<DeviceFilteringOptions_Element> device_filtering_options_element_;
 };
 
 struct ProviderOptionsObject_Element : JSON::Element {
-  explicit ProviderOptionsObject_Element(std::vector<Config::ProviderOptions>& v) : v_{v} {}
+  explicit ProviderOptionsObject_Element(std::vector<Config::ProviderOptions>& v, bool replace)
+      : v_{v}, replace_{replace} {}
 
   JSON::Element& OnObject(std::string_view name) override {
+    if (replace_)
+      name = NormalizeProviderName(name);
     for (auto& v : v_) {
       if (v.name == name) {
-        options_element_ = std::make_unique<ProviderOptions_Element>(v);
+        options_element_ = std::make_unique<ProviderOptions_Element>(v, replace_);
         return *options_element_;
       }
     }
 
     auto& options = v_.emplace_back();
     options.name = name;
-    options_element_ = std::make_unique<ProviderOptions_Element>(options);
+    options_element_ = std::make_unique<ProviderOptions_Element>(options, replace_);
     return *options_element_;
   }
 
  private:
   std::vector<Config::ProviderOptions>& v_;
+  bool replace_;
   std::unique_ptr<ProviderOptions_Element> options_element_;
 };
 
 struct ProviderOptionsArray_Element : JSON::Element {
-  explicit ProviderOptionsArray_Element(std::vector<Config::ProviderOptions>& v) : v_{v} {}
+  explicit ProviderOptionsArray_Element(std::vector<Config::ProviderOptions>& v, bool replace = false)
+      : v_{v}, object_{v, replace} {}
 
   JSON::Element& OnObject(std::string_view name) override { return object_; }
 
@@ -416,7 +430,7 @@ struct ProviderOptionsArray_Element : JSON::Element {
 
  private:
   std::vector<Config::ProviderOptions>& v_;
-  ProviderOptionsObject_Element object_{v_};
+  ProviderOptionsObject_Element object_;
 };
 
 GraphOptimizationLevel GetGraphOptimizationLevel(std::string_view name) {
@@ -446,7 +460,8 @@ struct StringArray_Element : JSON::Element {
 };
 
 struct SessionOptions_Element : JSON::Element {
-  explicit SessionOptions_Element(Config::SessionOptions& v) : v_{v} {}
+  explicit SessionOptions_Element(Config::SessionOptions& v, bool replace_provider_options = false)
+      : v_{v}, provider_options_{v.provider_options, replace_provider_options} {}
 
   // The typed options handled here are listed in IsTypedSessionOptionName; keep the two in sync.
   void OnValue(std::string_view name, JSON::Value value) override {
@@ -494,7 +509,7 @@ struct SessionOptions_Element : JSON::Element {
 
  private:
   Config::SessionOptions& v_;
-  ProviderOptionsArray_Element provider_options_{v_.provider_options};
+  ProviderOptionsArray_Element provider_options_;
   StringArray_Element custom_ops_libraries_{v_.custom_ops_libraries};
 };
 
@@ -4200,7 +4215,7 @@ void SetSpeculativeBool(Config::Speculative& speculative, std::string_view name,
 }
 
 void ClearProviders(Config& config) {
-  config.model.decoder.session_options.providers.clear();
+  config.PrimarySessionOptions().providers.clear();
 }
 
 // Escape a string for safe embedding inside a JSON string literal. Prevents JSON
@@ -4257,14 +4272,15 @@ static std::string EscapeJsonString(std::string_view s) {
 void SetProviderOption(Config& config, std::string_view provider_name, std::string_view option_name, std::string_view option_value) {
   // Normalize the provider name once
   auto normalized_provider = NormalizeProviderName(provider_name);
+  auto& session_options = config.PrimarySessionOptions();
 
   // Ensure provider is in the providers list
-  if (!contains(config.model.decoder.session_options.providers, normalized_provider)) {
-    config.model.decoder.session_options.providers.push_back(std::string(normalized_provider));
+  if (!contains(session_options.providers, normalized_provider)) {
+    session_options.providers.push_back(std::string(normalized_provider));
   }
 
   // Remove any existing options with the same name to avoid duplicates
-  for (auto& provider_options : config.model.decoder.session_options.provider_options) {
+  for (auto& provider_options : session_options.provider_options) {
     if (provider_options.name == normalized_provider && !option_name.empty()) {
       provider_options.options.erase(
           std::remove_if(provider_options.options.begin(),
@@ -4287,10 +4303,10 @@ void SetProviderOption(Config& config, std::string_view provider_name, std::stri
   }
   json << R"(}})";
 
-  ProviderOptionsArray_Element element{config.model.decoder.session_options.provider_options};
+  ProviderOptionsArray_Element element{session_options.provider_options};
   JSON::Parse(element, json.str());
   if (normalized_provider == "cuda" && option_name == "enable_cuda_graph") {
-    for (auto& entry : config.model.decoder.session_options.config_entries) {
+    for (auto& entry : session_options.config_entries) {
       if (entry.first == "ep.cuda.enable_cuda_graph") entry.second = option_value;
     }
   }
@@ -4449,7 +4465,7 @@ bool IsMultiProfileEnabled(const Config::SessionOptions& session_options) {
 
 void SetDecoderProviderOptionsHardwareDeviceType(Config& config, std::string_view provider_name, std::string_view hardware_device_type) {
   auto normalized_provider = NormalizeProviderName(provider_name);
-  for (auto& provider_option : config.model.decoder.session_options.provider_options) {
+  for (auto& provider_option : config.PrimarySessionOptions().provider_options) {
     if (provider_option.name == normalized_provider) {
       if (!provider_option.device_filtering_options) {
         provider_option.device_filtering_options = Config::DeviceFilteringOptions{};
@@ -4461,7 +4477,7 @@ void SetDecoderProviderOptionsHardwareDeviceType(Config& config, std::string_vie
 
 void SetDecoderProviderOptionsHardwareDeviceId(Config& config, std::string_view provider_name, uint32_t hardware_device_id) {
   auto normalized_provider = NormalizeProviderName(provider_name);
-  for (auto& provider_option : config.model.decoder.session_options.provider_options) {
+  for (auto& provider_option : config.PrimarySessionOptions().provider_options) {
     if (provider_option.name == normalized_provider) {
       if (!provider_option.device_filtering_options) {
         provider_option.device_filtering_options = Config::DeviceFilteringOptions{};
@@ -4473,7 +4489,7 @@ void SetDecoderProviderOptionsHardwareDeviceId(Config& config, std::string_view 
 
 void SetDecoderProviderOptionsHardwareVendorId(Config& config, std::string_view provider_name, uint32_t hardware_vendor_id) {
   auto normalized_provider = NormalizeProviderName(provider_name);
-  for (auto& provider_option : config.model.decoder.session_options.provider_options) {
+  for (auto& provider_option : config.PrimarySessionOptions().provider_options) {
     if (provider_option.name == normalized_provider) {
       if (!provider_option.device_filtering_options) {
         provider_option.device_filtering_options = Config::DeviceFilteringOptions{};
@@ -4485,7 +4501,7 @@ void SetDecoderProviderOptionsHardwareVendorId(Config& config, std::string_view 
 
 void ClearDecoderProviderOptionsHardwareDeviceType(Config& config, std::string_view provider_name) {
   auto normalized_provider = NormalizeProviderName(provider_name);
-  for (auto& provider_option : config.model.decoder.session_options.provider_options) {
+  for (auto& provider_option : config.PrimarySessionOptions().provider_options) {
     if (provider_option.name == normalized_provider && provider_option.device_filtering_options) {
       provider_option.device_filtering_options->hardware_device_type = std::nullopt;
     }
@@ -4494,7 +4510,7 @@ void ClearDecoderProviderOptionsHardwareDeviceType(Config& config, std::string_v
 
 void ClearDecoderProviderOptionsHardwareDeviceId(Config& config, std::string_view provider_name) {
   auto normalized_provider = NormalizeProviderName(provider_name);
-  for (auto& provider_option : config.model.decoder.session_options.provider_options) {
+  for (auto& provider_option : config.PrimarySessionOptions().provider_options) {
     if (provider_option.name == normalized_provider && provider_option.device_filtering_options) {
       provider_option.device_filtering_options->hardware_device_id = std::nullopt;
     }
@@ -4503,12 +4519,35 @@ void ClearDecoderProviderOptionsHardwareDeviceId(Config& config, std::string_vie
 
 void ClearDecoderProviderOptionsHardwareVendorId(Config& config, std::string_view provider_name) {
   auto normalized_provider = NormalizeProviderName(provider_name);
-  for (auto& provider_option : config.model.decoder.session_options.provider_options) {
+  for (auto& provider_option : config.PrimarySessionOptions().provider_options) {
     if (provider_option.name == normalized_provider && provider_option.device_filtering_options) {
       provider_option.device_filtering_options->hardware_vendor_id = std::nullopt;
     }
   }
 }
+
+struct Diffusion_Element : JSON::Element {
+  explicit Diffusion_Element(Config::Diffusion& diffusion)
+      : diffusion_{diffusion}, session_options_{diffusion.session_options, true} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "version")
+      diffusion_.version_supported = JSON::Get<double>(value) == 1;
+    else if (name == "architecture")
+      diffusion_.architecture = JSON::Get<std::string_view>(value);
+    else
+      throw JSON::unknown_value_error{};
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "session_options")
+      return session_options_;
+    throw JSON::unknown_value_error{};
+  }
+
+  Config::Diffusion& diffusion_;
+  SessionOptions_Element session_options_;
+};
 
 struct Root_Element : JSON::Element {
   explicit Root_Element(Config& config) : config_{config} {}
@@ -4518,6 +4557,15 @@ struct Root_Element : JSON::Element {
   }
 
   Element& OnObject(std::string_view name) override {
+    if (name == "diffusion") {
+      if (has_nondiffusion_sections_)
+        throw std::runtime_error("Diffusion cannot be combined with text model configuration sections.");
+      if (!config_.diffusion)
+        config_.diffusion.emplace();
+      return diffusion_element_.emplace(*config_.diffusion);
+    }
+    if (name == "model" || name == "search" || name == "speculative" || name == "engine")
+      MarkNonDiffusionSection();
     if (name == "model") return model_element_;
     if (name == "search") return search_element_;
     if (name == "speculative") return speculative_element_;
@@ -4526,11 +4574,22 @@ struct Root_Element : JSON::Element {
   }
 
   Element& OnArray(std::string_view name) override {
-    if (name == "runtime_profiles") return runtime_profiles_element_;
+    if (name == "runtime_profiles") {
+      MarkNonDiffusionSection();
+      return runtime_profiles_element_;
+    }
     throw JSON::unknown_value_error{};
   }
 
+  void MarkNonDiffusionSection() {
+    if (config_.diffusion)
+      throw std::runtime_error("Diffusion cannot be combined with text model configuration sections.");
+    has_nondiffusion_sections_ = true;
+  }
+
   Config& config_;
+  bool has_nondiffusion_sections_{!config_.model.type.empty() || config_.model.context_length != 0};
+  std::optional<Diffusion_Element> diffusion_element_;
   Model_Element model_element_{config_.model};
   Search_Element search_element_{config_.search};
   Speculative_Element speculative_element_{config_.speculative, true};
@@ -4569,6 +4628,13 @@ void ValidateSpeculativeConfig(const Config& config) {
   ValidateStandaloneSpeculativeWidths(config.model, config.speculative);
 }
 
+void ValidateDiffusionConfig(const Config::Diffusion& diffusion) {
+  if (!diffusion.version_supported)
+    throw std::runtime_error("Unsupported diffusion configuration version; expected 1.");
+  if (diffusion.architecture.empty())
+    throw std::runtime_error("Diffusion configuration requires an architecture.");
+}
+
 void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config& config,
                  std::optional<std::string_view> memory_json) {
   std::vector<char> buffer;
@@ -4604,8 +4670,12 @@ void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config
       throw std::runtime_error(oss.str());
     }
   }
-  ValidateSpeculativeConfig(config);
-  ValidateRuntimeProfiles(config);
+  if (config.diffusion) {
+    ValidateDiffusionConfig(*config.diffusion);
+  } else {
+    ValidateSpeculativeConfig(config);
+    ValidateRuntimeProfiles(config);
+  }
 }
 
 void RefreshEngramProviders(Config& config) {
@@ -4714,6 +4784,13 @@ void OverlayConfig(Config& config, std::string_view json) {
   Root_Element root{candidate};
   RootObject_Element element{root};
   JSON::Parse(element, json);
+  if (candidate.diffusion) {
+    if (!config.diffusion)
+      throw std::runtime_error("A config overlay cannot change a model into a diffusion model.");
+    ValidateDiffusionConfig(*candidate.diffusion);
+    std::swap(config, candidate);
+    return;
+  }
   RefreshEngramProviders(candidate);
   ValidateSpeculativeConfig(candidate);
   ValidateRuntimeProfiles(candidate);
@@ -5003,6 +5080,14 @@ Config::Config(const fs::path& path, std::string_view json_overlay,
                std::optional<std::string_view> memory_json)
     : config_path{path}, memory_assets_only_{memory_json.has_value()} {
   ParseConfig(path / "genai_config.json", json_overlay, *this, memory_json);
+  if (diffusion) {
+    auto& options = diffusion->session_options;
+    for (const auto& provider_option : options.provider_options)
+      options.providers.push_back(provider_option.name);
+    if (options.providers.empty())
+      SetProviderOption(*this, "cuda", {}, {});
+    return;
+  }
   ModelStateManifest::ValidateConfig(model.decoder);
 
   if (model.context_length == 0 && !ModelType::IsRNNT(model.type) && !ModelType::IsStreamingEncDecASR(model.type)) {

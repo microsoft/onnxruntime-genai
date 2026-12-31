@@ -67,6 +67,26 @@ TEST(ConfigTest, ParsesDeterministicCompute) {
                std::exception);
 }
 
+TEST(ConfigTest, RoutesDiffusionProviderOptionsWithoutChangingDecoderOptions) {
+  Config config{fs::path{},
+                {},
+                R"({"diffusion":{"version":1,"architecture":"stable-diffusion-v1-5"}})"};
+  ClearProviders(config);
+  SetProviderOption(config, "CUDAExecutionProvider", "device_id", "2");
+  ASSERT_EQ(config.diffusion->session_options.providers, (std::vector<std::string>{"cuda"}));
+  ASSERT_EQ(config.diffusion->session_options.provider_options.size(), 1u);
+  EXPECT_EQ(config.diffusion->session_options.provider_options.front().options.front().second, "2");
+  OverlayConfig(config, R"({"diffusion":{"session_options":{"provider_options":[{"CUDAExecutionProvider":)"
+                        R"({"device_id":"0","use_tf32":"0"}}]}}})");
+  ASSERT_EQ(config.diffusion->session_options.provider_options.size(), 1u);
+  const auto& options = config.diffusion->session_options.provider_options.front().options;
+  EXPECT_EQ(options, (std::vector<std::pair<std::string, std::string>>{{"device_id", "0"}, {"use_tf32", "0"}}));
+  EXPECT_TRUE(config.model.decoder.session_options.provider_options.empty());
+  EXPECT_THROW(OverlayConfig(config, R"({"diffusion":{"version":2}})"), std::runtime_error);
+  EXPECT_THROW(OverlayConfig(config, R"({"search":{"max_length":42}})"), std::runtime_error);
+  EXPECT_NO_THROW(OverlayConfig(config, R"({"diffusion":{"session_options":{"intra_op_num_threads":1}}})"));
+}
+
 TEST(ConfigTest, ParsesAllowZeroSelectedLogits) {
   Config config;
   EXPECT_FALSE(config.model.decoder.allow_zero_selected_logits);

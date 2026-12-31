@@ -356,6 +356,57 @@ struct OgaModel : OgaAbstract {
   static void operator delete(void* p) { OgaDestroyModel(reinterpret_cast<OgaModel*>(p)); }
 };
 
+struct OgaImageStatusError : std::runtime_error {
+  const OgaImageStatus status;
+
+  explicit OgaImageStatusError(OgaImageStatus value)
+      : std::runtime_error(value == OgaImageStatus_Busy        ? "Diffuser is busy."
+                           : value == OgaImageStatus_Cancelled ? "Image generation cancelled."
+                                                               : "This model has no image checker."),
+        status{value} {}
+};
+
+struct OgaGeneratedImage : OgaAbstract {
+  OgaRgbImageView GetView() const {
+    OgaRgbImageView view{};
+    OgaCheckResult(OgaGeneratedImageGetView(this, &view));
+    return view;
+  }
+
+  static void operator delete(void* p) { OgaDestroyGeneratedImage(static_cast<OgaGeneratedImage*>(p)); }
+};
+
+struct OgaDiffuser : OgaAbstract {
+  static std::unique_ptr<OgaDiffuser> Create(const OgaModel& model) {
+    OgaDiffuser* diffuser{};
+    OgaCheckResult(OgaCreateDiffuser(&model, &diffuser));
+    return std::unique_ptr<OgaDiffuser>{diffuser};
+  }
+
+  std::unique_ptr<OgaGeneratedImage> Generate(const OgaImageGenerationOptions& options,
+                                              OgaImageProgressCallback progress = nullptr,
+                                              OgaImageCancellationCallback is_cancelled = nullptr,
+                                              void* context = nullptr) {
+    OgaImageStatus status{};
+    OgaGeneratedImage* image{};
+    OgaCheckResult(OgaDiffuserGenerate(this, &options, progress, is_cancelled, context, &status, &image));
+    if (status != OgaImageStatus_Ok)
+      throw OgaImageStatusError{status};
+    return std::unique_ptr<OgaGeneratedImage>{image};
+  }
+
+  bool Check(const OgaGeneratedImage& image) {
+    OgaImageStatus status{};
+    bool flagged{};
+    OgaCheckResult(OgaDiffuserCheck(this, &image, &status, &flagged));
+    if (status != OgaImageStatus_Ok)
+      throw OgaImageStatusError{status};
+    return flagged;
+  }
+
+  static void operator delete(void* p) { OgaDestroyDiffuser(static_cast<OgaDiffuser*>(p)); }
+};
+
 struct OgaSequences : OgaAbstract {
   static std::unique_ptr<OgaSequences> Create() {
     OgaSequences* p;

@@ -1,0 +1,57 @@
+# Stable Diffusion 1.5
+
+GenAI runs text-to-image with ONNX Runtime 1.28 or later and the matching standalone CUDA plugin. It uses a GenAI model package containing the CLIP text encoder, UNet, PNDM update graph, VAE decoder, tokenizer, and the checkpoint's image checker. PyTorch and Diffusers are build/reference dependencies, not runtime dependencies.
+
+```python
+import onnxruntime_genai as og
+
+og.register_execution_provider_library("CUDA.Diffusion", "/path/to/libonnxruntime_providers_cuda.so")
+config = og.Config("/path/to/sd15-genai")
+model = og.Model(config)
+diffuser = og.Diffuser(model)
+
+image = diffuser.generate("A stone bridge at dawn", seed=0)
+flagged = diffuser.check(image)
+rgb = image.pixels  # Read-only uint8 array with shape (height, width, 3).
+```
+
+Default generation uses 512×512, 20 PNDM steps, and guidance 7.5. Pass `negative_prompt`, `width`, `height`, `steps`, `guidance_scale` or `seed` to override. When omitted, the seed is generated and reported as `image.seed`. A seed reproduces the initial noise, not necessarily bitwise-identical pixels across runs: the optimized CUDA group-normalization kernels are nondeterministic. Dimensions must be multiples of 64 between 256 and 1024. The checker loads on demand using the model's CUDA settings; it does not change pixels or enforce a policy.
+
+Prompts must be valid UTF-8. The native CLIP tokenizer applies NFC, folds character width and typographic quotes, and normalizes whitespace and semicolon-terminated HTML entities in plain text. Version-1 packages built without `tokenizer/html_entities.json` still load, but do not decode HTML entities until repackaged. The runtime does not attempt `ftfy`'s heuristic recovery of text decoded with the wrong character encoding.
+
+In C++ use `OgaConfig::Create`, `OgaModel::Create`, `OgaDiffuser::Create`, `Generate` and `Check`. Initialize the C request options to zero and set `struct_size` to `sizeof(OgaImageGenerationOptions)` before setting fields. The C functions are `OgaCreateDiffuser`, `OgaDiffuserGenerate`, `OgaDiffuserCheck`, and the image view and destroy helpers in `ort_genai_c.h`.
+
+Separate diffusers sharing a loaded model can accept requests concurrently; actual GPU execution depends on the provider and stream. One diffuser accepts only one active operation. Progress callbacks run synchronously on the caller's thread and receive `(completed, total, preview)`; return `False` to cancel. `preview` is normally `None`. Set `preview_interval` to opt into intermediate RGB previews, which add VAE decode and readback. The PNDM startup uses an extra denoiser evaluation, so progress counts evaluations, not nominal steps. Cancellation is cooperative between evaluations and stages and does not return a partial final image.
+
+## Reproducible build
+
+Use the local Diffusers-format snapshot of `stable-diffusion-v1-5/stable-diffusion-v1-5` at revision `451f4fe16113bff5a5d2269ed5ad43b0592e9a14`, including its `safety_checker` and `feature_extractor` directories. The build recipe uses `diffusers==0.38.0`, `transformers==4.57.6`, `torch==2.11.0`, `optimum==2.1.0`, `optimum-onnx==0.1.0`, `onnx==1.24.0`, `onnx-ir==1.2.0`, `onnxruntime==1.32.0` and `numpy==2.3.5` in an isolated export environment. The export-time ORT wheel is not the GenAI runtime library.
+
+```bash
+optimum-cli export onnx --model "$snapshot" --task text-to-image --opset 18 "$exported_fp32"
+python -m onnxruntime.transformers.models.stable_diffusion.optimize_pipeline \
+    -i "$exported_fp32" -o "$exported_fp16" --float16 --use_external_data_format
+PYTHONPATH=src/python/py python -m models.diffusion \
+    --input "$exported_fp16" --checkpoint "$snapshot" --output "$package"
+```
+
+For the FP32 reference package, pass `"$exported_fp32"` to the last step. Build ORT core and the standalone CUDA plugin from the same revision with `onnxruntime_BUILD_CUDA_EP_AS_PLUGIN=ON`. The fused FP16 export needs a CUDA plugin whose `SkipGroupNorm` kernel selects the skip path using the operator type, not the graph node name. Set `ORT_LIB_PATH` on Linux or macOS to use the exact ORT core library. Register the plugin before constructing the model and keep it registered until all models and diffusers using it have been destroyed. The legacy and standalone CUDA libraries have the same filename.
+
+For an H200 build of ORT with CUDA 12.8 and cuDNN, set `ort_source`, `ort_build`, `cuda_home` and `cudnn_home` to absolute paths:
+
+```bash
+bash "$ort_source/build.sh" --update --config Release --build_dir "$ort_build" --cmake_generator Ninja \
+    --build_shared_lib --enable_pybind --use_cuda --cuda_home "$cuda_home" --cudnn_home "$cudnn_home" \
+    --cmake_extra_defines onnxruntime_BUILD_CUDA_EP_AS_PLUGIN=ON CMAKE_CUDA_ARCHITECTURES=90 \
+    CMAKE_CUDA_FLAGS=--diag-suppress=970,2189
+cmake --build "$ort_build/Release" --parallel \
+    --target onnxruntime onnxruntime_providers_cuda_plugin onnxruntime_pybind11_state
+```
+
+The diagnostic flags are for CUDA 12.8 compiling the upstream dependency headers. The architecture setting is H200-specific; build for the actual client GPU when measuring on a client.
+
+Build the GenAI CUDA add-on with `python build.py --config Release --use_cuda --cuda_home "$cuda_home" --ort_home "$ort_home"`, where `"$ort_home/include"` contains the matching ORT session headers and `"$ort_home/lib"` contains the built core library.
+
+Qualification uses `benchmark/python/reference_sd15_images.py` to prepare fixed-latent RGB fixtures. Pass `--component-fixtures` to also write FP32 tensors for CLIP, the first UNet evaluation, every PNDM update, and the final VAE decode. Use `benchmark/python/qualify_diffusion_component.py` to check tensor parity and placement. Set `ORTGENAI_TEST_SD15_CUDA_PACKAGE` (FP32), `ORTGENAI_TEST_SD15_FP16_PACKAGE`, and `ORTGENAI_TEST_SD15_REFERENCES`, and pass the absolute `--ep_dir` containing the standalone plugin to the native test runners. Python GPU tests additionally read `ORTGENAI_TEST_CUDA_PLUGIN` (the exact library path).
+
+Use `benchmark/python/benchmark_sd15.py "$package" "$plugin" --ort-source "$ort_source" --cuda-home "$cuda_home"` to measure first-image and warm latency with recorded artifact hashes. Set `ORT_LIB_PATH` explicitly, and pass `--cudnn-home "$cudnn_home"` if cuDNN is installed separately. Use separate runs for `--profile-prefix`, `--sample-vram`, or optional checker and preview costs (`--checker` and `--preview-interval`). The VRAM result is a sampled per-process peak, not an allocation trace or a supported minimum. Run client hardware measurements separately from engineering GPU tests.

@@ -69,6 +69,7 @@
 #include "ep/qnn/interface.h"
 #include "ep/ryzenai/interface.h"
 #include "session_options.h"
+#include "diffusion/diffusion_model.h"
 
 namespace Generators {
 
@@ -2087,6 +2088,9 @@ std::unique_ptr<Config> CreateConfig(OrtEnv& ort_env, const char* config_path, c
 }
 
 std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> config) {
+  if (config->diffusion)
+    return Diffusion::CreateModel(std::move(config), ort_env);
+
   const bool text_only = ModelType::IsLLM(config->model.type);
   if (text_only && (!config->model.vision.filename.empty() || !config->model.vision.pipeline.empty())) {
     throw std::runtime_error(
