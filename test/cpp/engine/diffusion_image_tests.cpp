@@ -47,7 +47,8 @@ TEST(DiffusionImageTests, Sd15PromptNormalizationMatchesPinnedTokenizer) {
   constexpr std::array<int64_t, 11> kana{49406, 3909, 105, 23007, 39220, 4813, 362, 162, 102, 489, 49407};
   EXPECT_TRUE(std::equal(latin.begin(), latin.end(), width.begin()));
   EXPECT_TRUE(std::equal(kana.begin(), kana.end(), width.begin() + Sd15Tokenizer::kSequenceLength));
-  EXPECT_THROW(tokenizer.Encode("", "\xff"), std::invalid_argument);
+  EXPECT_THROW(tokenizer.Encode("", "\xff"), std::runtime_error);
+  EXPECT_THROW(tokenizer.Encode(std::string_view{"a\0b", 3}, ""), std::invalid_argument);
 }
 
 TEST(DiffusionImageTests, Sd15HtmlEntitiesMatchPinnedTokenizer) {
@@ -76,6 +77,7 @@ TEST(DiffusionImageTests, Sd15HtmlEntitiesMatchPinnedTokenizer) {
   EXPECT_TRUE(std::equal(nbsp.begin(), nbsp.end(), entities.begin()));
   EXPECT_TRUE(std::equal(euro.begin(), euro.end(), entities.begin() + Sd15Tokenizer::kSequenceLength));
   EXPECT_EQ(tokenizer.Encode("", "it&#146;s a bridge"), tokenizer.Encode("", "it\u2019s a bridge"));
+  EXPECT_EQ(tokenizer.Encode("", "area &CounterClockwiseContourIntegral;"), tokenizer.Encode("", "area \u2233"));
 }
 
 void ExpectMatchesReference(const DiffusionModel& model, const fs::path& reference_directory, bool mixed_fp16) {

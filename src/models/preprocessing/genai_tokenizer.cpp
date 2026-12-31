@@ -91,14 +91,15 @@ Tokenizer::Tokenizer(const Config& config) : bos_token_id_{config.model.bos_toke
   if (!eor_token_id_) eor_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::EorTokenIdName), *this);
 }
 
-Tokenizer::Tokenizer(const fs::path& directory, bool add_special_tokens) {
-  LoadFromDirectory(directory, add_special_tokens);
+Tokenizer::Tokenizer(const fs::path& directory, bool add_special_tokens, bool clip_text_normalization) {
+  LoadFromDirectory(directory, add_special_tokens, clip_text_normalization);
 }
 
-void Tokenizer::LoadFromDirectory(const fs::path& directory, bool add_special_tokens) {
-  const char* keys[] = {"add_special_tokens", "skip_special_tokens"};
-  const char* values[] = {add_special_tokens ? "true" : "false", "true"};
-  CheckResult(OrtxCreateTokenizerWithOptions(tokenizer_.Address(), directory.string().c_str(), keys, values, 2));
+void Tokenizer::LoadFromDirectory(const fs::path& directory, bool add_special_tokens, bool clip_text_normalization) {
+  const char* keys[] = {"add_special_tokens", "skip_special_tokens", "clip_text_normalization"};
+  const char* values[] = {add_special_tokens ? "true" : "false", "true", "true"};
+  CheckResult(OrtxCreateTokenizerWithOptions(tokenizer_.Address(), directory.string().c_str(), keys, values,
+                                             clip_text_normalization ? 3 : 2));
 }
 
 int32_t Tokenizer::GetBotTokenId() const {
