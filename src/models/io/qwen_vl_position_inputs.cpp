@@ -429,6 +429,7 @@ void Qwen2VLPositionInputs::PrepareChunkedPrompt(DeviceSpan<int32_t> prompt) {
   }
   const std::array<int64_t, 3> shape{3, 1, static_cast<int64_t>(prompt.size())};
   DispatchOnType(type_, [&]<typename T>() { prompt_position_ids_ = Compute3DPositionIDs<T>(prompt, shape); });
+  prompt_ = prompt;
 }
 
 void Qwen2VLPositionInputs::UpdateFromPromptPositions(int total_length, int new_length) {
@@ -449,9 +450,6 @@ void Qwen2VLPositionInputs::UpdateFromPromptPositions(int total_length, int new_
 
   UpdateRotaryHistory(*position_ids, static_cast<size_t>(start), 1);
   SetPositionIDs(std::move(position_ids), 1);
-  if (total_length == prompt_length) {
-    prompt_position_ids_.reset();
-  }
 }
 
 void Qwen2VLPositionInputs::SetPositionIDs(std::unique_ptr<OrtValue> position_ids, int num_beams) {
@@ -479,7 +477,11 @@ void Qwen2VLPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
   }
 
   if (has_mask_input_) {
-    if (is_first_update_) {
+    if (prompt_position_ids_) {
+      // UpdateAttentionMask() would unmask the prompt's padding.
+      attention_mask_shape_[1] = total_length;
+      DispatchOnType(type_, InitAttentionMaskFunctor{this, prompt_.subspan(0, total_length), attention_mask_shape_});
+    } else if (is_first_update_) {
       attention_mask_shape_[1] = new_length;
       DispatchOnType(type_, InitAttentionMaskFunctor{this, next_tokens, attention_mask_shape_});
     } else {
@@ -487,11 +489,19 @@ void Qwen2VLPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
     }
   }
 
+  if (prompt_position_ids_ && static_cast<size_t>(total_length) == prompt_.size()) {
+    ReleaseChunkedPrompt();
+  }
   is_first_update_ = false;
 }
 
-void Qwen2VLPositionInputs::RewindTo(size_t index) {
+void Qwen2VLPositionInputs::ReleaseChunkedPrompt() {
   prompt_position_ids_.reset();
+  prompt_ = {};
+}
+
+void Qwen2VLPositionInputs::RewindTo(size_t index) {
+  ReleaseChunkedPrompt();
   if (index == 0) {
     is_first_update_ = true;
     position_ids_shape_[1] = state_.params_->search.batch_size;

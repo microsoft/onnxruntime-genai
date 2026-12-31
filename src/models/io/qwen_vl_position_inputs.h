@@ -59,7 +59,8 @@ struct Qwen2VLPositionInputs : PositionInputs {
                       const std::shared_ptr<Tensor>& second_per_grid_ts);
 
   // mRoPE positions depend on the whole prompt. Call this before the Update() calls that feed
-  // `prompt` in consecutive chunks from position zero; each then takes its slice of the positions.
+  // `prompt` in consecutive chunks from position zero; each then takes its slice of the positions
+  // and its prefix of the padding mask.
   void PrepareChunkedPrompt(DeviceSpan<int32_t> prompt);
 
   friend struct InitPositionIdsFunctor;
@@ -73,6 +74,7 @@ struct Qwen2VLPositionInputs : PositionInputs {
   template <typename T>
   void CreateAndInitialize3DPositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 3> shape);
   void UpdateFromPromptPositions(int total_length, int new_length);
+  void ReleaseChunkedPrompt();
   void Update3DPositionIDs(int base_pos);
   void SetPositionIDs(std::unique_ptr<OrtValue> position_ids, int num_beams);
   template <typename T>
@@ -106,7 +108,9 @@ struct Qwen2VLPositionInputs : PositionInputs {
   std::shared_ptr<Tensor> video_grid_thw_;
   std::shared_ptr<Tensor> second_per_grid_ts_;
   std::vector<int64_t> rope_deltas_;
-  std::unique_ptr<OrtValue> prompt_position_ids_;  // Set while a chunked prompt is being fed
+  // Set while a chunked prompt is being fed
+  std::unique_ptr<OrtValue> prompt_position_ids_;
+  DeviceSpan<int32_t> prompt_;
   const int32_t image_token_id_;
   const int32_t video_token_id_;
   const int32_t vision_start_token_id_;
