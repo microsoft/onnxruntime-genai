@@ -50,6 +50,7 @@ import graph_builder as gb
 import numpy as np
 import onnx
 import torch
+from dense_calibration import InputMoments, best_scales, feedback_factor, round_with_feedback
 from fused_kernels import SINGLE_REQUEST_PROFILE, apply_fused_kernels
 from onnx import TensorProto, helper, numpy_helper
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section
@@ -78,6 +79,7 @@ from package_io import (
     package_relative_name,
     qwen4_dflash2_aux_blocks,
     qwen4_num_blocks,
+    resolve_inside_root as _resolve_inside_root,
     resolve_runtime_profile_graphs,
     set_runtime_profiles_popularity_file,
 )
@@ -969,10 +971,12 @@ def fast_quant_prepack_batch(
     is_qmoe: bool = False,
     device: str | torch.device | None = None,
     search_scales: bool = False,
+    feedback: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact SM80 CutlassFpAIntB / QMoE blockwise symmetric quantizer + prepacker.
 
-    search_scales picks the scale of each block by its squared error instead of from its largest value.
+    search_scales picks the scale of each block by its squared error instead of from its largest value. With feedback, the
+    feedback_factor of the inputs of a 2D weight, the search is part of a rounding that compensates its errors.
     """
     orig_shape = weights_bf16.shape
     if weights_bf16.ndim == 2:
@@ -992,30 +996,20 @@ def fast_quant_prepack_batch(
     qmin = -qmax if is_qmoe else -float(1 << (bits - 1))
 
     w_f32 = w.float().reshape(num_experts, rows, cols // block_size, block_size)
-    amax = w_f32.abs().amax(dim=-1)
-    scales_bf16 = (amax / qmax).to(torch.bfloat16)
-    scales_f32 = scales_bf16.float().unsqueeze(-1)
-    q = torch.where(
-        scales_f32 != 0,
-        torch.round(w_f32 / scales_f32),
-        torch.zeros_like(w_f32),
-    )
-    q = q.clamp(qmin, qmax)
-    if search_scales:
-        error = (q * scales_f32 - w_f32).square().sum(dim=-1)
-        # With a negative scale the largest value can take the code -2^(bits-1), which has no positive counterpart.
-        largest = w_f32.gather(-1, w_f32.abs().argmax(dim=-1, keepdim=True)).squeeze(-1)
-        signed_amax = torch.where(largest > 0, -amax, amax).double()
-        for factor in np.linspace(0.70, 1.12, 22):
-            candidate = (signed_amax * factor / qmax).float().to(torch.bfloat16)
-            candidate_f32 = candidate.float().unsqueeze(-1)
-            codes = torch.where(candidate_f32 != 0, torch.round(w_f32 / candidate_f32), torch.zeros_like(w_f32))
-            codes = codes.clamp(qmin, qmax)
-            candidate_error = (codes * candidate_f32 - w_f32).square().sum(dim=-1)
-            better = candidate_error < error
-            error = torch.where(better, candidate_error, error)
-            scales_bf16 = torch.where(better, candidate, scales_bf16)
-            q = torch.where(better.unsqueeze(-1), codes, q)
+    if feedback is not None:
+        q, scales_bf16 = round_with_feedback(w_f32.reshape(rows, cols), feedback.to(dev), qmin, qmax, block_size)
+        scales_bf16 = scales_bf16.unsqueeze(0)
+    elif search_scales:
+        scales_bf16, q = best_scales(w_f32, qmin, qmax)
+    else:
+        scales_bf16 = (w_f32.abs().amax(dim=-1) / qmax).to(torch.bfloat16)
+        scales_f32 = scales_bf16.float().unsqueeze(-1)
+        q = torch.where(
+            scales_f32 != 0,
+            torch.round(w_f32 / scales_f32),
+            torch.zeros_like(w_f32),
+        )
+        q = q.clamp(qmin, qmax)
     q_signed = q.to(torch.int16).reshape(num_experts, rows, cols)
 
     signed_t = q_signed.permute(0, 2, 1).contiguous()
@@ -4407,13 +4401,6 @@ def build_rc5_package(out_pkg: Path, base_pkg: Path | None = None, **kwargs) -> 
         return _build_rc5_package(out_pkg, base_pkg, _output_cleanup=cleanup, **kwargs)
 
 
-def _resolve_inside_root(root: Path, rel_path: str, label: str) -> Path:
-    candidate = (root / rel_path).resolve()
-    if candidate == root or not candidate.is_relative_to(root):
-        raise ValueError(f"{label} ({rel_path!r}) must resolve inside {root}")
-    return candidate
-
-
 def _infer_qmoe_recipe_from_model(model: onnx.ModelProto) -> tuple[int, int, int, int, int, int]:
     x_int4 = y_int3 = z_int2 = 0
     bs4, bs3, bs2 = 32, 64, 64
@@ -4608,17 +4595,30 @@ def _rename_path(src: Path, dst: Path) -> None:
 
 
 def _checkpoint_quantizer(hf_dir: Path, batch_rows: int = 8192) -> Callable:
-    """Returns the quantize(names, bits, search_scales) of apply_fused_kernels for a Hugging Face checkpoint.
+    """Returns the quantize(names, bits, search_scales, moments) of apply_fused_kernels for a Hugging Face checkpoint.
+
+    With `moments`, E[x x^T] of the inputs x of the weight, it compensates the rounding errors (see `dense_calibration`).
 
     It quantizes `batch_rows` output rows at a time, a multiple of the 16 that are packed together: the scale search keeps
     several copies of its weights, for a whole LM head more than 10 GiB.
     """
     reader = HFCheckpointReader(hf_dir, require_checkpoint=True)
 
-    def quantize(names: list[str], bits: int, search_scales: bool) -> tuple[np.ndarray, np.ndarray]:
+    def quantize(
+        names: list[str], bits: int, search_scales: bool, moments: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         weight = torch.cat([reader.read_tensor(name) for name in names])
+        feedback = None
+        if moments is not None:
+            if moments.shape != (weight.shape[1], weight.shape[1]):
+                raise ValueError(f"the statistics for {names[0]} have shape {moments.shape}")
+            feedback = feedback_factor(
+                torch.from_numpy(moments).to("cuda" if torch.cuda.is_available() else "cpu"),
+                name=names[0],
+            )
         batches = [
-            fast_quant_prepack_batch(rows, bits=bits, search_scales=search_scales) for rows in weight.split(batch_rows)
+            fast_quant_prepack_batch(rows, bits=bits, search_scales=search_scales, feedback=feedback)
+            for rows in weight.split(batch_rows)
         ]
         blocks, scales = (torch.cat(parts) for parts in zip(*batches, strict=True))
         return blocks.numpy(), scales.view(torch.uint16).numpy()
@@ -4645,6 +4645,7 @@ def export_clean_package(
     runtime_profiles_json: Path | None = None,
     fused_kernels: bool = False,
     int4_dense_hf_dir: Path | None = None,
+    dense_calibration: Path | None = None,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4657,7 +4658,7 @@ def export_clean_package(
     `fused_kernels` rewrites the exported graphs for the fused CUDA kernels (see `fused_kernels.apply_fused_kernels`). Such
     an export keeps the Engine section of the source package and, without `runtime_profiles_json`, its runtime profiles.
     `int4_dense_hf_dir` is the checkpoint the package was built from; with it, `fused_kernels` also converts dense projections
-    to INT4.
+    to INT4. `dense_calibration` has the statistics of `calibrate_qwen4_dense.py` to compensate their rounding errors with.
     """
     t0 = time.time()
     src_root = Path(src_pkg).expanduser().resolve()
@@ -4675,8 +4676,10 @@ def export_clean_package(
             "--clean-from": src_root,
             "--tactic-cache-dir": tactic_cache_dir,
             "--hf-dir": int4_dense_hf_dir,
+            "--dense-calibration": dense_calibration,
         },
     )
+    moments = InputMoments(dense_calibration) if dense_calibration is not None else None
 
     src_cfg_path = src_root / "genai_config.json"
     if not src_cfg_path.is_file():
@@ -4887,58 +4890,62 @@ def export_clean_package(
             raise ValueError(f"package asset {rel!r} would be written outside {out_resolved}")
     src_stats = {rel: (src_p.stat().st_size, src_p.stat().st_mtime_ns) for rel, src_p in src_files.items()}
 
-    with ExitStack() as cleanup:
-        staging_dir = _stage_package_output(out_resolved, cleanup)
-        staging_dir.mkdir()
-        for rel in sorted(copied_text_rel_paths):
-            dst_p = staging_dir / rel
-            dst_p.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_files[rel], dst_p)
+    try:
+        with ExitStack() as cleanup:
+            staging_dir = _stage_package_output(out_resolved, cleanup)
+            staging_dir.mkdir()
+            for rel in sorted(copied_text_rel_paths):
+                dst_p = staging_dir / rel
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_files[rel], dst_p)
 
-        for rel in sorted(linked_rel_paths):
-            link_file(src_files[rel], staging_dir / rel, copy=copy)
+            for rel in sorted(linked_rel_paths):
+                link_file(src_files[rel], staging_dir / rel, copy=copy)
 
-        if fused_kernels:
-            quantize = _checkpoint_quantizer(int4_dense_hf_dir) if int4_dense_hf_dir is not None else None
-            fused = apply_fused_kernels(staging_dir, config, quantize, arch.full_attention_interval)
-            # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
-            if "engine" in src_cfg:
-                config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
-            # The runtime rejects a package in which the eligibilities of two profiles overlap.
-            conflicts = [
-                current["id"]
-                for current in config["runtime_profiles"]
-                if current["id"] == SINGLE_REQUEST_PROFILE["id"]
-                or _profile_eligibilities_intersect(current["eligibility"], SINGLE_REQUEST_PROFILE["eligibility"])
-            ]
-            if not conflicts:
-                config["runtime_profiles"].append(json.loads(json.dumps(SINGLE_REQUEST_PROFILE)))
-            elif conflicts != [SINGLE_REQUEST_PROFILE["id"]]:
-                print(
-                    f"Not adding runtime profile {SINGLE_REQUEST_PROFILE['id']!r}: its eligibility overlaps "
-                    f"{', '.join(repr(c) for c in conflicts)}",
-                    flush=True,
-                )
-            print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
+            if fused_kernels:
+                quantize = _checkpoint_quantizer(int4_dense_hf_dir) if int4_dense_hf_dir is not None else None
+                fused = apply_fused_kernels(staging_dir, config, quantize, arch.full_attention_interval, moments)
+                # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
+                if "engine" in src_cfg:
+                    config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
+                # The runtime rejects a package in which the eligibilities of two profiles overlap.
+                conflicts = [
+                    current["id"]
+                    for current in config["runtime_profiles"]
+                    if current["id"] == SINGLE_REQUEST_PROFILE["id"]
+                    or _profile_eligibilities_intersect(current["eligibility"], SINGLE_REQUEST_PROFILE["eligibility"])
+                ]
+                if not conflicts:
+                    config["runtime_profiles"].append(json.loads(json.dumps(SINGLE_REQUEST_PROFILE)))
+                elif conflicts != [SINGLE_REQUEST_PROFILE["id"]]:
+                    print(
+                        f"Not adding runtime profile {SINGLE_REQUEST_PROFILE['id']!r}: its eligibility overlaps "
+                        f"{', '.join(repr(c) for c in conflicts)}",
+                        flush=True,
+                    )
+                print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
 
-        (staging_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-        apply_external_data_layout(
-            staging_dir,
-            external_data_layout=external_data_layout,
-            consolidate_data_files=bool(consolidate_data_files),
-            ple_num_files=ple_num_files,
-            include_bank_metadata=False,
-        )
-        finalize_clean_package_dir(staging_dir, tactic_cache_dir=tactic_cache_dir)
-        changed = sorted(
-            rel
-            for rel, src_p in src_files.items()
-            if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
-        )
-        if changed:
-            raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
+            (staging_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+            apply_external_data_layout(
+                staging_dir,
+                external_data_layout=external_data_layout,
+                consolidate_data_files=bool(consolidate_data_files),
+                ple_num_files=ple_num_files,
+                include_bank_metadata=False,
+            )
+            finalize_clean_package_dir(staging_dir, tactic_cache_dir=tactic_cache_dir)
+            changed = sorted(
+                rel
+                for rel, src_p in src_files.items()
+                if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
+            )
+            if changed:
+                raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
 
-        _publish_package_output(staging_dir, out_resolved)
+            _publish_package_output(staging_dir, out_resolved)
+    finally:
+        if moments is not None:
+            moments.close()
 
     if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)
@@ -5177,6 +5184,13 @@ def build_parser() -> argparse.ArgumentParser:
         "the checkpoint the package was built from",
     )
     ap.add_argument(
+        "--dense-calibration",
+        type=Path,
+        default=None,
+        help="With --int4-dense: the statistics that calibrate_qwen4_dense.py collected with the --clean-from package. The "
+        "rounding error of each weight column is then compensated in later ones, at the same size and speed",
+    )
+    ap.add_argument(
         "--runtime-profiles",
         type=Path,
         default=None,
@@ -5277,6 +5291,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--int4-dense is an addition to --fused-kernels")
     if args.int4_dense and args.hf_dir is None:
         parser.error("--int4-dense needs --hf-dir, the checkpoint the package was built from")
+    if args.dense_calibration is not None and not args.int4_dense:
+        parser.error("--dense-calibration is an addition to --int4-dense")
 
     if args.clean_from is not None:
         if args.out is None:
@@ -5323,6 +5339,7 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_profiles_json=args.runtime_profiles,
                 fused_kernels=args.fused_kernels,
                 int4_dense_hf_dir=args.hf_dir if args.int4_dense else None,
+                dense_calibration=args.dense_calibration,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))

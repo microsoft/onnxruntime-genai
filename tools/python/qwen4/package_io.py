@@ -1847,6 +1847,37 @@ def package_relative_name(name: str, label: str) -> str:
     return normalized
 
 
+def resolve_inside_root(root: Path, rel_path: str, label: str) -> Path:
+    root = Path(root).resolve()
+    candidate = (root / rel_path).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(f"{label} ({rel_path!r}) must resolve inside {root}")
+    return candidate
+
+
+_EXTERNAL_TENSOR_ITEMSIZE: dict[int, int] = {
+    TensorProto.UINT8: 1,
+    TensorProto.INT8: 1,
+    TensorProto.BOOL: 1,
+    TensorProto.FLOAT8E4M3FN: 1,
+    TensorProto.FLOAT8E4M3FNUZ: 1,
+    TensorProto.FLOAT8E5M2: 1,
+    TensorProto.FLOAT8E5M2FNUZ: 1,
+    TensorProto.UINT16: 2,
+    TensorProto.INT16: 2,
+    TensorProto.FLOAT16: 2,
+    TensorProto.BFLOAT16: 2,
+    TensorProto.INT32: 4,
+    TensorProto.UINT32: 4,
+    TensorProto.FLOAT: 4,
+    TensorProto.INT64: 8,
+    TensorProto.UINT64: 8,
+    TensorProto.DOUBLE: 8,
+    TensorProto.COMPLEX64: 8,
+    TensorProto.COMPLEX128: 16,
+}
+
+
 def model_external_data_files(model: onnx.ModelProto, graph_rel: str) -> dict[str, int | None]:
     """Map each external data file of `model` (stored at package-relative `graph_rel`) to the end of the furthest byte
     range its tensors reference, or `None` when a tensor reads to the end of the file. External locations are resolved
@@ -1862,9 +1893,60 @@ def model_external_data_files(model: onnx.ModelProto, graph_rel: str) -> dict[st
             raise ValueError(f"External tensor {tensor.name!r} of {graph_rel} has no location")
         label = f"external data of {tensor.name!r} in {graph_rel}"
         rel = package_relative_name((graph_dir / package_relative_name(location, label)).as_posix(), label)
-        end = int(ext.get("offset", 0)) + int(ext["length"]) if "length" in ext else None
+        offset = int(ext.get("offset", 0))
+        if offset < 0:
+            raise ValueError(f"External tensor {tensor.name!r} in {graph_rel} has negative offset {offset}")
+        if "length" in ext:
+            length = int(ext["length"])
+            if length < 0:
+                raise ValueError(f"External tensor {tensor.name!r} in {graph_rel} has negative length {length}")
+            end = offset + length
+        else:
+            end = None
         prev = files.get(rel, 0)
         files[rel] = None if prev is None or end is None else max(prev, end)
+    return files
+
+
+def validate_model_external_data(root: Path, model: onnx.ModelProto, graph_rel: str) -> dict[str, int | None]:
+    """Verify every external tensor file of `model` resolves inside `root`, exists, and covers all tensor ranges."""
+    root = Path(root).resolve()
+    files = model_external_data_files(model, graph_rel)
+    sizes: dict[str, int] = {}
+    for rel, end in files.items():
+        path = resolve_inside_root(root, rel, f"external data file {rel!r} of {graph_rel}")
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing external data file in {root}: {rel}")
+        size = path.stat().st_size
+        sizes[rel] = size
+        if end is not None and end > size:
+            raise ValueError(f"External data range for {graph_rel} exceeds {rel} ({end} > {size} bytes)")
+    graph_dir = PurePosixPath(package_relative_name(graph_rel, "ONNX graph")).parent
+    for tensor in iter_model_tensors(model):
+        if tensor.data_location != TensorProto.EXTERNAL:
+            continue
+        ext = {e.key: e.value for e in tensor.external_data}
+        rel = package_relative_name(
+            (graph_dir / package_relative_name(ext["location"], tensor.name)).as_posix(), tensor.name
+        )
+        offset = int(ext.get("offset", 0))
+        size = sizes[rel]
+        if any(d < 0 for d in tensor.dims):
+            raise ValueError(f"External tensor {tensor.name!r} in {graph_rel} has negative dimension")
+        itemsize = _EXTERNAL_TENSOR_ITEMSIZE.get(tensor.data_type)
+        required = int(np.prod(tensor.dims)) * itemsize if itemsize is not None else 0
+        if "length" in ext:
+            length = int(ext["length"])
+            if itemsize is not None and required > length:
+                raise ValueError(
+                    f"External tensor {tensor.name!r} in {graph_rel} needs {required} bytes but length is {length}"
+                )
+        elif offset + required > size:
+            raise ValueError(
+                f"External tensor {tensor.name!r} in {graph_rel} exceeds {rel} ({offset + required} > {size} bytes)"
+            )
+        if offset > size:
+            raise ValueError(f"External tensor {tensor.name!r} in {graph_rel} starts past end of {rel}")
     return files
 
 

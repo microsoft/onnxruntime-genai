@@ -21,13 +21,13 @@ Weights that change go to new files. The result needs an ONNX Runtime with these
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import onnx
 from gdn_mixer import _topological_sort, fuse_gated_delta_net_mixer
 from onnx import TensorProto, helper, numpy_helper
-from package_io import write_text_replacing
+from package_io import package_relative_name, resolve_inside_root, write_text_replacing
 
 _MS = "com.microsoft"
 _ALIGNMENT = 4096
@@ -229,8 +229,9 @@ def _set_external(tensor, location, offset, length):
 class _Weights:
     """The external weights of a package and the new ones of the rewritten graph."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, package_root=None):
         self.directory, self.new = Path(directory), {}
+        self.package_root = Path(package_root).resolve() if package_root is not None else None
         self.replaced = {}  # (location, offset) of a replaced weight -> its name
 
     def rows(self, tensor, dtype):
@@ -239,9 +240,41 @@ class _Weights:
         if tensor.data_location != TensorProto.EXTERNAL:
             return np.frombuffer(tensor.raw_data, dtype).reshape(tensor.dims[0], -1)
         entries = {e.key: e.value for e in tensor.external_data}
+        location = entries.get("location", "")
+        label = f"external data of {tensor.name!r}"
+        rel_location = package_relative_name(location, label)
+        if self.package_root is not None:
+            graph_dir = self.directory.resolve()
+            if not graph_dir.is_relative_to(self.package_root):
+                raise ValueError(f"graph directory {graph_dir} escapes package root {self.package_root}")
+            base_rel = graph_dir.relative_to(self.package_root).as_posix()
+            combined = rel_location if base_rel == "." else (PurePosixPath(base_rel) / rel_location).as_posix()
+            path = resolve_inside_root(self.package_root, package_relative_name(combined, label), label)
+        else:
+            path = resolve_inside_root(self.directory, rel_location, label)
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing external data file for {tensor.name!r}: {rel_location}")
+        if any(d < 0 for d in tensor.dims):
+            raise ValueError(f"External tensor {tensor.name!r} has negative dimension")
         offset = int(entries.get("offset", 0))
-        path = self.directory / entries["location"]
-        return np.fromfile(path, dtype, int(np.prod(tensor.dims)), offset=offset).reshape(tensor.dims[0], -1)
+        if offset < 0:
+            raise ValueError(f"External tensor {tensor.name!r} has negative offset {offset}")
+        count = int(np.prod(tensor.dims))
+        nbytes = count * np.dtype(dtype).itemsize
+        file_size = path.stat().st_size
+        if "length" in entries:
+            length = int(entries["length"])
+            if length < 0 or nbytes > length or offset + length > file_size:
+                raise ValueError(
+                    f"External tensor {tensor.name!r} range [{offset}, {offset + length}) exceeds {rel_location} "
+                    f"({file_size} bytes)"
+                )
+        if offset + nbytes > file_size:
+            raise ValueError(
+                f"External tensor {tensor.name!r} read [{offset}, {offset + nbytes}) exceeds {rel_location} "
+                f"({file_size} bytes)"
+            )
+        return np.fromfile(path, dtype, count, offset=offset).reshape(tensor.dims[0], -1)
 
     def add(self, graph, name, rows, data_type, dims):
         self.new[name] = rows
@@ -376,17 +409,11 @@ def _is_last_axis(split, rank=None):
     return axis == -1 or (rank is not None and axis == rank - 1)
 
 
-def requantize_dense_projections(model, weights, quantize, full_attention_interval):
-    """Replaces the INT8 weights of the dense projections that tolerate it by INT4 ones, without the columns nothing reads.
+def dense_projections(graph, full_attention_interval=4):
+    """Yields every MatMulNBits node that --int4-dense converts, with the checkpoint weights stacked in its weight.
 
-    quantize(names, bits, search_scales) stacks checkpoint weights and returns their prepacked blocks and BF16 scales. The
-    INT8 result has to be the weight of the package: this is how a wrong checkpoint is noticed. A package whose projections
-    are not all INT8 is rejected, because the ones that must stay INT8 would then be INT4 too.
+    A package whose projections are not all INT8 is rejected, because the ones that must stay INT8 would then be INT4 too.
     """
-    graph = model.graph
-    index = _Index(graph)
-    outputs = {o.name for o in graph.output}
-    resized, count = set(), 0
     for node in graph.node:
         if node.op_type != "MatMulNBits":
             continue
@@ -396,12 +423,28 @@ def requantize_dense_projections(model, weights, quantize, full_attention_interv
         attributes = _attributes(node)
         if attributes.get("bits") != 8 or attributes.get("weight_prepacked", 0) != 1 or len(node.input) != 3:
             raise ValueError(f"{node.input[1]} is not a prepacked INT8 weight; INT4 projections need an INT8 package")
+        yield node, names
+
+
+def requantize_dense_projections(model, weights, quantize, full_attention_interval, moments=None):
+    """Replaces the INT8 weights of the dense projections that tolerate it by INT4 ones, without the columns nothing reads.
+
+    quantize(names, bits, search_scales, moments) stacks checkpoint weights and returns their prepacked blocks and BF16
+    scales. The INT8 result has to be the weight of the package: this is how a wrong checkpoint is noticed. moments, the
+    InputMoments of the package, let it compensate the rounding errors.
+    """
+    graph = model.graph
+    index = _Index(graph)
+    outputs = {o.name for o in graph.output}
+    resized, count = set(), 0
+    for node, names in dense_projections(graph, full_attention_interval):
         weight, scales = (index.initializers[name] for name in node.input[1:3])
         expected = quantize(names, 8, False)
         for tensor, dtype, rows in ((weight, np.uint8, expected[0]), (scales, np.uint16, expected[1])):
             if not np.array_equal(weights.rows(tensor, dtype), rows.reshape(rows.shape[0], -1)):
                 raise ValueError(f"{tensor.name} was not quantized from the weights of this checkpoint: {names}")
-        blocks, block_scales = quantize(names, 4, True)
+        matrix = moments.matrix(weight.name.removesuffix(".qweight"), *expected) if moments is not None else None
+        blocks, block_scales = quantize(names, 4, True, matrix)
         split = index.only_consumer(node.output[0])
         sizes = (
             index.ints(split.input[1])
@@ -876,10 +919,11 @@ def _weight_pool_manifests(package, config):
     return manifests
 
 
-def apply_fused_kernels(package, config, quantize=None, full_attention_interval=4):
+def apply_fused_kernels(package, config, quantize=None, full_attention_interval=4, moments=None):
     """Rewrites the package in place, and its config, for the fused CUDA kernels. Weight files are only added.
 
-    With quantize, the dense projections that tolerate it also become INT4 (see requantize_dense_projections).
+    With quantize, and optionally moments, the dense projections that tolerate it also become INT4 (see
+    requantize_dense_projections).
 
     Raises ValueError when a part of the package does not have the expected form, so that the result is never half fused.
     """
@@ -895,7 +939,7 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
         raise ValueError("the target graph verifies trees; the engine cannot defer their state updates")
     if quantize is not None:
         counts["INT4 dense projections"] = requantize_dense_projections(
-            model, weights, quantize, full_attention_interval
+            model, weights, quantize, full_attention_interval, moments
         )
     order_decay_before_beta(model, weights)
     counts["fused mixers"] = fuse_gated_delta_net_mixer(model, base_dir=target.parent)
