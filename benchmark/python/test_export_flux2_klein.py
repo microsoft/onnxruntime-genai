@@ -16,7 +16,9 @@ from export_flux2_klein import (
     dev_text_attention_bias,
     dev_text_fp32_attention,
 )
+from models.flux2_klein import DEV_REVISION, Flux2Checkpoint
 from onnx.reference import ReferenceEvaluator
+from reference_flux2_klein import write_references
 
 
 @torch.no_grad()
@@ -34,6 +36,16 @@ def test_dev_text_attention_preserves_fully_masked_rows():
         [[[[excluded, excluded, excluded], [excluded, 0, excluded], [excluded, 0, 0]]]], dtype=torch.bfloat16
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_dev_reference_rejects_cpu_before_writing_fixtures(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "reference_flux2_klein.validate_pinned_checkpoint", lambda _: Flux2Checkpoint("flux2-dev", DEV_REVISION, 15360)
+    )
+    destination = tmp_path / "references"
+    with pytest.raises(ValueError, match="requires CUDA with cuDNN SDPA"):
+        write_references(tmp_path, destination, "cpu")
+    assert not destination.exists()
 
 
 @torch.no_grad()

@@ -10,12 +10,17 @@ import numpy as np
 import torch
 from diffusers import Flux2KleinPipeline, Flux2Pipeline
 from models.flux2_klein import validate_pinned_checkpoint
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 @torch.inference_mode()
 def write_references(snapshot: Path, destination: Path, device: str) -> None:
     variant = validate_pinned_checkpoint(snapshot)
     dev = variant.architecture == "flux2-dev"
+    if dev and (
+        torch.device(device).type != "cuda" or not torch.cuda.is_available() or torch.backends.cudnn.version() is None
+    ):
+        raise ValueError("FLUX.2 dev reference generation requires CUDA with cuDNN SDPA.")
     pipeline = Flux2Pipeline if dev else Flux2KleinPipeline
     pipe = pipeline.from_pretrained(snapshot, torch_dtype=torch.bfloat16, local_files_only=True, use_safetensors=True)
     if (
@@ -24,9 +29,10 @@ def write_references(snapshot: Path, destination: Path, device: str) -> None:
         or pipe.transformer.config.joint_attention_dim != variant.conditioning_width
     ):
         raise ValueError(f"Unexpected pipeline configuration for {variant.architecture}.")
+    if dev:
+        pipe.text_encoder.set_attn_implementation("sdpa")
     pipe.to(device)
     pipe.set_progress_bar_config(disable=True)
-    destination.mkdir(parents=True, exist_ok=True)
     cases = (
         (256, "Sunlight on a stone bridge, soft morning fog."),
         (
@@ -47,8 +53,14 @@ def write_references(snapshot: Path, destination: Path, device: str) -> None:
         generator = torch.Generator(device="cpu").manual_seed(42)
         shape = (1, 128, height // scale, width // scale)
         initial = torch.randn(shape, generator=generator, dtype=torch.float32)
+        conditioning = {"prompt": prompt}
+        if dev:
+            # Only text attention needs the pinned finite-mask semantics.
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                prompt_embeds, _ = pipe.encode_prompt(prompt)
+            conditioning = {"prompt_embeds": prompt_embeds}
         pixels = pipe(
-            prompt=prompt,
+            **conditioning,
             width=width,
             height=height,
             latents=initial,
@@ -56,6 +68,7 @@ def write_references(snapshot: Path, destination: Path, device: str) -> None:
             num_inference_steps=(28 if explicit_dev else 50) if dev else 4,
             output_type="np",
         ).images
+        destination.mkdir(parents=True, exist_ok=True)
         prefix = destination / f"{'dev' if dev else 'klein'}-{width}x{height}"
         initial.numpy().astype("<f4", copy=False).tofile(prefix.with_suffix(".latents"))
         np.rint(pixels * 255).astype(np.uint8).tofile(prefix.with_suffix(".rgb"))

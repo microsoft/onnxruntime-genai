@@ -19,6 +19,7 @@ from .diffusion import load_diffusion_component
 from .loaders.component import ComponentModelLoader
 
 DEV_REVISION = "e8af80c9dd820ab07ee4171d024f03e5c4b3024b"
+DEV_LICENSE = "LICENSE.md"
 PROMPT_TEMPLATE = "prompt_template.txt"
 
 
@@ -48,6 +49,11 @@ class KleinEulerModel(Model):
 
 
 def _validate_dev_checkpoint(checkpoint, verify_weights):
+    license_path = checkpoint / DEV_LICENSE
+    if not license_path.is_file() or sha256(license_path) != (
+        "468d9f4332c0c895e9132c035982a40a12750092603a2e910913cb49aa887d3b"
+    ):
+        raise ValueError(f"{DEV_LICENSE} does not match the pinned FLUX.2 dev checkpoint.")
     assets = [checkpoint / "model_index.json"]
     for role in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
         assets.extend((checkpoint / role).iterdir())
@@ -240,11 +246,12 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
             for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
                 shutil.copyfile(checkpoint / "tokenizer" / name, staged / "tokenizer" / name)
             shutil.copyfile(source / PROMPT_TEMPLATE, staged / PROMPT_TEMPLATE)
+            shutil.copyfile(checkpoint / DEV_LICENSE, staged / DEV_LICENSE)
         else:
             tokenizer.save_pretrained(staged / "tokenizer")
-        for license_file in checkpoint.glob("LICENSE*"):
-            if license_file.is_file():
-                shutil.copyfile(license_file, staged / license_file.name)
+            for license_file in checkpoint.glob("LICENSE*"):
+                if license_file.is_file():
+                    shutil.copyfile(license_file, staged / license_file.name)
         (staged / "genai_config.json").write_text(
             json.dumps({"diffusion": {"version": 1, "architecture": variant.architecture}}, indent=2) + "\n",
             encoding="utf-8",

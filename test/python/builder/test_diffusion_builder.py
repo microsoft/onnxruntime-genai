@@ -22,6 +22,7 @@ from models.flux2_klein import (
     DEV_REVISION,
     PROMPT_TEMPLATE,
     KleinEulerModel,
+    package_flux2_klein,
     validate_export_manifest,
     validate_pinned_checkpoint,
     write_export_manifest,
@@ -47,6 +48,21 @@ def test_klein_checkpoint_rejects_unsharded_weight_override(tmp_path, width, ove
     with pytest.raises(ValueError, match="Unexpected checkpoint entry") as error:
         validate_pinned_checkpoint(tmp_path)
     assert str(error.value).startswith(f"Unexpected checkpoint entry: {override}.")
+
+
+@pytest.mark.parametrize("license_content", [None, "modified license"])
+def test_dev_package_requires_pinned_license(tmp_path, license_content):
+    checkpoint = tmp_path / "checkpoint"
+    (checkpoint / "transformer").mkdir(parents=True)
+    (checkpoint / "transformer/config.json").write_text('{"joint_attention_dim": 15360}', encoding="utf-8")
+    if license_content is not None:
+        (checkpoint / "LICENSE.md").write_text(license_content, encoding="utf-8")
+    source = tmp_path / "components"
+    source.mkdir()
+    destination = tmp_path / "package"
+    with pytest.raises(ValueError, match=r"LICENSE\.md does not match the pinned FLUX\.2 dev checkpoint"):
+        package_flux2_klein(source, destination, checkpoint)
+    assert not destination.exists()
 
 
 @pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", PROMPT_TEMPLATE])

@@ -97,6 +97,14 @@ void MatchFlux2Reference(bool dev) {
   ImageRequest invalid{"test", "", 256, 256, dev ? -1 : 5, std::nullopt, 42};
   EXPECT_THROW(flux2.CreateDiffusionState(invalid, {}), std::invalid_argument);
   invalid.steps = 0;
+  if (dev) {
+    // Adjacent FP32 values that scale to a finite BF16 value and infinity, respectively.
+    auto guidance_boundary = invalid;
+    guidance_boundary.guidance = 0x1.05p+118f;
+    EXPECT_NO_THROW(flux2.CreateDiffusionState(guidance_boundary, {}));
+    guidance_boundary.guidance = 0x1.050002p+118f;
+    EXPECT_THROW(flux2.CreateDiffusionState(guidance_boundary, {}), std::invalid_argument);
+  }
   ImageCallbacks cancelled;
   cancelled.is_cancelled = [] { return true; };
   EXPECT_THROW(flux2.CreateDiffusionState(invalid, cancelled)->Run(), Cancelled);

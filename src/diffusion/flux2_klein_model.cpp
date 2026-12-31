@@ -108,6 +108,10 @@ ImageRequest ResolveRequest(ImageRequest request, bool dev) {
         *request.guidance < 0.0f || !request.negative_prompt.empty())
       throw std::invalid_argument(
           "FLUX.2 dev requires 1 to 1000 steps, finite nonnegative guidance, and no negative prompt.");
+    // The exported denoiser casts guidance to BF16 and scales it by 1000 before the embedding.
+    const auto scaled_guidance = RoundBf16(ToFloat32(RoundBf16(*request.guidance)) * 1000.0f);
+    if (!std::isfinite(ToFloat32(scaled_guidance)))
+      throw std::invalid_argument("FLUX.2 dev guidance is too large for the BF16 guidance embedding.");
   } else if ((request.steps != 0 && request.steps != kSteps) ||
              request.guidance.value_or(1.0f) != 1.0f || !request.negative_prompt.empty()) {
     throw std::invalid_argument("Distilled FLUX.2 Klein requires four steps, guidance 1.0, and no negative prompt.");
