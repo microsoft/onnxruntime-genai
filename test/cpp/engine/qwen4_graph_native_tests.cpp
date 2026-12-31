@@ -18,6 +18,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1885,7 +1886,13 @@ TEST_F(Qwen4GraphNativeTest, DeferredStateUpdatesMatchReplayOnCudaAcrossAcceptan
   try {
     replay_streams = load_and_run(replay_dir.path(), false);
   } catch (const std::exception& e) {
-    FAIL() << "replay path failed: " << e.what();
+    const std::string_view msg{e.what()};
+    if (msg.find("SpeculativePrefixCommit") != std::string_view::npos &&
+        (msg.find("not a registered") != std::string_view::npos ||
+         msg.find("Could not find an implementation") != std::string_view::npos)) {
+      GTEST_SKIP() << "ONNX Runtime / CUDA EP lacks com.microsoft:SpeculativePrefixCommit: " << msg;
+    }
+    FAIL() << "replay path failed: " << msg;
   }
   try {
     deferred_streams = load_and_run(deferred_dir.path(), true);
