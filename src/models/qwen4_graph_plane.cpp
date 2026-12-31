@@ -247,6 +247,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
     load_opt(dflash_select_req, "dflash_select_req");
+    load_opt(select_draft_inputs, "select_draft_inputs");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(tree_gather_rows, "tree_gather_rows");
     load_opt(tree_pool_index_keys, "tree_pool_index_keys");
@@ -391,6 +392,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
     load_opt(dflash_select_req, "dflash_select_req");
+    load_opt(select_draft_inputs, "select_draft_inputs");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(tree_gather_rows, "tree_gather_rows");
     load_opt(tree_pool_index_keys, "tree_pool_index_keys");

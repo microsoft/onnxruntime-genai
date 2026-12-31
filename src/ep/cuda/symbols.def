@@ -46,6 +46,7 @@ EXPORTS
    qwen4_plane_release_ple_workspace
    qwen4_plane_dflash_select
    qwen4_plane_dflash_select_req
+   qwen4_plane_select_draft_inputs
    qwen4_plane_replay_state_updates
    qwen4_plane_get_device
    qwen4_plane_get_device_count
