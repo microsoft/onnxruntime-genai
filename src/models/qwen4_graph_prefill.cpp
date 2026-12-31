@@ -893,6 +893,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
       return *views.back();
     };
     for (const auto& name : f.dense_inputs) {
+      if (BindPendingStateUpdateInput(*binding, name, slot, 1, 0, false)) continue;
       if (name == "input_ids")
         binding->BindInput(name.c_str(), view(d_tokens_slot(slot) + 8 * pos, {1, int64_t(m)}, i64));
       else if (name == "inputs_embeds")
@@ -1209,6 +1210,7 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
       return *views.back();
     };
     for (const auto& name : f.dense_inputs) {
+      if (BindPendingStateUpdateInput(*binding, name, first_slot, B_p, 0, false)) continue;
       if (name == "input_ids")
         binding->BindInput(name.c_str(), view(f.batch_ids.data(), {B_p, int64_t(m)}, i64));
       else if (name == "inputs_embeds")
@@ -1663,6 +1665,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           return *views.back();
         };
         for (const auto& name : f.dense_inputs) {
+          if (BindPendingStateUpdateInput(*binding, name, 0, 1, 0, false)) continue;
           if (name == "input_ids")
             binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
           else if (name == "inputs_embeds")
@@ -1992,6 +1995,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         for (const auto& bspec : model_.bridge_specs_) s1_bspec_map.emplace(bspec.name, &bspec);
       }
       for (const auto& name : f.dense_inputs) {
+        if (BindPendingStateUpdateInput(*binding, name, 0, 1, 0, false)) continue;
         if (name == "input_ids")
           binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
         else if (name == "inputs_embeds")
@@ -2154,6 +2158,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       return *views.back();
     };
     for (const auto& name : f.dense_inputs) {
+      if (BindPendingStateUpdateInput(*binding, name, 0, 1, 0, false)) continue;
       if (name == "input_ids")
         binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
       else if (name == "inputs_embeds")

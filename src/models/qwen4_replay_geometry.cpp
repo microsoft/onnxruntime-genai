@@ -285,6 +285,92 @@ void RequireQwen4ReplayCoverage(const std::vector<std::string>& bank_names,
   }
 }
 
+void RequireQwen4DeferredRecurrentStates(const std::vector<std::string>& state_update_names,
+                                         const std::vector<std::string>& deferred_names) {
+  const std::string suffix = ".recurrent_capsule";
+  for (const std::string& name : state_update_names) {
+    if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+        std::find(deferred_names.begin(), deferred_names.end(), name) == deferred_names.end()) {
+      throw std::runtime_error("qwen4_graph: the target graph defers recurrent state updates but has no input pending_" +
+                               name);
+    }
+  }
+}
+
+Qwen4StateUpdatePlan ResolveQwen4StateUpdatePlan(const std::vector<Qwen4StateUpdateSpec>& specs, bool tree_mode) {
+  if (specs.empty()) {
+    throw std::runtime_error("qwen4_graph: compact state replay has no state_update outputs");
+  }
+  Qwen4StateUpdatePlan plan;
+  int full_row_cap = 0;
+  std::string full_row_name;
+  std::vector<std::pair<std::string, int>> replay_caps;
+  std::vector<const Qwen4StateUpdateSpec*> capsules;
+  for (const Qwen4StateUpdateSpec& spec : specs) {
+    const size_t dot1 = spec.name.find('.');
+    const size_t dot2 = dot1 == std::string::npos ? std::string::npos : spec.name.find('.', dot1 + 1);
+    const std::string kind = dot2 == std::string::npos ? std::string{} : spec.name.substr(dot2 + 1);
+    if (kind == "conv_value" || kind == "ple_conv_value" || kind == "indexer_value") {
+      if (spec.shape.size() < 2 || spec.shape[1] <= 0 || spec.shape[1] > QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) {
+        throw std::runtime_error("qwen4_graph: invalid compact state_update capacity for " + spec.name + " " +
+                                 ShapeText(spec.shape));
+      }
+      const int cap = static_cast<int>(spec.shape[1]);
+      plan.capacities[spec.name] = cap;
+      if (tree_mode || spec.deferred) {
+        if (full_row_cap == 0) {
+          full_row_cap = cap;
+          full_row_name = spec.name;
+        } else if (full_row_cap != cap) {
+          throw std::runtime_error("qwen4_graph: state_update capture capacity mismatch: " + spec.name + " has " +
+                                   std::to_string(cap) + " but " + full_row_name + " has " +
+                                   std::to_string(full_row_cap));
+        }
+      } else {
+        replay_caps.emplace_back(spec.name, cap);
+      }
+    } else if (kind == "recurrent_capsule") {
+      capsules.push_back(&spec);
+    }
+  }
+  if (full_row_cap > 0) {
+    plan.verify_rows = full_row_cap;
+    for (const auto& [name, cap] : replay_caps) {
+      if (cap != plan.verify_rows - 1 && cap != plan.verify_rows) {
+        throw std::runtime_error("qwen4_graph: " + name + " has capture capacity " + std::to_string(cap) +
+                                 ", expected " + std::to_string(plan.verify_rows - 1) + " or " +
+                                 std::to_string(plan.verify_rows) + " for " + std::to_string(plan.verify_rows) +
+                                 " verify rows (from " + full_row_name + ")");
+      }
+    }
+  } else {
+    if (replay_caps.empty()) {
+      throw std::runtime_error("qwen4_graph: invalid compact state_update_capacity 0");
+    }
+    const int base_cap = replay_caps[0].second;
+    for (size_t i = 1; i < replay_caps.size(); ++i) {
+      if (replay_caps[i].second != base_cap) {
+        throw std::runtime_error("qwen4_graph: state_update capture capacity mismatch: " + replay_caps[i].first +
+                                 " has " + std::to_string(replay_caps[i].second) + " but " + replay_caps[0].first +
+                                 " has " + std::to_string(base_cap));
+      }
+    }
+    plan.verify_rows = base_cap + 1;
+  }
+  if (plan.verify_rows <= 0 || plan.verify_rows > QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) {
+    throw std::runtime_error("qwen4_graph: invalid compact verify_rows " + std::to_string(plan.verify_rows));
+  }
+  for (const Qwen4StateUpdateSpec* spec : capsules) {
+    const int cap = (tree_mode || spec->deferred) ? plan.verify_rows : plan.verify_rows - 1;
+    if (cap <= 0 || cap > QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) {
+      throw std::runtime_error("qwen4_graph: invalid compact state_update capacity " + std::to_string(cap) + " for " +
+                               spec->name);
+    }
+    plan.capacities[spec->name] = cap;
+  }
+  return plan;
+}
+
 void RequireQwen4CompactReplayExecution(bool fold, int state_update_capacity) {
   if (!fold) {
     throw std::runtime_error(

@@ -18,6 +18,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -93,6 +94,13 @@ struct Qwen4GraphEngineTestPeer {
   static int ActiveVerifyRows(const Qwen4GraphEngine& engine) { return engine.active_verify_rows_; }
   static int RuleMode(const Qwen4GraphEngine& engine) { return engine.active_rows_rule_mode_; }
   static int ParamMilli(const Qwen4GraphEngine& engine) { return engine.active_rows_cost_milli_; }
+  static bool DeferredStateUpdates(const Qwen4GraphEngine& engine) { return engine.deferred_state_updates_; }
+  static size_t AlternateStateUpdateTensorCount(const Qwen4GraphEngine& engine) {
+    return engine.state_update_alternate_tensors_.size();
+  }
+  static int StateUpdateCapacity(const Qwen4GraphEngine& engine, const std::string& name) {
+    return engine.su_capacity_.at(name);
+  }
   static void EnableActiveRowsStats(Qwen4GraphEngine& engine, bool enabled) {
     engine.active_rows_stats_enabled_ = enabled;
   }
@@ -1183,6 +1191,764 @@ TEST_F(Qwen4GraphNativeTest, DflashActiveVerifyRowsTrimTheWindowWithoutChangingT
     EXPECT_EQ(output.committed, reference[p].committed);
   }
   EXPECT_EQ(Peer::ActiveRowsStats(device).cycles, before_reuse.cycles);
+}
+
+namespace {
+
+std::string EncodeNodeWithDomain(const std::string& op_type, const std::string& domain,
+                                 const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                                 const std::vector<std::string>& attrs = {}) {
+  std::string out;
+  for (const auto& in : inputs) out += EncodeBytesField(1, in);
+  for (const auto& o : outputs) out += EncodeBytesField(2, o);
+  out += EncodeBytesField(4, op_type);
+  for (const auto& a : attrs) out += EncodeBytesField(5, a);
+  if (!domain.empty()) out += EncodeBytesField(7, domain);
+  return out;
+}
+
+std::string EncodeTensorI32(const std::string& name, const std::vector<int64_t>& dims,
+                            const std::vector<int32_t>& vals) {
+  std::string out;
+  for (int64_t d : dims) out += EncodeVarintField(1, static_cast<uint64_t>(d));
+  out += EncodeVarintField(2, 6);  // INT32
+  out += EncodeBytesField(8, name);
+  std::string raw(vals.size() * sizeof(int32_t), '\0');
+  std::memcpy(raw.data(), vals.data(), raw.size());
+  out += EncodeBytesField(9, raw);
+  return out;
+}
+
+std::string EncodeValueInfoSym(const std::string& name, int elem_type, const std::vector<std::string>& sym_dims,
+                               const std::vector<int64_t>& static_dims) {
+  std::string shape;
+  for (size_t i = 0; i < static_dims.size(); ++i) {
+    std::string dim = (static_dims[i] >= 0) ? EncodeVarintField(1, static_cast<uint64_t>(static_dims[i]))
+                                            : EncodeBytesField(2, sym_dims[i]);
+    shape += EncodeBytesField(1, dim);
+  }
+  const std::string tensor = EncodeVarintField(1, static_cast<uint64_t>(elem_type)) + EncodeBytesField(2, shape);
+  return EncodeBytesField(1, name) + EncodeBytesField(2, EncodeBytesField(1, tensor));
+}
+
+// Host reference of the 4-row synthetic recurrent + conv + indexer state machine used below.
+struct SyntheticDeferredState {
+  std::array<float, 16> rec{};   // [1, 4, 4]
+  std::array<float, 12> conv{};  // [4, 3] channel-first
+  std::array<float, 12> ibuf{};  // [3, 4]
+  std::array<int32_t, 2> ilen{};
+
+  int32_t Step(int32_t token) {
+    const float v = static_cast<float>(token) + 1.0f;
+    constexpr float kW[4] = {1.0f, 0.5f, 0.25f, 0.125f};
+    for (int r = 0; r < 4; ++r) {
+      for (int c = 0; c < 4; ++c) {
+        rec[r * 4 + c] = 0.5f * rec[r * 4 + c] + (v * kW[r]) * kW[c];
+      }
+    }
+    constexpr float kCW[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    for (int ch = 0; ch < 4; ++ch) {
+      conv[ch * 3 + 0] = conv[ch * 3 + 1];
+      conv[ch * 3 + 1] = conv[ch * 3 + 2];
+      conv[ch * 3 + 2] = v * kCW[ch];
+    }
+    if (ilen[1] == 3) {
+      ilen[0] += 1;
+      ilen[1] = 0;
+    } else {
+      for (int c = 0; c < 4; ++c) ibuf[static_cast<size_t>(ilen[1]) * 4 + c] = v;
+      ilen[1] += 1;
+    }
+    // Depend on rec, conv (oldest and newest), ibuf, and ilen so any stale/replayed/missed update changes the token.
+    const float sum = rec[0] + conv[0] + conv[2] + ibuf[0] + static_cast<float>(ilen[0] * 7 + ilen[1] * 3);
+    const int64_t iv = static_cast<int64_t>(std::floor(sum));
+    return static_cast<int32_t>(((iv % 97) + 97) % 97 + 1);
+  }
+};
+
+// Builds a folded 4-verify-row target graph with one GatedDeltaNet recurrent+conv layer and one replay-only indexer
+// layer (capacity 3). When `deferred` is true, the recurrent and conv outputs have capacity 4 and matching
+// pending_state_update.* + pending_state_update_count inputs, exercising mixed capacities (4 deferred + 3 replay-only)
+// and the exact deferred-update contract against the replay path.
+std::string BuildSyntheticDeferredTargetOnnx(bool deferred) {
+  constexpr int kRows = 4;
+  const int gdn_cap = deferred ? 4 : 3;
+  constexpr int kIdxCap = 3;
+  std::string graph;
+  int tmp_id = 0;
+  auto next = [&](const char* prefix) { return std::string{prefix} + "_" + std::to_string(tmp_id++); };
+
+  // Pass-through KV / position tensors
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_position_ids"}, {"present_position_ids"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.1.key"}, {"present.1.key"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.1.value"}, {"present.1.value"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.1.index_key"}, {"present.1.index_key"}));
+
+  // Initializers
+  constexpr int kVocab = 1024;
+  std::vector<float> vocab(kVocab);
+  for (int i = 0; i < kVocab; ++i) vocab[static_cast<size_t>(i)] = static_cast<float>(i);
+  graph += EncodeBytesField(5, EncodeTensorF32("vocab_ids", {kVocab}, vocab));
+  graph += EncodeBytesField(5, EncodeTensorF32("zero_f", {1}, {0.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("one_f", {1}, {1.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("half_f", {1}, {0.5f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("three_f", {1}, {3.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("seven_f", {1}, {7.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("neg_half_f", {1}, {-0.5f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("idx_slots_f", {1, 3, 1}, {0.0f, 1.0f, 2.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("key_vec", {1, 1, 1, 4}, {1.0f, 0.5f, 0.25f, 0.125f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("key_flat", {1, 4}, {1.0f, 0.5f, 0.25f, 0.125f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("delta_w", {1, 1, 4, 1}, {1.0f, 0.5f, 0.25f, 0.125f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("delta_w_flat", {1, 4}, {1.0f, 0.5f, 0.25f, 0.125f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("conv_w", {1, 4, 1}, {1.0f, 2.0f, 3.0f, 4.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("ones4_row", {1, 1, 4}, {1.0f, 1.0f, 1.0f, 1.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("ninety_seven_f", {1}, {97.0f}));
+  graph += EncodeBytesField(5, EncodeTensorI64("zero_i64", {}, {0}));
+  graph += EncodeBytesField(5, EncodeTensorI64("one_i64", {}, {1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("two_i64", {}, {2}));
+  graph += EncodeBytesField(5, EncodeTensorI64("three_i64", {}, {3}));
+  graph += EncodeBytesField(5, EncodeTensorI64("s0", {1}, {0}));
+  graph += EncodeBytesField(5, EncodeTensorI64("s1", {1}, {1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("s2", {1}, {2}));
+  graph += EncodeBytesField(5, EncodeTensorI64("s3", {1}, {3}));
+  graph += EncodeBytesField(5, EncodeTensorI64("s4", {1}, {4}));
+  graph += EncodeBytesField(5, EncodeTensorI64("s20", {1}, {20}));
+  graph += EncodeBytesField(5, EncodeTensorI64("s36", {1}, {36}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b44", {3}, {-1, 4, 4}));
+  graph += EncodeBytesField(5, EncodeTensorI64("axis1", {1}, {1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("axis2", {1}, {2}));
+  graph += EncodeBytesField(5, EncodeTensorI64("axes12", {2}, {1, 2}));
+  graph += EncodeBytesField(5, EncodeTensorI64("axes123", {3}, {1, 2, 3}));
+  graph += EncodeBytesField(5, EncodeTensorI32("zero_i32", {1}, {0}));
+  graph += EncodeBytesField(5, EncodeTensorI32("one_i32", {1}, {1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b1", {2}, {-1, 1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b111", {4}, {-1, 1, 1, 1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b114", {4}, {-1, 1, 1, 4}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b141", {4}, {-1, 1, 4, 1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b41", {3}, {-1, 4, 1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b14", {3}, {-1, 1, 4}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b11", {3}, {-1, 1, 1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b4", {2}, {-1, 4}));
+
+  std::string rec = "past_key_values.0.recurrent_state";
+  std::string conv = "past_key_values.0.conv_state";
+  std::string ibuf = "past_key_values.1.index_buffer";
+  std::string ilen = "past_key_values.1.index_lengths";
+
+  if (deferred) {
+    graph += EncodeBytesField(
+        1, EncodeNode("Cast", {"pending_state_update_count"}, {"pending_cnt_f"}, {EncodeAttrInt("to", 1)}));
+    // Split capsule [B, 36] into 3 parts (<= 4 outputs so Split avoids host buffer allocation under CUDA graph capture).
+    graph += EncodeBytesField(
+        1, EncodeNode("Slice", {"pending_state_update.0.recurrent_capsule", "s0", "s4", "axis1"}, {"p_all_dec"}));
+    graph += EncodeBytesField(
+        1, EncodeNode("Slice", {"pending_state_update.0.recurrent_capsule", "s4", "s20", "axis1"}, {"p_all_key_flat"}));
+    graph += EncodeBytesField(
+        1, EncodeNode("Slice", {"pending_state_update.0.recurrent_capsule", "s20", "s36", "axis1"}, {"p_all_del_flat"}));
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {"p_all_key_flat", "shape_b44"}, {"p_all_key"}));
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {"p_all_del_flat", "shape_b44"}, {"p_all_del"}));
+    for (int p = 0; p < kRows; ++p) {
+      const std::string p_const = "p_f_" + std::to_string(p);
+      graph += EncodeBytesField(5, EncodeTensorF32(p_const, {1}, {static_cast<float>(p)}));
+      const std::string apply = next("apply");
+      graph += EncodeBytesField(1, EncodeNode("Greater", {"pending_cnt_f", p_const}, {apply}));
+      const std::string apply4d = next("apply4d");
+      const std::string apply3d = next("apply3d");
+      graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {apply, "axes123"}, {apply4d}));
+      graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {apply, "axes12"}, {apply3d}));
+
+      const std::string p_idx = (p == 0) ? "zero_i64" : (p == 1) ? "one_i64"
+                                                    : (p == 2)   ? "two_i64"
+                                                                 : "three_i64";
+      const std::string p_dec = next("pdec");
+      const std::string p_key = next("pkey");
+      const std::string p_del = next("pdel");
+      graph += EncodeBytesField(1, EncodeNode("Gather", {"p_all_dec", p_idx}, {p_dec}, {EncodeAttrInt("axis", 1)}));
+      graph += EncodeBytesField(1, EncodeNode("Gather", {"p_all_key", p_idx}, {p_key}, {EncodeAttrInt("axis", 1)}));
+      graph += EncodeBytesField(1, EncodeNode("Gather", {"p_all_del", p_idx}, {p_del}, {EncodeAttrInt("axis", 1)}));
+      const std::string p_dec4 = next("pdec4");
+      const std::string p_key4 = next("pkey4");
+      const std::string p_del4 = next("pdel4");
+      graph += EncodeBytesField(1, EncodeNode("Reshape", {p_dec, "shape_b111"}, {p_dec4}));
+      graph += EncodeBytesField(1, EncodeNode("Reshape", {p_key, "shape_b114"}, {p_key4}));
+      graph += EncodeBytesField(1, EncodeNode("Reshape", {p_del, "shape_b141"}, {p_del4}));
+      const std::string scaled = next("pscaled");
+      const std::string outer = next("pouter");
+      const std::string rec_cand = next("prec_cand");
+      const std::string rec_next = next("prec_next");
+      graph += EncodeBytesField(1, EncodeNode("Mul", {rec, p_dec4}, {scaled}));
+      graph += EncodeBytesField(1, EncodeNode("Mul", {p_del4, p_key4}, {outer}));
+      graph += EncodeBytesField(1, EncodeNode("Add", {scaled, outer}, {rec_cand}));
+      graph += EncodeBytesField(1, EncodeNode("Where", {apply4d, rec_cand, rec}, {rec_next}));
+      rec = rec_next;
+
+      // Fold pending conv row p: pending_state_update.0.conv_value [B, 4, 4] -> [B, 4, 1]
+      const std::string p_conv_sl = next("pconv_sl");
+      const std::string p_conv_col = next("pconv_col");
+      const std::string conv_tail = next("pconv_tail");
+      const std::string conv_cand = next("pconv_cand");
+      const std::string conv_next = next("pconv_next");
+      graph += EncodeBytesField(
+          1, EncodeNode("Gather", {"pending_state_update.0.conv_value", p_idx}, {p_conv_sl}, {EncodeAttrInt("axis", 1)}));
+      graph += EncodeBytesField(1, EncodeNode("Reshape", {p_conv_sl, "shape_b41"}, {p_conv_col}));
+      graph += EncodeBytesField(1, EncodeNode("Slice", {conv, "s1", "s3", "axis2"}, {conv_tail}));
+      graph += EncodeBytesField(1, EncodeNode("Concat", {conv_tail, p_conv_col}, {conv_cand}, {EncodeAttrInt("axis", 2)}));
+      graph += EncodeBytesField(1, EncodeNode("Where", {apply3d, conv_cand, conv}, {conv_next}));
+      conv = conv_next;
+    }
+  }
+  const std::string folded_rec = rec;
+  const std::string folded_conv = conv;
+
+  std::vector<std::string> cap_decays, cap_keys, cap_deltas, cap_convs, cap_idx, row_tokens;
+  for (int t = 0; t < kRows; ++t) {
+    const std::string t_idx = (t == 0) ? "zero_i64" : (t == 1) ? "one_i64"
+                                                  : (t == 2)   ? "two_i64"
+                                                               : "three_i64";
+    const std::string tok_b = next("tok");
+    const std::string tok_f = next("tokf");
+    const std::string val_b = next("val");
+    graph += EncodeBytesField(1, EncodeNode("Gather", {"input_ids", t_idx}, {tok_b}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Cast", {tok_b}, {tok_f}, {EncodeAttrInt("to", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {tok_f, "one_f"}, {val_b}));
+
+    // Recurrent update: S = 0.5 * S + (val * delta_w) * key_vec
+    const std::string val4d = next("val4d");
+    const std::string del4d = next("del4d");
+    const std::string outer = next("outer");
+    const std::string scaled = next("scaled");
+    const std::string rec_next = next("rec");
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {val_b, "shape_b111"}, {val4d}));
+    graph += EncodeBytesField(1, EncodeNode("Mul", {val4d, "delta_w"}, {del4d}));
+    graph += EncodeBytesField(1, EncodeNode("Mul", {del4d, "key_vec"}, {outer}));
+    graph += EncodeBytesField(1, EncodeNode("Mul", {rec, "half_f"}, {scaled}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {scaled, outer}, {rec_next}));
+    rec = rec_next;
+
+    // Conv update: shift left by 1, append val * conv_w
+    const std::string val3d = next("val3d");
+    const std::string ccol = next("ccol");
+    const std::string ctail = next("ctail");
+    const std::string conv_next = next("conv");
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {val_b, "shape_b11"}, {val3d}));
+    graph += EncodeBytesField(1, EncodeNode("Mul", {val3d, "conv_w"}, {ccol}));
+    graph += EncodeBytesField(1, EncodeNode("Slice", {conv, "s1", "s3", "axis2"}, {ctail}));
+    graph += EncodeBytesField(1, EncodeNode("Concat", {ctail, ccol}, {conv_next}, {EncodeAttrInt("axis", 2)}));
+    conv = conv_next;
+
+    // Capture recurrent & conv transitions
+    if (t < gdn_cap) {
+      const std::string val_b1 = next("vb1");
+      const std::string dec_b1 = next("dec");
+      const std::string key_b4 = next("key");
+      const std::string del_b4 = next("del");
+      const std::string ccap = next("ccap");
+      graph += EncodeBytesField(1, EncodeNode("Reshape", {val_b, "shape_b1"}, {val_b1}));
+      graph += EncodeBytesField(1, EncodeNode("Mul", {val_b1, "zero_f"}, {dec_b1}));
+      // Wait: decay is constant 0.5f shaped [B, 1]; compute as 0*val + 0.5
+      const std::string dec_half = next("dech");
+      graph += EncodeBytesField(1, EncodeNode("Add", {dec_b1, "half_f"}, {dec_half}));
+      const std::string key_z = next("keyz");
+      graph += EncodeBytesField(1, EncodeNode("Add", {dec_b1, "key_flat"}, {key_z}));
+      graph += EncodeBytesField(1, EncodeNode("Mul", {val_b1, "delta_w_flat"}, {del_b4}));
+      graph += EncodeBytesField(1, EncodeNode("Reshape", {ccol, "shape_b14"}, {ccap}));
+      cap_decays.push_back(dec_half);
+      cap_keys.push_back(key_z);
+      cap_deltas.push_back(del_b4);
+      cap_convs.push_back(ccap);
+    }
+
+    // Indexer update (always capacity 3, replay-only)
+    const std::string iv = next("iv");
+    graph += EncodeBytesField(1, EncodeNode("Mul", {val3d, "ones4_row"}, {iv}));  // [B, 1, 4]
+    if (t < kIdxCap) cap_idx.push_back(iv);
+    const std::string len0 = next("len0");
+    const std::string len1 = next("len1");
+    const std::string len1_f = next("len1f");
+    const std::string is_full = next("ifull");
+    const std::string len0_p1 = next("l0p1");
+    const std::string len1_p1 = next("l1p1");
+    const std::string new_len0 = next("nl0");
+    const std::string new_len1 = next("nl1");
+    const std::string ilen_next = next("ilen");
+    graph += EncodeBytesField(1, EncodeNode("Slice", {ilen, "s0", "s1", "axis1"}, {len0}));
+    graph += EncodeBytesField(1, EncodeNode("Slice", {ilen, "s1", "s2", "axis1"}, {len1}));
+    graph += EncodeBytesField(1, EncodeNode("Cast", {len1}, {len1_f}, {EncodeAttrInt("to", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Equal", {len1_f, "three_f"}, {is_full}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {len0, "one_i32"}, {len0_p1}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {len1, "one_i32"}, {len1_p1}));
+    graph += EncodeBytesField(1, EncodeNode("Where", {is_full, len0_p1, len0}, {new_len0}));
+    graph += EncodeBytesField(1, EncodeNode("Where", {is_full, "zero_i32", len1_p1}, {new_len1}));
+    graph += EncodeBytesField(1, EncodeNode("Concat", {new_len0, new_len1}, {ilen_next}, {EncodeAttrInt("axis", 1)}));
+
+    // Write iv into ibuf[:, len1, :] when len1 < 3 (which equals !is_full since len1 in 0..3)
+    const std::string len1_3d = next("l13d");
+    const std::string eq_slot = next("eqs");
+    const std::string ibuf_next = next("ibuf");
+    graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {len1_f, "axis2"}, {len1_3d}));
+    graph += EncodeBytesField(1, EncodeNode("Equal", {len1_3d, "idx_slots_f"}, {eq_slot}));
+    graph += EncodeBytesField(1, EncodeNode("Where", {eq_slot, iv, ibuf}, {ibuf_next}));
+    ibuf = ibuf_next;
+    ilen = ilen_next;
+
+    // Derive deterministic next token from rec[0,0,0,0], conv[0,0,0], conv[0,0,2], ibuf[0,0,0], ilen
+    const std::string r0a = next("r0a"), r0b = next("r0b"), r0c = next("r0c");
+    const std::string c0a = next("c0a"), c0 = next("c0"), c2 = next("c2");
+    const std::string i0a = next("i0a"), i0 = next("i0");
+    const std::string l0f = next("l0f"), l1f = next("l1f"), l0s = next("l0s"), l1s = next("l1s");
+    const std::string sum1 = next("sum1"), sum2 = next("sum2"), sum3 = next("sum3"), sum4 = next("sum4"),
+                      sum5 = next("sum5"), flr = next("flr"), quot_f = next("qf"), quot_flr = next("qflr"),
+                      prod_f = next("pf"), rem_f = next("rf"), tok_f_out = next("tfo"), tok_out = next("tokout");
+    graph += EncodeBytesField(1, EncodeNode("Gather", {rec, "zero_i64"}, {r0a}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Gather", {r0a, "zero_i64"}, {r0b}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Gather", {r0b, "zero_i64"}, {r0c}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Gather", {conv, "zero_i64"}, {c0a}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Gather", {c0a, "zero_i64"}, {c0}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Gather", {c0a, "two_i64"}, {c2}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Gather", {ibuf, "zero_i64"}, {i0a}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Gather", {i0a, "zero_i64"}, {i0}, {EncodeAttrInt("axis", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Cast", {new_len0}, {l0f}, {EncodeAttrInt("to", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Cast", {new_len1}, {l1f}, {EncodeAttrInt("to", 1)}));
+    graph += EncodeBytesField(1, EncodeNode("Mul", {l0f, "seven_f"}, {l0s}));
+    graph += EncodeBytesField(1, EncodeNode("Mul", {l1f, "three_f"}, {l1s}));
+    const std::string r0_b1 = next("r0b1"), c0_b1 = next("c0b1"), c2_b1 = next("c2b1"), i0_b1 = next("i0b1");
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {r0c, "shape_b1"}, {r0_b1}));
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {c0, "shape_b1"}, {c0_b1}));
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {c2, "shape_b1"}, {c2_b1}));
+    graph += EncodeBytesField(1, EncodeNode("Reshape", {i0, "shape_b1"}, {i0_b1}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {r0_b1, c0_b1}, {sum1}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {sum1, c2_b1}, {sum2}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {sum2, i0_b1}, {sum3}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {sum3, l0s}, {sum4}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {sum4, l1s}, {sum5}));
+    graph += EncodeBytesField(1, EncodeNode("Floor", {sum5}, {flr}));
+    graph += EncodeBytesField(1, EncodeNode("Div", {flr, "ninety_seven_f"}, {quot_f}));
+    graph += EncodeBytesField(1, EncodeNode("Floor", {quot_f}, {quot_flr}));
+    graph += EncodeBytesField(1, EncodeNode("Mul", {quot_flr, "ninety_seven_f"}, {prod_f}));
+    graph += EncodeBytesField(1, EncodeNode("Sub", {flr, prod_f}, {rem_f}));
+    graph += EncodeBytesField(1, EncodeNode("Add", {rem_f, "one_f"}, {tok_f_out}));
+    graph += EncodeBytesField(1, EncodeNode("Cast", {tok_f_out}, {tok_out}, {EncodeAttrInt("to", 7)}));
+    row_tokens.push_back(tok_out);
+  }
+
+  // Pack state_update.* outputs (keep each Concat <= 4 inputs so CUDA graph capture uses no host pointer table).
+  graph += EncodeBytesField(1, EncodeNode("Concat", cap_decays, {"cap_dec_all"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Concat", cap_keys, {"cap_key_all"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Concat", cap_deltas, {"cap_del_all"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(
+      1, EncodeNode("Concat", {"cap_dec_all", "cap_key_all", "cap_del_all"}, {"state_update.0.recurrent_capsule"},
+                    {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(
+      1, EncodeNode("Concat", cap_convs, {"state_update.0.conv_value"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(
+      1, EncodeNode("Concat", cap_idx, {"state_update.1.indexer_value"}, {EncodeAttrInt("axis", 1)}));
+
+  // Present states: when deferred && pending_state_update_count >= 0, keep the folded (pre-step) state for layer 0.
+  if (deferred) {
+    graph += EncodeBytesField(1, EncodeNode("Greater", {"pending_cnt_f", "neg_half_f"}, {"defer_b"}));
+    graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {"defer_b", "axes123"}, {"defer4d"}));
+    graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {"defer_b", "axes12"}, {"defer3d"}));
+    graph += EncodeBytesField(1, EncodeNode("Where", {"defer4d", folded_rec, rec}, {"present.0.recurrent_state"}));
+    graph += EncodeBytesField(1, EncodeNode("Where", {"defer3d", folded_conv, conv}, {"present.0.conv_state"}));
+  } else {
+    graph += EncodeBytesField(1, EncodeNode("Identity", {rec}, {"present.0.recurrent_state"}));
+    graph += EncodeBytesField(1, EncodeNode("Identity", {conv}, {"present.0.conv_state"}));
+  }
+  graph += EncodeBytesField(1, EncodeNode("Identity", {ibuf}, {"present.1.index_buffer"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {ilen}, {"present.1.index_lengths"}));
+
+  // Logits, next_tokens, hidden_states, aux_hidden_states, validation.aggregate, SpeculativePrefixCommit
+  graph += EncodeBytesField(1, EncodeNode("Concat", row_tokens, {"pred_tokens"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"pred_tokens"}, {"pred_f"}, {EncodeAttrInt("to", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {"pred_f", "axis2"}, {"hidden_f"}));
+  graph += EncodeBytesField(1, EncodeNode("Sub", {"vocab_ids", "hidden_f"}, {"dist"}));
+  graph += EncodeBytesField(1, EncodeNode("Mul", {"dist", "dist"}, {"dist_sq"}));
+  graph += EncodeBytesField(1, EncodeNode("Neg", {"dist_sq"}, {"logits_f"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"logits_f"}, {"logits"}, {EncodeAttrInt("to", 16)}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"hidden_f"}, {"hidden_states"}, {EncodeAttrInt("to", 16)}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"hidden_f"}, {"aux_hidden_states"}, {EncodeAttrInt("to", 16)}));
+  graph += EncodeBytesField(1, EncodeNode("ArgMax", {"logits"}, {"next_tokens"}, {EncodeAttrInt("axis", -1), EncodeAttrInt("keepdims", 0)}));
+  graph += EncodeBytesField(1, EncodeNode("Mul", {"input_ids", "zero_i64"}, {"zero_tokens"}));
+  graph += EncodeBytesField(1, EncodeNode("Gather", {"zero_tokens", "zero_i64"}, {"zero_t0"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"zero_t0"}, {"validation.aggregate"}, {EncodeAttrInt("to", 6)}));
+  graph += EncodeBytesField(
+      1, EncodeNodeWithDomain("SpeculativePrefixCommit", "com.microsoft",
+                              {"next_tokens", "input_ids", "validation.aggregate", "fold.ctl", "fold.ctx_commit",
+                               "fold.ctx_a", "fold.ptrs"},
+                              {"fold.tail_done", "fold.ctl_out", "fold.ctx_commit_out"},
+                              {EncodeAttrInt("head_rows", kRows)}));
+
+  graph += EncodeBytesField(2, deferred ? "synthetic-qwen4-deferred" : "synthetic-qwen4-replay");
+
+  // Inputs
+  graph += EncodeBytesField(11, EncodeValueInfoSym("input_ids", 7, {"batch", "seq"}, {-1, -1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_position_ids", 7, {"batch", "kv_cap"}, {-1, -1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("ple_embeddings.0", 16, {"batch", "seq", ""}, {-1, -1, 1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("state_update_capture_count", 6, {"batch"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.0.recurrent_state", 1, {"batch", "", "", ""},
+                                                   {-1, 1, 4, 4}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.0.conv_state", 1, {"batch", "", ""}, {-1, 4, 3}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.1.key", 10, {"batch", "", "kv_cap", ""},
+                                                   {-1, 2, -1, 256}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.1.value", 10, {"batch", "", "kv_cap", ""},
+                                                   {-1, 2, -1, 256}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.1.index_key", 1, {"batch", "idx_cap", ""},
+                                                   {-1, -1, 128}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.1.index_buffer", 1, {"batch", "", ""},
+                                                   {-1, 3, 4}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.1.index_lengths", 6, {"batch", ""}, {-1, 2}));
+  if (deferred) {
+    graph += EncodeBytesField(
+        11, EncodeValueInfoSym("pending_state_update.0.conv_value", 1, {"batch", "", ""}, {-1, 4, 4}));
+    graph += EncodeBytesField(
+        11, EncodeValueInfoSym("pending_state_update.0.recurrent_capsule", 1, {"batch", ""}, {-1, 36}));
+    graph += EncodeBytesField(11, EncodeValueInfoSym("pending_state_update_count", 6, {"batch"}, {-1}));
+  }
+  graph += EncodeBytesField(11, EncodeValueInfoSym("fold.ctl", 7, {"ctl"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("fold.ctx_commit", 7, {"ctx"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("fold.ctx_a", 7, {"ctxa"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("fold.ptrs", 7, {"ptrs"}, {-1}));
+
+  // Outputs
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present_position_ids", 7, {"batch", "kv_cap"}, {-1, -1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.0.recurrent_state", 1, {"batch", "", "", ""},
+                                                   {-1, 1, 4, 4}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.0.conv_state", 1, {"batch", "", ""}, {-1, 4, 3}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.1.key", 10, {"batch", "", "kv_cap", ""},
+                                                   {-1, 2, -1, 256}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.1.value", 10, {"batch", "", "kv_cap", ""},
+                                                   {-1, 2, -1, 256}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.1.index_key", 1, {"batch", "idx_cap", ""},
+                                                   {-1, -1, 128}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.1.index_buffer", 1, {"batch", "", ""}, {-1, 3, 4}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.1.index_lengths", 6, {"batch", ""}, {-1, 2}));
+  graph += EncodeBytesField(
+      12, EncodeValueInfoSym("state_update.0.conv_value", 1, {"batch", "", ""}, {-1, gdn_cap, 4}));
+  graph += EncodeBytesField(
+      12, EncodeValueInfoSym("state_update.0.recurrent_capsule", 1, {"batch", ""}, {-1, gdn_cap * 9}));
+  graph += EncodeBytesField(
+      12, EncodeValueInfoSym("state_update.1.indexer_value", 1, {"batch", "", ""}, {-1, kIdxCap, 4}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("next_tokens", 7, {"batch", "seq"}, {-1, -1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("logits", 16, {"batch", "seq", ""}, {-1, -1, kVocab}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("hidden_states", 16, {"batch", "seq", ""}, {-1, -1, 1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("aux_hidden_states", 16, {"batch", "seq", ""}, {-1, -1, 1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("validation.aggregate", 6, {"status"}, {-1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("fold.tail_done", 6, {"batch"}, {-1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("fold.ctl_out", 7, {"ctl"}, {-1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("fold.ctx_commit_out", 7, {"ctx"}, {-1}));
+
+  const std::string opset_std = EncodeBytesField(1, "") + EncodeVarintField(2, 17);
+  const std::string opset_ms = EncodeBytesField(1, "com.microsoft") + EncodeVarintField(2, 1);
+  const std::string meta =
+      EncodeBytesField(1, "experiment.validation_status_names") + EncodeBytesField(2, R"(["status"])");
+  return EncodeVarintField(1, 8) + EncodeBytesField(7, graph) + EncodeBytesField(8, opset_std) +
+         EncodeBytesField(8, opset_ms) + EncodeBytesField(14, meta);
+}
+
+// Builds a synthetic DFlash2 drafter that proposes scripted 3-token drafts indexed by each slot's pending token
+// (input_ids[b * 4]), so the test deterministically hits partial acceptance (1, 2, 3) and full acceptance (4).
+std::string BuildSyntheticDflash2Onnx(const std::vector<int32_t>& draft_table_128x3) {
+  constexpr int kTableLen = 128;
+  constexpr int kDrafts = 3;
+  constexpr int kTopK = 2;
+  std::vector<int32_t> cand_table(kTableLen * kDrafts * kTopK, 99);
+  for (int tok = 0; tok < kTableLen; ++tok) {
+    for (int d = 0; d < kDrafts; ++d) {
+      cand_table[(tok * kDrafts + d) * kTopK + 0] = draft_table_128x3[static_cast<size_t>(tok * kDrafts + d)];
+      cand_table[(tok * kDrafts + d) * kTopK + 1] = 99;
+    }
+  }
+  std::vector<float> scores_one(kDrafts * kTopK * kTopK, -10.0f);
+  for (int d = 0; d < kDrafts; ++d) scores_one[(d * kTopK + 0) * kTopK + 0] = 10.0f;
+
+  std::string graph;
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.0.key"}, {"present.0.key"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.0.value"}, {"present.0.value"}));
+  graph += EncodeBytesField(1, EncodeNode("Reshape", {"input_ids", "shape_b4"}, {"ids_2d"}));
+  graph += EncodeBytesField(1, EncodeNode("Gather", {"ids_2d", "zero_i64"}, {"pending_tok_raw"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"pending_tok_raw"}, {"pos_f"}, {EncodeAttrInt("to", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Greater", {"pos_f", "max_tok_f"}, {"oob"}));
+  graph += EncodeBytesField(1, EncodeNode("Where", {"oob", "zero_i64", "pending_tok_raw"}, {"pending_tok"}));
+  graph += EncodeBytesField(1, EncodeNode("Gather", {"cand_table", "pending_tok"}, {"draft_candidate_ids"},
+                                          {EncodeAttrInt("axis", 0)}));
+  graph += EncodeBytesField(1, EncodeNode("Mul", {"pos_f", "zero_f"}, {"pos_z"}));
+  graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {"pos_z", "axes123"}, {"pos_z4"}));
+  graph += EncodeBytesField(1, EncodeNode("Add", {"pos_z4", "scores_one"}, {"draft_scores"}));
+  graph += EncodeBytesField(2, "synthetic-dflash2");
+
+  graph += EncodeBytesField(5, EncodeTensorI64("shape_b4", {2}, {-1, 4}));
+  graph += EncodeBytesField(5, EncodeTensorI64("zero_i64", {}, {0}));
+  graph += EncodeBytesField(5, EncodeTensorF32("max_tok_f", {1}, {static_cast<float>(kTableLen - 1)}));
+  graph += EncodeBytesField(5, EncodeTensorI32("cand_table", {kTableLen, kDrafts, kTopK}, cand_table));
+  graph += EncodeBytesField(5, EncodeTensorF32("scores_one", {1, kDrafts, kTopK, kTopK}, scores_one));
+  graph += EncodeBytesField(5, EncodeTensorF32("zero_f", {1}, {0.0f}));
+  graph += EncodeBytesField(5, EncodeTensorI64("axes123", {3}, {1, 2, 3}));
+
+  graph += EncodeBytesField(11, EncodeValueInfoSym("aux_hidden_states", 16, {"num_ctx", ""}, {-1, 1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("input_ids", 7, {"num_block"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("qkv_row_map", 6, {"num_tokens"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("block_row_index", 6, {"num_block"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("cumulative_sequence_lengths", 6, {"b_plus_1"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_sequence_lengths", 6, {"batch"}, {-1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("block_table", 6, {"batch", "max_blocks"}, {-1, -1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("attention_metadata", 6, {""}, {3}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.0.key", 16, {"num_blocks", "", "", ""},
+                                                   {-1, 16, 1, 1}));
+  graph += EncodeBytesField(11, EncodeValueInfoSym("past_key_values.0.value", 16, {"num_blocks", "", "", ""},
+                                                   {-1, 16, 1, 1}));
+
+  graph += EncodeBytesField(
+      12, EncodeValueInfoSym("draft_candidate_ids", 6, {"batch", "", ""}, {-1, kDrafts, kTopK}));
+  graph += EncodeBytesField(
+      12, EncodeValueInfoSym("draft_scores", 1, {"batch", "", "", ""}, {-1, kDrafts, kTopK, kTopK}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.0.key", 16, {"num_blocks", "", "", ""}, {-1, 16, 1, 1}));
+  graph += EncodeBytesField(12, EncodeValueInfoSym("present.0.value", 16, {"num_blocks", "", "", ""}, {-1, 16, 1, 1}));
+
+  const std::string opset = EncodeBytesField(1, "") + EncodeVarintField(2, 17);
+  return EncodeVarintField(1, 8) + EncodeBytesField(7, graph) + EncodeBytesField(8, opset);
+}
+
+void WriteSyntheticDeferredPackage(const std::filesystem::path& dir, const std::string& target_onnx,
+                                   const std::string& dflash_onnx, int max_batch_size) {
+  const std::filesystem::path src_dir{MODEL_PATH "engine/synthetic-qwen4"};
+  for (const char* name : {"ple.txt", "ple.data"}) {
+    std::filesystem::copy_file(src_dir / name, dir / name, std::filesystem::copy_options::overwrite_existing);
+  }
+  {
+    std::ofstream out{dir / "decoder.onnx", std::ios::binary};
+    out.write(target_onnx.data(), static_cast<std::streamsize>(target_onnx.size()));
+  }
+  {
+    std::ofstream out{dir / "dflash2.onnx", std::ios::binary};
+    out.write(dflash_onnx.data(), static_cast<std::streamsize>(dflash_onnx.size()));
+  }
+  const std::string cfg = R"({
+    "model": {
+      "type": "qwen4_graph",
+      "bos_token_id": 0,
+      "eos_token_id": 1023,
+      "pad_token_id": 0,
+      "vocab_size": 1024,
+      "context_length": 64,
+      "decoder": {
+        "filename": "decoder.onnx",
+        "hidden_size": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_size": 256,
+        "num_hidden_layers": 2,
+        "session_options": {
+          "session.use_device_allocator_for_initializers": "1",
+          "provider_options": [{"cuda": {"enable_cuda_graph": "1"}}]
+        }
+      },
+      "qwen4_graph": {
+        "kv_capacity": 64,
+        "ple_table": "ple.txt",
+        "warmup": true,
+        "max_batch_size": )" +
+                          std::to_string(max_batch_size) + R"(,
+        "fold": {"enabled": true},
+        "mtp": {"enabled": true, "prefill_head": false},
+        "prefill": {"enabled": true, "chunk": 4, "warmup_lengths": [4]}
+      },
+      "dflash2": {
+        "filename": "dflash2.onnx",
+        "num_hidden_layers": 1,
+        "num_key_value_heads": 1,
+        "head_size": 1,
+        "block_size": 4,
+        "num_draft_tokens": 3,
+        "selector_top_k": 2,
+        "mask_token_id": 126,
+        "sliding_window": 64,
+        "main_aux_hidden_states": "aux_hidden_states",
+        "session_options": {
+          "session.use_device_allocator_for_initializers": "1",
+          "provider_options": [{"cuda": {"enable_cuda_graph": "0"}}]
+        },
+        "inputs": {
+          "aux_hidden_states": "aux_hidden_states",
+          "input_ids": "input_ids",
+          "qkv_row_map": "qkv_row_map",
+          "block_row_index": "block_row_index",
+          "cumulative_sequence_lengths": "cumulative_sequence_lengths",
+          "past_sequence_lengths": "past_sequence_lengths",
+          "block_table": "block_table",
+          "attention_metadata": "attention_metadata",
+          "past_key_names": "past_key_values.%d.key",
+          "past_value_names": "past_key_values.%d.value"
+        },
+        "outputs": {
+          "candidate_ids": "draft_candidate_ids",
+          "scores": "draft_scores",
+          "present_key_names": "present.%d.key",
+          "present_value_names": "present.%d.value"
+        }
+      }
+    },
+    "engine": {
+      "dynamic_batching": {
+        "max_batch_size": )" +
+                          std::to_string(max_batch_size) + R"(,
+        "max_scheduled_tokens": 64,
+        "prefix_caching": false,
+        "block_size": 16,
+        "num_blocks": 16
+      }
+    },
+    "search": {"max_length": 64, "do_sample": false}
+  })";
+  std::ofstream out{dir / "genai_config.json"};
+  out << cfg;
+}
+
+}  // namespace
+
+// Compares deferred state updates against replay on CUDA with CUDA graphs enabled, covering partial acceptance (1, 2, 3),
+// full acceptance (4), alternating bank switches, mixed capture capacities (4 deferred + 3 replay-only indexer), slot
+// reuse across consecutive requests, and batched execution without extra alternate state-update buffers.
+TEST_F(Qwen4GraphNativeTest, DeferredStateUpdatesMatchReplayOnCudaAcrossAcceptanceBanksSlotReuseAndBatching) {
+  const std::vector<int32_t> prompt_a{3, 5, 7, 11};
+  const std::vector<int32_t> prompt_b{2, 9, 4, 6};
+  constexpr int kGenerated = 20;
+
+  // Compute exact ground-truth token stream for prompt_a and script drafts so the engine exercises
+  // acceptance counts 1, 2, 3, 4 (full), 4 (full), 2, 1, 3 across alternating banks.
+  SyntheticDeferredState ref_a;
+  int32_t tok = 0;
+  for (int32_t p : prompt_a) tok = ref_a.Step(p);
+  std::vector<int32_t> expected_a{tok};
+  for (int i = 1; i < kGenerated; ++i) expected_a.push_back(ref_a.Step(expected_a.back()));
+
+  SyntheticDeferredState ref_b;
+  for (int32_t p : prompt_b) tok = ref_b.Step(p);
+  std::vector<int32_t> expected_b{tok};
+  for (int i = 1; i < kGenerated; ++i) expected_b.push_back(ref_b.Step(expected_b.back()));
+
+  std::vector<int32_t> draft_table(128 * 3, 98);
+  const std::array<int, 7> scripted_accepts{1, 2, 3, 4, 4, 2, 3};
+  size_t gen_pos = 0;
+  std::set<int32_t> scripted_keys;
+  for (int accept : scripted_accepts) {
+    if (gen_pos < expected_a.size()) {
+      const int32_t pending_tok = expected_a[gen_pos];
+      ASSERT_TRUE(scripted_keys.insert(pending_tok).second) << "duplicate scripted pending token " << pending_tok;
+      for (int d = 0; d < 3; ++d) {
+        const bool match = d < accept - 1;
+        const int32_t truth = (gen_pos + 1 + static_cast<size_t>(d) < expected_a.size())
+                                  ? expected_a[gen_pos + 1 + static_cast<size_t>(d)]
+                                  : 1;
+        draft_table[static_cast<size_t>(pending_tok) * 3 + static_cast<size_t>(d)] =
+            match ? truth : ((truth % 97) + 1);
+      }
+    }
+    gen_pos += static_cast<size_t>(accept);
+  }
+  const std::string dflash_onnx = BuildSyntheticDflash2Onnx(draft_table);
+
+  const ScopedTempDir replay_dir{"genai_qwen4_replay_parity_"};
+  const ScopedTempDir deferred_dir{"genai_qwen4_deferred_parity_"};
+  WriteSyntheticDeferredPackage(replay_dir.path(), BuildSyntheticDeferredTargetOnnx(/*deferred=*/false), dflash_onnx, 1);
+  WriteSyntheticDeferredPackage(deferred_dir.path(), BuildSyntheticDeferredTargetOnnx(/*deferred=*/true), dflash_onnx, 1);
+
+  const ScopedEnvironmentVariable reject_env{"ORT_QWEN4_FORCE_REJECT", std::nullopt};
+  const ScopedEnvironmentVariable profile_env{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+
+  auto load_and_run = [&](const std::filesystem::path& dir, bool expect_deferred) {
+    auto config = CreateConfig(GetOrtEnv(), dir.string().c_str());
+    auto model = CreateModel(GetOrtEnv(), std::move(config));
+    auto* qwen = dynamic_cast<Qwen4GraphModel*>(model.get());
+    EXPECT_NE(qwen, nullptr);
+    using Peer = Qwen4GraphEngineTestPeer;
+    EXPECT_EQ(Peer::DeferredStateUpdates(*qwen->engine_), expect_deferred);
+    EXPECT_EQ(Peer::VerifyRows(*qwen->engine_), 4);
+    EXPECT_EQ(Peer::StateUpdateCapacity(*qwen->engine_, "state_update.0.conv_value"), expect_deferred ? 4 : 3);
+    EXPECT_EQ(Peer::StateUpdateCapacity(*qwen->engine_, "state_update.0.recurrent_capsule"), expect_deferred ? 4 : 3);
+    EXPECT_EQ(Peer::StateUpdateCapacity(*qwen->engine_, "state_update.1.indexer_value"), 3);
+    EXPECT_EQ(Peer::AlternateStateUpdateTensorCount(*qwen->engine_), expect_deferred ? 2u : 0u);
+
+    auto engine = std::make_shared<Engine>(model);
+    std::vector<std::vector<int32_t>> streams;
+    for (const auto& prompt : {prompt_a, prompt_b, prompt_a}) {
+      TurnOptions options;
+      options.max_generated_tokens = kGenerated;
+      options.do_sample = false;
+      auto request = CreateRequestWithPrompt(engine, prompt, options);
+      streams.push_back(RunTurn(*engine, request));
+      request->Close();
+    }
+    EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_accepted, 0u);
+    return streams;
+  };
+
+  std::vector<std::vector<int32_t>> replay_streams, deferred_streams;
+  try {
+    replay_streams = load_and_run(replay_dir.path(), false);
+  } catch (const std::exception& e) {
+    const std::string_view msg{e.what()};
+    if (msg.find("SpeculativePrefixCommit") != std::string_view::npos &&
+        (msg.find("not a registered") != std::string_view::npos ||
+         msg.find("Could not find an implementation") != std::string_view::npos)) {
+      GTEST_SKIP() << "ONNX Runtime / CUDA EP lacks com.microsoft:SpeculativePrefixCommit: " << msg;
+    }
+    FAIL() << "replay path failed: " << msg;
+  }
+  try {
+    deferred_streams = load_and_run(deferred_dir.path(), true);
+  } catch (const std::exception& e) {
+    FAIL() << "deferred path failed: " << e.what();
+  }
+  ASSERT_EQ(replay_streams.size(), 3u);
+  EXPECT_EQ(replay_streams[0], expected_a);
+  EXPECT_EQ(replay_streams[1], expected_b);
+  EXPECT_EQ(replay_streams[2], expected_a);
+  EXPECT_EQ(deferred_streams, replay_streams);
+
+  // Batched runs (max_batch_size == 2) keep deferral off, skip alternate state-update buffers, and match replay.
+  const ScopedTempDir batched_dir{"genai_qwen4_deferred_batched_"};
+  WriteSyntheticDeferredPackage(batched_dir.path(), BuildSyntheticDeferredTargetOnnx(/*deferred=*/true), dflash_onnx, 2);
+  try {
+    auto batched_config = CreateConfig(GetOrtEnv(), batched_dir.path().string().c_str());
+    auto batched_model = CreateModel(GetOrtEnv(), std::move(batched_config));
+    auto* batched_qwen = dynamic_cast<Qwen4GraphModel*>(batched_model.get());
+    ASSERT_NE(batched_qwen, nullptr);
+    EXPECT_TRUE(Qwen4GraphEngineTestPeer::DeferredStateUpdates(*batched_qwen->engine_));
+    EXPECT_EQ(Qwen4GraphEngineTestPeer::AlternateStateUpdateTensorCount(*batched_qwen->engine_), 0u);
+
+    auto batched_engine = std::make_shared<Engine>(batched_model);
+    TurnOptions opts;
+    opts.max_generated_tokens = kGenerated;
+    opts.do_sample = false;
+    auto req0 = CreateRequestWithPrompt(batched_engine, prompt_a, opts);
+    std::shared_ptr<Request> req1;
+    std::vector<int32_t> out0, out1;
+    std::array<EngineEvent, 32> events;
+    auto drain = [&](size_t count) {
+      for (const auto& ev : std::span{events}.first(count)) {
+        if (ev.error_code != EngineErrorCode::None) {
+          (void)batched_engine->Run(events);  // rethrows fatal_error_ with full message
+        }
+        EXPECT_EQ(ev.error_code, EngineErrorCode::None);
+        if (ev.flags & EngineEventFlagToken) {
+          if (ev.request == req0) out0.push_back(ev.token);
+          if (ev.request == req1) out1.push_back(ev.token);
+        }
+      }
+    };
+    // Prefill req0 (4 tokens, chunk=4) before admitting req1 so both decode concurrently in B=2.
+    drain(batched_engine->Run(events));
+    req1 = CreateRequestWithPrompt(batched_engine, prompt_b, opts);
+    while (batched_engine->HasPendingRequests()) {
+      drain(batched_engine->Run(events));
+    }
+    req0->Close();
+    req1->Close();
+    EXPECT_EQ(out0, expected_a);
+    EXPECT_EQ(out1, expected_b);
+  } catch (const std::exception& e) {
+    FAIL() << "batched deferred path failed: " << e.what();
+  }
 }
 }  // namespace
 }  // namespace Generators::test

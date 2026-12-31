@@ -1900,6 +1900,75 @@ TEST(Qwen4ReplayCoverageTest, RequiresEveryBankedStateToHaveAStateUpdateOutput) 
   EXPECT_THROW(RequireQwen4ReplayCoverage({"past_key_values.1.unknown_state"}, complete_updates), std::runtime_error);
 }
 
+// The plane replays no recurrent state for a target that applies the pending updates itself, so a layer without the pending
+// input would keep a stale state after a partial acceptance.
+TEST(Qwen4GraphConfigTest, DeferredStateUpdatesNeedAnInputForEveryRecurrentState) {
+  const std::vector<std::string> updates = {"state_update.0.conv_value", "state_update.0.recurrent_capsule",
+                                            "state_update.1.conv_value", "state_update.1.recurrent_capsule",
+                                            "state_update.3.indexer_value"};
+  EXPECT_NO_THROW(RequireQwen4DeferredRecurrentStates(
+      updates, {"state_update.0.recurrent_capsule", "state_update.1.recurrent_capsule"}));
+  try {
+    RequireQwen4DeferredRecurrentStates(updates, {"state_update.0.recurrent_capsule", "state_update.1.conv_value"});
+    ADD_FAILURE() << "expected the target without pending_state_update.1.recurrent_capsule to be rejected";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("pending_state_update.1.recurrent_capsule"), std::string::npos) << e.what();
+  }
+}
+
+// An eight-row deferred mixer needs eight captures, while a replay-only indexer only needs seven (full acceptance
+// already has the final state). Each output must keep its own capture capacity, while incompatible capacities are
+// rejected.
+TEST(Qwen4GraphConfigTest, MixedDeferredAndReplayCaptureSizesResolveSeparately) {
+  const std::vector<Qwen4StateUpdateSpec> mixed_7 = {
+      {"state_update.0.conv_value", {1, 8, 64}, true},
+      {"state_update.0.recurrent_capsule", {1, 8 * 516}, true},
+      {"state_update.3.indexer_value", {1, 7, 128}, false},
+  };
+  const Qwen4StateUpdatePlan plan_7 = ResolveQwen4StateUpdatePlan(mixed_7, /*tree_mode=*/false);
+  EXPECT_EQ(plan_7.verify_rows, 8);
+  EXPECT_EQ(plan_7.capacities.at("state_update.0.conv_value"), 8);
+  EXPECT_EQ(plan_7.capacities.at("state_update.0.recurrent_capsule"), 8);
+  EXPECT_EQ(plan_7.capacities.at("state_update.3.indexer_value"), 7);
+
+  // A replay-only indexer with capacity equal to verify_rows (8) is also valid.
+  const std::vector<Qwen4StateUpdateSpec> mixed_8 = {
+      {"state_update.0.conv_value", {1, 8, 64}, true},
+      {"state_update.0.recurrent_capsule", {1, 8 * 516}, true},
+      {"state_update.3.indexer_value", {1, 8, 128}, false},
+  };
+  const Qwen4StateUpdatePlan plan_8 = ResolveQwen4StateUpdatePlan(mixed_8, /*tree_mode=*/false);
+  EXPECT_EQ(plan_8.verify_rows, 8);
+  EXPECT_EQ(plan_8.capacities.at("state_update.3.indexer_value"), 8);
+
+  // Standard non-deferred replay package (all outputs capacity 7 -> 8 verify rows).
+  const std::vector<Qwen4StateUpdateSpec> replay_only = {
+      {"state_update.0.conv_value", {1, 7, 64}, false},
+      {"state_update.0.recurrent_capsule", {1, 7 * 516}, false},
+      {"state_update.3.indexer_value", {1, 7, 128}, false},
+  };
+  const Qwen4StateUpdatePlan plan_replay = ResolveQwen4StateUpdatePlan(replay_only, /*tree_mode=*/false);
+  EXPECT_EQ(plan_replay.verify_rows, 8);
+  EXPECT_EQ(plan_replay.capacities.at("state_update.0.conv_value"), 7);
+  EXPECT_EQ(plan_replay.capacities.at("state_update.0.recurrent_capsule"), 7);
+  EXPECT_EQ(plan_replay.capacities.at("state_update.3.indexer_value"), 7);
+
+  // A replay-only indexer with too few captures (6 for an 8-row step) must be rejected.
+  const std::vector<Qwen4StateUpdateSpec> too_small = {
+      {"state_update.0.conv_value", {1, 8, 64}, true},
+      {"state_update.0.recurrent_capsule", {1, 8 * 516}, true},
+      {"state_update.3.indexer_value", {1, 6, 128}, false},
+  };
+  EXPECT_THROW(ResolveQwen4StateUpdatePlan(too_small, /*tree_mode=*/false), std::runtime_error);
+
+  // Two deferred outputs with different capture sizes must be rejected.
+  const std::vector<Qwen4StateUpdateSpec> deferred_mismatch = {
+      {"state_update.0.conv_value", {1, 8, 64}, true},
+      {"state_update.1.conv_value", {1, 7, 64}, true},
+  };
+  EXPECT_THROW(ResolveQwen4StateUpdatePlan(deferred_mismatch, /*tree_mode=*/false), std::runtime_error);
+}
+
 // Every graph the engine warms up (the single-slot target and head graphs and each batched target graph, one per batch size and
 // bank) gets one run when its session does not capture CUDA graphs, and enough runs to be captured and replayed when it does:
 // ORT captures a graph on its third run by default, so a single run would leave the capture to a live request.
