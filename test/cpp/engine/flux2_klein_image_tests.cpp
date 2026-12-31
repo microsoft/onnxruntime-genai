@@ -41,8 +41,12 @@ std::vector<T> ReadFixture(const fs::path& path, size_t count) {
 TEST(DiffusionImageTests, KleinCudaMatchesPinnedReference) {
   const auto package = Generators::GetEnv("ORTGENAI_TEST_KLEIN_CUDA_PACKAGE");
   const auto references = Generators::GetEnv("ORTGENAI_TEST_KLEIN_REFERENCES");
-  if (package.empty() || references.empty())
+  if (package.empty() || references.empty()) {
+    bool required = false;
+    Generators::GetEnv("ORTGENAI_REQUIRE_KLEIN_CUDA", required);
+    ASSERT_FALSE(required) << "Set ORTGENAI_TEST_KLEIN_CUDA_PACKAGE and ORTGENAI_TEST_KLEIN_REFERENCES.";
     GTEST_SKIP() << "Set ORTGENAI_TEST_KLEIN_CUDA_PACKAGE and ORTGENAI_TEST_KLEIN_REFERENCES.";
+  }
 
   auto model = Generators::CreateModel(Generators::GetOrtEnv(), package.c_str());
   const auto& klein = dynamic_cast<const DiffusionModel&>(*model);

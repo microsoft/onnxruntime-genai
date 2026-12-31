@@ -9,11 +9,15 @@ from pathlib import Path
 import numpy as np
 import torch
 from diffusers import Flux2KleinPipeline
+from models.flux2_klein import validate_pinned_checkpoint
 
 
 @torch.inference_mode()
 def write_references(snapshot: Path, destination: Path, device: str) -> None:
-    pipe = Flux2KleinPipeline.from_pretrained(snapshot, torch_dtype=torch.bfloat16, local_files_only=True)
+    validate_pinned_checkpoint(snapshot)
+    pipe = Flux2KleinPipeline.from_pretrained(
+        snapshot, torch_dtype=torch.bfloat16, local_files_only=True, use_safetensors=True
+    )
     if not pipe.config.is_distilled or pipe.transformer.config.in_channels != 128:
         raise ValueError("Expected the distilled FLUX.2 Klein 4B checkpoint.")
     pipe.to(device)

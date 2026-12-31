@@ -15,6 +15,8 @@ import pytest
 def cuda_plugin():
     plugin = os.environ.get("ORTGENAI_TEST_CUDA_PLUGIN")
     if not plugin:
+        if os.environ.get("ORTGENAI_REQUIRE_KLEIN_CUDA") == "1":
+            pytest.fail("Set ORTGENAI_TEST_CUDA_PLUGIN for required CUDA Klein tests.")
         pytest.skip("Set ORTGENAI_TEST_CUDA_PLUGIN for CUDA diffusion tests.")
     og = importlib.import_module("onnxruntime_genai")
 
@@ -52,6 +54,8 @@ def test_diffusion_disables_cuda_graph_and_rejects_text_engine(cuda_plugin):
 def test_klein_uses_shared_diffuser_api(cuda_plugin):
     package = os.environ.get("ORTGENAI_TEST_KLEIN_CUDA_PACKAGE")
     if not package:
+        if os.environ.get("ORTGENAI_REQUIRE_KLEIN_CUDA") == "1":
+            pytest.fail("Set ORTGENAI_TEST_KLEIN_CUDA_PACKAGE for CUDA Klein tests.")
         pytest.skip("Set ORTGENAI_TEST_KLEIN_CUDA_PACKAGE for CUDA Klein tests.")
     diffuser = cuda_plugin.Diffuser(cuda_plugin.Model(cuda_plugin.Config(package)))
     request = dict(prompt="A stone bridge at dawn", width=256, height=256, seed=0)

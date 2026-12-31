@@ -17,8 +17,51 @@ sys.path.insert(0, str(Path(__file__).parents[3] / "src/python/py"))
 from models.builders.base import Model
 from models.builders.sd15_safety import Sd15SafetyCheckerModel
 from models.diffusion import Sd15UpdateModel, load_sd15_component
-from models.flux2_klein import KleinEulerModel
+from models.flux2_klein import (
+    KleinEulerModel,
+    validate_export_manifest,
+    validate_pinned_checkpoint,
+    write_export_manifest,
+)
 from models.loaders.sd15_safety import Sd15SafetyHead
+
+
+def test_klein_checkpoint_rejects_unsharded_weight_override(tmp_path):
+    (tmp_path / "scheduler").mkdir()
+    text = tmp_path / "text_encoder"
+    text.mkdir()
+    for name in (
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "model.safetensors",
+    ):
+        (text / name).touch()
+    with pytest.raises(ValueError, match=r"Unexpected checkpoint entry: text_encoder/model\.safetensors"):
+        validate_pinned_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("filename", ["denoiser.onnx", "denoiser.onnx.data"])
+def test_klein_export_manifest_rejects_replaced_component(tmp_path, filename):
+    def save(role, value):
+        source = Model(graph_name=role, graph_opset=23)
+        source.make_initializer(np.full(1024, value, dtype=np.float32), "weights")
+        source.graph.outputs.append(source.values["weights"])
+        source.save_onnx_model(source.model, tmp_path / f"{role}.onnx")
+
+    for role in ("text_encoder", "denoiser", "vae_decoder"):
+        save(role, 1)
+    write_export_manifest(tmp_path)
+    validate_export_manifest(tmp_path)
+    path = tmp_path / filename
+    if path.suffix == ".onnx":
+        graph = onnx.load(path, load_external_data=False)
+        graph.doc_string = "replacement graph"
+        onnx.save(graph, path)
+    else:
+        path.write_bytes(bytes(path.stat().st_size))
+    with pytest.raises(ValueError, match="do not match the export manifest"):
+        validate_export_manifest(tmp_path)
 
 
 def test_klein_euler_preserves_bf16_increment_rounding(tmp_path):
