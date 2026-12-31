@@ -137,6 +137,57 @@ def test_a_projection_with_another_consumer_stays_merged(tool, tmp_path):
     assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Split", "Identity"]
 
 
+@pytest.mark.parametrize("axis", [0, 1])
+def test_split_on_non_feature_axis_is_not_separated(tool, tmp_path, axis):
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 16, 4)
+    package.ints("sizes", [8, 8])
+    package.node("Split", ["merged", "sizes"], ["a", "b"], axis=axis)
+    model = package.model(
+        [helper.make_tensor_value_info("x", BF16, [1, 16, HIDDEN])],
+        ["a", "b"],
+    )
+    model.graph.value_info.append(helper.make_tensor_value_info("merged", BF16, [1, 16, 16]))
+    assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Split"]
+
+
+@pytest.mark.parametrize(
+    ("lead_shape", "tail_shape"),
+    [
+        ([-1, 2, 16], [0, 0, 16]),  # leading Reshape flattens batch and sequence
+        ([0, 0, 2, 16], [-1, 16]),  # trailing Reshape flattens batch and sequence
+        ([0, 0, 2, 16], [0, 0, 2, 8]),  # trailing Reshape keeps 4D instead of flattening heads
+        ([0, 0, 2, 16], [0, 0, 32]),  # trailing Reshape has unexpected feature width
+    ],
+)
+def test_split_behind_unexpected_reshape_is_not_separated(tool, tmp_path, lead_shape, tail_shape):
+    package = _Package(tmp_path)
+    package.dense("merged", "x", 32, 4)
+    package.ints("heads", lead_shape)
+    package.node("Reshape", ["merged", "heads"], ["grid"])
+    package.ints("halves", [8, 8])
+    package.node("Split", ["grid", "halves"], ["a_grid", "b_grid"], axis=-1)
+    package.ints("flat", tail_shape)
+    package.node("Reshape", ["a_grid", "flat"], ["a"])
+    package.node("Reshape", ["b_grid", "flat"], ["b"])
+    model = package.model(["x"], ["a", "b"])
+    assert tool.separate_split_projections(model, tool._Weights(tmp_path)) == 0
+    assert [n.op_type for n in model.graph.node] == ["MatMulNBits", "Reshape", "Split", "Reshape", "Reshape"]
+
+
+def test_requantize_does_not_drop_columns_for_non_feature_split(tool, tmp_path):
+    model = _package_for_requantization(tmp_path)
+    split = next(n for n in model.graph.node if n.op_type == "Split")
+    tool._set_int(split, "axis", 1)
+    model.graph.value_info.append(helper.make_tensor_value_info("merged_proj.0.out", BF16, [1, 40, 40]))
+    weights = tool._Weights(tmp_path)
+    assert tool.requantize_dense_projections(model, weights, _quantizer([]), 4) == 2
+    assert list(split.output) == ["qkv", "z", "b", "a"]
+    merged = next(n for n in model.graph.node if n.output[0] == "merged_proj.0.out")
+    assert {a.name: a.i for a in merged.attribute}["N"] == 40
+
+
 @pytest.mark.parametrize(("bits", "quant_type"), [(8, "nvfp4"), (4, "nvfp4"), (8, "")])
 def test_shared_expert_moves_into_qmoe(tool, tmp_path, bits, quant_type):
     package = _Package(tmp_path)
@@ -217,6 +268,40 @@ def test_dense_projections_become_int4_without_unused_columns(tool, tmp_path):
     new = next(t for t in model.graph.initializer if t.name == "lm_head.weight_t.qweight")
     new = {e.key: e.value for e in new.external_data}
     assert pool.read_text().splitlines()[1] == f"pool 0 2 {new['offset']} {new['length']} 3 16 2 16 new.data"
+
+
+def test_nested_decoder_updates_package_relative_pool_paths_and_reloads(tool, tmp_path):
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    model = _package_for_requantization(target_dir)
+    target_path = target_dir / "decoder.onnx"
+    onnx.save(model, target_path)
+    head = {e.key: e.value for e in model.graph.initializer[2].external_data}
+    pool = tmp_path / "weights_pool.txt"
+    pool.write_text(
+        f"pools 1\npool 0 2 {head['offset']} {head['length']} 3 16 2 32 target/weights.data\nsession target h 0\n"
+    )
+
+    weights = tool._Weights(target_dir)
+    assert tool.requantize_dense_projections(model, weights, _quantizer([]), 4) == 2
+    weights.save(model.graph, target_dir, "fused_target.data")
+    tool._replace_model(model, target_path)
+    weights.update_pool(model.graph, pool, tmp_path)
+
+    new = next(t for t in model.graph.initializer if t.name == "lm_head.weight_t.qweight")
+    new_ext = {e.key: e.value for e in new.external_data}
+    pool_line = pool.read_text(encoding="utf-8").splitlines()[1]
+    assert pool_line == f"pool 0 2 {new_ext['offset']} {new_ext['length']} 3 16 2 16 target/fused_target.data"
+
+    # Verify both the saved pool slice on disk and reloading the nested ONNX model with external data.
+    parts = pool_line.split()
+    pool_bytes = (tmp_path / parts[-1]).read_bytes()[int(parts[3]) : int(parts[3]) + int(parts[4])]
+    expected_blocks, _ = _quantizer([])(["lm_head.weight"], 4, True)
+    assert pool_bytes == np.ascontiguousarray(expected_blocks).tobytes()
+
+    reloaded = onnx.load(target_path, load_external_data=True)
+    reloaded_head = next(t for t in reloaded.graph.initializer if t.name == "lm_head.weight_t.qweight")
+    assert numpy_helper.to_array(reloaded_head).tobytes() == pool_bytes
 
 
 def test_weights_of_another_checkpoint_are_rejected(tool, tmp_path):
@@ -450,10 +535,20 @@ def test_configured_weight_pool_manifest_is_updated(tool, package):
     (path / "weights_pool.txt").unlink()
     custom = path / "shared" / "custom_pool.txt"
     custom.parent.mkdir(parents=True, exist_ok=True)
-    custom.write_text("session target head 5\nsession dflash2 head 5\nsession dflash2 cos 6\n")
+    custom.write_text(
+        "pools 1\n"
+        "pool 0 2 0 32 2 4 8 target/weights.data\n"
+        "session target head 5\n"
+        "session dflash2 head 5\n"
+        "session dflash2 cos 6\n"
+    )
     config["model"]["qwen4_graph"] = {"prefill": {"weights_pool": "shared/custom_pool.txt"}}
     tool.apply_fused_kernels(path, config)
-    assert custom.read_text() == "session target head 5\nsession dflash2 cos 6\n"
+    assert custom.read_text() == (
+        "pools 1\npool 0 2 0 16 2 2 8 target/fused_target.data\nsession target head 5\nsession dflash2 cos 6\n"
+    )
+    reloaded = onnx.load(path / "target/decoder.onnx", load_external_data=True)
+    assert numpy_helper.to_array(reloaded.graph.initializer[0]).tolist() == [[1] * 8] * 2
 
 
 @pytest.mark.parametrize(

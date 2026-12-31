@@ -261,19 +261,31 @@ class _Weights:
         tensor.data_location = TensorProto.EXTERNAL
         tensor.dims.extend(dims)
 
-    def update_pool(self, graph, path):
-        """Points the pools of weights_pool.txt whose weight was replaced to the saved one."""
+    def update_pool(self, graph, path, package_root=None):
+        """Points the pools of a weights_pool manifest whose weight was replaced to the saved one."""
+        root = Path(package_root).resolve() if package_root is not None else Path(path).resolve().parent
+
+        def package_rel(base, location):
+            resolved = (base / location).resolve()
+            if not resolved.is_relative_to(root):
+                raise ValueError(f"weight path {location!r} escapes package root {root}")
+            return resolved.relative_to(root).as_posix()
+
+        replaced = {(package_rel(self.directory, loc), off): name for (loc, off), name in self.replaced.items()}
         tensors = {t.name: t for t in graph.initializer}
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
         for i, line in enumerate(lines):
             # pool <id> <type> <offset> <length> <rank> <dims..> <file>
             parts = line.split()
-            name = self.replaced.get((parts[-1], int(parts[3]))) if parts and parts[0] == "pool" else None
+            if not parts or parts[0] != "pool" or len(parts) < 8:
+                continue
+            name = replaced.get((package_rel(root, parts[-1]), int(parts[3])))
             if name is not None:
                 tensor = tensors[name]
                 entries = {e.key: e.value for e in tensor.external_data}
                 dims = [str(d) for d in tensor.dims]
-                parts[3:] = [entries["offset"], entries["length"], str(len(dims)), *dims, entries["location"]]
+                location = package_rel(self.directory, entries["location"])
+                parts[3:] = [entries["offset"], entries["length"], str(len(dims)), *dims, location]
                 lines[i] = " ".join(parts)
         write_text_replacing(path, "\n".join(lines) + "\n")
 
@@ -308,6 +320,22 @@ def _dense_sources(name, full_attention_interval):
     return [f"{prefix}.{layer}.self_attn.{part}.weight" for part in parts]
 
 
+def _tensor_rank(graph, name):
+    """Returns the tensor rank declared in the graph for `name`, or None if unknown."""
+    for vi in (*graph.value_info, *graph.input, *graph.output):
+        if vi.name == name and vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+            dims = vi.type.tensor_type.shape.dim
+            if dims:
+                return len(dims)
+    return None
+
+
+def _is_last_axis(split, rank=None):
+    """Returns True when `split` operates on the last (feature) axis."""
+    axis = _attributes(split).get("axis", 0)
+    return axis == -1 or (rank is not None and axis == rank - 1)
+
+
 def requantize_dense_projections(model, weights, quantize, full_attention_interval):
     """Replaces the INT8 weights of the dense projections that tolerate it by INT4 ones, without the columns nothing reads.
 
@@ -335,10 +363,17 @@ def requantize_dense_projections(model, weights, quantize, full_attention_interv
                 raise ValueError(f"{tensor.name} was not quantized from the weights of this checkpoint: {names}")
         blocks, block_scales = quantize(names, 4, True)
         split = index.only_consumer(node.output[0])
-        sizes = index.ints(split.input[1]) if split is not None and split.op_type == "Split" else None
-        if sizes is not None:
+        sizes = (
+            index.ints(split.input[1])
+            if split is not None
+            and split.op_type == "Split"
+            and len(split.input) == 2
+            and _is_last_axis(split, _tensor_rank(graph, node.output[0]))
+            else None
+        )
+        if sizes is not None and len(sizes) == len(split.output) and sum(sizes) == blocks.shape[0]:
             used = [name in index.consumers or name in outputs for name in split.output]
-            if not all(used) and all(size % 4 == 0 for size in sizes):
+            if not all(used) and all(size > 0 and size % 4 == 0 for size in sizes):
                 kept = np.repeat(used, sizes)
                 # The SM80 layout packs four columns together.
                 blocks = blocks.reshape(len(kept) // 4, -1)[kept[::4]].reshape(kept.sum(), *blocks.shape[1:])
@@ -453,28 +488,56 @@ def separate_split_projections(model, weights):
             continue
         sizes = index.ints(split.input[1])
         source = index.producer.get(split.input[0])
-        reshape, heads = None, 1
+        reshape, shape, heads = None, None, 1
         if source is not None and source.op_type == "Reshape":
             reshape, shape = source, index.ints(source.input[1])
             source = index.producer.get(reshape.input[0])
-            if shape is None or len(shape) < 2:
+            if (
+                shape is None
+                or len(shape) < 2
+                or _attributes(reshape).get("allowzero", 0) != 0
+                or any(d != 0 for d in shape[:-2])
+                or shape[-2] <= 0
+            ):
                 continue
             heads = shape[-2]
-        if sizes is None or source is None or source.op_type != "MatMulNBits" or len(source.input) != 3:
+        rank = len(shape) if shape is not None else _tensor_rank(graph, split.input[0])
+        if (
+            sizes is None
+            or len(sizes) != len(split.output)
+            or not _is_last_axis(split, rank)
+            or source is None
+            or source.op_type != "MatMulNBits"
+            or len(source.input) != 3
+        ):
             continue
         attributes = _attributes(source)
         columns = attributes["N"]
         if (
             (attributes["bits"], attributes.get("weight_prepacked", 0)) != (4, 1)
             or heads * sum(sizes) != columns
-            or any(size % 4 for size in sizes)
+            or (shape is not None and shape[-1] not in (-1, sum(sizes)))
+            or any(size <= 0 or size % 4 for size in sizes)
             or index.only_consumer(source.output[0]) is None
             or index.only_consumer(split.input[0]) is not split
         ):
             continue
         consumers = [index.only_consumer(o) for o in split.output]
-        if reshape is not None and any(c is None or c.op_type != "Reshape" for c in consumers):
-            continue
+        if reshape is not None:
+            valid_consumers = True
+            for c, size in zip(consumers, sizes, strict=True):
+                out_shape = index.ints(c.input[1]) if c is not None and c.op_type == "Reshape" else None
+                if (
+                    out_shape is None
+                    or _attributes(c).get("allowzero", 0) != 0
+                    or len(out_shape) != len(shape) - 1
+                    or out_shape[:-1] != shape[:-2]
+                    or out_shape[-1] not in (-1, heads * size)
+                ):
+                    valid_consumers = False
+                    break
+            if not valid_consumers:
+                continue
         weight, scales = (index.initializers[name] for name in source.input[1:3])
         # The SM80 layout packs four columns together; the scales are [columns, blocks].
         weight_rows = weights.rows(weight, np.uint8).reshape(columns // 4, -1)
@@ -806,11 +869,11 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
 
     weights.save(model.graph, target.parent, "fused_target.data")
     _replace_model(model, target)
-    if (package / "weights_pool.txt").is_file():
-        weights.update_pool(model.graph, package / "weights_pool.txt")
     draft_weights.save(draft_model.graph, drafter.parent, "fused_drafter.data")
     _replace_model(draft_model, drafter)
     for manifest in manifests:
+        if manifest.is_file():
+            weights.update_pool(model.graph, manifest, package)
         _unbind_pooled_weights(manifest, "dflash2", draft_weights.new)
 
     options = FUSED_SESSION_OPTIONS if quantize is None else {**FUSED_SESSION_OPTIONS, **INT4_SESSION_OPTIONS}
