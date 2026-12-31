@@ -11,7 +11,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK = ROOT / "benchmark" / "python" / "benchmark_e2e.py"
-MODEL = ROOT / "test" / "models" / "hf-internal-testing" / "tiny-random-gpt2-fp32"
 
 for dependency in ("pandas", "psutil", "tqdm"):
     pytest.importorskip(dependency, reason=f"The optional E2E benchmark requires {dependency}")
@@ -35,15 +34,17 @@ def test_wall_clock_aggregation_when_repetitions_do_different_work(monkeypatch):
     ],
 )
 def test_wall_clock_counts_processed_tokens(
-    tmp_path, batch_size, generated, max_length, aggregation, extra_args, processed_per_sequence
+    tmp_path, test_data_path, batch_size, generated, max_length, aggregation, extra_args, processed_per_sequence
 ):
+    model_root = Path(test_data_path) if test_data_path else ROOT / "test" / "models"
+    model = model_root / "hf-internal-testing" / "tiny-random-gpt2-fp32"
     output = tmp_path / "results.json"
     subprocess.run(
         [
             sys.executable,
             str(BENCHMARK),
             "-i",
-            str(MODEL),
+            str(model),
             "-o",
             str(output),
             "--execution_provider=cpu",
