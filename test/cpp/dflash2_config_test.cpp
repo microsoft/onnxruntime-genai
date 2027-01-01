@@ -919,6 +919,8 @@ TEST(Dflash2ConfigTest, WebGpuMatmulAccumulationDefaultsAndOverrides) {
           SCOPED_TRACE(::testing::Message() << model_kind << " " << batching << " batch="
                                             << max_batch_size << " override=" << explicit_value);
           auto config = MakeDflash2Config();
+          // The shared fixture enables dynamic batching with a default batch size of 16.
+          config.engine.dynamic_batching.reset();
           const std::string_view kind{model_kind}, batch{batching};
           if (kind == "plain") config.model.dflash2.filename.clear();
           config.model.dflash2.is_dspark = kind == "dspark";

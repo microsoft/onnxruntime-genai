@@ -37,6 +37,7 @@
 #endif
 
 #include "generator/generators.h"
+#include "ep/webgpu/session_options.h"
 #include "../search.h"
 #include "../tracing.h"
 #include "../engine/kv_cache_plan.h"
@@ -1052,6 +1053,11 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   if (type == DeviceType::CPU || type == DeviceType::OpenVINO || !device.UsesInitSessionAllocator())
     return;
 
+  if (type == DeviceType::WEBGPU) {
+    WebGPUExecutionProvider::EnsureAllocator(device, config);
+    return;
+  }
+
   auto& allocator = GetOrtGlobals()->device_allocators_[static_cast<int>(type)];
   if (allocator.allocator_)
     return;
@@ -1076,10 +1082,6 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
     init_session_provider_options.device_filtering_options = user_provider_options->device_filtering_options;
 
   device.ShapeInitSessionProviderOptions(init_session_provider_options, user_provider_options);
-  if (type == DeviceType::WEBGPU) {
-    // Native provider factories capture this option when appended, before options are cloned.
-    init_session_provider_options.options.emplace_back("enableGraphCapture", "0");
-  }
 
   provider_options_list.emplace_back(std::move(init_session_provider_options));
   const std::vector<std::string> providers{provider_name};
@@ -1107,7 +1109,7 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // decode inputs). Devices that offer none leave the defaults in place.
   device.InitDeviceAllocators(user_provider_options, allocator.device_id_);
   allocator.host_accessible_allocator_ = device.GetHostAccessibleAllocator();
-  if (type == DeviceType::WEBGPU || type == DeviceType::AMDGPU) {
+  if (type == DeviceType::AMDGPU) {
     allocator.session_options_ = std::move(session_options);
   }
 }
