@@ -39,35 +39,10 @@
 #include <immintrin.h>
 #endif
 #include <iostream>
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif !defined(QWEN4_GRAPH_NO_POSIX)
-#include <dlfcn.h>
-#endif
 
 namespace Generators {
 
 namespace {
-
-Qwen4OrtSetElasticReclaimFn ResolveOrtCudaElasticReclaimSymbol() noexcept {
-#if defined(_WIN32)
-  HMODULE mod = GetModuleHandleW(L"onnxruntime_providers_cuda.dll");
-  if (!mod) return nullptr;
-  return reinterpret_cast<Qwen4OrtSetElasticReclaimFn>(
-      GetProcAddress(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
-#elif !defined(QWEN4_GRAPH_NO_POSIX)
-  return reinterpret_cast<Qwen4OrtSetElasticReclaimFn>(
-      dlsym(RTLD_DEFAULT, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
-#else
-  return nullptr;
-#endif
-}
 
 using Clock = std::chrono::steady_clock;
 
@@ -2401,7 +2376,7 @@ void Qwen4GraphEngine::EnsureStoreKvCapacity(size_t needed_positions) {
   }
   if (new_phys_bytes > 0) {
     const uint64_t arena_headroom = (max_warmed_prefill_chunk_ >= 1024) ? (448ULL << 20) : (1280ULL << 20);
-    Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), new_phys_bytes + arena_headroom);
+    EnsureExpertFreeVram(new_phys_bytes, arena_headroom);
   }
   for (auto& [_, buf] : elastic_store_kv_) {
     buf.EnsurePositionsMapped(target_pos, stream_);
@@ -2413,6 +2388,17 @@ void Qwen4GraphEngine::EnsureStoreKvCapacity(size_t needed_positions) {
   mapped_kv_positions_ = target_pos;
   mapped_index_positions_ = target_idx_pos;
 }
+
+namespace {
+
+// The headrooms below are for the free memory of the device, which MoEPacked compares them with. QMoE compares with the
+// memory that is safe to use, where the CUDA provider already leaves out at least this much.
+uint64_t QMoEHeadroom(uint64_t headroom) {
+  constexpr uint64_t kLeftOutByProvider = 512ULL << 20;
+  return headroom - std::min(headroom, kLeftOutByProvider);
+}
+
+}  // namespace
 
 void Qwen4GraphEngine::ShrinkStoreKvCapacityToFloor() {
   // Reclaim elastic KV slabs only after >64K-context turns so <=32K request batches never thrash VMM mappings.
@@ -2432,7 +2418,30 @@ void Qwen4GraphEngine::ShrinkStoreKvCapacityToFloor() {
   mapped_kv_positions_ = floor_pos;
   mapped_index_positions_ = floor_idx;
   const uint64_t keep_free = (max_warmed_prefill_chunk_ >= 1024) ? (512ULL << 20) : (1280ULL << 20);
-  Qwen4RestoreMoEPackedVram(model_.p_device_->GetDeviceId(nullptr), keep_free);
+  const int device_id = model_.p_device_->GetDeviceId(nullptr);
+  if (model_.qmoe_yields_to_kv_) {
+    NoteReleasedQMoEBytes(Qwen4RestoreQMoEVram(device_id, QMoEHeadroom(keep_free)));
+  } else {
+    Qwen4RestoreMoEPackedVram(device_id, keep_free);
+  }
+}
+
+void Qwen4GraphEngine::EnsureExpertFreeVram(uint64_t new_bytes, uint64_t headroom) {
+  const int device_id = model_.p_device_->GetDeviceId(nullptr);
+  if (model_.qmoe_yields_to_kv_) {
+    NoteReleasedQMoEBytes(Qwen4EnsureQMoEFreeVram(device_id, new_bytes + QMoEHeadroom(headroom)));
+  } else {
+    Qwen4EnsureMoEPackedFreeVram(device_id, new_bytes + headroom);
+  }
+}
+
+void Qwen4GraphEngine::NoteReleasedQMoEBytes(uint64_t bytes) {
+  if (bytes == released_qmoe_bytes_) return;
+  if (g_log.enabled) {
+    Log("qwen4_graph") << "QMoE experts released for the KV cache: " << (released_qmoe_bytes_ >> 20) << " -> "
+                       << (bytes >> 20) << " MiB at " << mapped_kv_positions_ << " mapped positions" << std::endl;
+  }
+  released_qmoe_bytes_ = bytes;
 }
 
 bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_override, bool cuda_graph, bool warmup) {
@@ -2681,7 +2690,8 @@ void Qwen4GraphEngine::BuildTarget() {
       !model_.dual_gpu_ && !model_.vmm_kv_enabled_ &&
       ShouldUseQwen4ElasticKv(moe_offload_enabled, Qwen4HasSeparatePrefillSessions(*model_.config_), capacity_,
                               Qwen4SupportsElasticKv(dev_id));
-  const size_t initial_kv_pos = std::min<size_t>(static_cast<size_t>(capacity_), 18432u);
+  const size_t initial_kv_pos =
+      std::min<size_t>(static_cast<size_t>(capacity_), static_cast<size_t>(kQwen4ElasticKvInitialPositions));
   if (use_elastic_kv) initial_kv_positions_ = initial_kv_pos;
   kv_streaming_ = (model_.kv_hot_cache_tokens_ > 0 && model_.kv_hot_cache_tokens_ < capacity_ &&
                    model_.streamed_qsa_layers_ > 0 && max_batch_ == 1);
@@ -4448,6 +4458,13 @@ void Qwen4GraphEngine::RunTarget(int rows, int phase, const Qwen4PromptRunHints*
 
 void Qwen4GraphEngine::RunTarget(Direction& direction, const Qwen4PromptRunHints* prompt,
                                  Qwen4SlotMask participants) {
+  std::unique_ptr<OrtRunOptions> handoff_options;
+  if (prompt && prompt->handoff_done) {
+    // The step-prefill path uses decode bindings, but CUDA graph replay skips ORT's run-config processing.
+    handoff_options = OrtRunOptions::Create();
+    handoff_options->AddConfigEntry("gpu_graph_id", "-1");
+    handoff_options->AddConfigEntry("disable_synchronize_execution_providers", "1");
+  }
   if (stage0_) {
     const int r_idx = std::clamp(active_target_rows_ > 0 ? active_target_rows_ - 1 : verify_rows_ - 1,
                                  0, kMaxVerifyRows - 1);
@@ -4467,8 +4484,7 @@ void Qwen4GraphEngine::RunTarget(Direction& direction, const Qwen4PromptRunHints
       // Host fence: the Stage 0 Run must not start before its inputs have landed. Device-side ordering alone was
       // observed to race on split pipelines (nondeterministic Stage 0 output on a non-P2P pair).
       plane_.Check(plane_.stream_sync(stage0_->stream), "stage0 inputs landed");
-      OrtRunOptions* s0_options = SelectQwen4TargetRunOptions(
-          run_hints_, s0_dir.run_options.get(), offload_warmup_run_options_.get(), s0_dir.warmup_captured);
+      OrtRunOptions* s0_options = handoff_options ? handoff_options.get() : SelectQwen4TargetRunOptions(run_hints_, s0_dir.run_options.get(), offload_warmup_run_options_.get(), s0_dir.warmup_captured);
       RunSession(*model_.session_target_stage0_, s0_options, *s0_dir.binding, prompt, participants);
       plane_.Check(plane_.memcpy_peer(stage0_->bridge_in_arena[r_idx].data(), stage1_device_id_,
                                       stage0_->bridge_out_arena[r_idx].data(), stage0_->device_id,
@@ -4480,14 +4496,16 @@ void Qwen4GraphEngine::RunTarget(Direction& direction, const Qwen4PromptRunHints
     // 3. Stage 1 GPU waits on Stage 0 bridge event before launching Stage 1 session.
     plane_.Check(plane_.stream_wait_event(stream_, stage0_->ev_stage0_done), "stage1 wait stage0");
   }
-  OrtRunOptions* options = SelectQwen4TargetRunOptions(
-      run_hints_, direction.run_options.get(), offload_warmup_run_options_.get(), direction.warmup_captured);
+  OrtRunOptions* options =
+      handoff_options ? handoff_options.get()
+                      : SelectQwen4TargetRunOptions(run_hints_, direction.run_options.get(),
+                                                    offload_warmup_run_options_.get(), direction.warmup_captured);
   RunSession(*model_.session_target_, options, *direction.binding, prompt, participants);
 }
 
 void Qwen4GraphEngine::RunSession(OrtSession& session, OrtRunOptions* run_options, const OrtIoBinding& binding,
                                   const Qwen4PromptRunHints* prompt, Qwen4SlotMask participants) {
-  if (run_options != nullptr) run_hints_.ApplyRunConfigEntries(*run_options);
+  if (run_options != nullptr) run_hints_.ApplyRunConfigEntries(*run_options, prompt);
   RunWithQwen4OrtHints(run_hints_, prompt, [&] { session.Run(run_options, binding); }, participants);
 }
 
@@ -4814,7 +4832,6 @@ void Qwen4GraphEngine::StepPrefill(std::span<const int32_t> tokens) {
   EnsureKvPhysicalCapacity(ledger_.Length() + n + static_cast<size_t>(R + 8));
   MutedPrefill(true);
   const size_t base = ledger_.Length();
-  const Qwen4PromptRunHints prompt_run{run_hints_.ExpectedPrefillTokens(), 0};
   {
     std::vector<int64_t> chunk(n + R, 0);  // trailing 0 = dummy rows of a partial tail
     for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
@@ -4836,6 +4853,7 @@ void Qwen4GraphEngine::StepPrefill(std::span<const int32_t> tokens) {
       void* cout = (step == static_cast<size_t>(R) && r == R - 1) ? ctx_commit_.data() : (ctx_a_.data() + 16 * r);
       PrepRow(R, r, tp + 8 * (gi + r), pp + 8 * (gi + r), 0, cin, cout);
     }
+    const Qwen4PromptRunHints prompt_run{run_hints_.ExpectedPrefillTokens(), 0, run_hints_.CompletesPrompt(gi + step)};
     RunTarget(R, ledger_.Bank(), &prompt_run);
     Direction& d = dirs_[R - 1][ledger_.Bank()];
     plane_.or_status(stream_, d.status, static_cast<int>(d.status_count), ctl_.data());
@@ -5652,6 +5670,7 @@ void Qwen4GraphEngine::BeginDecodeSlot(size_t slot_idx, bool want_more) {
   if (slot_decode_started_[s]) throw std::logic_error("qwen4_graph: slot decoding already started");
   if (slot_ledgers_[s].Length() == 0) throw std::logic_error("qwen4_graph: BeginDecodeSlot before prompt was ingested");
   slot_decode_started_[s] = true;
+  run_hints_.ExpectPrefillTokens(slot_idx, 0);
   if (s == 0) decode_started_ = true;
   if (!want_more) {
     MuteSlot(s);
@@ -6054,10 +6073,9 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
 }
 
 void Qwen4GraphEngine::Warmup() {
-  const int dev_id = model_.p_device_->GetDeviceId(nullptr);
   if (!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) {
     const uint64_t warm_free = (640ULL << 20);
-    Qwen4EnsureMoEPackedFreeVram(dev_id, warm_free);
+    EnsureExpertFreeVram(0, warm_free);
   }
   // Touch every (rows, phase) and head direction for first-use costs and capture. Later offloaded warmups stay eager.
   // The Runs of the warmup carry ep.cuda.qmoe_in_warmup (and ORT_QMOE_IN_WARMUP) and, from here on, every Run of the
@@ -6445,7 +6463,7 @@ std::string SelectQwen4TierHeadR2Filename(const std::string& head_r2_filename,
 
 bool ShouldUseQwen4ElasticKv(bool moe_offload_enabled, bool separate_prefill_sessions, int kv_capacity,
                              bool supports_elastic_kv) noexcept {
-  return moe_offload_enabled && !separate_prefill_sessions && kv_capacity > 18432 && supports_elastic_kv;
+  return moe_offload_enabled && !separate_prefill_sessions && kv_capacity > kQwen4ElasticKvInitialPositions && supports_elastic_kv;
 }
 
 bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, size_t num_spec,
@@ -6873,7 +6891,7 @@ std::vector<Config::NamedString> Qwen4MoeOffloadSessionEntries(const Qwen4MoeOff
                                                                int streamed_qsa_layers, int kv_elem_bytes,
                                                                int total_qsa_layers) {
   constexpr int64_t kReferenceKvCapacity = 33032;  // the 32K-context target graph, with one request slot
-  constexpr int64_t kElasticInitialCapacity = 18432;
+  constexpr int64_t kElasticInitialCapacity = kQwen4ElasticKvInitialPositions;
   // Fixed-layout estimate for the Flash-Next NVFP4 package, not a measurement of the selected graph. Its cache inputs take
   // 13,832 bytes per position: 12 attention layers x K and V x 2 heads x 256 channels at one byte, an int64 position id,
   // and per layer one 128-float index-key row for every 4 positions. Charge 16 KiB including margin.
@@ -7561,12 +7579,13 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     const int parsed = std::atoi(vmm_init_env.c_str());
     if (parsed >= 1024) vmm_initial_kv_tokens_ = static_cast<size_t>(parsed);
   }
-  ort_set_elastic_reclaim_fn_ = ResolveOrtCudaElasticReclaimSymbol();
   if (vmm_kv_requested && !elastic_kv && plane_->SupportsVmm() &&
       static_cast<size_t>(budget_kv_capacity) >= 1024) {
     size_t gran_probe = 0;
     if (plane_->vmm_granularity(p_device_->GetDeviceId(nullptr), &gran_probe) == 0 && gran_probe > 0) {
       vmm_kv_enabled_ = true;
+      ort_set_elastic_reclaim_fn_ = reinterpret_cast<Qwen4OrtSetElasticReclaimFn>(
+          Qwen4FindCudaEpSymbol("OrtCudaMoeSetDeviceElasticReclaimBytes"));
     }
   }
   int kv_elem_bytes = 0;
@@ -7772,6 +7791,42 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
   ApplyQwen4CudaPrefillDefaults(*session_options_);
+  const auto target_footprint = [&](int kv_capacity) {
+    const auto gguf_sz = GetGgufInitializerByteSizes();
+    const auto* gguf_ptr = gguf_sz.empty() ? nullptr : &gguf_sz;
+    const auto slots = static_cast<int>(request_slots);
+    if (const auto mdit = config_->model_data_spans_.find(target_filename);
+        mdit != config_->model_data_spans_.end() && !mdit->second.empty()) {
+      return InspectQwen4OnnxLayerFootprint(mdit->second, kv_capacity, slots, 2, gguf_ptr);
+    }
+    if (config_->memory_assets_only_) return Qwen4ModelLayerFootprint{};
+    return InspectQwen4OnnxLayerFootprintFile(root / target_filename, kv_capacity, slots, 2, gguf_ptr);
+  };
+  if (elastic_kv && multi_gpu_layout.parallel.empty() && Qwen4CanReleaseQMoEVram()) {
+    // MoEPacked experts can always be released for the elastic KV store. QMoE keeps its experts in pages that can be
+    // released only when asked to, for up to this many bytes: the growth of the store and the buffers of a prompt.
+    constexpr uint64_t kPromptBufferBytes = 1152ULL << 20;
+    constexpr const char* kReclaimKey = "session.moe.offload.elastic_reclaim_bytes";
+    try {
+      const auto full = target_footprint(budget_kv_capacity);
+      if (full.HasOnlyQMoE()) {
+        const uint64_t growth = full.ElasticKvGrowthBytes(budget_kv_capacity, kQwen4ElasticKvInitialPositions);
+        if (!session_options_->HasConfigEntry(kReclaimKey)) {
+          session_options_->AddConfigEntry(kReclaimKey, std::to_string(growth + kPromptBufferBytes).c_str());
+        }
+        qmoe_yields_to_kv_ = true;
+        if (g_log.enabled) {
+          Log("qwen4_graph") << "elastic KV: grows by up to " << (growth >> 20) << " MiB into the memory of QMoE experts"
+                             << std::endl;
+        }
+      }
+    } catch (const std::exception& e) {
+      // The footprint is an estimate; without it the experts keep their memory.
+      if (g_log.enabled && g_log.warning) {
+        Log("warning") << "elastic KV: QMoE experts keep their memory: " << e.what() << std::endl;
+      }
+    }
+  }
   if (elastic_offload_coord) {
     constexpr uint64_t kMinVmmElasticReclaimBytes = 512ULL << 20;
     uint64_t reclaim_budget = kMinVmmElasticReclaimBytes;
@@ -7781,24 +7836,8 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
           static_cast<uint64_t>(budget_kv_capacity - offload_admission_kv_capacity) * 16384ULL;
       uint64_t exact_kv_growth = admission_bonus_bytes;
       try {
-        const auto gguf_sz = GetGgufInitializerByteSizes();
-        const auto* gguf_ptr = gguf_sz.empty() ? nullptr : &gguf_sz;
-        Qwen4ModelLayerFootprint fp_hi, fp_lo;
-        if (const auto mdit = config_->model_data_spans_.find(target_filename);
-            mdit != config_->model_data_spans_.end() && !mdit->second.empty()) {
-          fp_hi = InspectQwen4OnnxLayerFootprint(mdit->second, budget_kv_capacity,
-                                                 static_cast<int>(request_slots), 2, gguf_ptr);
-          fp_lo = InspectQwen4OnnxLayerFootprint(mdit->second, offload_admission_kv_capacity,
-                                                 static_cast<int>(request_slots), 2, gguf_ptr);
-        } else if (!config_->memory_assets_only_) {
-          fp_hi = InspectQwen4OnnxLayerFootprintFile(root / target_filename, budget_kv_capacity,
-                                                     static_cast<int>(request_slots), 2, gguf_ptr);
-          fp_lo = InspectQwen4OnnxLayerFootprintFile(root / target_filename, offload_admission_kv_capacity,
-                                                     static_cast<int>(request_slots), 2, gguf_ptr);
-        }
-        uint64_t sum_hi = 0, sum_lo = 0;
-        for (uint64_t b : fp_hi.kv_state_bytes) sum_hi += b;
-        for (uint64_t b : fp_lo.kv_state_bytes) sum_lo += b;
+        const uint64_t sum_hi = target_footprint(budget_kv_capacity).KvStateBytes();
+        const uint64_t sum_lo = target_footprint(offload_admission_kv_capacity).KvStateBytes();
         if (sum_hi > sum_lo) exact_kv_growth = sum_hi - sum_lo + (128ULL << 20);
       } catch (...) {
       }

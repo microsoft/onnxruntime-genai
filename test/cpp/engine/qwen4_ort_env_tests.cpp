@@ -161,39 +161,37 @@ TEST(Qwen4OrtRunHintsTest, TheNewTurnNoticeStaysPendingUntilOrtResetsIt) {
   EXPECT_EQ(Read(Qwen4OrtEnv::kNewTurn), before) << "the environment is restored after the Run";
 }
 
-TEST(Qwen4OrtRunHintsTest, TheHandoffNoticeStaysPendingUntilOrtResetsIt) {
-  const auto before = Read(Qwen4OrtEnv::kHandoffDone);
+TEST(Qwen4OrtRunHintsTest, OnlyTheFinalLivePrefillRunCarriesHandoff) {
   Qwen4OrtRunHints hints;
-  hints.MarkHandoff();
-  const auto pending = hints.Collect(nullptr);
-  ASSERT_EQ(pending.size(), 1u);
-  EXPECT_EQ(pending[0].name, Qwen4OrtEnv::kHandoffDone);
-  EXPECT_EQ(pending[0].value, "1");
+  auto options = OrtRunOptions::Create();
+  const auto handoff = [&]() {
+    return Ort::api->GetRunConfigEntry(options.get(), Qwen4OrtRunEntry::kHandoffDone);
+  };
+  EXPECT_FALSE(hints.CompletesPrompt(4096));  // No announced length.
+  hints.ExpectPrefillTokens(4096);
+  Qwen4PromptRunHints prompt{4096, 128, hints.CompletesPrompt(2048)};
+  hints.ApplyRunConfigEntries(*options, &prompt);
+  EXPECT_EQ(handoff(), nullptr);
+  prompt.handoff_done = hints.CompletesPrompt(4096);
+  ASSERT_TRUE(prompt.handoff_done);
+  hints.ApplyRunConfigEntries(*options, &prompt);
+  EXPECT_STREQ(handoff(), "1");
+  EXPECT_EQ(Find(hints.Collect(&prompt), "ORT_QMOE_PREFILL_HANDOFF_DONE"), nullptr);
 
-  RunWithQwen4OrtHints(hints, nullptr, [] {});
-  EXPECT_NE(Find(hints.Collect(nullptr), Qwen4OrtEnv::kHandoffDone), nullptr);
-
-  RunWithQwen4OrtHints(hints, nullptr, [] { WriteLikeOrt(Qwen4OrtEnv::kHandoffDone, "0"); });
-  EXPECT_TRUE(hints.Collect(nullptr).empty());
-  EXPECT_EQ(Read(Qwen4OrtEnv::kHandoffDone), before);
+  hints.ApplyRunConfigEntries(*options);  // A later Run reuses the options.
+  EXPECT_STREQ(handoff(), "0");
+  hints.SetWarmup(true);
+  EXPECT_FALSE(hints.CompletesPrompt(4096));
+  hints.ApplyRunConfigEntries(*options, &prompt);
+  EXPECT_STREQ(handoff(), "0");
 }
 
 TEST(Qwen4OrtRunHintsTest, ANewTurnDropsEverythingOfThePreviousOne) {
   Qwen4OrtRunHints hints;
   hints.ExpectPrefillTokens(4096);
-  hints.MarkHandoff();
   hints.BeginTurn();
   const auto variables = hints.Collect(nullptr);
   EXPECT_NE(Find(variables, Qwen4OrtEnv::kNewTurn), nullptr);
-  EXPECT_EQ(Find(variables, Qwen4OrtEnv::kHandoffDone), nullptr);
-  EXPECT_EQ(hints.ExpectedPrefillTokens(), 0u);
-}
-
-TEST(Qwen4OrtRunHintsTest, HandingOffSpendsTheAnnouncedPromptLength) {
-  Qwen4OrtRunHints hints;
-  hints.BeginTurn();
-  hints.ExpectPrefillTokens(4096);
-  hints.MarkHandoff();
   EXPECT_EQ(hints.ExpectedPrefillTokens(), 0u);
 }
 
@@ -219,13 +217,6 @@ TEST(Qwen4OrtRunHintsTest, OnlyTheFirstPromptChunkRearmsTheNewTurnNotice) {
   RunWithQwen4OrtHints(hints, nullptr, [] { WriteLikeOrt(Qwen4OrtEnv::kNewTurn, "0"); });
   hints.BeginPromptChunk(10, 10);
   EXPECT_EQ(Find(hints.Collect(nullptr), Qwen4OrtEnv::kNewTurn), nullptr);
-}
-
-TEST(Qwen4OrtRunHintsTest, APromptChunkWithdrawsAHandoffNoticeOfTheEarlierPrompt) {
-  Qwen4OrtRunHints hints;
-  hints.MarkHandoff();
-  hints.BeginPromptChunk(0, 10);
-  EXPECT_EQ(Find(hints.Collect(nullptr), Qwen4OrtEnv::kHandoffDone), nullptr);
 }
 
 TEST(Qwen4OrtRunHintsTest, PromptRunsPublishTheTotalAndTheCompactExpertsOfTheirChunk) {
@@ -401,7 +392,7 @@ void ConsumeNoticeLikeOrt(const char* name) {
 }
 
 struct SeenByRun {
-  std::optional<std::string> new_turn, handoff, total, compact;
+  std::optional<std::string> new_turn, total, compact;
 };
 
 // One ORT Run that serves `participants`: records what it sees in the environment and consumes the notices like ORT.
@@ -411,11 +402,9 @@ SeenByRun RunLikeOrt(Qwen4OrtRunHints& hints, const Qwen4PromptRunHints* prompt,
       hints, prompt,
       [&] {
         seen.new_turn = Read(Qwen4OrtEnv::kNewTurn);
-        seen.handoff = Read(Qwen4OrtEnv::kHandoffDone);
         seen.total = Read(Qwen4OrtEnv::kPrefillTotalTokens);
         seen.compact = Read(Qwen4OrtEnv::kCurrentMaxCompactExperts);
         ConsumeNoticeLikeOrt(Qwen4OrtEnv::kNewTurn);
-        ConsumeNoticeLikeOrt(Qwen4OrtEnv::kHandoffDone);
       },
       participants);
   return seen;
@@ -452,7 +441,7 @@ TEST(Qwen4OrtRunHintsSlotTest, AnUnknownSlotIsRejectedBeforeAnythingIsPublished)
   EXPECT_THROW(hints.ExpectPrefillTokens(2, 10), std::out_of_range);
   EXPECT_THROW(hints.ExpectedPrefillTokens(2), std::out_of_range);
   EXPECT_THROW(hints.BeginPromptChunk(2, 0, 10), std::out_of_range);
-  EXPECT_THROW(hints.MarkHandoff(2), std::out_of_range);
+  EXPECT_THROW(hints.CompletesPrompt(10, Qwen4SlotBit(2)), std::out_of_range);
   EXPECT_THROW(hints.Collect(nullptr, Qwen4SlotBit(2)), std::out_of_range);
   EXPECT_THROW(hints.Collect(nullptr, Qwen4SlotBit(1) | Qwen4SlotBit(5)), std::out_of_range);
   EXPECT_THROW(hints.Collect(nullptr, 0), std::out_of_range) << "a Run serves at least one slot";
@@ -467,30 +456,17 @@ TEST(Qwen4OrtRunHintsSlotTest, TheTurnStateOfASlotIsIndependentOfTheOthers) {
   EXPECT_TRUE(hints.Collect(nullptr, Qwen4SlotBit(0)).empty());
   EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(1)), Qwen4OrtEnv::kNewTurn), nullptr);
   EXPECT_TRUE(hints.Collect(nullptr, Qwen4SlotBit(2)).empty());
-
-  hints.MarkHandoff(2);
-  EXPECT_EQ(Find(hints.Collect(nullptr, Qwen4SlotBit(0)), Qwen4OrtEnv::kHandoffDone), nullptr);
-  EXPECT_EQ(Find(hints.Collect(nullptr, Qwen4SlotBit(1)), Qwen4OrtEnv::kHandoffDone), nullptr);
-  EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(2)), Qwen4OrtEnv::kHandoffDone), nullptr);
 }
 
 TEST(Qwen4OrtRunHintsSlotTest, ANewTurnOfOneSlotLeavesTheOthersAlone) {
   Qwen4OrtRunHints hints{2};
   hints.ExpectPrefillTokens(0, 20);
-  hints.MarkHandoff(0);
   hints.ExpectPrefillTokens(1, 50);
   hints.BeginTurn(1);
   EXPECT_EQ(hints.ExpectedPrefillTokens(1), 0u) << "nothing of the previous turn of the slot survives";
-  EXPECT_EQ(hints.ExpectedPrefillTokens(0), 0u) << "slot 0 handed off: its length was spent";
-  EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(0)), Qwen4OrtEnv::kHandoffDone), nullptr)
-      << "the hand-off notice of slot 0 is still pending";
-
-  hints.ExpectPrefillTokens(0, 20);
-  hints.BeginTurn(1);
   EXPECT_EQ(hints.ExpectedPrefillTokens(0), 20u) << "the length of another slot is not touched";
   hints.BeginAllTurns();
   EXPECT_EQ(hints.ExpectedPrefillTokens(0), 0u);
-  EXPECT_EQ(Find(hints.Collect(nullptr, Qwen4SlotBit(0)), Qwen4OrtEnv::kHandoffDone), nullptr);
   EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(0)), Qwen4OrtEnv::kNewTurn), nullptr);
   EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(1)), Qwen4OrtEnv::kNewTurn), nullptr);
 }
@@ -514,13 +490,19 @@ TEST(Qwen4OrtRunHintsSlotTest, ThePromptLengthIsKeptPerSlotAndASlotStartedLaterN
   EXPECT_EQ(hints.BeginPromptChunk(1, 0, 8), 4096u);
 }
 
-TEST(Qwen4OrtRunHintsSlotTest, HandingOffASlotSpendsOnlyItsOwnPromptLength) {
+TEST(Qwen4OrtRunHintsSlotTest, HandoffWaitsForAllOutstandingPrefill) {
   Qwen4OrtRunHints hints{2};
   hints.ExpectPrefillTokens(0, 20);
   hints.ExpectPrefillTokens(1, 5);
-  hints.MarkHandoff(1);
-  EXPECT_EQ(hints.ExpectedPrefillTokens(1), 0u);
-  EXPECT_EQ(hints.ExpectedPrefillTokens(0), 20u);
+  EXPECT_FALSE(hints.CompletesPrompt(5, Qwen4SlotBit(1)));
+  constexpr auto both = Qwen4SlotBit(0) | Qwen4SlotBit(1);
+  EXPECT_FALSE(hints.CompletesPrompt(5, both));
+  hints.EndPromptChunk(1, 4);
+  EXPECT_FALSE(hints.CompletesPrompt(20, Qwen4SlotBit(0)));
+  hints.EndPromptChunk(1, 5);
+  EXPECT_TRUE(hints.CompletesPrompt(20, Qwen4SlotBit(0)));
+  hints.ExpectPrefillTokens(1, 20);
+  EXPECT_TRUE(hints.CompletesPrompt(20, both));
 }
 
 TEST(Qwen4OrtRunHintsSlotTest, OnlyTheFirstChunkOfASlotRearmsItsNewTurnNotice) {
@@ -534,33 +516,20 @@ TEST(Qwen4OrtRunHintsSlotTest, OnlyTheFirstChunkOfASlotRearmsItsNewTurnNotice) {
   EXPECT_EQ(Find(hints.Collect(nullptr, Qwen4SlotBit(1)), Qwen4OrtEnv::kNewTurn), nullptr);
 }
 
-TEST(Qwen4OrtRunHintsSlotTest, AChunkOfOneSlotWithdrawsOnlyItsOwnHandoffNotice) {
-  Qwen4OrtRunHints hints{2};
-  hints.MarkHandoff(0);
-  hints.MarkHandoff(1);
-  hints.BeginPromptChunk(1, 0, 8);
-  EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(0)), Qwen4OrtEnv::kHandoffDone), nullptr);
-  EXPECT_EQ(Find(hints.Collect(nullptr, Qwen4SlotBit(1)), Qwen4OrtEnv::kHandoffDone), nullptr);
-}
-
 TEST(Qwen4OrtRunHintsSlotTest, ARunPublishesAndConsumesTheNoticesOfItsParticipantsOnly) {
   Qwen4OrtRunHints hints{3};
   hints.BeginAllTurns();
-  hints.MarkHandoff(0);
-  hints.MarkHandoff(2);
 
   // A Run that serves slot 1 sees only slot 1's new-turn notice, and consuming it leaves the others pending.
   const auto only_one = RunLikeOrt(hints, nullptr, Qwen4SlotBit(1));
   EXPECT_EQ(only_one.new_turn, "1");
-  EXPECT_NE(only_one.handoff, "1");
   EXPECT_EQ(Find(hints.Collect(nullptr, Qwen4SlotBit(1)), Qwen4OrtEnv::kNewTurn), nullptr);
   EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(0)), Qwen4OrtEnv::kNewTurn), nullptr);
-  EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(2)), Qwen4OrtEnv::kHandoffDone), nullptr);
+  EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(2)), Qwen4OrtEnv::kNewTurn), nullptr);
 
-  // A batched Run of slots 0 and 2 publishes each notice once and clears both slots.
+  // A batched Run of slots 0 and 2 publishes one notice and clears both slots.
   const auto several = RunLikeOrt(hints, nullptr, Qwen4SlotBit(0) | Qwen4SlotBit(2));
   EXPECT_EQ(several.new_turn, "1");
-  EXPECT_EQ(several.handoff, "1");
   EXPECT_TRUE(hints.Collect(nullptr, Qwen4SlotMask{7}).empty());
 }
 
@@ -578,7 +547,7 @@ TEST(Qwen4OrtRunHintsSlotTest, ANoticeThatOrtDidNotConsumeStaysPendingForItsSlot
 // The schedule that a process-wide value gets wrong: A ingests a chunk, B starts its prompt, A ingests the next one. Every
 // Run must be told the values of its own slot, and nothing may stay behind in the process environment.
 TEST(Qwen4OrtRunHintsSlotTest, InterleavedPromptChunksOfTwoSlotsEachSeeTheirOwnValues) {
-  const char* const names[] = {Qwen4OrtEnv::kNewTurn, Qwen4OrtEnv::kHandoffDone, Qwen4OrtEnv::kPrefillTotalTokens,
+  const char* const names[] = {Qwen4OrtEnv::kNewTurn, Qwen4OrtEnv::kPrefillTotalTokens,
                                Qwen4OrtEnv::kCurrentMaxCompactExperts};
   std::vector<std::optional<std::string>> before;
   for (const char* name : names) before.push_back(Read(name));
@@ -619,10 +588,7 @@ TEST(Qwen4OrtRunHintsSlotTest, ADecodeRunOfSomeSlotsCarriesNoPromptValuesAndNoNo
   hints.BeginAllTurns();
   hints.ExpectPrefillTokens(2, 64);  // slot 2 is still prefilling
   hints.BeginPromptChunk(2, 0, 8);
-  hints.MarkHandoff(0);  // slots 0 and 1 decode
-  hints.MarkHandoff(1);
   const auto decode = RunLikeOrt(hints, nullptr, Qwen4SlotBit(0) | Qwen4SlotBit(1));
-  EXPECT_EQ(decode.handoff, "1");
   EXPECT_EQ(decode.total, before_total) << "a decode Run publishes no prompt length";
   EXPECT_EQ(decode.compact, before_compact);
   EXPECT_NE(Find(hints.Collect(nullptr, Qwen4SlotBit(2)), Qwen4OrtEnv::kNewTurn), nullptr)

@@ -54,6 +54,22 @@ struct Qwen4ModelLayerFootprint {
   std::vector<uint64_t> kv_state_bytes;      // KV + index_key + recurrent/conv bank bytes per layer
   uint64_t pre_layer_dense_bytes{0};         // embed_tokens if inside graph
   uint64_t post_layer_dense_bytes{0};        // final norm + lm_head
+  int num_qmoe_nodes{0};
+  int num_moe_packed_nodes{0};
+
+  bool HasOnlyQMoE() const noexcept { return num_qmoe_nodes > 0 && num_moe_packed_nodes == 0; }
+  uint64_t KvStateBytes() const noexcept {
+    uint64_t total = 0;
+    for (uint64_t bytes : kv_state_bytes) total += bytes;
+    return total;
+  }
+  // What a KV cache of `capacity` positions still needs when `mapped` of them have memory. A graph can declare a fixed
+  // capacity, so this is a share of its state and not the difference to the footprint of a shorter one. The recurrent
+  // states count too, which makes it a little too large.
+  uint64_t ElasticKvGrowthBytes(int capacity, int mapped) const noexcept {
+    if (capacity <= mapped) return 0;
+    return KvStateBytes() / static_cast<uint64_t>(capacity) * static_cast<uint64_t>(capacity - mapped);
+  }
 };
 
 struct Qwen4DualGpuSplitPlan {
