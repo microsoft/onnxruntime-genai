@@ -2639,6 +2639,21 @@ TEST_F(Qwen4GraphEngineTest, SampledDraftLatticeAndGreedyPathCallbacksWorkAndRes
   EXPECT_EQ(lattice_idx[0], (std::vector<int32_t>{12}));
   EXPECT_EQ(request->SampleExternalDraftDistribution(std::array<int32_t, 1>{12}, std::array<float, 1>{1.0f}), 12);
 
+  // The largest logits of a row stand for all of them as long as they cover top_k.
+  std::vector<float> row(model_->config_->model.vocab_size, -1000.0f);
+  row[12] = 5.0f;
+  row[13] = 4.0f;
+  std::vector<int32_t> tokens, tokens_of_largest;
+  std::vector<float> probs, probs_of_largest;
+  request->ExternalTargetDistribution(row, tokens, probs);
+  const std::array<float, 3> largest{5.0f, 4.0f, -1000.0f};
+  const std::array<int32_t, 3> largest_tokens{12, 13, 0};
+  request->ExternalTargetDistribution(largest, tokens_of_largest, probs_of_largest, largest_tokens);
+  EXPECT_EQ(tokens_of_largest, tokens);
+  EXPECT_EQ(probs_of_largest, probs);
+  EXPECT_THROW(request->SampleExternalLogits(std::span{largest}.first(1), std::span{largest_tokens}.first(1)),
+               std::logic_error);
+
   // Stop token verification reports is_stop=true.
   std::vector<float> eos_logits(model_->config_->model.vocab_size, -1000.0f);
   eos_logits[eos] = 5.0f;

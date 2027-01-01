@@ -17,6 +17,8 @@
  *  k_post1        : plain S=1 step epilogue (argmax merge, commit one token, publish).
  *  k_head_prep/post: MTP head launch preparation and draft publication.
  *  k_or_status    : accumulate validation status words (deferred check during prefill).
+ *  k_prep_tree    : k_prep for all rows of a speculative tree, whose tokens are kernel arguments.
+ *  k_publish_tree : k_or_status after the target graph of a tree, and the rows' next tokens for the host.
  */
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -33,6 +35,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <cfloat>
 #include <cstring>
 #include <limits.h>
 #include <stdint.h>
@@ -887,7 +890,7 @@ static std::thread start_gather_thread(std::function<void()> entry) {
 // joins them before the last loader detaches, i.e. before the host unloads the library.
 struct PleGatherPool {
   qwen4_plane::ParallelPool pool{qwen4_plane::DefaultParallelWorkerCount(std::thread::hardware_concurrency()),
-                                  start_gather_thread};
+                                 start_gather_thread};
 
   // The body that every thread of the pool runs. A body must not throw (a worker that did would terminate the process, and the
   // calling thread's exception would leave through the C interface), and the scratch lists of GatherSpans are the one thing in
@@ -1064,7 +1067,7 @@ struct PleBatchMisses {
 
 // 4-way set-associative PLE batch gather for decode verify windows (rows <= 8) with batched PrefetchVirtualMemory.
 static PleBatchMisses host_gather_ple_rows_batch(StagedPleWorkspace& ws, int rows, const i64* d_toks, const i64* d_c0s,
-                                                const i64* d_c1s, unsigned char* fp8_base, size_t row_stride) {
+                                                 const i64* d_c1s, unsigned char* fp8_base, size_t row_stride) {
   const PleParams& HP = ws.params;
   const PleCacheLayout layout(ws);
   const int rb = layout.row_bytes;
@@ -1437,22 +1440,13 @@ __global__ void k_ple_rows_staged(int n_heads, int head_dim, float scale, int fo
   }
 }
 
-__global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_ptr, int pos_add, const i64* ctx_in,
-                       i64* ctx_out, i64* input_ids, i64* position_ids, int* committed, i64* past_pos,
-                       __nv_bfloat16* ple_out, i64* state) {
+// Writes the PLE row of token `tok` after the tokens c0 and c1: the table entries its n-grams hash to, as bfloat16. All
+// threads of a block of 1024 call it.
+__device__ __forceinline__ void write_ple_row(const PleParams* P, i64 tok, i64 c0, i64 c1, __nv_bfloat16* out) {
   __shared__ i64 s_row[32];
   __shared__ const unsigned char* s_src[32];
-  __shared__ i64 s_tok, s_pos, s_c0, s_c1;
   const int tid = threadIdx.x;
-  if (tid == 0) {
-    s_tok = tok_ptr[0];
-    s_pos = pos_ptr[0] + pos_add;
-    s_c0 = ctx_in[0];
-    s_c1 = ctx_in[1];
-  }
-  __syncthreads();
-  const i64 tok = s_tok, pos = s_pos, c1 = s_c1;
-  const i64 c0 = (c1 == P->eos) ? P->eos : s_c0;  // n-gram positions behind an EOS are masked to EOS
+  if (c1 == P->eos) c0 = P->eos;  // n-gram positions behind an EOS are masked to EOS
   if (tid < P->n_heads) {
     const int h = tid;
     unsigned long long mixed = (unsigned long long)tok * (unsigned long long)P->mult[0];
@@ -1474,15 +1468,6 @@ __global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_pt
     s_row[h] = id - first;
     s_src[h] = P->shard_ptr[lo];
   }
-  if (tid == 0) {
-    input_ids[0] = tok;
-    position_ids[0] = pos;
-    if (committed != nullptr) committed[0] = (int)pos;
-    if (pos >= 0 && pos < P->capacity)
-      past_pos[pos] = pos;
-    else
-      state[5] |= 1;
-  }
   __syncthreads();
   const int hd = P->head_dim;
   const int total = P->n_heads * hd;
@@ -1495,12 +1480,8 @@ __global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_pt
       const int j = tid + u * blockDim.x;
       if (j < total) {
         const int h = j / hd, c = j - h * hd;
-        ple_out[j] = decode_ple_gguf_elem(s_src[h] + s_row[h] * rb, c, format);
+        out[j] = decode_ple_gguf_elem(s_src[h] + s_row[h] * rb, c, format);
       }
-    }
-    if (tid == 0) {
-      ctx_out[0] = c1;
-      ctx_out[1] = tok;
     }
     return;
   }
@@ -1528,9 +1509,34 @@ __global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_pt
         const __half_raw hr = __nv_cvt_fp8_to_halfraw(b[u], __NV_E4M3);
         f = __half2float(*reinterpret_cast<const __half*>(&hr));
       }
-      ple_out[j] = __float2bfloat16_rn(f * abs_scale);
+      out[j] = __float2bfloat16_rn(f * abs_scale);
     }
   }
+}
+
+__global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_ptr, int pos_add, const i64* ctx_in,
+                       i64* ctx_out, i64* input_ids, i64* position_ids, int* committed, i64* past_pos,
+                       __nv_bfloat16* ple_out, i64* state) {
+  __shared__ i64 s_tok, s_pos, s_c0, s_c1;
+  const int tid = threadIdx.x;
+  if (tid == 0) {
+    s_tok = tok_ptr[0];
+    s_pos = pos_ptr[0] + pos_add;
+    s_c0 = ctx_in[0];
+    s_c1 = ctx_in[1];
+  }
+  __syncthreads();
+  const i64 tok = s_tok, pos = s_pos, c1 = s_c1;
+  if (tid == 0) {
+    input_ids[0] = tok;
+    position_ids[0] = pos;
+    if (committed != nullptr) committed[0] = (int)pos;
+    if (pos >= 0 && pos < P->capacity)
+      past_pos[pos] = pos;
+    else
+      state[5] |= 1;
+  }
+  write_ple_row(P, tok, s_c0, c1, ple_out);
   if (tid == 0) {
     ctx_out[0] = c1;  // history[-2:] = (c1, tok); uses the raw (unmasked) previous token
     ctx_out[1] = tok;
@@ -1544,8 +1550,6 @@ __global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_pt
 __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* P, const i64* ctx_in, i64* ctx_a, i64* input_ids,
                                                     i64* position_ids, int* committed, i64* past_pos,
                                                     __nv_bfloat16* ple_out, i64* state, int honor_mute) {
-  __shared__ i64 s_row[32];
-  __shared__ const unsigned char* s_src[32];
   __shared__ i64 s_tok, s_pos, s_c0, s_c1, s_muted;
   const int row = blockIdx.x;
   const int rows = gridDim.x;
@@ -1593,28 +1597,6 @@ __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* P, const i6
     return;
   }
   const i64 tok = s_tok, pos = s_pos, c1 = s_c1;
-  const i64 c0 = (c1 == P->eos) ? P->eos : s_c0;
-  if (tid < P->n_heads) {
-    const int h = tid;
-    unsigned long long mixed = (unsigned long long)tok * (unsigned long long)P->mult[0];
-    mixed ^= (unsigned long long)c1 * (unsigned long long)P->mult[1];
-    if (h >= P->heads_per_ngram) mixed ^= (unsigned long long)c0 * (unsigned long long)P->mult[2];
-    const i64 v = P->vocab[h];
-    i64 r = (i64)mixed % v;
-    if (r < 0) r += v;
-    const i64 id = r + P->offset[h];
-    int lo = 0, hi = P->n_shards - 1;
-    while (lo < hi) {
-      const int mid = (lo + hi) >> 1;
-      if (P->shard_end[mid] > id)
-        hi = mid;
-      else
-        lo = mid + 1;
-    }
-    const i64 first = lo == 0 ? 0 : P->shard_end[lo - 1];
-    s_row[h] = id - first;
-    s_src[h] = P->shard_ptr[lo];
-  }
   if (tid == 0) {
     input_ids_b[row] = tok;
     position_ids_b[row] = pos;
@@ -1624,55 +1606,48 @@ __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* P, const i6
     else
       atomicOr((unsigned long long*)&state_b[5], 1ULL);
   }
-  __syncthreads();
-  const float scale = P->scale;
-  const int format = ple_format(P->pad_);
-  if (ple_format_is_gguf(format)) {
-    const int rb = ple_head_row_bytes(hd, format);
-#pragma unroll
-    for (int u = 0; u < 3; ++u) {
-      const int j = tid + u * blockDim.x;
-      if (j < total) {
-        const int h = j / hd, c = j - h * hd;
-        row_ple[j] = decode_ple_gguf_elem(s_src[h] + s_row[h] * rb, c, format);
-      }
-    }
-    if (tid == 0) {
-      ctx_a_b[2 * row + 0] = c1;
-      ctx_a_b[2 * row + 1] = tok;
-    }
-    return;
-  }
-  unsigned char b_vals[3];
-#pragma unroll
-  for (int u = 0; u < 3; ++u) {
-    const int j = tid + u * blockDim.x;
-    b_vals[u] = 0;
-    if (j < total) {
-      const int h = j / hd, c = j - h * hd;
-      b_vals[u] = s_src[h][s_row[h] * hd + c];
-    }
-  }
-  const bool is_int8 = (scale < 0.0f);
-  const float abs_scale = is_int8 ? -scale : scale;
-#pragma unroll
-  for (int u = 0; u < 3; ++u) {
-    const int j = tid + u * blockDim.x;
-    if (j < total) {
-      float f;
-      if (is_int8) {
-        f = static_cast<float>(static_cast<signed char>(b_vals[u]));
-      } else {
-        const __half_raw hr = __nv_cvt_fp8_to_halfraw(b_vals[u], __NV_E4M3);
-        f = __half2float(*reinterpret_cast<const __half*>(&hr));
-      }
-      row_ple[j] = __float2bfloat16_rn(f * abs_scale);
-    }
-  }
+  write_ple_row(P, tok, s_c0, c1, row_ple);
   if (tid == 0) {
     ctx_a_b[2 * row + 0] = c1;
     ctx_a_b[2 * row + 1] = tok;
   }
+}
+
+// One block per row of a tree. A row follows the context its parent produced: the last token before the parent and the
+// parent's token.
+__global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* P, Qwen4TreeStep step, Qwen4TreeStepBuffers out) {
+  const int row = blockIdx.x;
+  const int parent = step.parents[row];
+  const i64 tok = step.tokens[row];
+  const i64 pos = step.length + step.depths[row];
+  i64 c0 = step.context[0], c1 = step.context[1];
+  if (parent >= 0) {
+    const int grandparent = step.parents[parent];
+    c0 = grandparent >= 0 ? step.tokens[grandparent] : c1;
+    c1 = step.tokens[parent];
+  }
+  if (threadIdx.x == 0) {
+    out.input_ids[row] = tok;
+    out.position_ids[row] = pos;
+    if (out.tree_parents != nullptr) out.tree_parents[row] = parent;
+    out.ctx_out[2 * row + 0] = c1;
+    out.ctx_out[2 * row + 1] = tok;
+    if (pos >= 0 && pos < P->capacity)
+      out.past_pos[pos] = pos;
+    else
+      atomicOr((unsigned long long*)&out.state[5], 1ULL);
+    if (row == 0) {
+      out.committed[0] = (int)pos;
+      out.ctx_commit[0] = c0;
+      out.ctx_commit[1] = c1;
+      out.state[0] = tok;
+      out.state[1] = pos;
+      out.state[3] = 1;
+      out.state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = step.active_rows;
+      if (out.pending_updates != nullptr) out.pending_updates[0] = step.pending_updates;
+    }
+  }
+  write_ple_row(P, tok, c0, c1, (__nv_bfloat16*)out.ple_out + (size_t)row * P->n_heads * P->head_dim);
 }
 
 __global__ void k_argmax_part(const __nv_bfloat16* logits, int n, float* outv, int* outi) {
@@ -1811,6 +1786,103 @@ __global__ void k_or_status(const int* st, int nst, i64* state) {
   i64 status = 0;
   for (int k = 0; k < nst; ++k) status |= (i64)st[k];
   if (status) state[5] |= 2;
+}
+
+__global__ void k_publish_tree(const int* status, int status_count, i64* state, const i64* next_tokens, int rows,
+                               volatile i64* result, i64 sequence) {
+  if (threadIdx.x != 0) return;
+  i64 bits = 0;
+  for (int k = 0; k < status_count; ++k) bits |= (i64)status[k];
+  const i64 errors = state[5] | (bits != 0 ? 2 : 0);
+  state[3] = 0;
+  state[5] = errors;
+  state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+  result[1] = errors;
+  for (int r = 0; r < rows; ++r) result[2 + r] = next_tokens[r];
+  __threadfence_system();
+  result[0] = sequence;
+}
+
+/* ---- the largest logits of a row (qwen4_plane_top_logits) ----
+ * A thread is responsible for a group of values. The count-th largest of the groups' maxima is a threshold that at least
+ * `count` values reach, and hardly more. Then only the threads whose maximum reaches it look at their values again. */
+constexpr int kTopLogitsThreads = 512;
+constexpr int kTopLogitsSlices = QWEN4_PLANE_TOP_LOGITS_GROUPS / kTopLogitsThreads;
+
+struct TopLogitsWorkspace {
+  unsigned short maxima[QWEN4_PLANE_TOP_LOGITS_GROUPS];
+  int threshold;
+  int count;
+  int finished_slices;
+  int reserved;
+};
+static_assert(sizeof(TopLogitsWorkspace) == QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(1), "the ABI's workspace size");
+
+// The bits of a bfloat16 in the order of its values, 0 for a NaN.
+__device__ __forceinline__ int bf16_order(unsigned short bits) {
+  if ((bits & 0x7fff) > 0x7f80) return 0;
+  return (bits & 0x8000) ? 0xffff - bits : bits + 0x8000;
+}
+
+__global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_maxima(const unsigned short* logits, int vocab,
+                                                                         TopLogitsWorkspace* work) {
+  const int group = blockIdx.x * kTopLogitsThreads + threadIdx.x;
+  const unsigned short* row = logits + (size_t)blockIdx.y * vocab;
+  int best = 0;
+#pragma unroll 4
+  for (int i = group; i < vocab; i += QWEN4_PLANE_TOP_LOGITS_GROUPS) best = max(best, bf16_order(row[i]));
+  work[blockIdx.y].maxima[group] = (unsigned short)best;
+}
+
+__global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_threshold(int count, TopLogitsWorkspace* work) {
+  __shared__ int s_reached[2];
+  TopLogitsWorkspace& row = work[blockIdx.x];
+  int value[kTopLogitsSlices];
+#pragma unroll
+  for (int s = 0; s < kTopLogitsSlices; ++s) value[s] = row.maxima[s * kTopLogitsThreads + threadIdx.x];
+  int threshold = 0;
+#pragma unroll
+  for (int bit = 15; bit >= 0; --bit) {
+    int& reached = s_reached[bit & 1];
+    if (threadIdx.x == 0) reached = 0;
+    __syncthreads();
+    int mine = 0;
+#pragma unroll
+    for (int s = 0; s < kTopLogitsSlices; ++s) mine += value[s] >= (threshold | (1 << bit)) ? 1 : 0;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mine += __shfl_xor_sync(0xffffffffu, mine, off);
+    if (threadIdx.x % 32 == 0 && mine > 0) atomicAdd(&reached, mine);
+    __syncthreads();
+    if (reached >= count) threshold |= 1 << bit;
+  }
+  if (threadIdx.x == 0) {
+    row.threshold = threshold;
+    row.count = 0;
+    row.finished_slices = 0;
+  }
+}
+
+__global__ void __launch_bounds__(kTopLogitsThreads) k_top_logits_collect(const unsigned short* logits, int vocab,
+                                                                          TopLogitsWorkspace* work,
+                                                                          Qwen4TopLogits* results) {
+  const int group = blockIdx.x * kTopLogitsThreads + threadIdx.x;
+  const unsigned short* row = logits + (size_t)blockIdx.y * vocab;
+  TopLogitsWorkspace& w = work[blockIdx.y];
+  const int threshold = max(w.threshold, 1);
+  if (w.maxima[group] >= threshold) {
+    for (int i = group; i < vocab; i += QWEN4_PLANE_TOP_LOGITS_GROUPS) {
+      const unsigned short bits = row[i];
+      if (bf16_order(bits) < threshold) continue;
+      const int entry = atomicAdd(&w.count, 1);
+      if (entry < QWEN4_PLANE_TOP_LOGITS_CAPACITY) {
+        results[blockIdx.y].entries[entry].token = i;
+        results[blockIdx.y].entries[entry].logit = __int_as_float((int)bits << 16);
+      }
+    }
+  }
+  __syncthreads();
+  // The slice that finishes last knows the final count.
+  if (threadIdx.x == 0 && atomicAdd(&w.finished_slices, 1) == (int)gridDim.x - 1) results[blockIdx.y].count = w.count;
 }
 
 /* ---- fast prefill support (v12): batched PLE rows for the dense prompt chunks, dense -> packed state hand-off ---- */
@@ -2505,9 +2577,9 @@ QWEN4_PLANE_EXPORT int qwen4_plane_sizeof_ple_params(void) { return (int)sizeof(
 QWEN4_PLANE_EXPORT unsigned long long qwen4_plane_capabilities(void) { return QWEN4_PLANE_ALL_CAPABILITIES; }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_prep_fold_async(void* s, const void* P, int rows, const void* ctx_in,
-                                                    void* ctx_out, void* input_ids, void* position_ids, void* committed,
-                                                    void* past_pos, void* state, void* mapped_ple, uint32_t* ready,
-                                                    void** job) {
+                                                   void* ctx_out, void* input_ids, void* position_ids, void* committed,
+                                                   void* past_pos, void* state, void* mapped_ple, uint32_t* ready,
+                                                   void** job) {
   if (!s || !P || !ctx_in || !ctx_out || !input_ids || !position_ids || !past_pos ||
       !state || !mapped_ple || !ready || !job) return (int)cudaErrorInvalidValue;
   *job = nullptr;
@@ -2649,8 +2721,8 @@ QWEN4_PLANE_EXPORT void qwen4_plane_set_ple_host_params(const void* params) {
 }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_prep(void* s, const void* P, const void* tok_ptr, const void* pos_ptr, int pos_add, const void* ctx_in,
-                                          void* ctx_out, void* input_ids, void* position_ids, void* committed, void* past_pos,
-                                          void* ple_out, void* state) {
+                                        void* ctx_out, void* input_ids, void* position_ids, void* committed, void* past_pos,
+                                        void* ple_out, void* state) {
   // Only [-8, -2] selects the folded multi-row form; a value below it can only come from a caller that packed something else
   // into pos_add (the batched form has its own entry, qwen4_plane_prep_batched), so it fails instead of acting as a position
   // offset.
@@ -2904,6 +2976,73 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
 static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_staged), Qwen4PlanePrepTreeStagedFn>::value,
               "qwen4_plane_prep_tree_staged must match Qwen4PlanePrepTreeStagedFn");
 
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree(void* s, const void* P, const Qwen4TreeStep* step,
+                                                        const Qwen4TreeStepBuffers* buffers) {
+  if (step == nullptr || buffers == nullptr || step->rows <= 0 || step->rows > QWEN4_PLANE_MAX_TREE_ROWS ||
+      step->parents[0] != -1 || step->depths[0] != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  for (int r = 1; r < step->rows; ++r) {
+    const int parent = step->parents[r];
+    if (parent < 0 || parent >= r || step->depths[r] != step->depths[parent] + 1)
+      return static_cast<int>(cudaErrorInvalidValue);
+  }
+  cudaStream_t stream = (cudaStream_t)s;
+  size_t staged_ple_total = 0;
+  size_t staged_capacity = 0;
+  const cudaError_t resolved = resolve_staged_ple_geometry(P, stream, &staged_ple_total, &staged_capacity);
+  if (resolved != cudaSuccess) return (int)resolved;
+  if (staged_ple_total != 0) return (int)cudaErrorNotSupported;
+  BeginLaunch();
+  k_prep_tree<<<step->rows, 1024, 0, stream>>>((const PleParams*)P, *step, *buffers);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_prep_tree), Qwen4PlanePrepTreeFn>::value,
+              "qwen4_plane_prep_tree must match Qwen4PlanePrepTreeFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_publish_tree(void* s, const void* status, int status_count, void* state,
+                                                           const void* next_tokens, int rows, void* result,
+                                                           int64_t sequence) {
+  if (state == nullptr || next_tokens == nullptr || result == nullptr || status_count < 0 || rows <= 0 ||
+      rows > QWEN4_PLANE_MAX_TREE_ROWS) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BeginLaunch();
+  k_publish_tree<<<1, 32, 0, (cudaStream_t)s>>>((const int*)status, status_count, (i64*)state, (const i64*)next_tokens,
+                                                rows, (i64*)result, sequence);
+  const int launched = LaunchStatus();
+  if (launched != 0) return launched;
+  // The caller polls the result without another CUDA call, but a Windows driver may hold launches back until one. A
+  // query submits them.
+  const cudaError_t query = cudaStreamQuery((cudaStream_t)s);
+  if (query != cudaErrorNotReady) return static_cast<int>(query);
+  static_cast<void>(cudaGetLastError());
+  return 0;
+}
+static_assert(std::is_same<decltype(&qwen4_plane_publish_tree), Qwen4PlanePublishTreeFn>::value,
+              "qwen4_plane_publish_tree must match Qwen4PlanePublishTreeFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_top_logits(void* s, const void* logits, int rows, int vocab, int count,
+                                                         void* workspace, Qwen4TopLogits* results) {
+  if (logits == nullptr || workspace == nullptr || results == nullptr || rows <= 0 || rows > QWEN4_PLANE_MAX_TREE_ROWS ||
+      vocab <= 0 || count <= 0 || count > QWEN4_PLANE_MAX_TOP_LOGITS) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  cudaStream_t stream = (cudaStream_t)s;
+  const auto* values = (const unsigned short*)logits;
+  auto* work = (TopLogitsWorkspace*)workspace;
+  const dim3 slices(kTopLogitsSlices, static_cast<unsigned>(rows));
+  BeginLaunch();
+  k_top_logits_maxima<<<slices, kTopLogitsThreads, 0, stream>>>(values, vocab, work);
+  if (const int status = LaunchStatus()) return status;
+  k_top_logits_threshold<<<rows, kTopLogitsThreads, 0, stream>>>(count, work);
+  if (const int status = LaunchStatus()) return status;
+  k_top_logits_collect<<<slices, kTopLogitsThreads, 0, stream>>>(values, vocab, work, results);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_top_logits), Qwen4PlaneTopLogitsFn>::value,
+              "qwen4_plane_top_logits must match Qwen4PlaneTopLogitsFn");
+
 QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int n, void* outv, void* outi, int nblocks) {
   BeginLaunch();
   k_argmax_part<<<nblocks, 256, 0, (cudaStream_t)s>>>((const __nv_bfloat16*)logits, n, (float*)outv, (int*)outi);
@@ -2911,7 +3050,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_post1(void* s, const void* v0, const void* i0, int nb, void* state, void* ctx_commit, const void* ctx_a,
-                                            const void* st0, int nst, void* result, int ring) {
+                                          const void* st0, int nst, void* result, int ring) {
   BeginLaunch();
   k_post1<<<1, 32, 0, (cudaStream_t)s>>>((const float*)v0, (const int*)i0, nb, (i64*)state, (i64*)ctx_commit,
                                          (const i64*)ctx_a, (const int*)st0, nst, (i64*)result, ring);
@@ -2919,7 +3058,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_post1(void* s, const void* v0, const void* i
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_post_tok(void* s, const void* tok01, void* state, void* ctx_commit, const void* ctx_a, const void* ctx_b,
-                                               const void* st0, int nst, void* result, int ring) {
+                                             const void* st0, int nst, void* result, int ring) {
   BeginLaunch();
   k_post_tok<<<1, 32, 0, (cudaStream_t)s>>>((const i64*)tok01, (i64*)state, (i64*)ctx_commit, (const i64*)ctx_a,
                                             (const i64*)ctx_b, (const int*)st0, nst, (i64*)result, ring);
@@ -2927,7 +3066,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_post_tok(void* s, const void* tok01, void* s
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_head_prep(void* s, const void* ctl, int rows, int hlen, int hidden_width, const void* src, void* dst,
-                                                void* tokens, void* positions, void* committed) {
+                                              void* tokens, void* positions, void* committed) {
   BeginLaunch();
   k_head_prep<<<1, 1024, 0, (cudaStream_t)s>>>((const i64*)ctl, rows, hlen, hidden_width, (const uint4*)src, (uint4*)dst,
                                                (i64*)tokens, (i64*)positions, (int*)committed);
@@ -2959,7 +3098,7 @@ static const void* lookup_staged_host_key_locked(const void* P) {
 // Best-effort async prefill host PLE prefetch for the next chunk while the current chunk executes on GPU.
 // Gathers directly into ws->prefill_fp8 once any in-flight k_ple_rows_staged has finished reading it.
 QWEN4_PLANE_EXPORT int qwen4_plane_prefetch_ple_rows(const void* P, const int64_t* host_tokens, int n, int64_t ctx0,
-                                                       int64_t ctx1) {
+                                                     int64_t ctx1) {
   if (!P || !host_tokens || n < 32) return 0;
   // Drain any previous prefetch job outside g_staged_ple_mu without clearing ws->prefetch_job until wait() completes.
   for (;;) {
@@ -3074,7 +3213,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_prefetch_ple_rows(const void* P, const int64_
 }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_ple_rows(void* s, const void* P, const void* tokens, int n, const void* ctx_in, void* ctx_out,
-                                              void* ple_out) {
+                                            void* ple_out) {
   if (n <= 0) return 0;
   for (;;) {
     std::shared_ptr<PleAsyncFoldJob> pending_prefetch;
@@ -3221,7 +3360,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_ple_rows(void* s, const void* P, const void* 
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_pool_keys(void* s, const void* raw, int nb, const void* knorm, const void* cosv, const void* sinv,
-                                                int width, float eps, int first_block, void* out) {
+                                              int width, float eps, int first_block, void* out) {
   if (nb <= 0) return;
   BeginLaunch();
   k_pool_keys<<<nb, 128, 0, (cudaStream_t)s>>>((const __nv_bfloat16*)raw, (const __nv_bfloat16*)knorm,
@@ -3240,7 +3379,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_transpose_f32(void* s, const void* src, void
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_quantize_kv(void* s, const void* src, void* dst, const void* scale, int rows, int src_pitch_elems,
-                                                  int dst_pitch_elems, int mode) {
+                                                int dst_pitch_elems, int mode) {
   if (rows <= 0) return;
   BeginLaunch();
   k_quantize_kv<<<rows, 256, 0, (cudaStream_t)s>>>((const __nv_bfloat16*)src, (uint8_t*)dst, (const float*)scale, rows,
@@ -3258,7 +3397,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_embed_rows(void* s, const void* table, const
 }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_embed_gather(void* s, const void* table, long long table_rows, int format, const void* ids,
-                                                  void* out, int n, int width) {
+                                                void* out, int n, int width) {
   if (n <= 0) return 0;
   if (table == nullptr || ids == nullptr || out == nullptr || table_rows <= 0 || width <= 0)
     return (int)cudaErrorInvalidValue;
@@ -3346,7 +3485,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_memcpy_d2d(void* dst, const void* src, size_t
   return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t)s);
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_memcpy2d_d2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
-                                                  void* s) {
+                                                void* s) {
   return (int)cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, (cudaStream_t)s);
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_stream_create(void** s) { return (int)cudaStreamCreateWithFlags((cudaStream_t*)s, cudaStreamNonBlocking); }
@@ -3372,8 +3511,8 @@ QWEN4_PLANE_EXPORT int qwen4_plane_get_device_count(int* count) {
   return (int)cudaGetDeviceCount(count);
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_get_device_info(int device, size_t* free_bytes, size_t* total_bytes, int* sm_count,
-                                                     int* clock_khz, int* compute_major, int* compute_minor,
-                                                     char* name_buf, size_t name_cap) {
+                                                   int* clock_khz, int* compute_major, int* compute_minor,
+                                                   char* name_buf, size_t name_cap) {
   // Without `free_bytes` only device properties are read: no CUDA context is created on `device`.
   const bool query_free = free_bytes != nullptr;
   int prev_dev = -1;
@@ -3448,7 +3587,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_enable_peer_access(int device, int peer_devic
   return err == cudaSuccess ? 1 : 0;
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_memcpy_peer(void* dst, int dst_device, const void* src, int src_device,
-                                                 size_t bytes, void* s) {
+                                               size_t bytes, void* s) {
   if (bytes == 0) return 0;
   return (int)cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, (cudaStream_t)s);
 }
@@ -3870,8 +4009,8 @@ static int prep_staged_batched_fold_rows(cudaStream_t stream, const void* P, int
 // (QWEN4_PLANE_CAP_BATCHED_PREP and QWEN4_PLANE_CAP_CTX_SLOT_STRIDE; the contract is in qwen4_plane_abi.h). Both counts are
 // checked before anything is launched.
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* P, int rows, int batch, const void* ctx_in,
-                                                             void* ctx_out, void* input_ids, void* position_ids,
-                                                             void* committed, void* past_pos, void* ple_out, void* state) {
+                                                           void* ctx_out, void* input_ids, void* position_ids,
+                                                           void* committed, void* past_pos, void* ple_out, void* state) {
   if (rows < 1 || rows > QWEN4_PLANE_MAX_PREP_ROWS || batch < 1 || batch > QWEN4_PLANE_MAX_PREP_BATCH || P == nullptr ||
       ctx_in == nullptr || ctx_out == nullptr || input_ids == nullptr || position_ids == nullptr || past_pos == nullptr ||
       ple_out == nullptr || state == nullptr) {
@@ -3901,7 +4040,7 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* 
       const int rc = rows >= 2 ? prep_staged_fold_rows(stream, P, rows, ctx_in_b, ctx_out_b, input_ids_b, position_ids_b,
                                                        committed_b, past_pos_b, ple_out_b, state_b)
                                : qwen4_plane_prep(s, P, state_b, state_b + 1, 0, ctx_in_b, ctx_out_b, input_ids_b,
-                                                   position_ids_b, committed_b, past_pos_b, ple_out_b, state_b);
+                                                  position_ids_b, committed_b, past_pos_b, ple_out_b, state_b);
       if (rc != 0) return rc;
     }
     return 0;
@@ -3916,15 +4055,20 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* 
 
 // Empirical DFlash2 per-step acceptance calibration (matches verified DFlash2 calibration buckets).
 __device__ __forceinline__ float DflashCalibratedAcc(float p) {
-  return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
-       : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+  return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f
+                         : p < 0.70f   ? 0.50f
+                         : p < 0.80f   ? 0.64f
+                         : p < 0.90f   ? 0.75f
+                         : p < 0.95f   ? 0.85f
+                         : p < 0.99f   ? 0.93f
+                                       : 0.99f;
 }
 
 // Smooth piecewise-linear interpolation through the calibrated DFlash2 acceptance midpoints
 // (input p is exact top-16 conditional softmax probability without tail double-discounting).
 __device__ __forceinline__ float DflashCalibratedAccSmooth(float p) {
   constexpr float kX[9] = {0.00f, 0.15f, 0.40f, 0.60f, 0.75f, 0.85f, 0.925f, 0.97f, 1.00f};
-  constexpr float kY[9] = {0.00f, 0.12f, 0.32f, 0.50f, 0.64f, 0.75f, 0.85f,  0.93f, 0.995f};
+  constexpr float kY[9] = {0.00f, 0.12f, 0.32f, 0.50f, 0.64f, 0.75f, 0.85f, 0.93f, 0.995f};
   if (p <= 0.0f) return 0.0f;
   if (p >= 1.0f) return 0.995f;
   for (int i = 0; i < 8; ++i) {
@@ -3985,9 +4129,9 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
         sum_exp += 5.0f * expf(min_l - max_l);
       }
       const float p = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
-      const float p_step = rule_mode == 2 ? DflashCalibratedAccSmooth(p)
-                         : rule_mode == 1 ? DflashCalibratedAcc(p)
-                                          : p;
+      const float p_step = rule_mode == 2   ? DflashCalibratedAccSmooth(p)
+                           : rule_mode == 1 ? DflashCalibratedAcc(p)
+                                            : p;
       joint *= p_step;
       expected += joint;
       const int t = step + 2;

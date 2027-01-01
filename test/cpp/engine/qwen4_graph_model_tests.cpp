@@ -237,6 +237,7 @@ TEST(Qwen4GraphConfigTest, ParsesEverySetting) {
     "kv_capacity":1024,
     "warmup":false,
     "verify_active_rows_margin":1,
+    "verify_row_cost":0.045,
     "mtp":{"enabled":false,"prefill_head":false},
     "head":{"filename_s1":"head/s1.onnx","filename_s2":"head/s2.onnx",
             "session_options":{"custom_ops_libraries":["libs/a.so","libs/b.so"],
@@ -252,6 +253,7 @@ TEST(Qwen4GraphConfigTest, ParsesEverySetting) {
   EXPECT_FALSE(q.warmup);
   ASSERT_TRUE(q.verify_active_rows_margin.has_value());
   EXPECT_EQ(*q.verify_active_rows_margin, 1);
+  EXPECT_FLOAT_EQ(q.verify_row_cost.value_or(0.0f), 0.045f);
   EXPECT_FALSE(q.mtp.enabled);
   EXPECT_FALSE(q.mtp.prefill_head);
   EXPECT_EQ(q.head.filename_s1, "head/s1.onnx");
@@ -344,6 +346,23 @@ TEST(Qwen4GraphConfigTest, ParsesPrefillMaxChunkAndRuntimeProfileOverlay) {
                std::exception);
 }
 
+TEST(Qwen4GraphConfigTest, ARuntimeProfileCanSetTheVerifyRowCost) {
+  const auto profile = [](const char* cost) {
+    return std::string(R"({"model":{"type":"qwen4_graph"},"runtime_profiles":[{
+      "id":"consumer-gpu-32gb",
+      "eligibility":{"minimum_total_device_memory_bytes":30000000000},
+      "overlay":{"model":{"qwen4_graph":{"verify_row_cost":)") +
+           cost + "}}}}]}";
+  };
+  Config config;
+  OverlayConfig(config, profile("0.045"));
+  EXPECT_FALSE(config.model.qwen4_graph.verify_row_cost.has_value());
+  ApplyRuntimeProfile(config, 32000000000ULL);
+  EXPECT_FLOAT_EQ(config.model.qwen4_graph.verify_row_cost.value_or(0.0f), 0.045f);
+  Config invalid;
+  EXPECT_THROW(OverlayConfig(invalid, profile("0")), std::exception);
+}
+
 TEST(Qwen4GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
   Config config;
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen4_graph":{"verify_active_rows_margin":-1}}})"),
@@ -352,6 +371,16 @@ TEST(Qwen4GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
   OverlayConfig(config, R"({"model":{"qwen4_graph":{"verify_active_rows_margin":0}}})");
   ASSERT_TRUE(config.model.qwen4_graph.verify_active_rows_margin.has_value());
   EXPECT_EQ(*config.model.qwen4_graph.verify_active_rows_margin, 0);
+}
+
+TEST(Qwen4GraphConfigTest, RejectsAVerifyRowCostOutOfRange) {
+  for (const char* cost : {"0", "-0.03", "4.1"}) {
+    SCOPED_TRACE(cost);
+    Config config;
+    const std::string overlay = std::string(R"({"model":{"qwen4_graph":{"verify_row_cost":)") + cost + "}}}";
+    EXPECT_THROW(OverlayConfig(config, overlay), std::exception);
+    EXPECT_FALSE(config.model.qwen4_graph.verify_row_cost.has_value());
+  }
 }
 
 // Experimental, test-only and derivable settings are not part of the public configuration.
@@ -4506,6 +4535,21 @@ Qwen4ActiveVerifyRowsInputs FullGpuActiveRowsInputs() {
 
 }  // namespace
 
+TEST(Qwen4ActiveVerifyRowsTest, ASampledChainVerifiesTheDraftsThatItsDistributionsPromise) {
+  const std::vector<float> certain{1.0f}, likely{0.8f, 0.2f}, open{0.2f, 0.2f, 0.2f, 0.2f, 0.2f};
+  const auto rows = [](const std::vector<std::vector<float>>& distributions, float row_cost) {
+    return BestQwen4SampledChainRows(distributions, distributions.size(), row_cost);
+  };
+  EXPECT_EQ(rows({certain, certain, certain, certain}, 0.03f), 5);
+  EXPECT_EQ(rows({certain, certain, open, open}, 0.05f), 4);
+  EXPECT_EQ(rows({certain, certain, open, open}, 0.1f), 3);
+  EXPECT_EQ(rows({open, certain, certain, certain}, 0.3f), 2);  // the first draft is always verified
+  EXPECT_EQ(rows({likely, likely, likely, likely}, 0.0f), 5);
+  EXPECT_GE(rows({likely, likely, likely, likely}, 0.05f), rows({likely, likely, likely, likely}, 0.2f));
+  EXPECT_EQ(BestQwen4SampledChainRows({}, 4, 0.2f), 5);  // a greedy path has no distributions
+  EXPECT_EQ(BestQwen4SampledChainRows({}, 0, 0.2f), 1);
+}
+
 TEST(Qwen4ActiveVerifyRowsPolicyTest, ResolvedPlacementChoosesTheDefaultRuleAndCost) {
   auto inputs = FullGpuActiveRowsInputs();
   // A package that configures offload but whose session resolved to the full GPU takes the full-GPU default.
@@ -4535,6 +4579,42 @@ TEST(Qwen4ActiveVerifyRowsPolicyTest, ResolvedPlacementChoosesTheDefaultRuleAndC
   inputs = FullGpuActiveRowsInputs();
   inputs.selector_is_top16 = false;
   EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, TheConfiguredRowCostReplacesTheDefaultAndTheEnvironmentReplacesIt) {
+  auto inputs = FullGpuActiveRowsInputs();
+  inputs.configured_cost = 0.045f;
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_FALSE(policy.explicit_request);  // a package setting must not fail a run that cannot trim
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalRate);
+  EXPECT_EQ(policy.param_milli, 45);
+  inputs.row_cost = "0.06";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 60);
+  inputs.row_cost.clear();
+  inputs.rule = "cal_curve";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, kQwen4DefaultCurveScaleMilli);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ATreeTakesTheRowCostButNoChainRule) {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  inputs.placement = Qwen4ExpertPlacement::kFullGpu;
+  inputs.tree = true;
+  inputs.verify_rows = 8;
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);  // needs nothing of the device selector
+  EXPECT_TRUE(policy.enabled);
+  EXPECT_EQ(policy.param_milli, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  EXPECT_EQ(policy.floor_rows, 2);
+  inputs.active_rows = "4";
+  policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.floor_rows, 4);
+  EXPECT_EQ(policy.margin, 0);
+  inputs.active_rows = "off";
+  EXPECT_FALSE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+  inputs.active_rows.clear();
+  inputs.placement = Qwen4ExpertPlacement::kOffload;
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, kQwen4OffloadVerifyRowCostMilli);
+  inputs.rule = "cal_rate";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
 }
 
 TEST(Qwen4ActiveVerifyRowsPolicyTest, SingleGpuPlacementFollowsTheOffloadModeTheSessionWasCreatedWith) {
