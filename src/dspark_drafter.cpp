@@ -499,7 +499,11 @@ void DsparkPackedDecodeViews::PopulateInputs(int64_t anchor_id, int64_t mask_tok
 
 std::pair<std::span<const int32_t>, std::span<const float>>
 DsparkPackedDecodeViews::CopyOutputsToCpu(size_t num_spec, size_t top_k) {
-  auto combined_cpu = fixed_outputs_span.CopyDeviceToCpu();
+  return SplitOutputs(fixed_outputs_span.CopyDeviceToCpu(), num_spec, top_k);
+}
+
+std::pair<std::span<const int32_t>, std::span<const float>>
+DsparkPackedDecodeViews::SplitOutputs(std::span<const uint32_t> combined_cpu, size_t num_spec, size_t top_k) {
   const size_t cand_words = num_spec * top_k;
   const size_t cand_stride = (cand_words + 3) & ~size_t{3};
   const size_t score_words = num_spec * top_k * top_k;

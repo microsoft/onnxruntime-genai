@@ -41,6 +41,13 @@ struct MtpFailureFence {
 };
 
 constexpr size_t kFatalEventOverhead = 2;
+
+// Byte offsets in the engine's exchange: the drafter's lattice at 0, then what a gated step reads.
+constexpr size_t kExchangeLatticeBytes = size_t{256} << 10;
+constexpr size_t kExchangeInputIds = kExchangeLatticeBytes;
+constexpr size_t kExchangeParentIds = kExchangeInputIds + 1024 * sizeof(int64_t);
+constexpr size_t kExchangeBytes = kExchangeParentIds + 1024 * sizeof(int32_t);
+
 constexpr size_t kMtpFailureDisableThreshold = 3;
 constexpr size_t kDflash2FailureDisableThreshold = 3;
 
@@ -282,6 +289,9 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
     dflash2_draft_distributions_.reserve(max_batch_size);
     dflash2_lattices_.reserve(max_batch_size);
     dflash2_rng_checkpoints_.reserve(max_batch_size);
+    if (model_->config_->model.dflash2.tree_budget > 0 && model_->p_device_->GetType() == DeviceType::CUDA) {
+      host_exchange_ = model_->p_device_->CreateHostExchange(kExchangeBytes);
+    }
   }
   WarnOnClampedDraftWidth();
   if (auto decoder_model = std::dynamic_pointer_cast<DecoderOnly_Model>(model_);
@@ -509,12 +519,103 @@ void Engine::RunDflash2Proposal(ScheduledRequests& scheduled_requests) {
       feed.target_blocks = cache_manager_->RequestBlocks(feed.request);
     }
   }
+  Dflash2Drafter::DeferredLattice deferred{};
+  const bool defer = CanDeferDraftTree();
+  if (defer) {
+    if (++exchange_ticket_ == 0) ++exchange_ticket_;
+    deferred = {host_exchange_.get(), 0, exchange_ticket_};
+  }
   if (dflash2_drafter_->Propose(*aux_hidden_states, dflash2_feeds_, dflash2_drafts_,
-                                &dflash2_draft_distributions_, &dflash2_lattices_)) {
+                                &dflash2_draft_distributions_, &dflash2_lattices_, /*device_selection=*/false,
+                                defer ? &deferred : nullptr)) {
     ++speculative_stats_.draft_forward_passes;
   }
   ReleaseConsumedDflash2Checkpoints();
+  if (deferred.published) {
+    DeferDraftTree();
+    return;
+  }
   PublishDflash2DraftResults();
+}
+
+namespace {
+
+// Grows a draft tree to `size` nodes with a path below its last node, which has no children. Any draft is valid: the target
+// rejects what it does not choose. With distributions, the new drafts are certain.
+void PadDraftTree(size_t size, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
+                  std::vector<int32_t>& depths, std::vector<TargetTokenSelection>* distributions) {
+  if (parent_ids.empty()) {
+    parent_ids.assign(1, -1);
+    depths.assign(1, 0);
+  }
+  while (tokens.size() < size) {
+    parent_ids.push_back(static_cast<int32_t>(tokens.size()));
+    depths.push_back(depths.back() + 1);
+    tokens.push_back(0);
+    if (distributions) {
+      TargetTokenSelection certain;
+      certain.indices.assign(1, 0);
+      certain.probs.assign(1, 1.0f);
+      distributions->push_back(std::move(certain));
+    }
+  }
+}
+
+}  // namespace
+
+bool Engine::CanDeferDraftTree() const {
+  static const bool enabled = [] {
+    bool value = true;
+    GetEnv("ORTGENAI_DEFER_DRAFT_TREE", value);
+    return value;
+  }();
+  const auto& config = model_->config_->model.dflash2;
+  if (!enabled || !host_exchange_ || config.tree_budget <= 0 || dflash2_feeds_.size() != 1 ||
+      tracked_requests_.size() != 1) {
+    return false;
+  }
+  const auto& feed = dflash2_feeds_[0];
+  const size_t width = dflash2_draft_widths_[0];
+  return feed.wants_drafts && feed.wants_lattice && !feed.adaptive_draft_width && width > 0 && width < 1024 &&
+         !feed.request->HasGuidance() && !feed.request->HasDelimitedGuidance() &&
+         dflash2_drafter_->LatticeBytes() > 0 && dflash2_drafter_->LatticeBytes() <= kExchangeLatticeBytes;
+}
+
+void Engine::DeferDraftTree() {
+  auto& request = *dflash2_feeds_[0].request;
+  deferred_tree_size_ = dflash2_draft_widths_[0];
+  std::vector<int32_t> tokens, parent_ids, depths;
+  PadDraftTree(deferred_tree_size_, tokens, parent_ids, depths, nullptr);
+  request.SetDraftTree(tokens, parent_ids, depths);
+  deferred_tree_request_ = tracked_requests_.front();
+}
+
+CopyDrafter::Proposal Engine::ProposeCopy(Request& request, size_t budget) const {
+  if (!request.copy_drafter_) {
+    request.copy_drafter_ =
+        std::make_unique<CopyDrafter>(static_cast<size_t>(model_->config_->model.dflash2.copy_min_match));
+  }
+  return request.copy_drafter_->Propose(request.CommittedTokensCpu(), budget);
+}
+
+void Engine::ResolveDraftTree(bool staged) noexcept {
+  const auto request = std::move(deferred_tree_request_);
+  deferred_tree_request_ = nullptr;
+  if (!request || !request->HasDraftTree() || request->PendingDraftTokenCount() != deferred_tree_size_) return;
+  deferred_copy_.reset();
+  try {
+    // An error leaves the placeholder, which the target rejects.
+    if (model_->config_->model.dflash2.copy_min_match > 0) deferred_copy_ = ProposeCopy(*request, deferred_tree_size_);
+    host_exchange_->AwaitPublish(exchange_ticket_);
+    dflash2_lattices_.resize(1);
+    dflash2_drafter_->ReadLattice(host_exchange_->Host().first(dflash2_drafter_->LatticeBytes()), dflash2_lattices_[0]);
+    PublishDflash2DraftResults(staged ? DraftTarget::kStagedPlaceholder : DraftTarget::kPlaceholder);
+  } catch (...) {
+    try {
+      RecordDflash2Failure(std::current_exception(), false);
+    } catch (...) {
+    }
+  }
 }
 
 void Engine::PublishDflash2PrefixCheckpoints() {
@@ -564,7 +665,7 @@ void Engine::ReleaseConsumedDflash2Checkpoints() noexcept {
   }
 }
 
-void Engine::PublishDflash2DraftResults() {
+void Engine::PublishDflash2DraftResults(DraftTarget target) {
   dflash2_rng_checkpoints_.clear();
   try {
     for (size_t i = 0; i < dflash2_feeds_.size(); ++i) {
@@ -578,6 +679,19 @@ void Engine::PublishDflash2DraftResults() {
       }
       Request& request = *dflash2_feeds_[i].request;
       const auto& dflash2_cfg = model_->config_->model.dflash2;
+      const auto set_tree = [&](std::vector<int32_t>& tokens, std::vector<int32_t>& parents, std::vector<int32_t>& depths,
+                                std::vector<TargetTokenSelection>* tree_distributions) {
+        if (target != DraftTarget::kRequest) {
+          PadDraftTree(deferred_tree_size_, tokens, parents, depths, tree_distributions);
+        }
+        const auto given = tree_distributions ? std::span<const TargetTokenSelection>{*tree_distributions}
+                                              : std::span<const TargetTokenSelection>{};
+        if (target == DraftTarget::kStagedPlaceholder) {
+          request.ReplaceStagedDraftTree(tokens, parents, depths, given);
+        } else {
+          request.SetDraftTree(tokens, parents, depths, given);
+        }
+      };
       if (dflash2_cfg.tree_budget > 0 && lattice) {
         std::vector<int32_t> tree_parents;
         std::vector<int32_t> tree_depths;
@@ -595,10 +709,8 @@ void Engine::PublishDflash2DraftResults() {
         const size_t supertree_width = static_cast<size_t>(dflash2_cfg.supertree_width);
         size_t budget = dflash2_draft_widths_[i];
         if (dflash2_cfg.copy_min_match > 0) {
-          if (!request.copy_drafter_) {
-            request.copy_drafter_ = std::make_unique<CopyDrafter>(static_cast<size_t>(dflash2_cfg.copy_min_match));
-          }
-          const auto copy = request.copy_drafter_->Propose(request.TokensCpu(), budget);
+          const auto copy = deferred_copy_ ? *deferred_copy_ : ProposeCopy(request, budget);
+          deferred_copy_.reset();
           // A sampled tree carries the distributions its tokens were drawn from, which copies do not have. Without
           // them, the target samples and the tree is matched, so a sampled turn takes a copy only in place of the tree.
           if (!copy.tokens.empty() && (copy.proven || !sample_tree)) {
@@ -611,7 +723,7 @@ void Engine::PublishDflash2DraftResults() {
                                   dflash2_cfg.tree_temperature);
             }
             AddDraftPath(copy.tokens, budget, drafts, tree_parents, tree_depths);
-            request.SetDraftTree(drafts, tree_parents, tree_depths);
+            set_tree(drafts, tree_parents, tree_depths, nullptr);
             continue;
           }
         }
@@ -650,8 +762,8 @@ void Engine::PublishDflash2DraftResults() {
                                policy.temperature, policy.top_k, policy.top_p,
                                request.draft_rng_, drafts, tree_parents, tree_depths,
                                distributions, dflash2_cfg.tree_temperature, dflash2_cfg.tree_tail_temperature);
-          if (!drafts.empty()) {
-            request.SetDraftTree(drafts, tree_parents, tree_depths, distributions);
+          if (!drafts.empty() || target != DraftTarget::kRequest) {
+            set_tree(drafts, tree_parents, tree_depths, &distributions);
           } else {
             request.SetDraftTokens({});
           }
@@ -662,7 +774,7 @@ void Engine::PublishDflash2DraftResults() {
                               dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
                               dflash2_cfg.tree_temperature);
         }
-        request.SetDraftTree(drafts, tree_parents, tree_depths);
+        set_tree(drafts, tree_parents, tree_depths, nullptr);
         continue;
       }
       if (lattice) {
@@ -2512,6 +2624,9 @@ void Engine::RunDynamic() {
     // plan -> reserve state -> checkpoint request state -> execute -> stage sampled tokens -> commit.
     // Nothing becomes externally visible until the final commit succeeds.
     step_plan_.transaction_id = next_transaction_id_++;
+    if (deferred_tree_request_ && (tracked_requests_.size() != 1 || tracked_requests_[0] != deferred_tree_request_)) {
+      ResolveDraftTree(/*staged=*/false);
+    }
     StepPlanningResult planning_result;
     try {
       // Planning must report ordinary non-executable outcomes through its result. A composite
@@ -2659,6 +2774,19 @@ void Engine::RunDynamic() {
       }
     }();
     ExecutionContext context{&step_plan_};
+    DeferredDraftTree deferred_tree;
+    if (deferred_tree_request_) {
+      const auto& entry = step_plan_.requests[0];
+      if (step_plan_.requests.size() == 1 && entry.request == deferred_tree_request_ && !entry.is_prefill &&
+          entry.draft_token_count == deferred_tree_size_) {
+        deferred_tree = {host_exchange_.get(), exchange_ticket_, kExchangeInputIds, kExchangeParentIds,
+                         [this] { ResolveDraftTree(/*staged=*/true); }};
+        context.deferred_tree = &deferred_tree;
+      } else {
+        // Nothing is staged yet: the plan takes the first nodes of the tree, as many as it has room for.
+        ResolveDraftTree(/*staged=*/false);
+      }
+    }
     context.cache_reservation = reservation->PagedReservation();
     context.fixed_state_slots = reservation->FixedStateSlots();
     context.fixed_state_bindings = reservation->FixedStateBindings();
@@ -2779,6 +2907,11 @@ void Engine::RunDynamic() {
       // counters, host token mirrors, and completion status still remain unchanged in this phase.
       scheduled_requests.GenerateNextTokensForTransaction(
           step_plan_, step_results_);
+      if (deferred_tree.gated && host_exchange_->GateTimedOut(deferred_tree.ticket)) {
+        // The host was held up and the step ran without its tokens. The request keeps its tree for the next Run().
+        rollback_transaction();
+        return;
+      }
       // A verify step planned cache slots for every draft. Narrow the reservation to the accepted
       // prefix before anything is staged, so the paged and fixed states commit at one boundary.
       for (size_t i = 0; i < step_plan_.requests.size(); ++i) {

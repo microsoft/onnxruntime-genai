@@ -907,6 +907,60 @@ unsigned CopyBlocks(size_t count) {
 
 }  // namespace small_copy
 
+namespace host_exchange {
+
+__device__ __forceinline__ void CopyWords(const HostExchangeArgs& args) {
+#pragma unroll
+  for (int copy = 0; copy < HostExchangeArgs::kMaxCopies; ++copy) {
+    for (uint32_t i = threadIdx.x; i < args.words[copy]; i += blockDim.x) args.target[copy][i] = args.source[copy][i];
+  }
+}
+
+__global__ void PublishKernel(const HostExchangeArgs args) {
+  CopyWords(args);
+  // The host may see the ticket only behind the data.
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    *const_cast<volatile uint32_t*>(args.published) = args.ticket;
+    __threadfence_system();
+  }
+}
+
+__global__ void GateKernel(const HostExchangeArgs args) {
+  __shared__ bool open;
+  if (threadIdx.x == 0) {
+    // Below the time after which Windows resets a device that does not respond.
+    constexpr unsigned long long kLimitNs = 500'000'000;
+    unsigned long long start, now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    bool is_open = false;
+    do {
+      is_open = *const_cast<const volatile uint32_t*>(args.opened) == args.ticket;
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    } while (!is_open && now - start < kLimitNs);
+    open = is_open;
+    if (!is_open) {
+      *const_cast<volatile uint32_t*>(args.timed_out) = args.ticket;
+      __threadfence_system();
+    }
+  }
+  __syncthreads();
+  if (open) CopyWords(args);
+}
+
+}  // namespace host_exchange
+
+void LaunchHostPublish(const HostExchangeArgs& args, cudaStream_t stream) {
+  host_exchange::PublishKernel<<<1, 256, 0, stream>>>(args);
+  CUDA_CHECK_LAUNCH();
+}
+
+void LaunchHostGate(const HostExchangeArgs& args, cudaStream_t stream) {
+  host_exchange::GateKernel<<<1, 256, 0, stream>>>(args);
+  CUDA_CHECK_LAUNCH();
+}
+
 void LaunchStoreBytes(void* destination, const void* source, size_t count, cudaStream_t stream) {
   if (count == 0) return;
   if (count <= 64) {

@@ -2044,7 +2044,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
                            std::vector<std::vector<int32_t>>& drafts,
                            std::vector<std::vector<TargetTokenSelection>>* draft_distributions,
                            std::vector<BlockDrafterLattice>* lattices,
-                           bool device_selection) {
+                           bool device_selection, DeferredLattice* deferred) {
   last_run_was_graph_warmup_ = false;
   drafts.assign(feeds.size(), {});
   if (draft_distributions) {
@@ -2647,6 +2647,14 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     return true;
   }
 
+  if (deferred && use_packed_outputs && !trace_greedy && feeds.size() == 1 && feeds[0].wants_lattice) {
+    const auto lattice = step_tensors_.packed_views.fixed_outputs_span.Span();
+    const HostExchange::Copy copy{lattice.data(), deferred->host_offset, lattice.size_bytes()};
+    deferred->exchange->QueuePublish({&copy, 1}, deferred->ticket);
+    deferred->published = true;
+    return true;
+  }
+
   // The spans own the host mirrors these point into, so they must outlive the reads below.
   DeviceSpan<int32_t> candidate_span;
   DeviceSpan<float> scores_span;
@@ -2755,6 +2763,18 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     }
   }
   return true;
+}
+
+size_t BlockDrafter::LatticeBytes() const { return step_tensors_.packed_views.fixed_outputs_span.Span().size_bytes(); }
+
+void BlockDrafter::ReadLattice(std::span<const uint8_t> host, BlockDrafterLattice& lattice) const {
+  const size_t num_spec = static_cast<size_t>(config_.num_draft_tokens);
+  const size_t top_k = static_cast<size_t>(config_.selector_top_k);
+  const auto [candidates, scores] = DsparkPackedDecodeViews::SplitOutputs(
+      {reinterpret_cast<const uint32_t*>(host.data()), host.size() / sizeof(uint32_t)}, num_spec, top_k);
+  lattice.top_k = top_k;
+  lattice.candidate_ids.assign(candidates.begin(), candidates.end());
+  lattice.scores.assign(scores.begin(), scores.end());
 }
 
 void BlockDrafter::LogUnreadableGammaWarning() {

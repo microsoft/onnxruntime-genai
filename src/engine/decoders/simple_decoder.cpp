@@ -44,6 +44,10 @@ SimpleDecoder::SimpleDecoder(std::shared_ptr<DecoderOnly_Model> model,
     }
     position_planes_ = PackedPositionIdPlanes(*model_);
   }
+  // Of the inputs, only the token ids and the tree may depend on the drafts.
+  gates_draft_trees_ = !has_fixed_state_groups_ && !has_position_ids && model_->config_->model.engram.filename.empty() &&
+                       !model_->config_->model.decoder.inputs.tree_parent_ids.empty() &&
+                       model_->config_->model.decoder.inputs.rotary_position_ids.empty();
   if (IsGraphCaptureEnabled(model_->config_->model.decoder.session_options) &&
       cache_manager_->SupportsDynamicBatching()) {
     // The scheduler clamps every request's draft width to what the cache can roll back, and a
@@ -262,6 +266,20 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
   LogGraphDecision(scheduled_requests.size(), tokens_per_request, context, annotation_id, fallback,
                    known_shapes);
 
+  auto* deferred = context.deferred_tree;
+  if (deferred) {
+    // The host must not wait for the device before it opens the gate, which only the replay of a graph is known not to do.
+    deferred->gated = capture && annotation->warmup_runs_remaining == 0 && gates_draft_trees_ &&
+                      (!model_->cpu_embedding_ || model_->cpu_embedding_->TakesDeviceIds(*model_->p_device_inputs_));
+    if (!deferred->gated) deferred->resolve();
+  }
+  // Whatever happens, the device does not wait for a gate that nobody opens.
+  struct GateOpener {
+    DeferredDraftTree* gate;
+    ~GateOpener() {
+      if (gate) gate->exchange->OpenGate(gate->ticket);
+    }
+  } gate_opener{deferred && deferred->gated ? deferred : nullptr};
   std::unique_ptr<DecoderIO> decoder_state;
   if (!cache_manager_->SupportsDynamicBatching()) {
     decoder_state = std::make_unique<StaticBatchDecoderIO>(
@@ -306,6 +324,11 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
                decoder_state->output_names_.data(),
                decoder_state->outputs_.data(),
                decoder_state->output_names_.size());
+  if (gate_opener.gate) {
+    deferred->resolve();
+    VarlenDecoderIO::WriteDeferredInputs(*scheduled_requests[0], *deferred);
+    deferred->exchange->OpenGate(deferred->ticket);
+  }
   context.target_graph_warmup = capture && annotation->NoteSuccessfulRun();
   cache_manager_->OnDecodeComplete();
   decoder_state->DumpOutputs();

@@ -43,6 +43,7 @@ struct SimpleDecoder : public Decoder {
 
   std::shared_ptr<DecoderOnly_Model> model_;
   std::shared_ptr<CacheManager> cache_manager_;
+  bool gates_draft_trees_{};
   bool has_fixed_state_groups_{};
   size_t position_planes_{};
   GraphFallback last_fallback_{GraphFallback::kCaptured};
