@@ -61,7 +61,7 @@ void NativeDeviceMemoryBudget::Configure(
     throw std::runtime_error("device_memory_budget_bytes requires an explicit device_memory_headroom_bytes allowance.");
 }
 
-void NativeDeviceMemoryBudget::Refresh() const {
+void NativeDeviceMemoryBudget::SetSnapshotLimit(bool required) const {
   if (!settings_.device_memory_budget_bytes && !settings_.gpu_utilization_factor &&
       !settings_.device_memory_headroom_bytes)
     return;
@@ -69,11 +69,29 @@ void NativeDeviceMemoryBudget::Refresh() const {
   size_t free_bytes, total_bytes;
   model_.p_device_->GetAvailableMemory(free_bytes, total_bytes);
   const auto snapshots = snapshots_.lock();
-  const auto limit = NativeSnapshotDeviceMemoryLimit(
-      settings_, model_.device_memory_budget_initial_free_bytes_, free_bytes,
-      snapshots ? snapshots->Used()[0] : 0);
-  if (snapshots && !snapshots->SetDeviceMemoryLimit(*limit, model_.p_device_))
+  std::optional<size_t> limit;
+  try {
+    limit = NativeSnapshotDeviceMemoryLimit(
+        settings_, model_.device_memory_budget_initial_free_bytes_, free_bytes,
+        snapshots ? snapshots->Used()[0] : 0);
+  } catch (const std::runtime_error&) {
+    if (required) throw;
+    limit = 0;
+  }
+  if (snapshots && !snapshots->SetDeviceMemoryLimit(*limit, model_.p_device_) && required)
     throw std::runtime_error("Native device memory budget cannot reclaim leased prefix checkpoints.");
+}
+
+bool NativeDeviceMemoryBudget::EvictSnapshots(size_t bytes) const {
+  const auto snapshots = snapshots_.lock();
+  if (!snapshots || !(settings_.device_memory_budget_bytes || settings_.gpu_utilization_factor ||
+                      settings_.device_memory_headroom_bytes))
+    return false;
+  const size_t used = snapshots->Used()[0];
+  if (used == 0 || bytes == 0) return false;
+  model_.p_device_->Synchronize();
+  static_cast<void>(snapshots->SetDeviceMemoryLimit(used - std::min(used, bytes), model_.p_device_));
+  return snapshots->Used()[0] != used;
 }
 
 }  // namespace Generators

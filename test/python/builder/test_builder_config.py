@@ -1728,7 +1728,9 @@ def _qwen38_prefill_profile(prefill):
     }
 
 
-@pytest.mark.parametrize("prefill", [{"chunk": 4096, "max_chunk": 4096}, {"chunk": 0, "max_chunk": 2**31 - 1}])
+@pytest.mark.parametrize(
+    "prefill", [{"chunk": 4096, "max_chunk": 4096}, {"chunk": 0, "max_chunk": 2**31 - 1}, {"max_chunk": 8192, "min_chunk": 2048}]
+)
 def test_runtime_profile_accepts_qwen38_prefill_chunk_overlay(prefill):
     generated = {"model": {"type": "qwen38_flash_graph"}}
     profile = _qwen38_prefill_profile(prefill)
@@ -1745,7 +1747,8 @@ def test_runtime_profile_accepts_qwen38_prefill_chunk_overlay(prefill):
         ({"max_chunk": 4096.0}, "max_chunk"),
         ({"chunk": -1}, "chunk"),
         ({"chunk": 2**31}, "chunk"),
-        ({"min_chunk": 1}, "min_chunk"),
+        ({"min_chunk": 0}, "min_chunk"),
+        ({"unknown_chunk": 1}, "unknown_chunk"),
     ],
 )
 def test_runtime_profile_rejects_qwen38_prefill_chunk_outside_int32(prefill, field):
