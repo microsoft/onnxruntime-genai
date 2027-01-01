@@ -12,12 +12,12 @@
 
 namespace Generators::Diffusion {
 
-struct Sd15Tokenizer {
+struct Sd15TextInput {
   static constexpr int64_t kSequenceLength = 77;
 
-  explicit Sd15Tokenizer(const fs::path& directory);
-  Sd15Tokenizer(const Sd15Tokenizer&) = delete;
-  Sd15Tokenizer& operator=(const Sd15Tokenizer&) = delete;
+  explicit Sd15TextInput(const fs::path& directory);
+  Sd15TextInput(const Sd15TextInput&) = delete;
+  Sd15TextInput& operator=(const Sd15TextInput&) = delete;
   std::array<int64_t, 2 * kSequenceLength> Encode(std::string_view negative_prompt, std::string_view prompt) const;
 
  private:

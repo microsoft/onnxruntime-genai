@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "sd15_tokenizer.h"
+#include "sd15_text_input.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -9,10 +9,10 @@
 
 namespace Generators::Diffusion {
 
-Sd15Tokenizer::Sd15Tokenizer(const fs::path& directory)
+Sd15TextInput::Sd15TextInput(const fs::path& directory)
     : tokenizer_{directory, /*add_special_tokens=*/true, /*clip_text_normalization=*/true} {}
 
-std::array<int64_t, 2 * Sd15Tokenizer::kSequenceLength> Sd15Tokenizer::Encode(
+std::array<int64_t, 2 * Sd15TextInput::kSequenceLength> Sd15TextInput::Encode(
     std::string_view negative_prompt, std::string_view prompt) const {
   if (negative_prompt.find('\0') != std::string_view::npos || prompt.find('\0') != std::string_view::npos)
     throw std::invalid_argument("Image prompts must not contain embedded nulls.");

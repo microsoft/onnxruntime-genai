@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 
 #include "diffusion/diffusion_model.h"
-#include "diffusion/sd15_tokenizer.h"
+#include "diffusion/sd15_text_input.h"
 #include "generator/generators.h"
 #include "models/env_utils.h"
 
@@ -18,7 +18,7 @@ namespace {
 
 using Generators::Diffusion::DiffusionModel;
 using Generators::Diffusion::ImageRequest;
-using Generators::Diffusion::Sd15Tokenizer;
+using Generators::Diffusion::Sd15TextInput;
 
 template <typename Char, size_t N>
 std::string_view Utf8Bytes(const Char (&text)[N]) {
@@ -37,24 +37,24 @@ TEST(DiffusionImageTests, Sd15PromptNormalizationMatchesPinnedTokenizer) {
   if (package.empty())
     GTEST_SKIP() << "Set ORTGENAI_TEST_SD15_PACKAGE to run real tokenizer parity.";
 
-  Sd15Tokenizer tokenizer{fs::path{package} / "tokenizer"};
-  const auto ids = tokenizer.Encode(Utf8Bytes(u8"cafe\u0301\tbird\u202f\n"),
-                                    Utf8Bytes(u8"caf\u00e9\t\nbeside\u00a0the bridge"));
+  Sd15TextInput text_input{fs::path{package} / "tokenizer"};
+  const auto ids = text_input.Encode(Utf8Bytes(u8"cafe\u0301\tbird\u202f\n"),
+                                     Utf8Bytes(u8"caf\u00e9\t\nbeside\u00a0the bridge"));
   const std::array<int64_t, 4> negative{49406, 15304, 3329, 49407};
   const std::array<int64_t, 6> positive{49406, 15304, 13519, 518, 2465, 49407};
-  const auto second = ids.begin() + Sd15Tokenizer::kSequenceLength;
+  const auto second = ids.begin() + Sd15TextInput::kSequenceLength;
   EXPECT_TRUE(std::equal(negative.begin(), negative.end(), ids.begin()));
   EXPECT_TRUE(std::equal(positive.begin(), positive.end(), second));
   EXPECT_TRUE(std::all_of(ids.begin() + negative.size(), second, [](int64_t id) { return id == 49407; }));
   EXPECT_TRUE(std::all_of(second + positive.size(), ids.end(), [](int64_t id) { return id == 49407; }));
-  const auto width = tokenizer.Encode(Utf8Bytes(u8"\uff33\uff55\uff4e\uff53\uff45\uff54 over Kyoto"),
-                                      Utf8Bytes(u8"\uff76\uff9e\uff97\uff7d\u3000\u306e\u3000\u6a4b"));
+  const auto width = text_input.Encode(Utf8Bytes(u8"\uff33\uff55\uff4e\uff53\uff45\uff54 over Kyoto"),
+                                       Utf8Bytes(u8"\uff76\uff9e\uff97\uff7d\u3000\u306e\u3000\u6a4b"));
   constexpr std::array<int64_t, 5> latin{49406, 3424, 962, 23223, 49407};
   constexpr std::array<int64_t, 11> kana{49406, 3909, 105, 23007, 39220, 4813, 362, 162, 102, 489, 49407};
   EXPECT_TRUE(std::equal(latin.begin(), latin.end(), width.begin()));
-  EXPECT_TRUE(std::equal(kana.begin(), kana.end(), width.begin() + Sd15Tokenizer::kSequenceLength));
-  EXPECT_THROW(tokenizer.Encode("", "\xff"), std::runtime_error);
-  EXPECT_THROW(tokenizer.Encode(std::string_view{"a\0b", 3}, ""), std::invalid_argument);
+  EXPECT_TRUE(std::equal(kana.begin(), kana.end(), width.begin() + Sd15TextInput::kSequenceLength));
+  EXPECT_THROW(text_input.Encode("", "\xff"), std::runtime_error);
+  EXPECT_THROW(text_input.Encode(std::string_view{"a\0b", 3}, ""), std::invalid_argument);
 }
 
 TEST(DiffusionImageTests, Sd15HtmlEntitiesMatchPinnedTokenizer) {
@@ -65,26 +65,26 @@ TEST(DiffusionImageTests, Sd15HtmlEntitiesMatchPinnedTokenizer) {
   if (!fs::exists(directory / "html_entities.json"))
     GTEST_SKIP() << "This version-1 package has no HTML entity table. Repackage to enable HTML entity decoding.";
 
-  Sd15Tokenizer tokenizer{directory};
-  const auto rich_text = tokenizer.Encode("rock &amp;amp; roll", Utf8Bytes(u8"here\u2019s \u201ca test\u201d &#33;"));
+  Sd15TextInput text_input{directory};
+  const auto rich_text = text_input.Encode("rock &amp;amp; roll", Utf8Bytes(u8"here\u2019s \u201ca test\u201d &#33;"));
   constexpr std::array<int64_t, 5> ampersand{49406, 2172, 261, 3341, 49407};
   constexpr std::array<int64_t, 9> quotes{49406, 763, 568, 257, 320, 1628, 257, 256, 49407};
   EXPECT_TRUE(std::equal(ampersand.begin(), ampersand.end(), rich_text.begin()));
-  EXPECT_TRUE(std::equal(quotes.begin(), quotes.end(), rich_text.begin() + Sd15Tokenizer::kSequenceLength));
-  const auto mixed = tokenizer.Encode(Utf8Bytes(u8"rock \uff06amp; roll"), "rock &#xff06;amp; roll");
+  EXPECT_TRUE(std::equal(quotes.begin(), quotes.end(), rich_text.begin() + Sd15TextInput::kSequenceLength));
+  const auto mixed = text_input.Encode(Utf8Bytes(u8"rock \uff06amp; roll"), "rock &#xff06;amp; roll");
   EXPECT_TRUE(std::equal(ampersand.begin(), ampersand.end(), mixed.begin()));
-  EXPECT_TRUE(std::equal(ampersand.begin(), ampersand.end(), mixed.begin() + Sd15Tokenizer::kSequenceLength));
-  const auto markup = tokenizer.Encode(Utf8Bytes(u8"<b>rock \uff06amp; roll</b>"), "");
+  EXPECT_TRUE(std::equal(ampersand.begin(), ampersand.end(), mixed.begin() + Sd15TextInput::kSequenceLength));
+  const auto markup = text_input.Encode(Utf8Bytes(u8"<b>rock \uff06amp; roll</b>"), "");
   constexpr std::array<int64_t, 13> literal{49406, 283, 321, 285, 2172, 261, 6259, 282, 3341, 34308, 321, 285, 49407};
   EXPECT_TRUE(std::equal(literal.begin(), literal.end(), markup.begin()));
-  const auto entities = tokenizer.Encode("blue&NBSP;sky", "price &#x80;12");
+  const auto entities = text_input.Encode("blue&NBSP;sky", "price &#x80;12");
   constexpr std::array<int64_t, 4> nbsp{49406, 1746, 2390, 49407};
   constexpr std::array<int64_t, 6> euro{49406, 2827, 6309, 272, 273, 49407};
   EXPECT_TRUE(std::equal(nbsp.begin(), nbsp.end(), entities.begin()));
-  EXPECT_TRUE(std::equal(euro.begin(), euro.end(), entities.begin() + Sd15Tokenizer::kSequenceLength));
-  EXPECT_EQ(tokenizer.Encode("", "it&#146;s a bridge"), tokenizer.Encode("", Utf8Bytes(u8"it\u2019s a bridge")));
-  EXPECT_EQ(tokenizer.Encode("", "area &CounterClockwiseContourIntegral;"),
-            tokenizer.Encode("", Utf8Bytes(u8"area \u2233")));
+  EXPECT_TRUE(std::equal(euro.begin(), euro.end(), entities.begin() + Sd15TextInput::kSequenceLength));
+  EXPECT_EQ(text_input.Encode("", "it&#146;s a bridge"), text_input.Encode("", Utf8Bytes(u8"it\u2019s a bridge")));
+  EXPECT_EQ(text_input.Encode("", "area &CounterClockwiseContourIntegral;"),
+            text_input.Encode("", Utf8Bytes(u8"area \u2233")));
 }
 
 void ExpectMatchesReference(const DiffusionModel& model, const fs::path& reference_directory, bool mixed_fp16) {
