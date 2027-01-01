@@ -47,6 +47,12 @@ EXPORTS
    qwen4_plane_dflash_select
    qwen4_plane_dflash_select_req
    qwen4_plane_replay_state_updates
+   qwen4_plane_tree_gather_rows
+   qwen4_plane_tree_pool_index_keys
+   qwen4_plane_prep_tree_staged
+   qwen4_plane_prep_tree
+   qwen4_plane_publish_tree
+   qwen4_plane_top_logits
    qwen4_plane_get_device
    qwen4_plane_get_device_count
    qwen4_plane_get_device_info
