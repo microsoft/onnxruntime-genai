@@ -25,8 +25,6 @@ from common import (
 
 
 def main(args):
-    if args.user_prompt is None:
-        args.user_prompt = get_default_user_prompt(args.model_path, "What color is the sky?")
     if args.debug:
         set_logger()
     register_ep(args.execution_provider, args.ep_path, args.use_winml)
@@ -37,6 +35,8 @@ def main(args):
     # Create model
     search_options = get_search_options(args)
     config = get_config(args.model_path, args.execution_provider, args.ep_path, search_options=search_options)
+    if args.user_prompt is None:
+        args.user_prompt = get_default_user_prompt(args.model_path, "What color is the sky?")
     model = og.Model(config)
     if args.verbose:
         print("Model loaded")
