@@ -1217,6 +1217,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   struct HostRows {
     std::span<const int32_t> tokens, parents, depths;  // verify_rows_ entries each
     int active_rows{};                                 // for the active-row control word; 0: all rows count
+    const Qwen4TreeRows* device{};                     // if set, the rows are there and the fields above are not used
   };
   // At the start of decoding: reads the context of the prompt.
   void ReadHostContext();
@@ -1250,20 +1251,29 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // node), compacts the accepted rows into a prefix (captures, QSA KV rows, drafter features), re-pools the QSA index
   // blocks the path closed and replays the path's transitions from the pre-step bank.
   uint8_t* TreeLinearParents(int64_t rows);
+  int TreeDraftBudget() const;
   void DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor);
   void SetTreeRows(int32_t anchor, std::span<const int32_t> tokens, std::span<const int32_t> parents,
                    std::span<const int32_t> depths);
   // Drafts the tree below the pending token from its committed features and verifies it.
   void EnqueueNextTreeStep(const uint8_t* features, size_t rows, size_t position);
-  void EnqueueTreeStep();
-  // Prepares the rows and the control words of a tree step; active_rows is 0 when all of them count.
-  void PrepTreeRows(int active_rows);
+  // Verifies the tree of SetTreeRows or, with device_rows, the one that DraftTreeAhead built.
+  void EnqueueTreeStep(bool device_rows = false);
+  // Prepares the rows and the control words of a tree step; active_rows is 0 when all of them count. False when the
+  // host had to help, because the PLE table is staged.
+  bool PrepTreeRows(int active_rows);
   // Queues the state words, the context and the parents of a tree step whose n-gram rows the host gathers.
   void QueueStagedTreeState(int active_rows, void* parents_out);
   Qwen4CycleRecord WaitTreeStep();
+  // Greedy steps: queues the walk of the step in flight, the drafter on the path that it accepts and the next tree, so
+  // the device does not wait for the host at either end of the drafter. The host repeats the walk on its copy of the
+  // tree.
+  void DraftTreeAhead();
+  void ReadDeviceTreeRows();
   // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
   int32_t HybridTreeNodeStep(const LogitsRow& logits, std::span<const int> children, int& child);
-  void CommitTreePath(int source_bank, size_t committed_length);
+  // with_features: the drafter still needs the features of the path.
+  void CommitTreePath(int source_bank, size_t committed_length, bool with_features);
   void BuildTreeCommitDescs();
   Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
   bool tree_mode_{false};
@@ -1274,6 +1284,13 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::vector<int32_t> tree_depths_;
   // Accepted rows of the step to commit, root first; empty when that step was linear (a guided turn).
   std::vector<int32_t> tree_path_;
+  bool tree_path_complete_{false};  // the walk ended where the target leaves the tree, not at a stop or the budget
+  // The last tree that DraftTreeAhead built (Qwen4TreeRows) and its root, the pending token (int64). The host reads its
+  // copy of a tree while the device may write the next one: a copy for even and one for odd sequence numbers.
+  PlaneBuffer device_tree_rows_, device_tree_pending_;
+  PlaneHostBuffer device_tree_copies_;
+  int64_t device_tree_sequence_{0};
+  int64_t device_tree_inflight_{0};           // the tree that the step in flight verifies; 0: one of SetTreeRows
   size_t tree_token_budget_{kMaxVerifyRows};  // SetTokenBudget: tokens the next walk may produce
   // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
   // the sampled one), indexed by row - 1; empty when the tree is deterministic.
@@ -1324,7 +1341,29 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
                                   std::deque<PlaneBuffer>& fallback_owned);
   void Warmup();
   void Draft(const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
-  void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
+  // `ahead`: the cycle in flight decides how many of the rows are committed and the anchor (see DraftAhead).
+  void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose,
+                 bool ahead = false);
+  // Queues the drafter step of the next cycle behind the greedy DFlash2 cycle in flight, before its result is known, so
+  // that the device does not wait for the host in between. Advance() adopts the drafts; a caller that stops leaves them
+  // unused.
+  void DraftAhead();
+  // Whether the next draft can be queued behind the step in flight: a greedy turn of one slot with captured graphs.
+  bool CanDraftAhead() const;
+  // Describes the start of a drafter step behind the step in flight, which has `rows` rows of features.
+  Qwen4DraftStart PrepareDraftStart(int32_t* destination, std::span<const int32_t> templates, void* draft_features,
+                                    const void* features, size_t rows);
+  // Hands the queued work to the GPU. The sessions leave that to the engine (ep.cuda.defer_graph_submission), because
+  // on Windows a step of several submissions waits for the scheduler at most of them: queue all of it, then submit
+  // once.
+  void SubmitQueuedWork() noexcept {
+    if (plane_.submit) static_cast<void>(plane_.submit(stream_));  // an error shows up at the next checked call
+  }
+  // Submits when the scope ends: what a step has queued must not wait until the caller asks for its result.
+  struct SubmitScope {
+    Qwen4GraphEngine& engine;
+    ~SubmitScope() { engine.SubmitQueuedWork(); }
+  };
   // Drafts, one slot after the other, the slots whose previous cycle left aux rows behind (EnqueueBatchDecode).
   void DraftDeferredSlots(std::span<const size_t> active_slots);
 
@@ -1555,6 +1594,10 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   PlaneHostBuffer stage_;        // pinned staging words for control-block reads/writes
   int64_t* result_host_{};
   int64_t* stage_host_{};
+  static constexpr size_t kDraftInputBuffers = 4;  // more than the drafter steps that can be in flight
+  PlaneHostBuffer draft_inputs_;                   // pinned: the input templates of DraftAhead, used in turn
+  size_t draft_input_index_{};
+  bool drafted_ahead_{};
   std::unique_ptr<Qwen4PleTable> ple_;
   std::vector<int64_t> pending_prefill_ple_tokens_;
   int64_t pending_prefill_ple_ctx0_{0};

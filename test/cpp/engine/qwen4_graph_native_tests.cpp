@@ -118,6 +118,10 @@ struct Qwen4GraphEngineTestPeer {
     engine.active_rows_margin_ = 0;
     engine.active_verify_rows_ = engine.verify_rows_;
   }
+
+  static bool DraftQueued(const Qwen4GraphEngine& engine) { return engine.drafted_ahead_; }
+  // Without this function of the plane library, no draft is queued.
+  static auto& SelectDraftInputs(Qwen4GraphEngine& engine) { return engine.plane_.select_draft_inputs; }
 };
 
 }  // namespace Generators
@@ -1055,6 +1059,99 @@ TEST_F(Qwen4GraphNativeTest, ForcedRejectVerifiesOnlyTheRootOfATree) {
     EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
     request->Close();
   }
+}
+
+// A draft that is queued behind a verify step gets its inputs on the device, before the host knows how many rows the step
+// commits. It has to be the draft that the host would start afterwards: after rejected rows, and in the turn that follows one
+// that ended while a draft was queued.
+TEST_F(Qwen4GraphNativeTest, ADraftQueuedBehindTheVerifyStepIsTheOneThatFollowsIt) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_DFLASH2_MODEL");
+  if (!package) GTEST_SKIP() << "Set ORT_QWEN4_TEST_DFLASH2_MODEL to a Qwen4 DFlash2 package that fits on the GPU";
+  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  const ScopedEnvironmentVariable trace{"ORT_GENAI_TRACE_SPECULATIVE", std::nullopt};
+  auto config = CreateConfig(GetOrtEnv(), package);
+  OverlayConfig(*config, R"({
+    "model": {
+      "decoder": {"session_options": {"session.moe.offload.mode": "disabled"}},
+      "qwen4_graph": {
+        "max_batch_size": 1,
+        "verify_active_rows_margin": 0,
+        "prefill": {"enabled": true, "chunk": 128, "warmup_lengths": [128]}
+      }
+    },
+    "engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": false}}
+  })");
+  const auto model = CreateModel(GetOrtEnv(), std::move(config));
+  using Peer = Qwen4GraphEngineTestPeer;
+  auto& device = *dynamic_cast<Qwen4GraphModel&>(*model).engine_;
+  auto& select_draft_inputs = Peer::SelectDraftInputs(device);
+  if (!select_draft_inputs) GTEST_SKIP() << "The plane library cannot select the inputs of a draft";
+
+  const auto engine = std::make_shared<Engine>(model);
+  const auto tokenizer = model->CreateTokenizer();
+  const auto options = [](size_t limit, std::vector<std::string> stop_strings) {
+    TurnOptions result;
+    result.max_generated_tokens = limit;
+    result.do_sample = false;
+    result.stop_strings = std::move(stop_strings);
+    return result;
+  };
+  const std::vector<std::pair<std::string, TurnOptions>> first_turns{
+      {"Write a short story about a lighthouse keeper who finds a message in a bottle.", options(200, {"."})},
+      {"def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n", options(200, {"return"})},
+      {"Count upwards from 1, each on a new line. Start now: 1\n2\n3\n", options(37, {})},
+  };
+  struct Result {
+    std::vector<std::vector<int32_t>> tokens;
+    std::vector<size_t> drafts;  // rounds, proposed and accepted drafts after every turn
+    size_t queued{};
+    size_t turns_ended_with_a_queued_draft{};
+  };
+  const auto run = [&] {
+    Result result;
+    const auto before = engine->GetSpeculativeStats();
+    for (const auto& [prompt, first_turn] : first_turns) {
+      std::shared_ptr<Request> request;
+      for (int turn = 0; turn < 2; ++turn) {
+        if (turn == 0) {
+          request = CreateRequestWithPrompt(engine, tokenizer->Encode(prompt.c_str()), first_turn);
+        } else {
+          request->BeginTurn(tokenizer->Encode("\nPlease continue."), options(64, {}));
+        }
+        auto& tokens = result.tokens.emplace_back();
+        std::array<EngineEvent, 16> events;
+        while (engine->HasPendingRequests()) {
+          const size_t count = engine->Run(events);
+          for (size_t i = 0; i < count; ++i) {
+            EXPECT_EQ(events[i].error_code, EngineErrorCode::None);
+            if (events[i].flags & EngineEventFlagToken) tokens.push_back(events[i].token);
+          }
+          if (Peer::DraftQueued(device)) {
+            ++result.queued;
+            if (!engine->HasPendingRequests()) ++result.turns_ended_with_a_queued_draft;
+          }
+        }
+        const auto stats = engine->GetSpeculativeStats();
+        for (const auto count : {&SpeculativeStats::rounds, &SpeculativeStats::draft_tokens_proposed,
+                                 &SpeculativeStats::draft_tokens_accepted}) {
+          result.drafts.push_back(static_cast<size_t>(stats.*count - before.*count));
+        }
+      }
+      request->Close();
+    }
+    return result;
+  };
+
+  const auto queued = run();
+  EXPECT_GT(queued.queued, 20u);
+  EXPECT_GT(queued.turns_ended_with_a_queued_draft, 0u);
+  EXPECT_LT(queued.drafts.back(), queued.drafts.at(queued.drafts.size() - 2));  // some drafts were rejected
+  const auto select = std::exchange(select_draft_inputs, nullptr);
+  const auto expected = run();
+  select_draft_inputs = select;
+  EXPECT_EQ(expected.queued, 0u);
+  EXPECT_EQ(queued.tokens, expected.tokens);
+  EXPECT_EQ(queued.drafts, expected.drafts);
 }
 
 // The device selector only trims the verify window: the target still verifies every committed token, so greedy output

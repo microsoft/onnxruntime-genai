@@ -159,6 +159,10 @@ struct Qwen4Plane {
   void (*release_ple_workspace)(void){};
   Qwen4PlaneDflashSelectFn dflash_select{};
   Qwen4PlaneDflashSelectReqFn dflash_select_req{};
+  Qwen4PlaneSelectDraftInputsFn select_draft_inputs{};
+  Qwen4PlaneStartDraftFn start_draft{};
+  Qwen4PlaneStoreInt32Fn store_int32{};
+  Qwen4PlaneSubmitFn submit{};
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
   Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};
   Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};
@@ -166,6 +170,9 @@ struct Qwen4Plane {
   Qwen4PlanePrepTreeFn prep_tree{};
   Qwen4PlanePublishTreeFn publish_tree{};
   Qwen4PlaneTopLogitsFn top_logits{};
+  Qwen4PlaneWalkTreeFn walk_tree{};
+  Qwen4PlaneBuildTreeFn build_tree{};
+  Qwen4PlanePrepTreeRowsFn prep_tree_rows{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};
   Qwen4PlaneGetDeviceInfoFn get_device_info{};

@@ -19,6 +19,8 @@
  *  k_or_status    : accumulate validation status words (deferred check during prefill).
  *  k_prep_tree    : k_prep for all rows of a speculative tree, whose tokens are kernel arguments.
  *  k_publish_tree : k_or_status after the target graph of a tree, and the rows' next tokens for the host.
+ *  k_start_draft, k_walk_tree : the inputs of the drafter for the rows that the verify step before it accepts.
+ *  k_build_tree   : the speculative tree of a greedy step from the scores of the drafter.
  */
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -1440,8 +1442,21 @@ __global__ void k_ple_rows_staged(int n_heads, int head_dim, float scale, int fo
   }
 }
 
+// The parameters in shared memory, valid behind the next __syncthreads(). A block of 1024 threads reads them in one
+// round trip, while following them in global memory takes a chain of dependent ones, with a binary search over the
+// shards.
+__device__ __forceinline__ const PleParams* stage_ple_params(const PleParams* params) {
+  __shared__ PleParams s_params;
+  constexpr unsigned kWords = sizeof(PleParams) / sizeof(i64);
+  static_assert(sizeof(PleParams) % sizeof(i64) == 0 && kWords <= 1024, "one word per thread");
+  if (threadIdx.x < kWords) {
+    reinterpret_cast<i64*>(&s_params)[threadIdx.x] = reinterpret_cast<const i64*>(params)[threadIdx.x];
+  }
+  return &s_params;
+}
+
 // Writes the PLE row of token `tok` after the tokens c0 and c1: the table entries its n-grams hash to, as bfloat16. All
-// threads of a block of 1024 call it.
+// threads of a block of 1024 call it, with the staged parameters.
 __device__ __forceinline__ void write_ple_row(const PleParams* P, i64 tok, i64 c0, i64 c1, __nv_bfloat16* out) {
   __shared__ i64 s_row[32];
   __shared__ const unsigned char* s_src[32];
@@ -1474,13 +1489,35 @@ __device__ __forceinline__ void write_ple_row(const PleParams* P, i64 tok, i64 c
   const float scale = P->scale;
   const int format = ple_format(P->pad_);
   if (ple_format_is_gguf(format)) {
+    // The rows come over PCIe: every thread requests one word of them, and the values are decoded from shared memory.
     const int rb = ple_head_row_bytes(hd, format);
+    constexpr int kMaxWords = 3 * 1024 / 32 * 34 / static_cast<int>(sizeof(i64));  // of Q8_0, the widest format
+    __shared__ i64 s_rows[kMaxWords];
+    const bool staged = rb % sizeof(i64) == 0 && P->n_heads * rb <= static_cast<int>(sizeof(s_rows));
+    if (staged && tid * static_cast<int>(sizeof(i64)) < P->n_heads * rb) {
+      const int byte = tid * static_cast<int>(sizeof(i64));
+      const int h = byte / rb;
+      const unsigned char* word = s_src[h] + s_row[h] * rb + (byte - h * rb);
+      if (reinterpret_cast<uintptr_t>(word) % sizeof(i64) == 0) {
+        s_rows[tid] = *reinterpret_cast<const i64*>(word);
+      } else {
+        unsigned char bytes[sizeof(i64)];
+#pragma unroll
+        for (int i = 0; i < static_cast<int>(sizeof(i64)); ++i) bytes[i] = word[i];
+        unsigned char* const staged_word = reinterpret_cast<unsigned char*>(s_rows + tid);
+#pragma unroll
+        for (int i = 0; i < static_cast<int>(sizeof(i64)); ++i) staged_word[i] = bytes[i];
+      }
+    }
+    __syncthreads();
 #pragma unroll
     for (int u = 0; u < 3; ++u) {
       const int j = tid + u * blockDim.x;
       if (j < total) {
         const int h = j / hd, c = j - h * hd;
-        out[j] = decode_ple_gguf_elem(s_src[h] + s_row[h] * rb, c, format);
+        const unsigned char* head = staged ? reinterpret_cast<const unsigned char*>(s_rows) + h * rb
+                                           : s_src[h] + s_row[h] * rb;
+        out[j] = decode_ple_gguf_elem(head, c, format);
       }
     }
     return;
@@ -1514,11 +1551,12 @@ __device__ __forceinline__ void write_ple_row(const PleParams* P, i64 tok, i64 c
   }
 }
 
-__global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_ptr, int pos_add, const i64* ctx_in,
+__global__ void k_prep(const PleParams* params, const i64* tok_ptr, const i64* pos_ptr, int pos_add, const i64* ctx_in,
                        i64* ctx_out, i64* input_ids, i64* position_ids, int* committed, i64* past_pos,
                        __nv_bfloat16* ple_out, i64* state) {
   __shared__ i64 s_tok, s_pos, s_c0, s_c1;
   const int tid = threadIdx.x;
+  const PleParams* P = stage_ple_params(params);
   if (tid == 0) {
     s_tok = tok_ptr[0];
     s_pos = pos_ptr[0] + pos_add;
@@ -1547,8 +1585,8 @@ __global__ void k_prep(const PleParams* P, const i64* tok_ptr, const i64* pos_pt
 // idle inputs there, while prep (one slot, any control words the caller hands over) never reads that word. The contexts of
 // slot b are written at ctx_a + b * QWEN4_PLANE_CTX_WORDS_PER_SLOT, not at b * 2 * rows: the buffer is laid out for the
 // largest row count, which is the stride its readers use.
-__global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* P, const i64* ctx_in, i64* ctx_a, i64* input_ids,
-                                                    i64* position_ids, int* committed, i64* past_pos,
+__global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* params, const i64* ctx_in, i64* ctx_a,
+                                                    i64* input_ids, i64* position_ids, int* committed, i64* past_pos,
                                                     __nv_bfloat16* ple_out, i64* state, int honor_mute) {
   __shared__ i64 s_tok, s_pos, s_c0, s_c1, s_muted;
   const int row = blockIdx.x;
@@ -1561,18 +1599,15 @@ __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* P, const i6
   i64* input_ids_b = input_ids + (size_t)b * rows;
   i64* position_ids_b = position_ids + (size_t)b * rows;
   int* committed_b = committed != nullptr ? committed + b : nullptr;  // null: the caller keeps no committed length
-  i64* past_pos_b = past_pos + (size_t)b * P->capacity;
-  const int hd = P->head_dim;
-  const int total = P->n_heads * hd;
-  __nv_bfloat16* row_ple = ple_out + ((size_t)b * rows + row) * total;
+  const PleParams* P = stage_ple_params(params);
 
   if (tid == 0) {
     s_muted = honor_mute != 0 ? state_b[3] : 0;
     if (s_muted != 0) {
       s_tok = 0;
       s_pos = row;
-      s_c1 = P->eos;
-      s_c0 = P->eos;
+      s_c1 = params->eos;
+      s_c0 = params->eos;
     } else {
       constexpr int kSlots[8] = {0, 2, 8, 9, 10, 11, 12, 13};
       s_tok = state_b[kSlots[row]];
@@ -1582,6 +1617,9 @@ __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* P, const i6
     }
   }
   __syncthreads();
+  i64* past_pos_b = past_pos + (size_t)b * P->capacity;
+  const int total = P->n_heads * P->head_dim;
+  __nv_bfloat16* row_ple = ple_out + ((size_t)b * rows + row) * total;
   if (s_muted != 0) {
     if (tid == 0) {
       input_ids_b[row] = 0;
@@ -1613,18 +1651,28 @@ __global__ void __launch_bounds__(1024) k_prep_fold(const PleParams* P, const i6
   }
 }
 
+constexpr int kTreeRowsWords = sizeof(Qwen4TreeRows) / sizeof(int32_t);
+
 // One block per row of a tree. A row follows the context its parent produced: the last token before the parent and the
-// parent's token.
-__global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* P, Qwen4TreeStep step, Qwen4TreeStepBuffers out) {
+// parent's token. The tree is that of `step` or, when it is not null, of `device_rows`.
+__global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* params, Qwen4TreeStep step,
+                                                    const Qwen4TreeRows* device_rows, Qwen4TreeStepBuffers out) {
+  __shared__ Qwen4TreeRows s_rows;
+  const PleParams* P = stage_ple_params(params);
+  if (device_rows != nullptr && threadIdx.x < kTreeRowsWords)
+    reinterpret_cast<int32_t*>(&s_rows)[threadIdx.x] = reinterpret_cast<const int32_t*>(device_rows)[threadIdx.x];
+  __syncthreads();
+  const auto token_of = [&](int r) { return device_rows != nullptr ? s_rows.tokens[r] : step.tokens[r]; };
+  const auto parent_of = [&](int r) { return device_rows != nullptr ? s_rows.parents[r] : step.parents[r]; };
   const int row = blockIdx.x;
-  const int parent = step.parents[row];
-  const i64 tok = step.tokens[row];
-  const i64 pos = step.length + step.depths[row];
+  const int parent = parent_of(row);
+  const i64 tok = token_of(row);
+  const i64 pos = step.length + (device_rows != nullptr ? s_rows.depths[row] : step.depths[row]);
   i64 c0 = step.context[0], c1 = step.context[1];
   if (parent >= 0) {
-    const int grandparent = step.parents[parent];
-    c0 = grandparent >= 0 ? step.tokens[grandparent] : c1;
-    c1 = step.tokens[parent];
+    const int grandparent = parent_of(parent);
+    c0 = grandparent >= 0 ? token_of(grandparent) : c1;
+    c1 = token_of(parent);
   }
   if (threadIdx.x == 0) {
     out.input_ids[row] = tok;
@@ -1643,7 +1691,7 @@ __global__ void __launch_bounds__(1024) k_prep_tree(const PleParams* P, Qwen4Tre
       out.state[0] = tok;
       out.state[1] = pos;
       out.state[3] = 1;
-      out.state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = step.active_rows;
+      out.state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = device_rows != nullptr ? s_rows.active_rows : step.active_rows;
       if (out.pending_updates != nullptr) out.pending_updates[0] = step.pending_updates;
     }
   }
@@ -1790,17 +1838,24 @@ __global__ void k_or_status(const int* st, int nst, i64* state) {
 
 __global__ void k_publish_tree(const int* status, int status_count, i64* state, const i64* next_tokens, int rows,
                                volatile i64* result, i64 sequence) {
-  if (threadIdx.x != 0) return;
-  i64 bits = 0;
-  for (int k = 0; k < status_count; ++k) bits |= (i64)status[k];
-  const i64 errors = state[5] | (bits != 0 ? 2 : 0);
-  state[3] = 0;
-  state[5] = errors;
-  state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
-  result[1] = errors;
-  for (int r = 0; r < rows; ++r) result[2 + r] = next_tokens[r];
+  // Every thread reads its words at once: one thread after the other would wait for memory once per word.
+  const int tid = threadIdx.x;
+  int bits = 0;
+  for (int k = tid; k < status_count; k += blockDim.x) bits |= status[k];
+  const i64 token = tid < rows ? next_tokens[tid] : 0;
+  const i64 previous = tid == 0 ? state[5] : 0;
+  const bool failed = __syncthreads_or(bits) != 0;
+  if (tid < rows) result[2 + tid] = token;
+  if (tid == 0) {
+    const i64 errors = previous | (failed ? 2 : 0);
+    state[3] = 0;
+    state[5] = errors;
+    state[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+    result[1] = errors;
+  }
   __threadfence_system();
-  result[0] = sequence;
+  __syncthreads();
+  if (tid == 0) result[0] = sequence;
 }
 
 /* ---- the largest logits of a row (qwen4_plane_top_logits) ----
@@ -2976,6 +3031,19 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
 static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_staged), Qwen4PlanePrepTreeStagedFn>::value,
               "qwen4_plane_prep_tree_staged must match Qwen4PlanePrepTreeStagedFn");
 
+static int LaunchPrepTree(void* s, const void* P, const Qwen4TreeStep& step, const Qwen4TreeRows* device_rows,
+                          const Qwen4TreeStepBuffers& buffers) {
+  cudaStream_t stream = (cudaStream_t)s;
+  size_t staged_ple_total = 0;
+  size_t staged_capacity = 0;
+  const cudaError_t resolved = resolve_staged_ple_geometry(P, stream, &staged_ple_total, &staged_capacity);
+  if (resolved != cudaSuccess) return (int)resolved;
+  if (staged_ple_total != 0) return (int)cudaErrorNotSupported;
+  BeginLaunch();
+  k_prep_tree<<<step.rows, 1024, 0, stream>>>((const PleParams*)P, step, device_rows, buffers);
+  return LaunchStatus();
+}
+
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree(void* s, const void* P, const Qwen4TreeStep* step,
                                                         const Qwen4TreeStepBuffers* buffers) {
   if (step == nullptr || buffers == nullptr || step->rows <= 0 || step->rows > QWEN4_PLANE_MAX_TREE_ROWS ||
@@ -2987,18 +3055,22 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree(void* s, const void* P, 
     if (parent < 0 || parent >= r || step->depths[r] != step->depths[parent] + 1)
       return static_cast<int>(cudaErrorInvalidValue);
   }
-  cudaStream_t stream = (cudaStream_t)s;
-  size_t staged_ple_total = 0;
-  size_t staged_capacity = 0;
-  const cudaError_t resolved = resolve_staged_ple_geometry(P, stream, &staged_ple_total, &staged_capacity);
-  if (resolved != cudaSuccess) return (int)resolved;
-  if (staged_ple_total != 0) return (int)cudaErrorNotSupported;
-  BeginLaunch();
-  k_prep_tree<<<step->rows, 1024, 0, stream>>>((const PleParams*)P, *step, *buffers);
-  return LaunchStatus();
+  return LaunchPrepTree(s, P, *step, nullptr, *buffers);
 }
 static_assert(std::is_same<decltype(&qwen4_plane_prep_tree), Qwen4PlanePrepTreeFn>::value,
               "qwen4_plane_prep_tree must match Qwen4PlanePrepTreeFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_rows(void* s, const void* P, const Qwen4TreeStep* step,
+                                                             const Qwen4TreeRows* device_rows,
+                                                             const Qwen4TreeStepBuffers* buffers) {
+  if (step == nullptr || device_rows == nullptr || buffers == nullptr || step->rows <= 0 ||
+      step->rows > QWEN4_PLANE_MAX_TREE_ROWS) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  return LaunchPrepTree(s, P, *step, device_rows, *buffers);
+}
+static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_rows), Qwen4PlanePrepTreeRowsFn>::value,
+              "qwen4_plane_prep_tree_rows must match Qwen4PlanePrepTreeRowsFn");
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_publish_tree(void* s, const void* status, int status_count, void* state,
                                                            const void* next_tokens, int rows, void* result,
@@ -3010,14 +3082,7 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_publish_tree(void* s, const void* 
   BeginLaunch();
   k_publish_tree<<<1, 32, 0, (cudaStream_t)s>>>((const int*)status, status_count, (i64*)state, (const i64*)next_tokens,
                                                 rows, (i64*)result, sequence);
-  const int launched = LaunchStatus();
-  if (launched != 0) return launched;
-  // The caller polls the result without another CUDA call, but a Windows driver may hold launches back until one. A
-  // query submits them.
-  const cudaError_t query = cudaStreamQuery((cudaStream_t)s);
-  if (query != cudaErrorNotReady) return static_cast<int>(query);
-  static_cast<void>(cudaGetLastError());
-  return 0;
+  return LaunchStatus();
 }
 static_assert(std::is_same<decltype(&qwen4_plane_publish_tree), Qwen4PlanePublishTreeFn>::value,
               "qwen4_plane_publish_tree must match Qwen4PlanePublishTreeFn");
@@ -4080,55 +4145,65 @@ __device__ __forceinline__ float DflashCalibratedAccSmooth(float p) {
   return 0.995f;
 }
 
-__global__ void DflashSelect(const int32_t* candidates, const float* scores, i64* control,
-                             int drafts, int top_k, i64 packed_req) {
+// Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 param_milli (per-row verify cost or curve scale in
+// thousandths), bits 28..30 rule mode (0 = raw_rate, 1 = cal_rate, 2 = cal_curve).
+struct DflashSelectRequest {
+  bool adaptive;  // choose the rows to verify
+  int rule_mode;
+  int param_milli;
+  int floor_rows;
+  int cap_rows;
+
+  __device__ __forceinline__ DflashSelectRequest(i64 packed_req, const i64* control) {
+    const i64 raw_req = packed_req == 0 ? control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] : packed_req;
+    adaptive = raw_req < 0;
+    const uint64_t packed = adaptive ? static_cast<uint64_t>(-raw_req) : 0ull;
+    rule_mode = static_cast<int>((packed >> 28) & 0x7u);
+    param_milli = static_cast<int>((packed >> 16) & 0xFFFu);
+    floor_rows = static_cast<int>((packed >> 8) & 0xFFu);
+    cap_rows = static_cast<int>(packed & 0xFFu);
+  }
+};
+
+// The best successor of a candidate and its probability among the successors.
+struct DflashSuccessor {
+  int best;
+  float probability;
+};
+
+// The raw-rate rule estimates the probability mass beyond top_k with the lowest ranked score.
+__device__ __forceinline__ float DflashProbability(int rule_mode, float sum_exp, float lowest_exp) {
+  if (rule_mode != 1 && rule_mode != 2) sum_exp += 5.0f * lowest_exp;
+  return (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+}
+
+// Follows the chain of best successors, writes its tokens and the number of rows that are worth verifying.
+// successor(step, previous) and token(step, index) read the lattice.
+template <typename Successor, typename Token>
+__device__ void DflashSelectChain(i64* control, int drafts, i64 packed_req, const DflashSelectRequest& request,
+                                  const Successor& successor, const Token& token) {
   const int slots[] = {2, 8, 9, 10, 11, 12, 13};
   // Measured relative verify-step latency T(t)/T(2) on resident full-GPU Qwen4-35B-A3B (concave MoE scaling).
   constexpr float kCurveDelta[7] = {0.000f, 0.041f, 0.081f, 0.122f, 0.154f, 0.183f, 0.201f};
-  const i64 raw_req = (packed_req < 0)
-                          ? packed_req
-                          : (packed_req == 0 ? control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] : static_cast<i64>(0));
-  // Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 param_milli (per-row verify cost or curve scale
-  // in thousandths), bits 28..30 rule mode (0 = raw_rate, 1 = cal_rate, 2 = cal_curve).
-  const uint64_t upacked = raw_req < 0 ? static_cast<uint64_t>(-raw_req) : 0ull;
-  const int param_milli = static_cast<int>((upacked >> 16) & 0xFFFu);
-  const int rule_mode = static_cast<int>((upacked >> 28) & 0x7u);
-  const float row_cost = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 0.065f;
-  const float curve_scale = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 1.0f;
+  const int rule_mode = request.rule_mode;
+  const float row_cost = request.param_milli > 0 ? 0.001f * static_cast<float>(request.param_milli) : 0.065f;
+  const float curve_scale = request.param_milli > 0 ? 0.001f * static_cast<float>(request.param_milli) : 1.0f;
   const int max_t = drafts + 1;
-  int floor_t = static_cast<int>((upacked >> 8) & 0xFFu);
-  int cap_t = static_cast<int>(upacked & 0xFFu);
+  int floor_t = request.floor_rows;
+  int cap_t = request.cap_rows;
   if (floor_t < 2) floor_t = 2;
   if (floor_t > max_t) floor_t = max_t;
   if (cap_t < floor_t) cap_t = floor_t;
   if (cap_t > max_t) cap_t = max_t;
   int previous = 0;
-  const size_t width = static_cast<size_t>(top_k);
   float joint = 1.0f;
   float expected = 1.0f;
   float best_rate = (rule_mode == 2) ? 0.0f : 1.0f;
   int score_best_t = (rule_mode == 2) ? floor_t : 2;
   for (int step = 0; step < drafts; ++step) {
-    // The flattened lattice holds drafts * top_k * top_k scores, which exceeds the int range for a large top_k.
-    const float* row = scores + (static_cast<size_t>(step) * width + static_cast<size_t>(previous)) * width;
-    int best = 0;
-    for (int index = 1; index < top_k; ++index) {
-      if (row[best] < row[index]) best = index;
-    }
-    if (raw_req < 0) {
-      const float max_l = row[best];
-      float min_l = max_l;
-      float sum_exp = 0.0f;
-      for (int index = 0; index < top_k; ++index) {
-        const float lv = row[index];
-        if (lv < min_l) min_l = lv;
-        sum_exp += expf(lv - max_l);
-      }
-      if (rule_mode != 1 && rule_mode != 2) {
-        // The raw-rate rule estimates probability mass beyond top_k using the lowest ranked logit.
-        sum_exp += 5.0f * expf(min_l - max_l);
-      }
-      const float p = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+    const DflashSuccessor next = successor(step, previous);
+    if (request.adaptive) {
+      const float p = next.probability;
       const float p_step = rule_mode == 2   ? DflashCalibratedAccSmooth(p)
                            : rule_mode == 1 ? DflashCalibratedAcc(p)
                                             : p;
@@ -4150,10 +4225,10 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
         }
       }
     }
-    control[slots[step]] = candidates[static_cast<size_t>(step) * width + static_cast<size_t>(best)];
-    previous = best;
+    control[slots[step]] = token(step, next.best);
+    previous = next.best;
   }
-  if (raw_req < 0) {
+  if (request.adaptive) {
     int chosen = floor_t;
     if (floor_t < cap_t) {
       chosen = score_best_t;
@@ -4166,19 +4241,221 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
   }
 }
 
+// Any top_k, one score after the other.
+__global__ void DflashSelect(const int32_t* candidates, const float* scores, i64* control,
+                             int drafts, int top_k, i64 packed_req) {
+  const DflashSelectRequest request(packed_req, control);
+  const size_t width = static_cast<size_t>(top_k);
+  const auto successor = [&](int step, int previous) {
+    // The flattened lattice holds drafts * top_k * top_k scores, which exceeds the int range for a large top_k.
+    const float* row = scores + (static_cast<size_t>(step) * width + static_cast<size_t>(previous)) * width;
+    DflashSuccessor next{0, 1.0f};
+    for (int index = 1; index < top_k; ++index) {
+      if (row[next.best] < row[index]) next.best = index;
+    }
+    if (request.adaptive) {
+      const float max_l = row[next.best];
+      float min_l = max_l;
+      float sum_exp = 0.0f;
+      for (int index = 0; index < top_k; ++index) {
+        const float lv = row[index];
+        if (lv < min_l) min_l = lv;
+        sum_exp += expf(lv - max_l);
+      }
+      next.probability = DflashProbability(request.rule_mode, sum_exp, expf(min_l - max_l));
+    }
+    return next;
+  };
+  DflashSelectChain(control, drafts, packed_req, request, successor, [&](int step, int index) {
+    return candidates[static_cast<size_t>(step) * width + static_cast<size_t>(index)];
+  });
+}
+
+constexpr int kDflashSelectMaxDrafts = 7;
+constexpr int kDflashSelectMaxTopK = 32;
+constexpr int kDflashSelectMaxRows = kDflashSelectMaxDrafts * kDflashSelectMaxTopK;
+constexpr int kDflashSelectThreads = 1024;
+
+// top_k <= 32: the same selection with a single round trip to memory. A warp per row of scores (one draft after one of
+// its predecessors) finds the best successor, whatever the chain is going to be, and then one thread follows the chain.
+__global__ void __launch_bounds__(kDflashSelectThreads) DflashSelectAllRows(
+    const int32_t* candidates, const float* scores, i64* control, int drafts, int top_k, i64 packed_req) {
+  __shared__ int32_t shared_candidate[kDflashSelectMaxRows];
+  __shared__ DflashSuccessor shared_successor[kDflashSelectMaxRows];
+  constexpr int kWarps = kDflashSelectThreads / 32;
+  constexpr int kRowsPerWarp = (kDflashSelectMaxRows + kWarps - 1) / kWarps;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int rows = drafts * top_k;
+  const bool has_score = lane < top_k;
+  float score[kRowsPerWarp];
+#pragma unroll
+  for (int i = 0; i < kRowsPerWarp; ++i) {
+    const int row = warp + i * kWarps;
+    score[i] = has_score && row < rows ? scores[row * top_k + lane] : -INFINITY;
+  }
+  const DflashSelectRequest request(packed_req, control);
+  if (tid < rows) shared_candidate[tid] = candidates[tid];
+#pragma unroll
+  for (int i = 0; i < kRowsPerWarp; ++i) {
+    const int row = warp + i * kWarps;
+    if (row < rows) {
+      float top = score[i];
+      int best = lane;  // the lowest index among equal scores
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float other_top = __shfl_xor_sync(0xffffffffu, top, off);
+        const int other_best = __shfl_xor_sync(0xffffffffu, best, off);
+        if (other_top > top || (other_top == top && other_best < best)) {
+          top = other_top;
+          best = other_best;
+        }
+      }
+      float lowest = has_score ? score[i] : INFINITY;
+      float sum_exp = has_score ? expf(score[i] - top) : 0.0f;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        lowest = fminf(lowest, __shfl_xor_sync(0xffffffffu, lowest, off));
+        sum_exp += __shfl_xor_sync(0xffffffffu, sum_exp, off);
+      }
+      if (lane == 0) {
+        shared_successor[row] = {best, DflashProbability(request.rule_mode, sum_exp, expf(lowest - top))};
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    DflashSelectChain(
+        control, drafts, packed_req, request,
+        [&](int step, int previous) { return shared_successor[step * top_k + previous]; },
+        [&](int step, int index) { return shared_candidate[step * top_k + index]; });
+  }
+}
+
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_dflash_select_req(
     void* stream, const void* candidates, const void* scores,
     void* control, int drafts, int top_k, int64_t packed_req) {
   if (!candidates || !scores || !control || drafts < 1 || drafts > 7 || top_k < 1)
     return static_cast<int>(cudaErrorInvalidValue);
   BeginLaunch();
-  DflashSelect<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
-      static_cast<const int32_t*>(candidates), static_cast<const float*>(scores),
-      static_cast<i64*>(control), drafts, top_k, static_cast<i64>(packed_req));
+  const auto s = static_cast<cudaStream_t>(stream);
+  const auto* ids = static_cast<const int32_t*>(candidates);
+  const auto* lattice = static_cast<const float*>(scores);
+  auto* words = static_cast<i64*>(control);
+  if (top_k <= kDflashSelectMaxTopK) {
+    DflashSelectAllRows<<<1, kDflashSelectThreads, 0, s>>>(ids, lattice, words, drafts, top_k,
+                                                           static_cast<i64>(packed_req));
+  } else {
+    DflashSelect<<<1, 1, 0, s>>>(ids, lattice, words, drafts, top_k, static_cast<i64>(packed_req));
+  }
   return LaunchStatus();
 }
 static_assert(std::is_same<decltype(&qwen4_plane_dflash_select_req), Qwen4PlaneDflashSelectReqFn>::value,
               "qwen4_plane_dflash_select_req must match Qwen4PlaneDflashSelectReqFn");
+
+namespace {
+constexpr int kMaxDraftInputWords = 512;
+
+__global__ void k_select_draft_inputs(int32_t* destination, const int32_t* templates, int words, int count,
+                                      const i64* control) {
+  const int word = static_cast<int>(threadIdx.x);
+  if (word >= words) return;
+  const i64 rows = min(max(control[6] + 1, i64{1}), static_cast<i64>(count));
+  const uint32_t token[2] = {static_cast<uint32_t>(control[0]), static_cast<uint32_t>(control[0] >> 32)};
+  destination[word] = word < 2 ? static_cast<int32_t>(token[word]) : templates[(rows - 1) * words + word];
+}
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_select_draft_inputs(
+    void* stream, void* destination, const void* templates, int words, int count, const void* control) {
+  if (!destination || !templates || !control || words < 2 || words > kMaxDraftInputWords || count < 1)
+    return static_cast<int>(cudaErrorInvalidValue);
+  BeginLaunch();
+  k_select_draft_inputs<<<1, kMaxDraftInputWords, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<int32_t*>(destination), static_cast<const int32_t*>(templates), words, count,
+      static_cast<const i64*>(control));
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_select_draft_inputs), Qwen4PlaneSelectDraftInputsFn>::value,
+              "qwen4_plane_select_draft_inputs must match Qwen4PlaneSelectDraftInputsFn");
+
+namespace {
+// The inputs of a drafter step for r committed rows, written by a block of 1024 threads per row: block b copies the
+// features of the b-th of them, and block r - 1 the template for r rows. The templates can be host memory, so a block
+// reads the one it may have to copy before r is known.
+struct DraftStartBlock {
+  int32_t word;
+
+  __device__ __forceinline__ explicit DraftStartBlock(const Qwen4DraftStart& draft) {
+    const int thread = threadIdx.x;
+    word = thread < draft.words
+               ? static_cast<const int32_t*>(draft.templates)[static_cast<int>(blockIdx.x) * draft.words + thread]
+               : 0;
+  }
+
+  __device__ __forceinline__ void Finish(const Qwen4DraftStart& draft, int committed, int source_row, i64 token) const {
+    const int row = blockIdx.x;
+    const int thread = threadIdx.x;
+    if (row >= committed) return;
+    const size_t columns = draft.feature_bytes / sizeof(uint4);
+    const auto* source = static_cast<const uint4*>(draft.features) + source_row * columns;
+    auto* destination = static_cast<uint4*>(draft.draft_features) + row * columns;
+    for (size_t column = thread; column < columns; column += blockDim.x) destination[column] = source[column];
+    if (row == committed - 1 && thread < draft.words) {
+      static_cast<int32_t*>(draft.inputs)[thread] =
+          thread < 2 ? static_cast<int32_t>(static_cast<uint64_t>(token) >> (32 * thread)) : word;
+    }
+  }
+};
+
+__global__ void __launch_bounds__(1024) k_start_draft(Qwen4DraftStart draft, const i64* control) {
+  const DraftStartBlock block(draft);
+  const i64 token = control[0];
+  const int committed = static_cast<int>(min(max(control[6] + 1, i64{1}), static_cast<i64>(draft.rows)));
+  block.Finish(draft, committed, blockIdx.x, token);
+}
+
+bool IsValidDraftStart(const Qwen4DraftStart* draft) {
+  return draft && draft->features && draft->draft_features && draft->inputs && draft->templates && draft->words >= 2 &&
+         draft->words <= kMaxDraftInputWords && draft->rows >= 1 && draft->rows <= QWEN4_PLANE_MAX_PREP_ROWS &&
+         draft->feature_bytes > 0 && draft->feature_bytes % sizeof(uint4) == 0 &&
+         reinterpret_cast<uintptr_t>(draft->features) % sizeof(uint4) == 0 &&
+         reinterpret_cast<uintptr_t>(draft->draft_features) % sizeof(uint4) == 0;
+}
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_start_draft(void* stream, const Qwen4DraftStart* draft,
+                                                          const void* control) {
+  if (!IsValidDraftStart(draft) || !control) return static_cast<int>(cudaErrorInvalidValue);
+  BeginLaunch();
+  k_start_draft<<<draft->rows, 1024, 0, static_cast<cudaStream_t>(stream)>>>(*draft, static_cast<const i64*>(control));
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_start_draft), Qwen4PlaneStartDraftFn>::value,
+              "qwen4_plane_start_draft must match Qwen4PlaneStartDraftFn");
+
+namespace {
+__global__ void k_store_int32(int32_t* destination, int32_t value) { *destination = value; }
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_store_int32(void* stream, void* destination, int32_t value) {
+  if (!destination) return static_cast<int>(cudaErrorInvalidValue);
+  BeginLaunch();
+  k_store_int32<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<int32_t*>(destination), value);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_store_int32), Qwen4PlaneStoreInt32Fn>::value,
+              "qwen4_plane_store_int32 must match Qwen4PlaneStoreInt32Fn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_submit(void* stream) {
+  const cudaError_t query = cudaStreamQuery(static_cast<cudaStream_t>(stream));
+  if (query != cudaErrorNotReady) return static_cast<int>(query);
+  static_cast<void>(cudaGetLastError());
+  return 0;
+}
+static_assert(std::is_same<decltype(&qwen4_plane_submit), Qwen4PlaneSubmitFn>::value,
+              "qwen4_plane_submit must match Qwen4PlaneSubmitFn");
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_dflash_select(
     void* stream, const void* candidates, const void* scores,
@@ -4627,6 +4904,321 @@ __global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoo
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Greedy tree drafts without the host
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+// A block per row, as for k_start_draft; every block walks the tree.
+__global__ void __launch_bounds__(1024) k_walk_tree(Qwen4TreeRows rows, const Qwen4TreeRows* device_rows,
+                                                    const i64* next_tokens, Qwen4DraftStart draft, i64* pending) {
+  __shared__ Qwen4TreeRows s_rows;
+  __shared__ i64 s_next[QWEN4_PLANE_MAX_PREP_ROWS];
+  __shared__ int s_path[QWEN4_PLANE_MAX_PREP_ROWS];
+  __shared__ int s_committed;
+  __shared__ i64 s_token;
+  const DraftStartBlock block(draft);
+  const int tid = threadIdx.x;
+  if (tid < kTreeRowsWords) {
+    reinterpret_cast<int32_t*>(&s_rows)[tid] = device_rows != nullptr
+                                                   ? reinterpret_cast<const int32_t*>(device_rows)[tid]
+                                                   : reinterpret_cast<const int32_t*>(&rows)[tid];
+  }
+  if (tid < draft.rows) s_next[tid] = next_tokens[tid];
+  __syncthreads();
+  if (tid == 0) {
+    int row = 0, committed = 1;
+    s_path[0] = 0;
+    // The children of a row come after it.
+    for (int child = 1; child <= s_rows.nodes; ++child) {
+      if (s_rows.parents[child] == row && s_rows.tokens[child] == s_next[row]) {
+        row = child;
+        s_path[committed++] = child;
+      }
+    }
+    s_committed = committed;
+    s_token = s_next[row];
+    if (blockIdx.x == 0) pending[0] = s_token;
+  }
+  __syncthreads();
+  const int committed = s_committed;
+  block.Finish(draft, committed, blockIdx.x < static_cast<unsigned>(committed) ? s_path[blockIdx.x] : 0, s_token);
+}
+
+constexpr int kTreeMaxDepth = QWEN4_PLANE_MAX_TREE_DRAFTS;
+constexpr int kTreeMaxNodes = kTreeMaxDepth * kTreeMaxDepth;
+constexpr int kTreeMaxTopK = QWEN4_PLANE_MAX_TREE_TOP_K;
+constexpr int kBuildTreeThreads = kTreeMaxDepth * 32;  // a warp per node of the previous depth, a lane per successor
+static_assert(kTreeMaxTopK == 32 && kBuildTreeThreads >= kTreeRowsWords && kBuildTreeThreads >= kTreeMaxNodes,
+              "a lane per candidate, a thread per word and per node");
+
+struct TreeBuildState {
+  float edges[kTreeMaxDepth * kTreeMaxTopK * kTreeMaxTopK];
+  int32_t candidates[kTreeMaxDepth * kTreeMaxTopK];
+  uint32_t twins[kTreeMaxDepth * kTreeMaxTopK];  // the other candidates of the depth with the same token
+  // The nodes by depth and then by score; 0 is the root.
+  int32_t token[1 + kTreeMaxNodes], parent[1 + kTreeMaxNodes], depth[1 + kTreeMaxNodes], candidate[1 + kTreeMaxNodes];
+  float path_score[1 + kTreeMaxNodes];  // of the path at the temperature of the build
+  float log_prob[1 + kTreeMaxNodes];    // of the path at temperature 1
+  int row[1 + kTreeMaxNodes];
+  uint32_t alive[kTreeMaxDepth];         // the successors that are left, per warp
+  float alive_score[kBuildTreeThreads];  // theirs, in the order of the threads
+  // The best nodes so far with the depth bonus: one copy is read while the next one is written.
+  struct {
+    float score[kTreeMaxDepth];
+    int node[kTreeMaxDepth];
+  } best[2];
+  float probability[kTreeMaxDepth], weight[kTreeMaxDepth];
+  int keep;
+  int32_t anchor;
+  Qwen4TreeRows rows;
+};
+
+__device__ __forceinline__ float WarpMax(float value) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+  return value;
+}
+
+__device__ __forceinline__ float WarpSum(float value) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset);
+  return value;
+}
+
+// The scores among `count` that come before entry `index`: higher ones, and equal ones with a lower index.
+__device__ __forceinline__ int ScoreRank(const float* scores, int count, int index) {
+  const float score = scores[index];
+  int rank = 0;
+  for (int other = 0; other < count; ++other) {
+    rank += scores[other] > score || (scores[other] == score && other < index);
+  }
+  return rank;
+}
+
+// BuildUbTreeProposal, BestUbTreeBudget and TrimUbTreeProposal (block_drafter.cpp) in one block. A depth takes the best
+// `width` successors of the nodes that the previous depth took.
+__global__ void __launch_bounds__(kBuildTreeThreads) k_build_tree(Qwen4TreeBuild build, const int32_t* candidates,
+                                                                  const float* scores, const i64* pending,
+                                                                  i64 sequence, Qwen4TreeRows* device_rows,
+                                                                  Qwen4TreeRows* host_rows) {
+  __shared__ TreeBuildState s;
+  const int tid = threadIdx.x;
+  const int slot = tid >> 5;
+  const int lane = tid & 31;
+  const int top_k = build.top_k;
+  const int width = min(build.width, top_k);
+  const int cells = build.depth * top_k * top_k;
+  if (tid < kTreeRowsWords) reinterpret_cast<int32_t*>(&s.rows)[tid] = 0;
+  for (int i = tid; i < cells; i += kBuildTreeThreads) s.edges[i] = scores[i];
+  if (slot < build.depth) {
+    const int32_t token = lane < top_k ? candidates[slot * top_k + lane] : -1;
+    uint32_t twins = 0;
+#pragma unroll
+    for (int other = 0; other < 32; ++other) {
+      if (__shfl_sync(0xffffffffu, token, other) == token && other != lane && other < top_k) twins |= 1u << other;
+    }
+    if (lane < top_k) {
+      s.candidates[slot * top_k + lane] = token;
+      s.twins[slot * top_k + lane] = twins;
+    }
+  }
+  if (tid == 0) {
+    s.anchor = static_cast<int32_t>(pending[0]);
+    s.candidate[0] = 0;
+    s.path_score[0] = s.log_prob[0] = 0.0f;
+    s.row[0] = 0;
+  }
+  __syncthreads();
+  const float scale = build.temperature > 0.0f ? 1.0f / build.temperature : 1.0f;
+  const bool scaled = scale != 1.0f;
+  int count = 0;                // nodes without the root
+  int first = 0, frontier = 1;  // the nodes of the previous depth
+  int selected = 0;             // entries of the current list of the best nodes
+  int current = 0;
+  float threshold = -INFINITY;  // a node below it can neither be selected nor have a selected descendant
+  float previous_bonus = 0.0f;
+  for (int depth = 1; depth <= build.depth; ++depth) {
+    const float bonus = build.depth_bonus * static_cast<float>(depth);
+    const int node = first + slot;
+    const int offset = (depth - 1) * top_k;
+    float value = -INFINITY, log_prob = 0.0f;
+    if (slot < frontier && s.path_score[node] + previous_bonus >= threshold) {
+      float edge = lane < top_k ? s.edges[(offset + s.candidate[node]) * top_k + lane] : -INFINITY;
+      if (!(edge > -0.5f * FLT_MAX && edge <= FLT_MAX)) edge = -INFINITY;
+      const float top = WarpMax(edge);
+      if (top > -INFINITY) {
+        const float relative = edge - top;
+        const float step = relative * scale - logf(WarpSum(expf(relative * scale)));
+        value = s.path_score[node] + step;
+        log_prob = s.log_prob[node] + (scaled ? relative - logf(WarpSum(expf(relative))) : step);
+        if (value + bonus < threshold) value = -INFINITY;
+        // Of the siblings with the same token, only the best one is a draft.
+        const uint32_t twins = lane < top_k ? s.twins[offset + lane] : 0u;
+        if (__any_sync(0xffffffffu, twins != 0u)) {
+          bool redundant = false;
+          for (int other = 0; other < 32; ++other) {
+            const float other_value = __shfl_sync(0xffffffffu, value, other);
+            const bool better = other_value > value || (other_value == value && other < lane);
+            redundant |= better && ((twins >> other) & 1u) != 0u;
+          }
+          if (redundant) value = -INFINITY;
+        }
+      }
+    }
+    const bool alive = value > -INFINITY;
+    const uint32_t mask = __ballot_sync(0xffffffffu, alive);
+    if (lane == 0) s.alive[slot] = mask;
+    __syncthreads();
+    int before = 0, total = 0;
+#pragma unroll
+    for (int warp = 0; warp < kTreeMaxDepth; ++warp) {
+      const int left = __popc(s.alive[warp]);
+      if (warp < slot) before += left;
+      total += left;
+    }
+    if (total == 0) break;
+    const int index = before + __popc(mask & ((1u << lane) - 1u));
+    if (alive) s.alive_score[index] = value;
+    __syncthreads();
+    const int picked = min(total, width);
+    const int rank = alive ? ScoreRank(s.alive_score, total, index) : total;
+    if (rank < picked) {
+      const int id = count + 1 + rank;
+      s.token[id] = s.candidates[offset + lane];
+      s.parent[id] = node;
+      s.depth[id] = depth;
+      s.candidate[id] = lane;
+      s.path_score[id] = value;
+      s.log_prob[id] = log_prob;
+    }
+    __syncthreads();
+    // Merges the new nodes into the list of the best ones.
+    const auto& list = s.best[current];
+    auto& next = s.best[current ^ 1];
+    const int entries = selected + picked;
+    if (tid < entries) {
+      const auto score_of = [&](int entry) {
+        return entry < selected ? list.score[entry] : s.path_score[count + 1 + entry - selected] + bonus;
+      };
+      const float score = score_of(tid);
+      int position = 0;
+      for (int other = 0; other < entries; ++other) {
+        const float other_score = score_of(other);
+        position += other_score > score || (other_score == score && other < tid);
+      }
+      if (position < build.budget) {
+        next.score[position] = score;
+        next.node[position] = tid < selected ? list.node[tid] : count + 1 + tid - selected;
+      }
+    }
+    __syncthreads();
+    current ^= 1;
+    selected = min(entries, build.budget);
+    if (selected == build.budget) threshold = s.best[current].score[selected - 1];
+    first = count + 1;
+    frontier = picked;
+    count += picked;
+    previous_bonus = bonus;
+  }
+
+  // The best nodes are a subtree, and so are the best of them: no node ranks before its parent.
+  const int* by_rank = s.best[current].node;
+  if (build.row_cost >= 0.0f && tid < selected) {
+    s.probability[tid] = expf(s.log_prob[by_rank[tid]]);
+    s.weight[tid] = 1.0f / (1.0f + build.row_cost * static_cast<float>(tid + 1));
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int keep = selected;
+    if (build.row_cost >= 0.0f) {
+      int best = 0;
+      float expected = 1.0f, best_rate = 0.0f;
+      for (int n = 1; n <= selected; ++n) {
+        expected += s.probability[n - 1];
+        const float rate = expected * s.weight[n - 1];
+        if (rate > best_rate) {
+          best_rate = rate;
+          best = n;
+        }
+      }
+      keep = min(selected, max(best, build.floor_rows - 1));
+    }
+    s.keep = keep;
+  }
+  __syncthreads();
+  const int keep = s.keep;
+  int row = 0;
+  if (tid < keep) {  // the rows follow the order of the nodes
+    const int node = by_rank[tid];
+    row = 1;
+    for (int other = 0; other < keep; ++other) row += by_rank[other] < node;
+    s.row[node] = row;
+  }
+  __syncthreads();
+  if (row > 0) {
+    const int node = by_rank[tid];
+    s.rows.tokens[row] = s.token[node];
+    s.rows.parents[row] = s.row[s.parent[node]];
+    s.rows.depths[row] = s.depth[node];
+  }
+  if (tid < build.rows && (tid == 0 || tid > keep)) {
+    s.rows.tokens[tid] = s.anchor;
+    s.rows.parents[tid] = tid == 0 ? -1 : 0;
+    s.rows.depths[tid] = tid == 0 ? 0 : 1;
+  }
+  if (tid == 0) {
+    const int active_rows = max(keep + 1, 2);
+    s.rows.sequence = sequence;
+    s.rows.nodes = keep;
+    s.rows.active_rows = build.row_cost >= 0.0f && active_rows < build.rows ? active_rows : 0;
+  }
+  __syncthreads();
+  if (tid < kTreeRowsWords) {
+    const int32_t word = reinterpret_cast<const int32_t*>(&s.rows)[tid];
+    reinterpret_cast<int32_t*>(device_rows)[tid] = word;
+    reinterpret_cast<int32_t*>(host_rows)[tid] = word;
+  }
+}
+
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_walk_tree(void* stream, const Qwen4TreeRows* rows,
+                                                        const Qwen4TreeRows* device_rows, const void* next_tokens,
+                                                        const Qwen4DraftStart* draft, int64_t* pending) {
+  if ((rows == nullptr) == (device_rows == nullptr) || !next_tokens || !IsValidDraftStart(draft) || !pending ||
+      (rows != nullptr && (rows->nodes < 0 || rows->nodes >= draft->rows))) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BeginLaunch();
+  k_walk_tree<<<draft->rows, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+      rows != nullptr ? *rows : Qwen4TreeRows{}, device_rows, static_cast<const i64*>(next_tokens), *draft,
+      reinterpret_cast<i64*>(pending));
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_walk_tree), Qwen4PlaneWalkTreeFn>::value,
+              "qwen4_plane_walk_tree must match Qwen4PlaneWalkTreeFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_build_tree(void* stream, const Qwen4TreeBuild* build,
+                                                         const void* candidates, const void* scores,
+                                                         const int64_t* pending, int64_t sequence,
+                                                         Qwen4TreeRows* device_rows, Qwen4TreeRows* host_rows) {
+  if (!build || !candidates || !scores || !pending || !device_rows || !host_rows || build->depth < 1 ||
+      build->depth > QWEN4_PLANE_MAX_TREE_DRAFTS || build->top_k < 1 || build->top_k > QWEN4_PLANE_MAX_TREE_TOP_K ||
+      build->budget < 1 || build->budget > QWEN4_PLANE_MAX_TREE_DRAFTS || build->width < 1 ||
+      build->width > build->budget || build->rows <= build->budget || build->rows > QWEN4_PLANE_MAX_PREP_ROWS ||
+      !(build->depth_bonus <= 0.0f)) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BeginLaunch();
+  k_build_tree<<<1, kBuildTreeThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+      *build, static_cast<const int32_t*>(candidates), static_cast<const float*>(scores),
+      reinterpret_cast<const i64*>(pending), sequence, device_rows, host_rows);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_build_tree), Qwen4PlaneBuildTreeFn>::value,
+              "qwen4_plane_build_tree must match Qwen4PlaneBuildTreeFn");
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, const void* descs, int count,
                                                                const int32_t* path, int kept, int64_t row_offset) {

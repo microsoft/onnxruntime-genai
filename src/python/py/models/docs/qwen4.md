@@ -95,6 +95,16 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   request slot and a PLE table on the GPU, the plane therefore takes the rows as kernel arguments (`prep_tree`) and writes
   the result to pinned host memory from a kernel (`publish_tree`). Such a step needs no copies between host and GPU:
   each of them leaves the GPU idle for about 40 us, because it has to change from its compute to its copy engine and back.
+- Greedy steps draft ahead. Behind the target run of a step, and before its result is known, the engine queues the walk of
+  the tree (`walk_tree`), the drafter on the path that the walk accepts and the next tree (`build_tree`), and the next step
+  takes its rows from there (`prep_tree_rows`). So the GPU waits for the host at neither end of the drafter, which costs
+  about 0.15 ms per step on Windows. The host repeats the walk on its copy of the tree; when a stop token or the token
+  limit ends the walk early, the draft is dropped. This needs one request slot, captured graphs, a PLE table on the GPU
+  and at most 32 candidates per draft. A chain of greedy drafts does the same with `start_draft` and
+  `dflash_select_req`. `ORT_QWEN4_DRAFT_AHEAD=0` turns it off for both.
+- The engine hands the work of a decode step to the GPU at once (`submit`), and its sessions leave that to it
+  (`ep.cuda.defer_graph_submission`). Without hardware-accelerated GPU scheduling, Windows gives the GPU only the next
+  submission in advance: a step of several short ones waits about 40 us at most of them.
 - A sampled turn whose policy has a `top_k` of 2 to 128 reads only the `top_k` largest BFLOAT16 logits of every verify row
   (`top_logits`), which the GPU selects. Every other sampled turn reads the rows as a whole.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
@@ -227,7 +237,7 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
 
   `model.qwen4_graph.verify_row_cost` (0.001 to 4.095) replaces the default row cost of the placement, so a runtime profile
   can set it for its device; `ORT_QWEN4_VERIFY_ROW_COST` overrides it. A UBTree package uses the same cost to size its
-  trees: the host keeps the n best nodes for which (1 + the sum of their path probabilities) / (1 + n * cost) is
+  trees: it keeps the n best nodes for which (1 + the sum of their path probabilities) / (1 + n * cost) is
   largest, and the verify kernels skip the rows after them. A tree has no other rule, no margin and no curve scale;
   `ORT_QWEN4_VERIFY_ACTIVE_ROWS=off` verifies all of its rows. A chain of drafts that were sampled from their
   distributions (`sampled_proposal` `lattice` or `independent`) also uses the same cost, whatever the rule: it ends before

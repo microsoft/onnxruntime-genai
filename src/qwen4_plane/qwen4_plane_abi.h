@@ -163,6 +163,32 @@ typedef int (*Qwen4PlaneDflashSelectFn)(void* stream, const void* candidates, co
 // QWEN4_PLANE_CAP_DFLASH_RULE_MODE and top_k=16.
 typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates, const void* scores, void* control,
                                            int drafts, int top_k, int64_t packed_req);
+// select_draft_inputs (optional export) fills the packed inputs of a drafter step whose committed row count r is only
+// known on the device: r is control word 6 plus 1, clamped to [1, count]. It copies the r-th of `count` consecutive
+// templates of `words` int32 each to `destination`, and overwrites the first int64 with the pending token, control word
+// 0. The templates are pinned host or device memory and must stay unchanged until the kernel has run. words has to be
+// in [2, 512].
+typedef int (*Qwen4PlaneSelectDraftInputsFn)(void* stream, void* destination, const void* templates, int words,
+                                             int count, const void* control);
+// start_draft (optional export) begins a drafter step behind a verify step whose number r of committed rows only the
+// device knows: r is control word 6 plus 1, clamped to [1, rows]. In one launch it does what select_draft_inputs does
+// and copies the features of the r rows to the drafter's input; the rows of the input after them are undefined.
+typedef struct Qwen4DraftStart {
+  const void* features;  // [rows, feature_bytes]: of the verified rows
+  void* draft_features;  // [rows, feature_bytes]
+  size_t feature_bytes;  // a multiple of 16
+  void* inputs;          // the destination, the templates (one per row count) and the words of select_draft_inputs
+  const void* templates;
+  int32_t words;
+  int32_t rows;  // 1 .. QWEN4_PLANE_MAX_PREP_ROWS
+} Qwen4DraftStart;
+typedef int (*Qwen4PlaneStartDraftFn)(void* stream, const Qwen4DraftStart* draft, const void* control);
+// store_int32 (optional export) writes one int32 from a kernel. A copy of that size would make the GPU switch to its
+// copy engine and back in the middle of a step.
+typedef int (*Qwen4PlaneStoreInt32Fn)(void* stream, void* destination, int32_t value);
+// submit (optional export) hands the work queued on `stream` to the GPU, which a Windows driver may hold back until the
+// next query or synchronization. Returns 0 or a cudaError_t; unfinished work is not an error.
+typedef int (*Qwen4PlaneSubmitFn)(void* stream);
 
 // replay_state_updates keeps the first kept_count (1 .. QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) transitions of the state updates
 // of a verify step. descs holds fast_count GatedDeltaNet descriptors (kind 2) followed by generic_count descriptors of the
@@ -259,10 +285,55 @@ typedef int (*Qwen4PlanePrepTreeFn)(void* stream, const void* P, const Qwen4Tree
                                     const Qwen4TreeStepBuffers* buffers);
 // Follows the target graph of a tree step: accumulates the status words like or_status, sets the control words 3 and
 // QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD back to 0, and writes the int64 words result[1] = control word 5, result[2 + r] =
-// next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write, and all work
-// on the stream is submitted, so the caller can poll result[0]. Returns 0 or a cudaError_t.
+// next_tokens[r] for r < rows, and last result[0] = sequence. `result` is host memory that the device can write: the
+// caller polls result[0] after it has submitted the work of the stream (see submit). A library without the export
+// submit does that itself. Returns 0 or a cudaError_t.
 typedef int (*Qwen4PlanePublishTreeFn)(void* stream, const void* status, int status_count, void* state,
                                        const void* next_tokens, int rows, void* result, int64_t sequence);
+
+// A greedy tree drafter on the device (optional exports "qwen4_plane_walk_tree", "qwen4_plane_build_tree" and
+// "qwen4_plane_prep_tree_rows"). The caller can queue the next draft behind a verify step before it knows the result:
+// walk_tree finds the accepted path and begins the drafter step with it, and build_tree turns the drafter's lattice
+// into the rows of the next step.
+typedef struct Qwen4TreeRows {
+  int64_t sequence;     // of the build_tree call
+  int32_t nodes;        // the drafts are the rows 1 .. nodes, the rows after them are padding
+  int32_t active_rows;  // as Qwen4TreeStep::active_rows
+  int32_t tokens[QWEN4_PLANE_MAX_TREE_ROWS];
+  int32_t parents[QWEN4_PLANE_MAX_TREE_ROWS];
+  int32_t depths[QWEN4_PLANE_MAX_TREE_ROWS];
+} Qwen4TreeRows;
+// Follows the target's next tokens (int64 per row) from row 0 to a child with the token of its parent, the first in row
+// order, until there is none. Then begins a drafter step like start_draft, for the r rows of that path: row i of the
+// drafter's features is that of row i of the path, and the pending token is the next token of its last row, which
+// pending[0] receives as well. The rows of the tree are `device_rows` or, when that is null, `rows`. Returns 0 or a
+// cudaError_t.
+typedef int (*Qwen4PlaneWalkTreeFn)(void* stream, const Qwen4TreeRows* rows, const Qwen4TreeRows* device_rows,
+                                    const void* next_tokens, const Qwen4DraftStart* draft, int64_t* pending);
+#define QWEN4_PLANE_MAX_TREE_DRAFTS 7
+#define QWEN4_PLANE_MAX_TREE_TOP_K 32
+typedef struct Qwen4TreeBuild {
+  int32_t depth;       // depths of the lattice to use, 1 .. QWEN4_PLANE_MAX_TREE_DRAFTS
+  int32_t top_k;       // candidates per depth, 1 .. QWEN4_PLANE_MAX_TREE_TOP_K
+  int32_t budget;      // drafts, 1 .. QWEN4_PLANE_MAX_TREE_DRAFTS and below `rows`
+  int32_t width;       // drafts per depth, 1 .. budget
+  int32_t rows;        // rows of the verify step, at most QWEN4_PLANE_MAX_TREE_ROWS
+  int32_t floor_rows;  // rows that `row_cost` never removes
+  float depth_bonus;   // added to the score of a draft per depth, <= 0
+  float temperature;   // of the scores; 1 when it is not positive
+  float row_cost;      // of a row, as a fraction of a step with one row; negative: verify every draft
+  int32_t reserved;
+} Qwen4TreeBuild;
+// Builds the tree of BuildUbTreeProposal, cut to the drafts that are worth `row_cost`, below the token pending[0]. The
+// candidates are [depth, top_k] int32 and the scores [depth, top_k, top_k] float. Writes the rows to `device_rows` and
+// to `host_rows`, host memory that the device can write; the host may read them after a later publish_tree has stored
+// its sequence number. Returns 0 or a cudaError_t.
+typedef int (*Qwen4PlaneBuildTreeFn)(void* stream, const Qwen4TreeBuild* build, const void* candidates,
+                                     const void* scores, const int64_t* pending, int64_t sequence,
+                                     Qwen4TreeRows* device_rows, Qwen4TreeRows* host_rows);
+// prep_tree with the tokens, the parents, the depths and the active rows of `device_rows` in place of those of `step`.
+typedef int (*Qwen4PlanePrepTreeRowsFn)(void* stream, const void* P, const Qwen4TreeStep* step,
+                                        const Qwen4TreeRows* device_rows, const Qwen4TreeStepBuffers* buffers);
 
 // The largest logits of the rows of a step, for a host that samples with top-k (optional export "qwen4_plane_top_logits").
 // `logits` holds `rows` (1 .. QWEN4_PLANE_MAX_TREE_ROWS) rows of `vocab` bfloat16 values. Row r gets, in host memory that the
