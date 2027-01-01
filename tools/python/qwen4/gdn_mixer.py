@@ -203,9 +203,10 @@ def _fuse_one(g: _Graph, gdn: onnx.NodeProto) -> tuple[list[onnx.NodeProto], lis
         or int(gdn_attrs.get("qk_l2_norm", 0)) != 1
     ):
         return None
-    inputs = list(gdn.input) + [""] * (11 - len(gdn.input))
-    if any(inputs[i] for i in (1, 2, 3, 10)) or not all(inputs[i] for i in (0, 4, 5, 6, 7, 8)):
+    inputs = list(gdn.input) + [""] * (14 - len(gdn.input))
+    if any(inputs[i] for i in (1, 2, 3, 10, 11, 12)) or not all(inputs[i] for i in (0, 4, 5, 6, 7, 8)):
         return None
+    tree_parents = inputs[13]
     capacity = int(gdn_attrs.get("state_update_capacity", 0))
 
     conv = g.producer.get(inputs[0])
@@ -228,6 +229,7 @@ def _fuse_one(g: _Graph, gdn: onnx.NodeProto) -> tuple[list[onnx.NodeProto], lis
         or int(conv_attrs.get("state_update_capacity", 0)) != capacity
         or len(conv.input) < 4
         or not conv.input[3]
+        or "".join(conv.input[4:]) != tree_parents
     ):
         return None
     qkv = conv.input[0]
@@ -310,6 +312,8 @@ def _fuse_one(g: _Graph, gdn: onnx.NodeProto) -> tuple[list[onnx.NodeProto], lis
         norm.input[1],
         inputs[9],
     ]
+    if tree_parents:
+        mixer_inputs += ["", "", "", tree_parents]  # after the inputs of the deferred state updates
     if _depends_on_removed(g, mixer_inputs + [last_shape], {id(n) for n in removed}):
         return None
 

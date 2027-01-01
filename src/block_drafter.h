@@ -108,6 +108,11 @@ float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept;
 void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
                         std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores);
 
+// How many of a tree's drafts a verify step should compute: the n for which the expected tokens of the n best nodes,
+// those that TrimUbTreeProposal keeps, divided by 1 + n * row_cost is largest. `row_cost` is the cost of a row past the
+// first as a fraction of a step that verifies the root alone. At least 1, unless the tree is empty.
+size_t BestUbTreeBudget(std::span<const float> log_probs, std::span<const float> scores, float row_cost);
+
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
 
 // Whether a step of `tokens_per_request` rows is the smaller tree of an adaptive UBTree (adaptive_tree_budget) whose
