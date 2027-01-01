@@ -18,7 +18,7 @@
 #include "models/session_options.h"
 #include "models/utils.h"
 #include "pndm_schedule.h"
-#include "sd15_tokenizer.h"
+#include "sd15_text_input.h"
 
 namespace Generators::Diffusion {
 namespace {
@@ -64,7 +64,7 @@ std::unique_ptr<OrtValue> FloatTensor(Ort::Allocator& allocator, std::span<const
 class Sd15Model final : public DiffusionModel {
  public:
   Sd15Model(std::unique_ptr<Config> config, OrtEnv& env)
-      : DiffusionModel{std::move(config)}, env_{env}, tokenizer_(config_->ResolvePath("tokenizer")) {
+      : DiffusionModel{std::move(config)}, env_{env}, text_input_(config_->ResolvePath("tokenizer")) {
     ConfigureCudaSessions(config_->diffusion->session_options);
     text_ = LoadComponent(env_, "text_encoder.onnx");
     unet_ = LoadComponent(env_, "unet.onnx");
@@ -104,10 +104,10 @@ class Sd15Model final : public DiffusionModel {
 
   std::unique_ptr<OrtValue> Encode(const ImageRequest& request, Ort::Allocator& cpu) const {
     const auto prompt_ids = [&] {
-      std::scoped_lock lock{tokenizer_mutex_};
-      return tokenizer_.Encode(request.negative_prompt, request.prompt);
+      std::scoped_lock lock{text_input_mutex_};
+      return text_input_.Encode(request.negative_prompt, request.prompt);
     }();
-    const std::array<int64_t, 2> shape{2, Sd15Tokenizer::kSequenceLength};
+    const std::array<int64_t, 2> shape{2, Sd15TextInput::kSequenceLength};
     auto ids = OrtValue::CreateTensor<int64_t>(cpu, shape);
     std::copy(prompt_ids.begin(), prompt_ids.end(), ids->GetTensorMutableData<int64_t>());
     auto binding = OrtIoBinding::Create(*text_);
@@ -126,8 +126,8 @@ class Sd15Model final : public DiffusionModel {
   ONNXTensorElementDataType timestep_type_{};
   ONNXTensorElementDataType vae_type_{};
   std::unique_ptr<Ort::Allocator> allocator_;
-  Sd15Tokenizer tokenizer_;
-  mutable std::mutex tokenizer_mutex_;
+  Sd15TextInput text_input_;
+  mutable std::mutex text_input_mutex_;
   mutable std::once_flag checker_once_;
   mutable std::unique_ptr<ImageSafetyChecker> checker_;
 };
