@@ -99,6 +99,7 @@ class WebGpuStateReplayTest : public ::testing::TestWithParam<bool> {
     const bool already_initialized =
         GetOrtGlobals()->device_allocators_[static_cast<int>(DeviceType::WEBGPU)].allocator_ != nullptr;
     Config config;
+    config.model.decoder.session_options.providers = {"WebGPU"};
     config.model.decoder.session_options.provider_options.emplace_back(
         "WebGPU", std::vector<std::pair<std::string, std::string>>{
                       {"deviceId", "0"}, {"validationMode", "full"}, {"maxNumPendingDispatches", "1"}, {"enableGraphCapture", "1"}});
