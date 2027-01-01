@@ -11,6 +11,8 @@ import pandas as pd
 
 
 class BaseObject:
+    _keep_zero = ()
+
     def __init__(self):
         self.customized = {}
 
@@ -23,7 +25,7 @@ class BaseObject:
             if isinstance(v, BaseObject):
                 default_values[k] = v.to_dict()
 
-        return {k: v for k, v in default_values.items() if v}
+        return {k: v for k, v in default_values.items() if v or (k in self._keep_zero and v == 0)}
 
 
 class ModelInfo(BaseObject):
@@ -56,6 +58,9 @@ class BackendOptions(BaseObject):
 
 
 class Config(BaseObject):
+    # Zero is an explicit run count, e.g. when warmup is disabled.
+    _keep_zero = ("warmup_runs", "measured_runs")
+
     def __init__(
         self,
         backend: str | None = "onnxruntime-genai",
