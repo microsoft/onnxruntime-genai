@@ -98,7 +98,11 @@ bool Qwen4GraphEngine::PrepHostRows(const HostRows& rows) {
 void Qwen4GraphEngine::PublishHostRows(const Direction& direction, int sampled_rows) {
   host_direction_ = &direction;
   host_top_logits_ = 0;
-  if (sampled_rows > 0) {
+  step_tokens_ = direction.tokens;
+  sampled_on_device_ = sampled_rows > 0 && SharedNoiseOnDevice();
+  if (sampled_on_device_) {
+    SampleRowsOnDevice(direction);
+  } else if (sampled_rows > 0) {
     const auto type = model_.session_info_.GetOutputDataType("logits");
     const int top_k = sampled_draft_callbacks_[0].top_k;
     if (plane_.top_logits && type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 && top_k > 1 &&
@@ -121,8 +125,43 @@ void Qwen4GraphEngine::PublishHostRows(const Direction& direction, int sampled_r
     }
   }
   plane_.Check(plane_.publish_tree(stream_, direction.status, static_cast<int>(direction.status_count), ctl_slot(0),
-                                   direction.tokens, verify_rows_, host_result_.data(), ++host_sequence_),
+                                   step_tokens_, verify_rows_, host_result_.data(), ++host_sequence_),
                "publish the result of a verify step");
+}
+
+bool Qwen4GraphEngine::SharedNoiseOnDevice() const {
+  const int top_k = sampled_draft_callbacks_[0].top_k;
+  return SharedNoiseActive() && plane_.top_logits && plane_.sample_rows && top_k > 1 && top_k <= QWEN4_PLANE_MAX_TOP_LOGITS &&
+         model_.session_info_.GetOutputDataType("logits") == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+}
+
+void Qwen4GraphEngine::SampleRowsOnDevice(const Direction& direction) {
+  const size_t rows = static_cast<size_t>(verify_rows_);
+  if (!top_logits_workspace_.data())
+    top_logits_workspace_ = PlaneBuffer(plane_, QWEN4_PLANE_TOP_LOGITS_WORKSPACE_BYTES(rows), stream_);
+  if (!sampled_rows_.data()) {
+    sampled_rows_ = PlaneBuffer(plane_, rows * sizeof(int64_t), stream_);
+    sampled_row_logits_ = PlaneBuffer(plane_, rows * sizeof(Qwen4TopLogits), stream_);
+  }
+  const auto& sampling = sampled_draft_callbacks_[0];
+  auto* const logits = reinterpret_cast<Qwen4TopLogits*>(sampled_row_logits_.data());
+  plane_.Check(plane_.top_logits(stream_, direction.logits, verify_rows_, vocab_, sampling.top_k, top_logits_workspace_.data(),
+                                 logits),
+               "select the largest logits of a verify step");
+  Qwen4RowSampler sampler{};
+  sampler.noise_key = sample_noise_key_;
+  sampler.root_position = static_cast<int64_t>(ledger_.Length());
+  sampler.temperature = sampling.temperature;
+  sampler.top_p = sampling.top_p;
+  sampler.top_k = sampling.top_k;
+  sampler.rows = verify_rows_;
+  const bool device_tree = device_tree_inflight_ != 0;
+  if (!device_tree) std::copy_n(tree_depths_.begin(), rows, sampler.depths);
+  plane_.Check(plane_.sample_rows(stream_, &sampler,
+                                  device_tree ? reinterpret_cast<const Qwen4TreeRows*>(device_tree_rows_.data()) : nullptr,
+                                  logits, reinterpret_cast<int64_t*>(sampled_rows_.data())),
+               "sample the rows of a verify step");
+  step_tokens_ = sampled_rows_.data();
 }
 
 const int64_t* Qwen4GraphEngine::WaitHostRows() {
