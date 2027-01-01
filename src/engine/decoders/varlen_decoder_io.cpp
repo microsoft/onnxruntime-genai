@@ -501,6 +501,9 @@ VarlenDecoderIO::VarlenDecoderIO(std::shared_ptr<DecoderOnly_Model> model,
     : DecoderIO(model, scheduled_requests, cache_manager),
       graph_buffers_{graph_buffers},
       plan_{execution_context ? execution_context->plan : nullptr},
+      gate_{execution_context && execution_context->deferred_tree && execution_context->deferred_tree->gated
+                ? execution_context->deferred_tree
+                : nullptr},
       block_table_columns_{
           execution_context ? execution_context->block_table_columns : 0},
       input_ids_{execution_context ? execution_context->input_ids : DeviceSpan<int32_t>{}},
@@ -533,6 +536,29 @@ VarlenDecoderIO::VarlenDecoderIO(std::shared_ptr<DecoderOnly_Model> model,
     output_names_.push_back(cache->output_names_[i]);
     outputs_.push_back(cache->outputs_[i]);
   }
+}
+
+void VarlenDecoderIO::WriteDeferredInputs(const Request& request, const DeferredDraftTree& deferred) {
+  const auto tokens = request.UnprocessedTokensCpu();
+  const auto parents = request.DraftTreeParentIds();
+  if (parents.size() != tokens.size()) {
+    throw std::logic_error("A gated step needs a draft tree over all of its tokens.");
+  }
+  auto host = deferred.exchange->Host();
+  std::copy(tokens.begin(), tokens.end(), reinterpret_cast<int64_t*>(host.data() + deferred.input_ids_offset));
+  std::copy(parents.begin(), parents.end(), reinterpret_cast<int32_t*>(host.data() + deferred.parent_ids_offset));
+}
+
+void VarlenDecoderIO::QueueGate(const ScheduledRequests& scheduled_requests, void* device_ids, size_t num_tokens) {
+  auto& parents = *graph_buffers_->tree_parent_ids;
+  const std::array<int64_t, 1> shape{static_cast<int64_t>(num_tokens)};
+  parents.CreateTensor(shape, /*make_static=*/true);
+  // Until the tree is known, the placeholder: valid input should the host fail before it.
+  WriteDeferredInputs(*scheduled_requests[0], *gate_);
+  const std::array<HostExchange::Copy, 2> copies{
+      HostExchange::Copy{device_ids, gate_->input_ids_offset, num_tokens * sizeof(int64_t)},
+      HostExchange::Copy{parents.GetMutableRawData(), gate_->parent_ids_offset, num_tokens * sizeof(int32_t)}};
+  gate_->exchange->QueueGate(copies, gate_->ticket);
 }
 
 void VarlenDecoderIO::PrepareHiddenStatesInput(
@@ -661,7 +687,9 @@ void VarlenDecoderIO::PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, 
     cumulative_sequence_lengths_cpu_span[i + 1] = static_cast<int32_t>(running_length);
   }
 
-  if (device_input_ids.empty()) {
+  if (gate_) {
+    if (!model->cpu_embedding_) QueueGate(scheduled_requests, input_ids_tensor->GetMutableRawData(), num_tokens);
+  } else if (device_input_ids.empty()) {
     device_span.CopyCpuToDevice();
   }
   cumulative_sequence_lengths_span.CopyCpuToDevice();
@@ -685,7 +713,9 @@ void VarlenDecoderIO::PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, 
       auto* embeddings = reshape(owned_embeddings, graph_buffers_ ? graph_buffers_->embeddings.get() : nullptr,
                                  model->cpu_embedding_->type_,
                                  {static_cast<int64_t>(num_tokens), model->cpu_embedding_->hidden_size_});
-      model->cpu_embedding_->Run(cpu_span, *embeddings, *embedding_workspace_);
+      std::function<void(void*)> write_ids;
+      if (gate_) write_ids = [&](void* device_ids) { QueueGate(scheduled_requests, device_ids, num_tokens); };
+      model->cpu_embedding_->Run(cpu_span, *embeddings, *embedding_workspace_, write_ids);
       const size_t row_bytes = static_cast<size_t>(model->cpu_embedding_->hidden_size_) *
                                Ort::SizeOf(model->cpu_embedding_->type_);
       size_t packed_row = 0;
@@ -900,7 +930,7 @@ void VarlenDecoderIO::PrepareTreeParentIds(
     }
     offset += count;
   }
-  span.CopyCpuToDevice();
+  if (!gate_) span.CopyCpuToDevice();
   input_names_.push_back(tree_parent_ids_name.c_str());
   inputs_.push_back(parents_tensor->GetOrtTensor());
   if (owned_parents) owned_inputs_.push_back(std::move(owned_parents));

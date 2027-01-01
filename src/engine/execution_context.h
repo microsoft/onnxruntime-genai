@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "generator/generators.h"
 #include "fixed_state_pool.h"
 #include "step_plan.h"
@@ -10,6 +12,18 @@
 namespace Generators {
 
 class PagedCacheReservation;
+
+// A verify step that is launched before the draft tree it verifies is known. The request has a placeholder tree of the same
+// size, and a decoder that can queues the step behind a HostExchange gate. Any other decoder resolves the tree first.
+struct DeferredDraftTree {
+  HostExchange* exchange{};
+  uint32_t ticket{};
+  size_t input_ids_offset{};   // of the step's int64 token ids in exchange->Host()
+  size_t parent_ids_offset{};  // of its int32 tree_parent_ids
+  // Waits for the drafter and gives the request its tree. Does not throw.
+  std::function<void()> resolve;
+  bool gated{};  // set by the decoder
+};
 
 struct ExecutionContext {
   explicit ExecutionContext(const StepPlan* plan = nullptr)
@@ -48,6 +62,7 @@ struct ExecutionContext {
   std::unique_ptr<OrtRunOptions> run_options;
   size_t block_table_columns{};
   bool target_graph_warmup{};
+  DeferredDraftTree* deferred_tree{};
 };
 
 }  // namespace Generators

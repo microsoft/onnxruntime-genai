@@ -244,7 +244,8 @@ void CpuEmbedding::Workspace::Upload() {
   }
 }
 
-DeviceBuffer* CpuEmbedding::Workspace::PrepareGpuIds(std::span<const int64_t> ids, DeviceInterface* gpu_device) {
+DeviceBuffer* CpuEmbedding::Workspace::PrepareGpuIds(std::span<const int64_t> ids, DeviceInterface* gpu_device,
+                                                     bool upload) {
   const size_t bytes = ids.size_bytes();
   if (gpu_ids_pending_) {
     gpu_device->Synchronize();
@@ -260,6 +261,7 @@ DeviceBuffer* CpuEmbedding::Workspace::PrepareGpuIds(std::span<const int64_t> id
     gpu_ids_buffer_->AllocateCpu();
     gpu_ids_capacity_ = alloc_bytes;
   }
+  if (!upload) return gpu_ids_buffer_.get();
   std::memcpy(gpu_ids_buffer_->p_cpu_, ids.data(), bytes);
   gpu_ids_buffer_->CopyCpuRangeToDevice(0, bytes);
   if (bytes > cuda::kMaxStoreBytes) {
@@ -268,14 +270,16 @@ DeviceBuffer* CpuEmbedding::Workspace::PrepareGpuIds(std::span<const int64_t> id
   return gpu_ids_buffer_.get();
 }
 
-void CpuEmbedding::Run(std::span<const int64_t> ids, Tensor& output, Workspace& workspace) const {
+void CpuEmbedding::Run(std::span<const int64_t> ids, Tensor& output, Workspace& workspace,
+                       const std::function<void(void*)>& write_ids) const {
   const std::array<int64_t, 1> id_shape{static_cast<int64_t>(ids.size())};
   const std::vector<int64_t> shape{static_cast<int64_t>(ids.size()), hidden_size_};
   if (output.GetType() != type_ || output.GetShape() != shape) {
     throw std::runtime_error("CPU embedding destination has an incompatible shape or type.");
   }
   if (gpu_device_ && output.p_device_->GetType() == DeviceType::CUDA) {
-    auto* ids_buf = workspace.PrepareGpuIds(ids, gpu_device_);
+    auto* ids_buf = workspace.PrepareGpuIds(ids, gpu_device_, /*upload=*/!write_ids);
+    if (write_ids) write_ids(ids_buf->p_device_);
     auto input = OrtValue::CreateTensor(*gpu_device_->GetMemoryInfo(), ids_buf->p_device_, ids.size_bytes(),
                                         id_shape, Ort::TypeToTensorType<int64_t>);
     const char* input_name = config_.inputs.input_ids.c_str();
@@ -285,6 +289,7 @@ void CpuEmbedding::Run(std::span<const int64_t> ids, Tensor& output, Workspace& 
     session_->Run(run_options_.get(), &input_name, &input_value, 1, &output_name, &output_value, 1);
     return;
   }
+  if (write_ids) throw std::logic_error("This embedding lookup reads its token ids on the host.");
   const auto& cpu_memory = GetDeviceInterface(DeviceType::CPU)->GetAllocator().GetInfo();
   auto input = OrtValue::CreateTensor(cpu_memory, const_cast<int64_t*>(ids.data()), ids.size_bytes(),
                                       id_shape, Ort::TypeToTensorType<int64_t>);

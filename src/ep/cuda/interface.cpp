@@ -12,6 +12,9 @@
 #include "cuda_topk.h"
 #include "models/io/kv_cache.h"
 #include <cuda.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -753,6 +756,100 @@ struct CudaBatchedSampler final : BatchedSampler {
   bool transaction_active_{};
 };
 
+void SpinPause() {
+#if defined(_M_X64) || defined(__x86_64__)
+  _mm_pause();
+#endif
+}
+
+class CudaHostExchange final : public HostExchange {
+ public:
+  explicit CudaHostExchange(size_t bytes) : bytes_{bytes} {
+    UseBoundDevice();
+    CUDA_CHECK(::cudaHostAlloc(&memory_, kStateBytes + bytes, 0));
+    std::memset(memory_, 0, kStateBytes + bytes);
+  }
+  ~CudaHostExchange() override {
+    // Kernels that use the memory may still be queued.
+    OpenGate(last_gate_);
+    static_cast<void>(::cudaStreamSynchronize(GetStream()));
+    static_cast<void>(::cudaFreeHost(memory_));
+  }
+
+  std::span<uint8_t> Host() override { return {memory_ + kStateBytes, bytes_}; }
+
+  void QueuePublish(std::span<const Copy> copies, uint32_t ticket) override {
+    cuda::LaunchHostPublish(MakeArgs(copies, ticket, /*to_host=*/true), GetStream());
+    Submit();
+  }
+
+  void AwaitPublish(uint32_t ticket) override {
+    // Submits what has been queued since, so that it does not wait for the host's next call.
+    Submit();
+    for (uint64_t spins = 1; Word(kPublished).load(std::memory_order_acquire) != ticket; ++spins) {
+      SpinPause();
+      if (spins % (uint64_t{1} << 20) == 0) {
+        const auto status = ::cudaStreamQuery(GetStream());
+        if (status == cudaErrorNotReady) continue;
+        CUDA_CHECK(status);
+        if (Word(kPublished).load(std::memory_order_acquire) != ticket)
+          throw std::logic_error("The device finished without publishing the awaited data.");
+      }
+    }
+  }
+
+  void QueueGate(std::span<const Copy> copies, uint32_t ticket) override {
+    cuda::LaunchHostGate(MakeArgs(copies, ticket, /*to_host=*/false), GetStream());
+    last_gate_ = ticket;
+  }
+
+  void OpenGate(uint32_t ticket) noexcept override { Word(kOpened).store(ticket, std::memory_order_release); }
+
+  bool GateTimedOut(uint32_t ticket) const noexcept override {
+    return Word(kTimedOut).load(std::memory_order_acquire) == ticket;
+  }
+
+ private:
+  // A cache line for each word: one side writes it while the other one polls.
+  static constexpr size_t kPublished = 0, kOpened = 64, kTimedOut = 128, kStateBytes = 256;
+
+  std::atomic<uint32_t>& Word(size_t offset) const noexcept {
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) && std::atomic<uint32_t>::is_always_lock_free);
+    return *reinterpret_cast<std::atomic<uint32_t>*>(memory_ + offset);
+  }
+
+  // Windows collects launches and submits them together.
+  static void Submit() {
+    const auto status = ::cudaStreamQuery(GetStream());
+    if (status != cudaErrorNotReady) CUDA_CHECK(status);
+  }
+
+  cuda::HostExchangeArgs MakeArgs(std::span<const Copy> copies, uint32_t ticket, bool to_host) const {
+    static_assert(cuda::HostExchangeArgs::kMaxCopies == kMaxCopies);
+    if (copies.size() > kMaxCopies || ticket == 0) throw std::invalid_argument("Invalid host exchange.");
+    cuda::HostExchangeArgs args{};
+    for (size_t i = 0; i < copies.size(); ++i) {
+      const auto& copy = copies[i];
+      if (copy.bytes % 4 != 0 || copy.host_offset % 4 != 0 || copy.host_offset + copy.bytes > bytes_)
+        throw std::invalid_argument("Invalid host exchange copy.");
+      auto* host = reinterpret_cast<uint32_t*>(memory_ + kStateBytes + copy.host_offset);
+      auto* device = static_cast<uint32_t*>(copy.device);
+      args.source[i] = to_host ? device : host;
+      args.target[i] = to_host ? host : device;
+      args.words[i] = static_cast<uint32_t>(copy.bytes / 4);
+    }
+    args.ticket = ticket;
+    args.published = reinterpret_cast<uint32_t*>(memory_ + kPublished);
+    args.opened = reinterpret_cast<const uint32_t*>(memory_ + kOpened);
+    args.timed_out = reinterpret_cast<uint32_t*>(memory_ + kTimedOut);
+    return args;
+  }
+
+  uint8_t* memory_{};
+  size_t bytes_;
+  uint32_t last_gate_{};
+};
+
 struct CudaInterfaceImplBase : DeviceInterface {
   CudaInterfaceImplBase() = default;
 
@@ -849,6 +946,10 @@ struct CudaInterfaceImplBase : DeviceInterface {
 
   void Synchronize() override {
     CUDA_CHECK(::cudaStreamSynchronize(GetStream()));
+  }
+
+  std::unique_ptr<HostExchange> CreateHostExchange(size_t bytes) override {
+    return std::make_unique<CudaHostExchange>(bytes);
   }
 
   std::shared_ptr<void> AllocatePinnedHost(size_t bytes) override {

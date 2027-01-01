@@ -7134,6 +7134,44 @@ TEST_F(EngineRunTest, ExplicitDraftTreeUsesCapacitySeparateFromLinearDrafts) {
   EXPECT_EQ(engine.cache->tree_commits.front().step_tokens, 9u);
 }
 
+// A step can be launched with a placeholder tree, whose tokens and shape the drafter provides while it runs.
+TEST_F(EngineRunTest, DraftTreeIsReplacedWhileItsStepRuns) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(3);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+  const size_t committed = request->CommittedTokensCpu().size();
+
+  request->SetDraftTree(std::array<int32_t, 3>{0, 0, 0}, std::array<int32_t, 4>{-1, 0, 1, 2},
+                        std::array<int32_t, 4>{0, 1, 2, 3});
+  // Node 2 is a second child of the root and has a child itself.
+  const std::array<int32_t, 3> drafts{11, 12, 14};
+  const std::array<int32_t, 4> parents{-1, 0, 0, 2};
+  const std::array<int32_t, 4> depths{0, 1, 1, 2};
+  EXPECT_THROW(request->ReplaceStagedDraftTree(drafts, parents, depths), std::logic_error) << "Nothing is staged yet.";
+  bool replaced = false;
+  engine.executor->SetExecutionCallback([&](ExecutionContext&) {
+    EXPECT_THROW(request->ReplaceStagedDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 0},
+                                                 std::array<int32_t, 3>{0, 1, 1}),
+                 std::logic_error);
+    request->ReplaceStagedDraftTree(drafts, parents, depths);
+    EXPECT_EQ(request->CommittedTokensCpu().size(), committed);
+    const auto step = request->UnprocessedTokensCpu();
+    EXPECT_EQ((std::vector<int32_t>{step.end() - 3, step.end()}), (std::vector<int32_t>{11, 12, 14}));
+    replaced = true;
+  });
+  engine.executor->SetVerifyRowTokens({12, 30, 14, 25});
+  std::array<EngineEvent, 4> events;
+  ASSERT_EQ(engine.engine->Run(events), 3u);
+  EXPECT_TRUE(replaced);
+  EXPECT_EQ(events[0].token, 12);
+  EXPECT_EQ(events[1].token, 14);
+  EXPECT_EQ(events[2].token, 25);
+  ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 2, 3}));
+}
+
 TEST_F(EngineRunTest, DraftTreeIsRejectedWithAnMtpHead) {
   model_ = LoadSyntheticPagedMtpModel();
   const int32_t eos = EosToken(*model_);
