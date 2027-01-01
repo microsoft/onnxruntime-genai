@@ -10,7 +10,7 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
 
 - Decoder: 52 layers (13 global NoPE layers, 39 sliding-window layers with RoPE and a 2048-token window), 32 query /
   2 KV heads of 128, a sigmoid output gate and RMS norms on both sides of every sublayer.
-- Every projection is a `MatMulNBits` with weights prepacked in the CUDA SM80 fpA_intB layout (`weight_prepacked=1`):
+- From the BF16 checkpoint, every projection is a `MatMulNBits` with weights prepacked in the CUDA SM80 fpA_intB layout (`weight_prepacked=1`):
   INT4 symmetric block-32 GPTQ codes for the decoder (q/k/v and the output gate share one projection, as do the MLP
   gate and up projections), and an INT4 GPTQ LM head (`lm_head_gptq.py`; FP16 activations and scales; `"lm_head": 8`
   keeps an RTN INT8 head).
@@ -29,6 +29,10 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
   (`output_gate_packed`) and keeps an INT8 KV cache with calibrated per-channel scales. `"kv_cache_global": "int4"`
   instead keeps a packed per-channel INT4 cache for the 13 global layers (half their KV memory, 0.87 GiB less at 256K,
   at about +0.008 KLD; see below).
+- From Meta's NVFP4 checkpoint
+  ([Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)), every projection and the
+  LM head is a `MatMulBlockQuantizedFp4Weight` and the embedding a `GatherBlockQuantized`, with the codes and scales of the
+  checkpoint bit for bit. See [NVFP4 packages](#nvfp4-packages).
 - The embedding is a separate model (`embedding.onnx`) over the RMS-normalized BF16 table that runs on the CPU or the
   GPU.
 - With `--dflash2`, the decoder also returns `aux_hidden_states` (the residual stream after the drafter's
@@ -44,6 +48,12 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
   a `--dflash2` package: only `model.onnx`'s graph and `genai_config.json` change (and the INT4 scales of a source
   without short ones), plus `ubtree.onnx` for the UBTree drafter. A tree of N nodes needs N + 1 verify rows, so both
   builders reject one that does not fit in `--max-verify-rows` (default 16).
+- Trees also draft copies (`copy_min_match`): where the last 12 tokens of a request occurred before, the tokens that
+  followed them take a branch of the tree, or all of it once such copies held. A file rewritten with an edit then advances
+  by up to a whole tree per step.
+- With `"fused_drafter": true`, `ubtree.onnx` uses `ShiftMixTransition` (block output, residual, norm and the grouped
+  dynamic convolution between two sublayers) and `DraftCandidateScores` (top-k and transition scores), about 40 kernels
+  fewer per step. Its cached context is bit-identical to that of the unfused graph.
 
 The operators require an ONNX Runtime build with `SandwichNorm`, the `PagedAttention` output gate
 (`output_gate` without relative attention and `output_gate_packed`), `MatMulNBits` `activation="swiglu"` (for
@@ -62,6 +72,7 @@ requests).
 | `onnx_graph.py` | ONNX graph, external-data and checkpoint helpers shared by the builders |
 | `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, short INT4 scales, MSE scale search, SM80 prepacking and the prepacked order of NVFP4 codes |
 | `gptq.py` | Sequential GPTQ INT4 codes per layer group, calibrated on prose, code and model-written replies |
+| `fp4_input_calibrate.py` | Input scales of the attention projections of an NVFP4 package (`attention_input_scales`) |
 | `kv_calibrate.py` | Per-channel INT8 (or, with `--qmax 7 --layers global`, INT4) KV cache scales from model-written replies |
 | `lm_head_gptq.py` | GPTQ INT4 codes of the LM head from the Hessian of its FP16 input (`lm_head_codes`) |
 | `pytorch_ref.py` | Hugging Face reference model with per-linear fake quantization and KLD helpers |
@@ -102,6 +113,10 @@ python build_scratch_drafter.py --base <tree package> --drafter <checkpoint> --h
 # 31 nodes in 32 verify rows, always the full tree
 python build_ubtree_package.py --source <dflash2 package> --out <32-row package> \
     --tree-budget 31 --max-verify-rows 32 --adaptive-tree-budget 0
+# NVFP4 package (see below)
+python build_package.py --model <Muse-Glimmer-1.5-30B-NVFP4> --out <package> --dflash2 <UBTree drafter> --recipe '{
+    "lm_head": 8, "kv_cache": "int8", "kv_scales": "'$W'/kv_scales.json", "fused_swiglu": true, "fused_drafter": true,
+    "attention_input_scales": "'$W'/attention_input_scales.json", "quantized_prompts": true}'
 # Other Engine settings for an existing package; every setting that is not named keeps its value
 python build_package.py --out <package> --config-only --max-batch-size 4 --kv-requests 2
 # Parity of the runtime: the package against PyTorch with the package's own weights
@@ -143,6 +158,38 @@ python kld.py eval --onnx <package> --ref <kld reference dir> --chunk 8192 --fp8
 python kld.py make-ref --out $W/kld_ref_64k --seq-len 65536 --score-last 4096 --only prose code
 python kld.py eval --onnx <package> --ref $W/kld_ref_64k --chunk 8192 --decode-rows 1024 --fp8-prefill on   # or off
 ```
+
+## NVFP4 packages
+
+- **Weights:** Meta's NVFP4 codes, block scales and tensor scales, unchanged; q/k/v and the output gate share one
+  projection, as do the MLP gate and up projections (rows interleaved for the fused SwiGLU).
+- **Graph:** each MLP is one `GatedMlpBlockQuantizedFp4Weight`, whose two products run as a pipeline. `SandwichNorm` and
+  `PagedAttention` also return their result in NVFP4 values, in the encoding that the product behind them multiplies with
+  (`encoded_Y`, `encoded_output`), so that no kernel has to encode it.
+- **Activations:** on SM 12.0, steps of 2 to 64 rows hold each activation in `"decode_terms"` NVFP4 values (default 2) and
+  run on the FP4 tensor cores. KLD is 0.0495 with two and 0.0492 with three; two save 0.5 ms of a 14 ms step on RTX 5090.
+  Single rows, the LM head up to 16 rows and other devices keep BF16 or FP16 activations.
+- **Prompts** (`"quantized_prompts": true`, `ep.cuda.matmul_fp4_w4a4_prefill`): activations rounded to NVFP4, one term in
+  the MLP, for which the release has calibrated input scales, and two in the attention. `fp4_input_calibrate.py` measures
+  the attention's input scales on a package built without them. With one term in the attention, the time to the first
+  token drops by another 8% and the KLD of replies does not change, but that of positions inside prompts rises from 0.082
+  to 0.100. Their attention runs on the INT8 tensor cores (`ep.cuda.paged_attention_int8_prefill`, SM 12.0), which takes a
+  quarter off a 100K-token prompt at the same KLD.
+- **Tree:** 31 nodes, 15 from 16K tokens on. A 32-row step takes 1.06x the time of 16 rows.
+- **KV scales:** `kv_calibrate.py` takes the largest value of every channel times 1.35. Scales at the 99.99th percentile,
+  as before, clip: KLD 0.0549 against 0.0491, where a BF16 cache gives 0.0479 (a quarter of the reference suite below).
+
+For an INT4 package, `"quantized_prompts": true` (`--quantized-prompts` of `build_ubtree_package.py`) puts INT8 activations
+and INT8 attention for prompts and the full 15-node tree into the `consumer-gpu-32gb` runtime profile, which GenAI selects on GPUs with 30 to
+36 GB. `--kv-scales` replaces the KV scales of the source package.
+
+Both kinds need the ONNX Runtime and GenAI builds that these tools come with: `GatedMlpBlockQuantizedFp4Weight`,
+`MatMulBlockQuantizedFp4Weight` with `activation`, `input_terms` and `terms`, the options above, and `copy_min_match` in
+the Engine.
+
+KLD against the BF16 model on `jesdga/basalt-quality-v2` (Muse Glimmer part, 315,754 scored rows; prompts in chunks, replies in
+16-row steps): NVFP4 0.0495 with 93.02% top-1 agreement, INT4 0.0494 with 93.16%. Scored through the prompt path instead, the
+NVFP4 package gives 0.0764 and 91.38%.
 
 ## Results (H200; INT4 GPTQ decoder and LM head, fused SwiGLU, INT8 KV)
 

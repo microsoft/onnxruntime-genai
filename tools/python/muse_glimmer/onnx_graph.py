@@ -103,11 +103,56 @@ class QatCheckpoint(Checkpoint):
         return (q * scale[..., None]).view(n, -1).to(torch.bfloat16)
 
 
+class Nvfp4Checkpoint(Checkpoint):
+    """The official NVFP4 checkpoint (meta-models/Muse-Glimmer-1.5-30B-NVFP4, ModelOpt): E2M1 codes [N, K / 2], low nibble
+    first, one E4M3 scale per 16 values and one FP32 scale per tensor. `nvfp4` returns them as stored; `get` of a quantized
+    weight dequantizes it."""
+
+    BLOCK = 16
+    MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+    def nvfp4(self, modules: list[str]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(codes, block scales as E4M3 bytes, tensor scale) of modules stacked along N, which must share their tensor
+        scale (ModelOpt gives the projections that are served fused the same one)."""
+        codes, scales, tensor_scales = [], [], []
+        for module in modules:
+            codes.append(super().get(f"{module}.weight"))
+            scales.append(super().get(f"{module}.weight_scale").view(torch.uint8))
+            tensor_scales.append(super().get(f"{module}.weight_scale_2").reshape(()))
+            if codes[-1].dtype != torch.uint8:
+                raise ValueError(f"{module} is not stored as NVFP4")
+        if any(not torch.equal(t, tensor_scales[0]) for t in tensor_scales):
+            raise ValueError(f"{modules} do not share their NVFP4 tensor scale")
+        return torch.cat(codes), torch.cat(scales), tensor_scales[0]
+
+    def input_scale(self, module: str) -> torch.Tensor | None:
+        name = f"{module}.input_scale"
+        return super().get(name).float().reshape(()) if name in self.index else None
+
+    def dequantized(self, module: str, rows: slice | None = None) -> torch.Tensor:
+        """FP32 rows (default: all) of a quantized weight."""
+        rows = rows or slice(None)
+        codes = super().get(f"{module}.weight")[rows].long()
+        scales = super().get(f"{module}.weight_scale")[rows].float()
+        table = torch.tensor([*self.MAGNITUDES, *(-m for m in self.MAGNITUDES)])
+        values = table[torch.stack([codes & 15, codes >> 4], dim=-1).reshape(codes.shape[0], -1)]
+        values = values.view(codes.shape[0], -1, self.BLOCK) * scales[..., None]
+        return values.view(codes.shape[0], -1) * super().get(f"{module}.weight_scale_2").float()
+
+    def get(self, name: str) -> torch.Tensor:
+        module = name.removesuffix(".weight")
+        if module != name and f"{module}.weight_scale_2" in self.index:
+            return self.dequantized(module)
+        return super().get(name)
+
+
 def open_checkpoint(model_dir: Path) -> Checkpoint:
     config = json.loads((model_dir / "config.json").read_text())
     method = (config.get("quantization_config") or {}).get("quant_method")
     if method == "fractional_q4":
         return QatCheckpoint(model_dir)
+    if method == "modelopt":
+        return Nvfp4Checkpoint(model_dir)
     if method is not None:
         raise ValueError(f"{model_dir}: unsupported quantization_config.quant_method {method!r}")
     return Checkpoint(model_dir)

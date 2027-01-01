@@ -181,6 +181,9 @@ class OrtGlimmer:
             linear = torch.full((n,), -2, dtype=torch.int32, device=self.device)
             self._bind(io, "tree_parent_ids", linear)
         self._bind(io, "logits_indices", rows_t)
+        if "tree_parent_ids" in self.inputs:
+            linear = torch.full((n,), -2, dtype=torch.int32, device=self.device)
+            self._bind(io, "tree_parent_ids", linear)
         total = self.past + n
         io.bind_cpu_input("attention_metadata", np.array([n, total, total], dtype=np.int32))
         for name, t in self.state.items():
