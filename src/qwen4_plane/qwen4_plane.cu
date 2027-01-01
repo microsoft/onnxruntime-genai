@@ -4204,9 +4204,9 @@ __device__ void DflashSelectChain(i64* control, int drafts, i64 packed_req, cons
     const DflashSuccessor next = successor(step, previous);
     if (request.adaptive) {
       const float p = next.probability;
-      const float p_step = rule_mode == 2 ? DflashCalibratedAccSmooth(p)
-                         : rule_mode == 1 ? DflashCalibratedAcc(p)
-                                          : p;
+      const float p_step = rule_mode == 2   ? DflashCalibratedAccSmooth(p)
+                           : rule_mode == 1 ? DflashCalibratedAcc(p)
+                                            : p;
       joint *= p_step;
       expected += joint;
       const int t = step + 2;
