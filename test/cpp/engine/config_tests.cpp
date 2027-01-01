@@ -342,6 +342,72 @@ TEST(ConfigTest, RuntimeProfileSwitchesPrecisionDependentGraphFilenames) {
   EXPECT_EQ(config.model.dflash2.filename, "dflash2.onnx");
 }
 
+TEST(ConfigTest, RuntimeProfileSetsTheRowsAndTreesOfTheDrafter) {
+  const auto configured = [](const std::string& drafter) {
+    Config config;
+    OverlayConfig(config, R"({
+      "model":{"dflash2":{"tree_budget":15,"supertree_width":12,"max_verify_rows":16,"max_drafting_requests":5,
+                          "adaptive_tree_budget":7,"adaptive_tree_cost_ratio":1.18}},
+      "runtime_profiles":[{"id":"large","eligibility":{"minimum_total_device_memory_bytes":100},
+                           "overlay":{"model":{"dflash2":)" +
+                              drafter + "}}}]}");
+    return config;
+  };
+  Config config = configured(R"({"max_verify_rows":32,"max_drafting_requests":8,"adaptive_tree_cost_ratio":1.4})");
+  ApplyRuntimeProfile(config, 99);
+  EXPECT_EQ(config.model.dflash2.max_verify_rows, 16);
+  ApplyRuntimeProfile(config, 100);
+  EXPECT_EQ(config.model.dflash2.max_verify_rows, 32);
+  EXPECT_EQ(config.model.dflash2.max_drafting_requests, 8);
+  EXPECT_FLOAT_EQ(config.model.dflash2.adaptive_tree_cost_ratio, 1.4f);
+  EXPECT_EQ(config.model.dflash2.tree_budget, 15);
+
+  config = configured(R"({"tree_budget":31,"supertree_width":16,"adaptive_tree_budget":15})");
+  ApplyRuntimeProfile(config, 100);
+  EXPECT_EQ(config.model.dflash2.tree_budget, 31);
+  EXPECT_EQ(config.model.dflash2.supertree_width, 16);
+  EXPECT_EQ(config.model.dflash2.adaptive_tree_budget, 15);
+
+  for (const char* invalid : {R"({"tree_budget":32})", R"({"max_verify_rows":-1})", R"({"block_size":8})"}) {
+    EXPECT_THROW(configured(invalid), std::runtime_error) << invalid;
+  }
+  for (const char* conflict : {R"({"tree_budget":7})", R"({"tree_budget":0})"}) {  // not above the adaptive tree, no tree at all
+    config = configured(conflict);
+    EXPECT_THROW(ApplyRuntimeProfile(config, 100), std::runtime_error) << conflict;
+    EXPECT_EQ(config.model.dflash2.tree_budget, 15);
+  }
+}
+
+TEST(ConfigTest, RuntimeProfileOverlaysDrafterSessionOptions) {
+  const auto make = [](const char* base_drafter, const char* overlay_drafter) {
+    Config config;
+    OverlayConfig(config, std::string{R"({"model":{"ubtree":{)"} + base_drafter +
+                              R"(}},"runtime_profiles":[{"id":"large","eligibility":{"minimum_total_device_memory_bytes":100},
+                                  "overlay":{"model":{"dflash2":{)"} +
+                              overlay_drafter + "}}}}]}");
+  return config;
+};
+constexpr auto kBase = R"("tree_budget":15,"session_options":{"ep.cuda.a":"0","ep.cuda.b":"1"})";
+constexpr auto kOverlay = R"("session_options":{"ep.cuda.a":"2","ep.cuda.c":"3"})";
+Config config = make(kBase, kOverlay);
+ApplyRuntimeProfile(config, 99);
+ASSERT_TRUE(config.model.dflash2.session_options.has_value());
+{
+  const auto& entries = config.model.dflash2.session_options->config_entries;
+  EXPECT_EQ((std::map<std::string, std::string>(entries.begin(), entries.end())),
+            (std::map<std::string, std::string>{{"ep.cuda.a", "0"}, {"ep.cuda.b", "1"}}));
+}
+ApplyRuntimeProfile(config, 100);
+{
+  const auto& entries = config.model.dflash2.session_options->config_entries;
+  EXPECT_EQ((std::map<std::string, std::string>(entries.begin(), entries.end())),
+            (std::map<std::string, std::string>{{"ep.cuda.a", "2"}, {"ep.cuda.b", "1"}, {"ep.cuda.c", "3"}}));
+}
+
+Config no_options = make(R"("tree_budget":15)", kOverlay);
+EXPECT_THROW(ApplyRuntimeProfile(no_options, 100), std::runtime_error);
+}
+
 // A dense graph that names the base decoder means unified prefill, which a profile's decoder variant must not turn into
 // separate prefill sessions.
 TEST(ConfigTest, RuntimeProfileDecoderSwitchKeepsUnifiedPrefillUnified) {

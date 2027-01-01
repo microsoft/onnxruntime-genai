@@ -3796,6 +3796,45 @@ struct RuntimeProfileFilename_Element : JSON::Element {
   std::optional<std::string>& filename_;
 };
 
+struct RuntimeProfileDflash2_Element : JSON::Element {
+  explicit RuntimeProfileDflash2_Element(Config::RuntimeProfile::Overlay::Model& v)
+      : v_{v}, session_options_{v.dflash2_session_options} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "filename") {
+      v_.dflash2_filename = JSON::Get<std::string_view>(value);
+      return;
+    }
+    Config::Model::Dflash2 parsed;
+    Dflash2_Element element{parsed};  // checks the range as in the base config
+    element.OnValue(name, value);
+    if (name == "max_verify_rows") {
+      v_.dflash2.max_verify_rows = parsed.max_verify_rows;
+    } else if (name == "max_drafting_requests") {
+      v_.dflash2.max_drafting_requests = parsed.max_drafting_requests;
+    } else if (name == "tree_budget") {
+      v_.dflash2.tree_budget = parsed.tree_budget;
+    } else if (name == "supertree_width") {
+      v_.dflash2.supertree_width = parsed.supertree_width;
+    } else if (name == "adaptive_tree_budget") {
+      v_.dflash2.adaptive_tree_budget = parsed.adaptive_tree_budget;
+    } else if (name == "adaptive_tree_cost_ratio") {
+      v_.dflash2.adaptive_tree_cost_ratio = parsed.adaptive_tree_cost_ratio;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "session_options") return session_options_;
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::RuntimeProfile::Overlay::Model& v_;
+  RuntimeProfileSessionOptions_Element session_options_;
+};
+
 struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
   explicit RuntimeProfileQwen4GraphPrefill_Element(Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v)
       : v_{v} {}
@@ -3835,7 +3874,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
   explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v)
       : decoder_{v},
         embedding_{v.embedding_filename},
-        dflash2_{v.dflash2_filename},
+        dflash2_{v},
         qwen4_graph_{v.qwen4_graph_prefill} {}
 
   Element& OnObject(std::string_view name) override {
@@ -3854,7 +3893,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
  private:
   RuntimeProfileDecoder_Element decoder_;
   RuntimeProfileFilename_Element embedding_;
-  RuntimeProfileFilename_Element dflash2_;
+  RuntimeProfileDflash2_Element dflash2_;
   RuntimeProfileQwen4Graph_Element qwen4_graph_;
   std::optional<std::string> graph_spelling_;
 };
@@ -4141,6 +4180,8 @@ void ValidateRuntimeProfiles(const Config& config) {
     }
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
+        !profile.overlay.model.dflash2.HasAny() &&
+        profile.overlay.model.dflash2_session_options.empty() &&
         profile.overlay.model.decoder_session_options.empty() &&
         !profile.overlay.model.decoder_kv_cache &&
         !profile.overlay.model.qwen4_graph_prefill.chunk &&
@@ -4810,28 +4851,60 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   if (selected->overlay.model.dflash2_filename) {
     candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
   }
+  {
+    const auto& overlay = selected->overlay.model.dflash2;
+    auto& drafter = candidate.model.dflash2;
+    if (overlay.tree_budget && (*overlay.tree_budget > 0) != (drafter.tree_budget > 0)) {
+      throw std::runtime_error("runtime profile '" + selected->id +
+                               "' cannot turn tree verification on or off (model.dflash2.tree_budget)");
+    }
+    if (overlay.max_verify_rows) drafter.max_verify_rows = *overlay.max_verify_rows;
+    if (overlay.max_drafting_requests) drafter.max_drafting_requests = *overlay.max_drafting_requests;
+    if (overlay.tree_budget) drafter.tree_budget = *overlay.tree_budget;
+    if (overlay.supertree_width) drafter.supertree_width = *overlay.supertree_width;
+    if (overlay.adaptive_tree_budget) drafter.adaptive_tree_budget = *overlay.adaptive_tree_budget;
+    if (overlay.adaptive_tree_cost_ratio) drafter.adaptive_tree_cost_ratio = *overlay.adaptive_tree_cost_ratio;
+    if (drafter.adaptive_tree_budget > 0 &&
+        (drafter.adaptive_tree_budget >= drafter.tree_budget || !(drafter.adaptive_tree_cost_ratio > 0.0f))) {
+      throw std::runtime_error("runtime profile '" + selected->id +
+                               "': model.dflash2.adaptive_tree_budget must be smaller than tree_budget and needs "
+                               "adaptive_tree_cost_ratio > 0");
+    }
+  }
   if (selected->overlay.model.qwen4_graph_prefill.chunk) {
     candidate.model.qwen4_graph.prefill.chunk = *selected->overlay.model.qwen4_graph_prefill.chunk;
   }
   if (selected->overlay.model.qwen4_graph_prefill.max_chunk) {
     candidate.model.qwen4_graph.prefill.max_chunk = *selected->overlay.model.qwen4_graph_prefill.max_chunk;
   }
-  for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
-    // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
-    // duplicate cannot override the profile value.
-    auto& entries = candidate.model.decoder.session_options.config_entries;
-    bool found = false;
-    for (auto& entry : entries) {
-      if (entry.first == k) {
-        entry.second = v;
-        found = true;
+  const auto set_config_entries = [](const std::map<std::string, std::string>& overlay, auto& entries) {
+    for (const auto& [k, v] : overlay) {
+      // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
+      // duplicate cannot override the profile value.
+      bool found = false;
+      for (auto& entry : entries) {
+        if (entry.first == k) {
+          entry.second = v;
+          found = true;
+        }
+      }
+      if (!found) {
+        entries.emplace_back(k, v);
       }
     }
-    if (!found) {
-      entries.emplace_back(k, v);
-    }
-  }
+  };
+  set_config_entries(selected->overlay.model.decoder_session_options,
+                     candidate.model.decoder.session_options.config_entries);
   SyncCudaGraphProviderOption(candidate.model.decoder.session_options);
+  if (!selected->overlay.model.dflash2_session_options.empty()) {
+    auto& options = candidate.model.dflash2.session_options;
+    if (!options) {
+      throw std::runtime_error("runtime profile '" + selected->id +
+                               "' overlays model.dflash2.session_options, which the model does not have");
+    }
+    set_config_entries(selected->overlay.model.dflash2_session_options, options->config_entries);
+    SyncCudaGraphProviderOption(*options);
+  }
   if (has_batching_overlay) {
     auto& effective = *candidate.engine.dynamic_batching;
     if (batching.num_blocks) effective.num_blocks = batching.num_blocks;

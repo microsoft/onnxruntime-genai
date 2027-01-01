@@ -306,6 +306,13 @@ effective host memory, a `minimum_available_host_memory_bytes` above another pro
   variant changes activation precision. Their other base configuration fields,
   including shared initializers and tensor bindings, remain unchanged. Filenames
   must be non-empty package-relative paths; these overrides do not disable components.
+- `model.dflash2.max_verify_rows`, `max_drafting_requests`, `tree_budget`, `supertree_width`,
+  `adaptive_tree_budget` and `adaptive_tree_cost_ratio` (also under `model.ubtree`): how many rows a
+  verify step should have depends on what a row costs on the GPU. A profile cannot turn tree
+  verification on or off, and `adaptive_tree_budget` has to stay below `tree_budget`.
+- `model.dflash2.session_options` (also under `model.ubtree`): an object of string-valued ORT
+  session config entries that replace or add to entries in the base `model.dflash2.session_options`
+  (which must already be present in the base config). Typed session options are rejected here.
 - `model.decoder.session_options`: an object of string-valued ORT session config entries (for example
   `"session.moe.offload.mode": "required"`) that replace or add to the entries of the same name in
   the base `model.decoder.session_options`. A path-valued entry is resolved the same way as in the base

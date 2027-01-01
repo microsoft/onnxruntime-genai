@@ -203,7 +203,7 @@ Allow supported settings under:
 For UBTree, a positive `tree_budget` is the drafter limit instead of `num_draft_tokens`, and the root uses one
 slot of the target state capacity.
 
-When every memory class uses the same ONNX graphs, place `runtime_profiles` directly inside `runtime_config`. Model Builder validates and writes the array to `genai_config.json` in the first export pass. No post-processing pass is needed. A profile overlay may change `engine.dynamic_batching`, `search.chunk_size`, and `speculative.max_draft_tokens`. Profiles cannot override `search.max_length`; the Engine derives each GPU's request ceiling from the profile's cache allocation.
+When every memory class uses the same ONNX graphs, place `runtime_profiles` directly inside `runtime_config`. Model Builder validates and writes the array to `genai_config.json` in the first export pass. No post-processing pass is needed. A profile overlay may change `engine.dynamic_batching`, `search.chunk_size`, `speculative.max_draft_tokens`, and the row/tree limits and `session_options` of `model.dflash2` (see [Runtime profiles](model_package.md#runtime-profiles)). Profiles cannot override `search.max_length`; the Engine derives each GPU's request ceiling from the profile's cache allocation.
 
 An alternate graph may additionally set `model.decoder.filename`. The named graph must already be present in the package. Export each KV-cache variant from the checkpoint using the builder settings below. Do not set a different filename for a configuration-only profile.
 
