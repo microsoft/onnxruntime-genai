@@ -7437,7 +7437,8 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   }
   // Device copy of the initializers several sessions have in common (optional)
   if (!q.prefill.weights_pool.empty()) {
-    bool host_map_embed = moe_offload.enabled;
+    // A step reads a few rows of the embedding table, so device memory that is short can go to the KV cache or the experts.
+    bool host_map_embed = q.host_embedding.value_or(moe_offload.enabled);
     GetQwen4Env("HOST_MAP_EMBED", host_map_embed);
     pool_ = std::make_unique<Qwen4WeightPool>(*plane_, root / q.prefill.weights_pool, root, *p_device_->GetMemoryInfo(),
                                               8, host_map_embed);

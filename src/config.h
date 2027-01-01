@@ -861,6 +861,11 @@ struct Config {
       // ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN, else off with the automatic row floor and 2 with a fixed one.
       std::optional<int> verify_active_rows_margin;
 
+      // Keeps the shared embedding table of prefill.weights_pool in host memory, where the GPU reads the rows of a step from.
+      // ORT_QWEN4_HOST_MAP_EMBED overrides it. Unset: in host memory with expert offload, else on the GPU. Can be
+      // overridden per runtime profile.
+      std::optional<bool> host_embedding;
+
       // Concurrent request slots of the Engine-hosted decode device, in [1, kMaxBatchSize]. Values above 1 need the fold
       // stack with unified fast prefill (see ValidateQwen4MultiSlotConfig).
       static constexpr int kMaxBatchSize{8};
@@ -1122,6 +1127,7 @@ struct Config {
           std::optional<int> chunk;
           std::optional<int> max_chunk;
         } qwen4_graph_prefill;
+        std::optional<bool> qwen4_graph_host_embedding;
       } model;
 
       struct DynamicBatching {
