@@ -5659,6 +5659,29 @@ def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after
     assert "no statistics for these contents of lm_head.weight_t" in f"{error.value} {capsys.readouterr().err}"
     assert snapshot(tmp_path / "int4") == before
 
+    # A drafter for another target is found before the previous package goes; its replacement comes before the fused kernels.
+    order, options = [], ["--dflash-dir", str(tmp_path / "drafter")]
+    with monkeypatch.context() as mp:
+        mp.setattr(pkg, "check_drafter", lambda drafter, package: order.append(("check", drafter.name, package)))
+        mp.setattr(
+            pkg,
+            "replace_drafter",
+            lambda *args: order.append(("replace", args[0], args[1].parent, args[3].name)),
+        )
+        mp.setattr(pkg, "apply_fused_kernels", lambda *args: order.append("fuse") or {"steps": 1})
+        assert pkg.main([*args, *options]) == 0
+    assert order == [("check", "drafter", src), ("replace", src, out.parent, "drafter"), "fuse"]
+
+    def misfit(drafter, package):
+        raise ValueError("feature_tap_mode")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pkg, "check_drafter", misfit)
+        before = snapshot(out)
+        with pytest.raises(SystemExit):
+            pkg.main([*args, *options])
+    assert "feature_tap_mode" in capsys.readouterr().err and snapshot(out) == before
+
     def fail(*args, **kwargs):
         raise ValueError("another package")
 
