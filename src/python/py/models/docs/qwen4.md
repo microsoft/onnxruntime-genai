@@ -145,6 +145,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   once when the effective chunk is smaller than the drafter context window.
   The H100 prefix-reuse checks reported in #2937 used an explicit 8,192-token prefill chunk, including
   the 8,192- and 10,450-token checkpoint results; those are not results for the default chunk.
+- With one slot, a prompt longer than the chunk is split into runs of about equal length. The host launches every run in
+  about 20 ms, which a run of a few hundred tokens at the end would not hide. The first token is returned before the
+  engine captures the snapshot of the prompt and starts the first verify step.
 - MoE offload requires an explicit `session.moe.offload.mode` of `required`, `auto`, `1` or `on` (case-insensitive).
   A budget alone does not enable offload, matching ORT's disabled default; `disabled`, `0` and `off` preserve that behavior.
   Only enabled offload changes target-graph selection, synthetic warmup options or session budgets.
