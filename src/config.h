@@ -1122,6 +1122,7 @@ struct Config {
           std::optional<int> chunk;
           std::optional<int> max_chunk;
         } qwen4_graph_prefill;
+        std::optional<bool> qwen4_graph_warmup;
       } model;
 
       struct DynamicBatching {
