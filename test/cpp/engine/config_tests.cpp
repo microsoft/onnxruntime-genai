@@ -378,6 +378,36 @@ TEST(ConfigTest, RuntimeProfileSetsTheRowsAndTreesOfTheDrafter) {
   }
 }
 
+TEST(ConfigTest, RuntimeProfileOverlaysDrafterSessionOptions) {
+  const auto make = [](const char* base_drafter, const char* overlay_drafter) {
+    Config config;
+    OverlayConfig(config, std::string{R"({"model":{"ubtree":{)"} + base_drafter +
+                              R"(}},"runtime_profiles":[{"id":"large","eligibility":{"minimum_total_device_memory_bytes":100},
+                                  "overlay":{"model":{"dflash2":{)"} +
+                              overlay_drafter + "}}}}]}");
+  return config;
+};
+constexpr auto kBase = R"("tree_budget":15,"session_options":{"ep.cuda.a":"0","ep.cuda.b":"1"})";
+constexpr auto kOverlay = R"("session_options":{"ep.cuda.a":"2","ep.cuda.c":"3"})";
+Config config = make(kBase, kOverlay);
+ApplyRuntimeProfile(config, 99);
+ASSERT_TRUE(config.model.dflash2.session_options.has_value());
+{
+  const auto& entries = config.model.dflash2.session_options->config_entries;
+  EXPECT_EQ((std::map<std::string, std::string>(entries.begin(), entries.end())),
+            (std::map<std::string, std::string>{{"ep.cuda.a", "0"}, {"ep.cuda.b", "1"}}));
+}
+ApplyRuntimeProfile(config, 100);
+{
+  const auto& entries = config.model.dflash2.session_options->config_entries;
+  EXPECT_EQ((std::map<std::string, std::string>(entries.begin(), entries.end())),
+            (std::map<std::string, std::string>{{"ep.cuda.a", "2"}, {"ep.cuda.b", "1"}, {"ep.cuda.c", "3"}}));
+}
+
+Config no_options = make(R"("tree_budget":15)", kOverlay);
+EXPECT_THROW(ApplyRuntimeProfile(no_options, 100), std::runtime_error);
+}
+
 // A dense graph that names the base decoder means unified prefill, which a profile's decoder variant must not turn into
 // separate prefill sessions.
 TEST(ConfigTest, RuntimeProfileDecoderSwitchKeepsUnifiedPrefillUnified) {

@@ -3797,7 +3797,8 @@ struct RuntimeProfileFilename_Element : JSON::Element {
 };
 
 struct RuntimeProfileDflash2_Element : JSON::Element {
-  explicit RuntimeProfileDflash2_Element(Config::RuntimeProfile::Overlay::Model& v) : v_{v} {}
+  explicit RuntimeProfileDflash2_Element(Config::RuntimeProfile::Overlay::Model& v)
+      : v_{v}, session_options_{v.dflash2_session_options} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename") {
@@ -3824,8 +3825,14 @@ struct RuntimeProfileDflash2_Element : JSON::Element {
     }
   }
 
+  Element& OnObject(std::string_view name) override {
+    if (name == "session_options") return session_options_;
+    throw JSON::unknown_value_error{};
+  }
+
  private:
   Config::RuntimeProfile::Overlay::Model& v_;
+  RuntimeProfileSessionOptions_Element session_options_;
 };
 
 struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
@@ -4174,6 +4181,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         !profile.overlay.model.dflash2.HasAny() &&
+        profile.overlay.model.dflash2_session_options.empty() &&
         profile.overlay.model.decoder_session_options.empty() &&
         !profile.overlay.model.decoder_kv_cache &&
         !profile.overlay.model.qwen4_graph_prefill.chunk &&
@@ -4869,22 +4877,34 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   if (selected->overlay.model.qwen4_graph_prefill.max_chunk) {
     candidate.model.qwen4_graph.prefill.max_chunk = *selected->overlay.model.qwen4_graph_prefill.max_chunk;
   }
-  for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
-    // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
-    // duplicate cannot override the profile value.
-    auto& entries = candidate.model.decoder.session_options.config_entries;
-    bool found = false;
-    for (auto& entry : entries) {
-      if (entry.first == k) {
-        entry.second = v;
-        found = true;
+  const auto set_config_entries = [](const std::map<std::string, std::string>& overlay, auto& entries) {
+    for (const auto& [k, v] : overlay) {
+      // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
+      // duplicate cannot override the profile value.
+      bool found = false;
+      for (auto& entry : entries) {
+        if (entry.first == k) {
+          entry.second = v;
+          found = true;
+        }
+      }
+      if (!found) {
+        entries.emplace_back(k, v);
       }
     }
-    if (!found) {
-      entries.emplace_back(k, v);
-    }
-  }
+  };
+  set_config_entries(selected->overlay.model.decoder_session_options,
+                     candidate.model.decoder.session_options.config_entries);
   SyncCudaGraphProviderOption(candidate.model.decoder.session_options);
+  if (!selected->overlay.model.dflash2_session_options.empty()) {
+    auto& options = candidate.model.dflash2.session_options;
+    if (!options) {
+      throw std::runtime_error("runtime profile '" + selected->id +
+                               "' overlays model.dflash2.session_options, which the model does not have");
+    }
+    set_config_entries(selected->overlay.model.dflash2_session_options, options->config_entries);
+    SyncCudaGraphProviderOption(*options);
+  }
   if (has_batching_overlay) {
     auto& effective = *candidate.engine.dynamic_batching;
     if (batching.num_blocks) effective.num_blocks = batching.num_blocks;

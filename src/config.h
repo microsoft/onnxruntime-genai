@@ -1129,6 +1129,7 @@ struct Config {
                    adaptive_tree_cost_ratio;
           }
         } dflash2;
+        std::map<std::string, std::string> dflash2_session_options;
         std::map<std::string, std::string> decoder_session_options;
         std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
         struct Qwen4GraphPrefill {
