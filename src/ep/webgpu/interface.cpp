@@ -116,12 +116,18 @@ struct WebGPUMemory final : DeviceBuffer {
     // NOTE: p_device_ is a WGPUBuffer handle (cast to uint8_t*), not a memory pointer.
     // We cannot use pointer arithmetic (p_device_ + offset) to create sub-buffer views.
     // OrtValue::CreateTensor expects the actual buffer handle, not an offset pointer.
-    if (source.GetType() == device_label && begin_source == 0 && begin_dest == 0) {
+    if (auto* gpu_source = dynamic_cast<WebGPUMemory*>(&source);
+        gpu_source && begin_source == 0 && begin_dest == 0) {
+      if (gpu_source->ort_allocator_ != ort_allocator_) {
+        throw std::invalid_argument("WebGPU copy requires buffers from the same allocator.");
+      }
       // Full buffer copy using CopyTensors (no offsets)
       int64_t shape_val = static_cast<int64_t>(size_in_bytes);
       std::span<const int64_t> shape{&shape_val, 1};
-      auto src_tensor = OrtValue::CreateTensor(*ort_memory_info_, source.p_device_, size_in_bytes, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
-      auto dst_tensor = OrtValue::CreateTensor(*ort_memory_info_, p_device_, size_in_bytes, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+      auto src_tensor = OrtValue::CreateTensor(*gpu_source->ort_memory_info_, source.p_device_, size_in_bytes,
+                                               shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+      auto dst_tensor = OrtValue::CreateTensor(*ort_memory_info_, p_device_, size_in_bytes, shape,
+                                               ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
 
       // Use ORT C++ wrapper for CopyTensors for GPU-to-GPU copy
       const std::vector<const OrtValue*> src_ptrs = {src_tensor.get()};
