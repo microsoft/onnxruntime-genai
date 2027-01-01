@@ -3,16 +3,11 @@
 //
 // Qwen3.8-Flash-Next NVFP4 (model.type "qwen4_graph"): the per-Run hints the engine hands to ORT's QMoE kernels.
 //
-// Those kernels (ORT contrib_ops/cuda/moe and the CUDA plugin EP) read their hints from process environment variables.
-// Current ORT reads the warm-up flag from the per-run config entry `ep.cuda.qmoe_in_warmup` instead and no longer reads
-// ORT_QMOE_IN_WARMUP, so every Run also carries that entry (Qwen4OrtRunHints::ApplyRunConfigEntries); the variable stays for
-// the older prototype. The other hints follow the same way, as the engine already does for `gpu_graph_id` and
-// `memory.enable_memory_arena_shrinkage`; this file then goes away.
+// Current ORT takes the warm-up and prefill hand-off flags from run options. The environment still carries legacy
+// hints for older ORT builds:
 //   ORT_QMOE_PREFILL_NEW_TURN             "1" for the first Run of a turn (ORT resets it to "0" once it consumed it)
 //   ORT_QMOE_PREFILL_TOTAL_TOKENS         prompt length of the turn, while the prompt is ingested
 //   ORT_QMOE_CURRENT_MAX_COMPACT_EXPERTS  expert-compaction wave of one dense prefill chunk
-//   ORT_QMOE_PREFILL_HANDOFF_DONE         "1" for the first Run after the prompt state moved to the decode graphs (ORT
-//                                         resets it to "0" once it consumed it)
 //   ORT_QMOE_IN_WARMUP                    "1" for the Runs of Warmup() (the older prototype's form of ep.cuda.qmoe_in_warmup)
 //   ORT_FORCE_DETERMINISTIC_MOE           "1" for the Runs from the first Warmup() on unless the process sets it
 //                                         (deterministic tactics instead of GEMM profiling)
@@ -49,7 +44,6 @@ namespace Qwen4OrtEnv {
 inline constexpr const char* kNewTurn = "ORT_QMOE_PREFILL_NEW_TURN";
 inline constexpr const char* kPrefillTotalTokens = "ORT_QMOE_PREFILL_TOTAL_TOKENS";
 inline constexpr const char* kCurrentMaxCompactExperts = "ORT_QMOE_CURRENT_MAX_COMPACT_EXPERTS";
-inline constexpr const char* kHandoffDone = "ORT_QMOE_PREFILL_HANDOFF_DONE";
 inline constexpr const char* kInWarmup = "ORT_QMOE_IN_WARMUP";
 inline constexpr const char* kForceDeterministicMoe = "ORT_FORCE_DETERMINISTIC_MOE";
 }  // namespace Qwen4OrtEnv
@@ -58,6 +52,8 @@ namespace Qwen4OrtRunEntry {
 // Per-run config entry of the CUDA QMoE kernels: "1" keeps the Run out of expert scores, route statistics and promotions.
 // It lives for one Run only and an entry that is not supplied means "0".
 inline constexpr const char* kInWarmup = "ep.cuda.qmoe_in_warmup";
+// "1" marks the last prefill Run. A successful Run makes the hand-off pending in that ORT session.
+inline constexpr const char* kHandoffDone = "ep.cuda.qmoe_prefill_handoff_done";
 }  // namespace Qwen4OrtRunEntry
 
 struct Qwen4OrtEnvVariable {
@@ -95,6 +91,7 @@ class Qwen4OrtEnvScope {
 struct Qwen4PromptRunHints {
   size_t total_tokens{};      // prompt length of the turn; 0 = not announced
   int max_compact_experts{};  // expert-compaction wave of the chunk; 0 = ORT's default
+  bool handoff_done{};
 };
 
 // The slots of the engine one ORT Run serves: bit s is slot s. A prompt chunk Run serves one slot, a batched decode Run
@@ -155,10 +152,14 @@ class Qwen4OrtRunHints {
     return BeginPromptChunk(At(slot), ingested_tokens, tokens);
   }
 
-  // The prompt state of the slot moved to the decode graphs: the next Run that serves it carries the notice; its announced
-  // length is spent.
-  void MarkHandoff() noexcept { MarkHandoff(slots_.front()); }
-  void MarkHandoff(size_t slot) { MarkHandoff(At(slot)); }
+  // A session-wide hand-off is safe only when this Run finishes all outstanding prompts.
+  bool CompletesPrompt(size_t end, Qwen4SlotMask participants = Qwen4SlotBit(0)) const;
+
+  // A completed slot no longer blocks other slots' hand-off, even before the scheduler starts decoding it.
+  void EndPromptChunk(size_t slot, size_t end) {
+    auto& hints = At(slot);
+    if (!warmup_ && hints.expected_prompt_tokens == end) hints.expected_prompt_tokens = 0;
+  }
 
   // Warmup() starts or ends: its Runs carry ORT_QMOE_IN_WARMUP. From the first warmup on, every Run of this engine
   // asks for deterministic MoE tactics (no GEMM profiling, which may not run while a graph is captured and would make
@@ -169,9 +170,9 @@ class Qwen4OrtRunHints {
   }
   bool InWarmup() const noexcept { return warmup_; }
 
-  // Update reused run options only when the value changes, including the reset to "0" after warmup. Captured CUDA
-  // graph replays do not read these entries. Returns whether an entry was written.
-  bool ApplyRunConfigEntries(OrtRunOptions& options) const;
+  // Update reused run options only when a value changes, resetting flags that no longer apply. Captured CUDA graph
+  // replays do not read these entries. Returns whether an entry was written.
+  bool ApplyRunConfigEntries(OrtRunOptions& options, const Qwen4PromptRunHints* prompt = nullptr) const;
 
   // Every Run of this engine asks for deterministic MoE tactics from now on, without being a warmup Run: the DFlash
   // pipeline verifies at S=8 under CUDA graphs from its first decode on, whether or not the model warms up.
@@ -190,23 +191,16 @@ class Qwen4OrtRunHints {
  private:
   struct SlotHints {
     bool new_turn{};
-    bool handoff_done{};
     size_t expected_prompt_tokens{};
   };
 
   static void BeginTurn(SlotHints& slot) noexcept {
     slot.new_turn = true;
-    slot.handoff_done = false;
     slot.expected_prompt_tokens = 0;
   }
   static size_t BeginPromptChunk(SlotHints& slot, size_t ingested_tokens, size_t tokens) noexcept {
     if (ingested_tokens == 0) slot.new_turn = true;
-    slot.handoff_done = false;
     return std::max(ingested_tokens + tokens, slot.expected_prompt_tokens);
-  }
-  static void MarkHandoff(SlotHints& slot) noexcept {
-    slot.handoff_done = true;
-    slot.expected_prompt_tokens = 0;
   }
 
   SlotHints& At(size_t slot) {

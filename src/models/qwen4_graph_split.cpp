@@ -741,6 +741,7 @@ Qwen4ModelLayerFootprint InspectQwen4OnnxLayerFootprint(
   std::unordered_map<std::string, int> moe_init_layer;
   for (const auto& node : nodes) {
     if (node.op_type == "QMoE" || node.op_type == "MoEPacked") {
+      ++(node.op_type == "QMoE" ? fp.num_qmoe_nodes : fp.num_moe_packed_nodes);
       auto lid = ExtractLayerIndexFromText(node.name);
       if (!lid && !node.inputs.empty()) {
         for (const auto& in_n : node.inputs) {

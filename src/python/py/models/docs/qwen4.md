@@ -148,6 +148,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
 - MoE offload requires an explicit `session.moe.offload.mode` of `required`, `auto`, `1` or `on` (case-insensitive).
   A budget alone does not enable offload, matching ORT's disabled default; `disabled`, `0` and `off` preserve that behavior.
   Only enabled offload changes target-graph selection, synthetic warmup options or session budgets.
+  When the prompt length is known, GenAI signals the final prefill run using `ep.cuda.qmoe_prefill_handoff_done`.
+  VMM-paged KV can reclaim GPU expert memory through the loaded CUDA provider when growing the cache, including
+  with `ORT_QWEN4_ELASTIC_KV=0`.
   By default, offload uses a fixed-layout estimate for the Flash-Next NVFP4 package. `ORT_QWEN4_ADAPTIVE_CTX_BUDGET`
   keeps it on when unset, empty, `1` or `true`, turns it off when `0` or `false`, and makes model creation fail on any
   other value. The estimate assumes 12 attention layers,
@@ -226,6 +229,12 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   `ep.cuda.hyper_connection_hc8_fused_up`, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill`, and
   `ep.cuda.router_gate_up_w8a8_prefill` to `1`, including both partitions in split prefill. An explicit session entry
   of `0` disables any of them.
+- With expert offload on one GPU, the KV cache maps memory for 18432 positions and grows with the prompt. Experts leave the
+  GPU for it when memory gets short, and return after a request of more than 64K tokens. `MoEPacked` experts can always do
+  that. For a graph with `QMoE` nodes the model sets `session.moe.offload.elastic_reclaim_bytes` (a value in the session
+  options is kept) to the growth of the KV cache plus 1152 MiB; this needs a CUDA EP that exports
+  `OrtCudaMoeEnsureFreeVram` and `OrtCudaMoeRestoreVram`. With an older one, or with peer GPUs, `QMoE` experts keep their
+  memory, and a long prompt needs a larger `session.moe.offload.device_working_bytes`. The log reports the released bytes.
 - On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
   access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
 - On Linux, a driver that cannot register the read-only PLE mapping (the 580 open kernel modules return

@@ -357,7 +357,7 @@ struct PlaneVmmTensor {
 };
 
 // Returns true when the CUDA Driver VMM APIs can allocate elastic KV buffers on `device_id` and the loaded CUDA
-// execution provider can release MoEPacked VRAM for them (Qwen4EnsureMoEPackedFreeVram).
+// execution provider can release expert VRAM for them (Qwen4EnsureMoEPackedFreeVram, Qwen4EnsureQMoEFreeVram).
 bool Qwen4SupportsElasticKv(int device_id);
 
 // Address of `symbol` exported by the loaded ORT CUDA execution provider (plugin or in-tree build), or null when it is
@@ -377,6 +377,12 @@ void Qwen4EnsureMoEPackedFreeVram(int device_id, uint64_t required_free_bytes);
 // Asks the loaded ORT CUDA provider plugin to restore previously unmapped VMM MoEPacked slots while keeping
 // `keep_free_bytes` free.
 void Qwen4RestoreMoEPackedVram(int device_id, uint64_t keep_free_bytes);
+
+// The same for QMoE experts, which the CUDA provider can only release when the session was created with
+// session.moe.offload.elastic_reclaim_bytes. Both return the bytes of experts that are released now.
+bool Qwen4CanReleaseQMoEVram();
+uint64_t Qwen4EnsureQMoEFreeVram(int device_id, uint64_t required_free_bytes);
+uint64_t Qwen4RestoreQMoEVram(int device_id, uint64_t keep_free_bytes);
 
 // CUDA Driver VMM-backed multi-plane KV cache buffer ([batch, kv_heads, capacity, head_dim]): reserves the full virtual
 // address range up front so OrtValue / CUDA graph bindings never change pointer, while mapping physical 2 MiB VRAM pages

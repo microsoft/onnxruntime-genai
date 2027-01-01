@@ -932,7 +932,7 @@ void* Qwen4FindCudaEpSymbol(const char* symbol) {
       if (fn != nullptr) return fn;
     }
   }
-  return nullptr;
+  return dlsym(RTLD_DEFAULT, symbol);
 #else
   (void)symbol;
   return nullptr;
@@ -1001,6 +1001,33 @@ void Qwen4RestoreMoEPackedVram(int device_id, uint64_t keep_free_bytes) {
   if (auto fn = reinterpret_cast<FnRestoreVram>(Qwen4FindCudaEpSymbol("OrtCudaMoEPackedRestoreVram"))) {
     static_cast<void>(fn(device_id, keep_free_bytes));
   }
+}
+
+namespace {
+
+uint64_t CallQMoEVramFunction(const char* symbol, int device_id, uint64_t free_bytes) {
+  using FnQMoEVram = int (*)(int, uint64_t, uint64_t*);
+  uint64_t released = 0;
+  // Best effort: an error means that the experts could not give enough, and the KV cache then takes what is free.
+  if (auto fn = reinterpret_cast<FnQMoEVram>(Qwen4FindCudaEpSymbol(symbol))) {
+    static_cast<void>(fn(device_id, free_bytes, &released));
+  }
+  return released;
+}
+
+}  // namespace
+
+bool Qwen4CanReleaseQMoEVram() {
+  return Qwen4FindCudaEpSymbol("OrtCudaMoeEnsureFreeVram") != nullptr &&
+         Qwen4FindCudaEpSymbol("OrtCudaMoeRestoreVram") != nullptr;
+}
+
+uint64_t Qwen4EnsureQMoEFreeVram(int device_id, uint64_t required_free_bytes) {
+  return CallQMoEVramFunction("OrtCudaMoeEnsureFreeVram", device_id, required_free_bytes);
+}
+
+uint64_t Qwen4RestoreQMoEVram(int device_id, uint64_t keep_free_bytes) {
+  return CallQMoEVramFunction("OrtCudaMoeRestoreVram", device_id, keep_free_bytes);
 }
 
 PlaneElasticKvBuffer::PlaneElasticKvBuffer(Qwen4Plane& plane, int device_id, size_t num_planes,
