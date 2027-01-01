@@ -93,5 +93,25 @@ TEST(Qwen4PrefixSnapshotTest, DflashEligibilityAndCapturePlanningKeepOnlyTheLast
   EXPECT_TRUE(ShouldCaptureQwen4Prefix(0, 4, false, std::nullopt, 0));
 }
 
+TEST(Qwen4PrefixSnapshotTest, SimilarRunsLeaveEnoughRowsForTheDrafterInTheLastOne) {
+  constexpr size_t limit = 1024, window = 400;
+  for (size_t total = 1; total < 6 * limit; total += 7) {
+    SCOPED_TRACE(total);
+    size_t runs = 0;
+    std::vector<size_t> captures;
+    for (size_t position = 0; position < total;) {
+      const size_t rows = NextQwen4PromptRun(total - position, limit);
+      ASSERT_LE(rows, limit);
+      ASSERT_GE(rows, std::min(total, window));
+      const Qwen4DflashPromptFeatures::Chunk saved{position, rows};
+      if (ShouldCaptureQwen4Prefix(total - position - rows, limit, true, saved, window)) captures.push_back(position + rows);
+      position += rows;
+      ++runs;
+    }
+    EXPECT_EQ(runs, (total + limit - 1) / limit);
+    EXPECT_EQ(captures, std::vector<size_t>{total});
+  }
+}
+
 }  // namespace
 }  // namespace Generators::test

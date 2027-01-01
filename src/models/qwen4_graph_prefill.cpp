@@ -837,7 +837,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
   for (size_t lo = 0; lo < n;) {
     const size_t pos = base + lo;
     const size_t max_m = static_cast<size_t>(f.chunk);
-    const size_t m = std::min(max_m, n - lo);
+    const size_t m = NextQwen4PromptRun(n - lo, max_m);
     last_m = m;
     const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
     plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_slot(slot) + 8 * pos, static_cast<int>(m),
@@ -864,14 +864,14 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         SyncStream();
       }
     }
-    SyncStream();
+    // The graph run is prepared while ple_rows is running.
     // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
     if (plane_.prefetch_ple_rows) {
       bool prefill_ple_prefetch = true;
       GetQwen4Env("PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
       if (prefill_ple_prefetch) {
         if (lo + m < n && m >= 2) {
-          const size_t next_m = std::min(max_m, n - (lo + m));
+          const size_t next_m = NextQwen4PromptRun(n - (lo + m), max_m);
           if (next_m >= 32) {
             (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
                                            chunk[lo + m - 2], chunk[lo + m - 1]);
@@ -1802,7 +1802,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     for (size_t lo = 0; lo < n;) {
       const size_t pos = base + lo;
       const size_t max_m = static_cast<size_t>(f.chunk);
-      const size_t m = std::min(max_m, n - lo);
+      const size_t m = NextQwen4PromptRun(n - lo, max_m);
       last_m = m;
       const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
       plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_.data() + 8 * pos, static_cast<int>(m),
@@ -1841,7 +1841,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           }
         }
       }
-      if (stage0_ || model_.EmbeddingTable().data == nullptr) {
+      // Only an upload of host memory needs a wait. Without one the graph run is prepared while ple_rows is running.
+      if (stage0_ || (f.dense_info.HasInput("inputs_embeds") && model_.EmbeddingTable().data == nullptr)) {
         SyncStream();
       }
       // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
@@ -1850,7 +1851,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         GetQwen4Env("PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
         if (prefill_ple_prefetch) {
           if (lo + m < n && m >= 2) {
-            const size_t next_m = std::min(max_m, n - (lo + m));
+            const size_t next_m = NextQwen4PromptRun(n - (lo + m), max_m);
             if (next_m >= 32) {
               (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
                                              chunk[lo + m - 2], chunk[lo + m - 1]);
