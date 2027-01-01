@@ -1769,12 +1769,18 @@ struct Dflash2_Element : JSON::Element {
         throw std::runtime_error("tree_depth_bonus must be finite and <= 0");
       }
       v_.tree_depth_bonus = static_cast<float>(bonus);
-    } else if (name == "tree_temperature" || name == "tree_tail_temperature") {
+    } else if (name == "tree_temperature" || name == "tree_tail_temperature" || name == "tree_noise_temperature") {
       const double temperature = JSON::Get<double>(value);
       if (!std::isfinite(temperature) || temperature <= 0.0) {
         throw std::runtime_error(std::string{name} + " must be finite and > 0");
       }
-      (name == "tree_temperature" ? v_.tree_temperature : v_.tree_tail_temperature) = static_cast<float>(temperature);
+      (name == "tree_temperature"        ? v_.tree_temperature
+       : name == "tree_tail_temperature" ? v_.tree_tail_temperature
+                                         : v_.tree_noise_temperature) = static_cast<float>(temperature);
+    } else if (name == "tree_noise_weight") {
+      const double weight = JSON::Get<double>(value);
+      if (!std::isfinite(weight) || weight <= 0.0) throw std::runtime_error("tree_noise_weight must be finite and > 0");
+      v_.tree_noise_weight = static_cast<float>(weight);
     } else if (name == "adaptive_tree_budget") {
       v_.adaptive_tree_budget = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.adaptive_tree_budget < 0 || v_.adaptive_tree_budget > 31) {
@@ -1799,9 +1805,11 @@ struct Dflash2_Element : JSON::Element {
         sampled_proposal_ = Proposal::Independent;
       } else if (proposal == "lattice") {
         sampled_proposal_ = Proposal::Lattice;
+      } else if (proposal == "shared_noise") {
+        sampled_proposal_ = Proposal::SharedNoise;
       } else {
         throw std::out_of_range(
-            "sampled_proposal must be one of none, greedy_path, independent, lattice");
+            "sampled_proposal must be one of none, greedy_path, independent, lattice, shared_noise");
       }
     } else if (name == "sampling_temperature") {
       const double sampling_temperature = JSON::Get<double>(value);
@@ -1895,13 +1903,16 @@ struct Dflash2_Element : JSON::Element {
     v_.is_ubtree = v_.is_ubtree || v_.tree_budget > 0 || is_ubtree.value_or(false);
     if (v_.tree_budget > 0 && v_.sampled_proposal == Proposal::Independent) {
       throw std::runtime_error(
-          "UBTree tree verification (tree_budget > 0) supports sampled_proposal none, greedy_path or "
-          "lattice, not independent");
+          "UBTree tree verification (tree_budget > 0) supports sampled_proposal none, greedy_path, "
+          "lattice or shared_noise, not independent");
     }
     if (v_.adaptive_tree_budget > 0 &&
         (v_.adaptive_tree_budget >= v_.tree_budget || !(v_.adaptive_tree_cost_ratio > 0.0f))) {
       throw std::runtime_error(
           "adaptive_tree_budget must be smaller than tree_budget and needs adaptive_tree_cost_ratio > 0");
+    }
+    if (v_.sampled_proposal == Proposal::SharedNoise && v_.tree_budget <= 0) {
+      throw std::runtime_error("sampled_proposal shared_noise needs tree verification (tree_budget > 0)");
     }
   }
 

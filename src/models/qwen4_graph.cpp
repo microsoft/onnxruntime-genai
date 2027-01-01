@@ -5716,8 +5716,8 @@ bool Qwen4GraphEngine::CanDraftAhead() const {
     const std::string trace = GetEnv("ORT_GENAI_TRACE_SPECULATIVE");
     return value && (trace.empty() || trace.front() != '1');
   }();
-  return enabled && plane_.select_draft_inputs && dflash_->CanProposeAhead() && max_batch_ == 1 &&
-         !token_samplers_[0] && !force_reject_ && !run_hints_.InWarmup() &&
+  return enabled && dflash_ && plane_.select_draft_inputs && dflash_->CanProposeAhead() && max_batch_ == 1 &&
+         (!token_samplers_[0] || SharedNoiseOnDevice()) && !force_reject_ && !run_hints_.InWarmup() &&
          ledger_.Length() + 4 * static_cast<size_t>(verify_rows_) + Qwen4DecodeDevice::kReservedTail <=
              static_cast<size_t>(capacity_);
 }
@@ -5738,6 +5738,11 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
   decode_started_ = true;
   run_hints_.ExpectPrefillTokens(0);
   SetPendingStateUpdates(0);
+  if (SharedNoiseActive()) {
+    const auto& uniform = sampled_draft_callbacks_[0].uniform;
+    sample_noise_key_ = 0;
+    for (int i = 0; i < 4; ++i) sample_noise_key_ = (sample_noise_key_ << 16) | static_cast<uint64_t>(uniform() * 65536.0f);
+  }
   if (tree_mode_) {
     if (fast_) FastHandoff();
     if (!run_cycle) return;

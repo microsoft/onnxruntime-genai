@@ -312,7 +312,8 @@ struct TableRowCompactionDesc {
 // Version 37: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
 // Version 38: Config::Model::Qwen4Graph gained verify_row_cost and RuntimeProfile::Overlay::Model gained
 //             qwen4_graph_verify_row_cost, changing Config's layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 38;
+// Version 39: Config::Model::Dflash2 gained tree_noise_weight and tree_noise_temperature, changing Config's layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 39;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

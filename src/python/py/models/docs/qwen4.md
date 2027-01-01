@@ -61,6 +61,14 @@ emits the tree inputs and one capture row per verify row, and the package drafts
 drafter; a chain target of an older package is migrated to the same graph (`make_tree_target.py`). The tree operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
 ([microsoft/onnxruntime#34735](https://github.com/microsoft/onnxruntime/pull/34735)).
 
+- `sampled_proposal` `shared_noise` is the fastest way to sample with a tree. The target picks the token with the largest
+  log p + noise, where p is its distribution after temperature, top-k and top-p, and the noise is a standard Gumbel value that
+  is a function of the turn, the position and the token (`src/qwen4_plane/qwen4_sample_noise.h`). That is an exact sample of
+  p. The drafter ranks its candidates by (log q + `tree_noise_weight` * noise) / `tree_noise_temperature` with the same
+  noise, so it foresees part of the draw: UBTree accepts about 4% more tokens per step than with `greedy_path`. With `top_k` from 2
+  to 128 and bfloat16 logits the device samples the rows, and the next tree is drafted without the host, as for a greedy turn;
+  otherwise the host samples with the same noise. Together that is 7% to 9% more tokens per second on an RTX 5090. The defaults
+  (0.5 and 1.1) fit UBTree.
 - Tree verification serves one request slot (every `max_batch_size` is 1), needs a `sampled_proposal` other than
   `none` (sampled turns draft their tree from the features prefill saves for the proposal), and does not support KV
   hot-cache streaming: the builders set `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. `build_ubtree_package.py` also leaves
