@@ -99,14 +99,16 @@ void ExpectMatchesReference(const DiffusionModel& model, const fs::path& referen
     auto file = (reference_directory / name).open(std::ios::binary);
     ASSERT_TRUE(file);
     const std::vector<uint8_t> expected{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
-    std::vector<float> latent(4 * (request.height / 8) * (request.width / 8));
+    const auto image_width = static_cast<size_t>(request.width);
+    const auto image_height = static_cast<size_t>(request.height);
+    std::vector<float> latent(4 * (image_height / 8) * (image_width / 8));
     for (size_t i = 0; i < latent.size(); ++i)
       latent[i] = static_cast<float>(static_cast<int>((i * 17 + 31) % 251) - 125) / 32.0f;
     auto image = model.CreateDiffusionState(request, {}, latent)->Run();
     EXPECT_EQ(image.width, request.width);
     EXPECT_EQ(image.height, request.height);
     EXPECT_EQ(image.seed, request.seed);
-    ASSERT_EQ(expected.size(), static_cast<size_t>(request.width * request.height * 3));
+    ASSERT_EQ(expected.size(), image_width * image_height * 3);
     ASSERT_EQ(image.rgb.size(), expected.size());
     int max_error = 0;
     double absolute_error = 0;
