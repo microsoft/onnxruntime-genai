@@ -163,6 +163,13 @@ typedef int (*Qwen4PlaneDflashSelectFn)(void* stream, const void* candidates, co
 // QWEN4_PLANE_CAP_DFLASH_RULE_MODE and top_k=16.
 typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates, const void* scores, void* control,
                                            int drafts, int top_k, int64_t packed_req);
+// select_draft_inputs (optional export) fills the packed inputs of a drafter step whose committed row count r is only
+// known on the device: r is control word 6 plus 1, clamped to [1, count]. It copies the r-th of `count` consecutive
+// templates of `words` int32 each to `destination`, and overwrites the first int64 with the pending token, control word
+// 0. The templates are pinned host or device memory and must stay unchanged until the kernel has run. words has to be
+// in [2, 512].
+typedef int (*Qwen4PlaneSelectDraftInputsFn)(void* stream, void* destination, const void* templates, int words,
+                                             int count, const void* control);
 
 // replay_state_updates keeps the first kept_count (1 .. QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) transitions of the state updates
 // of a verify step. descs holds fast_count GatedDeltaNet descriptors (kind 2) followed by generic_count descriptors of the
