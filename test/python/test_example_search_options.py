@@ -85,6 +85,7 @@ def test_entry_points_validate_before_model(common, tmp_path, script):
         use_winml=False,
         model_path=str(tmp_path / "missing"),
         prompts=["test"],
+        user_prompt=None,
         max_length=0,
     )
     with pytest.raises(ValueError, match="max_length must be greater than 0"):
