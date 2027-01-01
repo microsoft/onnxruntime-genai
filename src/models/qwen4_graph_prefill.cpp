@@ -36,6 +36,8 @@ float Bf16ToFloat(uint16_t bits) {
   return value;
 }
 
+// The arena gives memory back at the end of a run. A short run needs few buffers and KV pages before that.
+constexpr size_t kReleaseRunTokens = 64;
 // Expert-compaction wave of the ORT QMoE kernels for the dense prompt chunk of `m` rows that starts at `pos`.
 int PromptChunkCompactExperts(size_t pos, size_t m) {
 #if defined(_WIN32)
@@ -538,6 +540,10 @@ void Qwen4GraphEngine::BuildFastPrefill() {
     fast->chunk = ResolveQwen4FastPrefillChunk(q, capacity_, /*unified=*/true, offload_elastic,
                                                env_chunk.empty() ? 0 : std::atoi(env_chunk.c_str()));
     if (fast->chunk < 1 || fast->chunk > capacity_) throw std::runtime_error("qwen4_graph: invalid prefill.chunk");
+    const bool adaptive_chunk_eligible =
+        vmm_kv_enabled_ && model_.expert_placement_ == Qwen4ExpertPlacement::kFullGpu;
+    fast->min_chunk = adaptive_chunk_eligible ? std::min(q.prefill.min_chunk.value_or(fast->chunk), fast->chunk)
+                                              : fast->chunk;
     fast->dense_inputs = fast->dense->GetInputNames();
     fast->dense_outputs = fast->dense->GetOutputNames();
     const size_t slots = std::max<size_t>(static_cast<size_t>(capacity_) + 8, static_cast<size_t>(fast->chunk));
@@ -674,6 +680,12 @@ void Qwen4GraphEngine::BuildFastPrefill() {
     SyncStream();
     fast->run_options = OrtRunOptions::Create();
     fast->run_options->AddConfigEntry("gpu_graph_id", "-1");
+    if (fast->min_chunk < fast->chunk) {
+      prompt_memory_.release_run_options = OrtRunOptions::Create();
+      prompt_memory_.release_run_options->AddConfigEntry("gpu_graph_id", "-1");
+      const std::string arena = "gpu:" + std::to_string(model_.p_device_->GetDeviceId(nullptr));
+      prompt_memory_.release_run_options->AddConfigEntry("memory.enable_memory_arena_shrinkage", arena.c_str());
+    }
     fast_ = std::move(fast);
     return;
   }
@@ -803,8 +815,10 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
-  EnsureSlotKvPhysicalCapacity(slot, base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(static_cast<size_t>(slot), base, n);
+  const size_t chunk_tokens = PromptChunkTokens(slot, NextPromptPositions(base + n, total_expected));
+  const size_t tail = static_cast<size_t>(verify_rows_ + 8);
+  EnsureSlotKvPhysicalCapacity(slot, base + (prompt_memory_.release ? std::min(n, kReleaseRunTokens) : n) + tail);
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
   plane_.Check(plane_.memcpy_h2d(d_tokens_slot(slot) + 8 * base, chunk.data(), n * 8, stream_), "upload slot prompt");
@@ -834,10 +848,11 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
   const int cur_bank = max_batch_ == 1 ? bank_phase_ : slot_ledgers_[slot].Bank();
   const int scratch_bank = (cur_bank + 1) % num_banks_;
   size_t last_m = 1;
+  size_t feature_rows = 0;  // of the drafter, that the slot's buffer holds: the runs of a chunk append to it
   for (size_t lo = 0; lo < n;) {
     const size_t pos = base + lo;
-    const size_t max_m = static_cast<size_t>(f.chunk);
-    const size_t m = std::min(max_m, n - lo);
+    const bool release = prompt_memory_.release;
+    const size_t m = std::min({release ? kReleaseRunTokens : chunk_tokens, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
     last_m = m;
     const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
     plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_slot(slot) + 8 * pos, static_cast<int>(m),
@@ -871,7 +886,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
       GetQwen4Env("PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
       if (prefill_ple_prefetch) {
         if (lo + m < n && m >= 2) {
-          const size_t next_m = std::min(max_m, n - (lo + m));
+          const size_t next_m = std::min(chunk_tokens, n - (lo + m));
           if (next_m >= 32) {
             (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
                                            chunk[lo + m - 2], chunk[lo + m - 1]);
@@ -948,7 +963,8 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         binding->BindOutput(name.c_str(), view(d_prompt_hidden_.data(), {1, int64_t(m), hidden_width_}, bf16));
       else if (name == "aux_hidden_states") {
         if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
-        binding->BindOutput(name.c_str(), view(d_dflash_prompt_slot(slot), {1, int64_t(m), int64_t(dflash_width_)}, bf16));
+        binding->BindOutput(name.c_str(), view(d_dflash_prompt_slot(slot) + feature_rows * dflash_width_ * 2,
+                                               {1, int64_t(m), int64_t(dflash_width_)}, bf16));
       } else if (name == "next_tokens")
         binding->BindOutput(name.c_str(), view(f.scratch.data(), {1, int64_t(tok_rows)}, i64));
       else if (name == kQwen4FoldCtlOut)  // muted during prefill: the op rewrites the unchanged state in place
@@ -989,7 +1005,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         binding->BindOutput(name.c_str(), *memory_info_);
       }
     }
-    RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, Qwen4SlotBit(static_cast<size_t>(slot)));
+    RunSession(*f.dense, PromptRunOptions(), *binding, &prompt_run, Qwen4SlotBit(static_cast<size_t>(slot)));
     if (lo + m == n) SaveSamplingLogits(*binding, static_cast<size_t>(slot),
                                         std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
     plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_slot(slot));
@@ -1006,15 +1022,19 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
       }
     }
     SyncStream();
+    if (release) EnsureSlotKvPhysicalCapacity(slot, base + n + tail);
     if (slot == 0) f.dense_length += m;
     max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
+    lo += m;
+    feature_rows += m;
+    if (lo < n && feature_rows < static_cast<size_t>(f.chunk)) continue;
     if (dflash_ && (!token_samplers_[slot] || SampledDflashActive(slot))) {
-      const Qwen4DflashPromptFeatures::Chunk produced{pos, m};
-      if (const auto ingest = slot_dflash_prompt_[slot].ChunkDone(produced, lo + m == n, total_expected)) {
+      const Qwen4DflashPromptFeatures::Chunk produced{base + lo - feature_rows, feature_rows};
+      if (const auto ingest = slot_dflash_prompt_[slot].ChunkDone(produced, lo == n, total_expected)) {
         DraftSlot(slot, d_dflash_prompt_slot(slot), ingest->rows, ingest->position, 0, false);
       }
     }
-    lo += m;
+    feature_rows = 0;
   }
   slot_ledgers_[slot].AdvancePrompt(n);
   const size_t last_tok_idx = std::min<size_t>(last_m, static_cast<size_t>(verify_rows_)) - 1;
@@ -1072,7 +1092,12 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
 
   // Batched steps do not prefetch the next chunk's PLE rows; drop the hint a single-slot chunk would consume.
   pending_prefill_ple_tokens_.clear();
-  size_t max_m = static_cast<size_t>(f.chunk) / static_cast<size_t>(B_p);
+  size_t chunk_tokens = static_cast<size_t>(f.chunk);
+  for (int b = 0; b < B_p; ++b) {
+    const size_t expected = run_hints_.ExpectedPrefillTokens(static_cast<size_t>(first_slot + b));
+    chunk_tokens = std::min(chunk_tokens, PromptChunkTokens(first_slot + b, NextPromptPositions(base + n, expected)));
+  }
+  size_t max_m = std::max<size_t>(chunk_tokens / static_cast<size_t>(B_p), 1);
   if (max_m >= 64) {
     max_m = (max_m / 64) * 64;
   }
@@ -1315,7 +1340,9 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
       }
     }
 
-    RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, participants);
+    OrtRunOptions* release_run_options = TakeReleaseRunOptions();
+    RunSession(*f.dense, release_run_options ? release_run_options : f.run_options.get(), *binding, &prompt_run, participants);
+
     const bool is_last_subchunk = (lo + m == n);
     if (is_last_subchunk) {
       for (int b = 0; b < B_p; ++b) {
@@ -1396,8 +1423,11 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
-  EnsureKvPhysicalCapacity(base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(base, n);
+  const size_t chunk_tokens = PromptChunkTokens(0, NextPromptPositions(base + n, total_expected));
+  const size_t tail = static_cast<size_t>(verify_rows_ + 8);
+  const auto map_kv = [&](size_t end) { EnsureKvPhysicalCapacity(end + tail); };
+  map_kv(base + (prompt_memory_.release ? std::min(n, kReleaseRunTokens) : n));
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
   plane_.Check(plane_.memcpy_h2d(d_tokens_.data() + 8 * base, chunk.data(), n * 8, stream_), "upload prompt");
@@ -1799,10 +1829,11 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       return;
     }
 
+    size_t feature_rows = 0;  // of the drafter, that the buffer holds: the runs of a chunk append to it
     for (size_t lo = 0; lo < n;) {
       const size_t pos = base + lo;
-      const size_t max_m = static_cast<size_t>(f.chunk);
-      const size_t m = std::min(max_m, n - lo);
+      const bool release = prompt_memory_.release;
+      const size_t m = std::min({release ? kReleaseRunTokens : chunk_tokens, n - lo, static_cast<size_t>(f.chunk) - feature_rows});
       last_m = m;
       const Qwen4PromptRunHints prompt_run{total_expected, PromptChunkCompactExperts(pos, m)};
       plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_.data() + 8 * pos, static_cast<int>(m),
@@ -1850,7 +1881,7 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         GetQwen4Env("PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
         if (prefill_ple_prefetch) {
           if (lo + m < n && m >= 2) {
-            const size_t next_m = std::min(max_m, n - (lo + m));
+            const size_t next_m = std::min(chunk_tokens, n - (lo + m));
             if (next_m >= 32) {
               (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
                                              chunk[lo + m - 2], chunk[lo + m - 1]);
@@ -2045,7 +2076,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindOutput(name.c_str(), view(d_prompt_hidden_.data() + (dflash_ ? 0 : pos * row_bytes), {1, int64_t(m), hidden_width_}, bf16));
         else if (name == "aux_hidden_states") {
           if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
-          binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data(), {1, int64_t(m), int64_t(dflash_width_)}, bf16));
+          binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data() + feature_rows * dflash_width_ * 2,
+                                                 {1, int64_t(m), int64_t(dflash_width_)}, bf16));
         } else if (name == "next_tokens")
           binding->BindOutput(name.c_str(), view(f.scratch.data(), {1, int64_t(tok_rows)}, i64));
         else if (const char* state_in = Qwen4FoldStateInput(name))
@@ -2091,24 +2123,28 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindOutput(name.c_str(), *memory_info_);
         }
       }
-      RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run);
+      RunSession(*f.dense, PromptRunOptions(), *binding, &prompt_run);
       if (lo + m == n) SaveSamplingLogits(*binding, 0,
                                           std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
       plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_.data());
       plane_.Check(plane_.memcpy_d2d(banks_[0].arena.data(), banks_[1].arena.data(), banks_[0].arena.size(), stream_),
                    "commit unified bank 0");
-      if (stage0_ || lo + m == n) {
+      if (stage0_ || release || lo + m == n) {
         SyncStream();
       }
+      if (release) map_kv(base + n);
       f.dense_length += m;
       max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
+      lo += m;
+      feature_rows += m;
+      if (lo < n && feature_rows < static_cast<size_t>(f.chunk)) continue;
       if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {
-        const Qwen4DflashPromptFeatures::Chunk produced{pos, m};
-        if (const auto ingest = slot_dflash_prompt_[0].ChunkDone(produced, lo + m == n, total_expected)) {
+        const Qwen4DflashPromptFeatures::Chunk produced{base + lo - feature_rows, feature_rows};
+        if (const auto ingest = slot_dflash_prompt_[0].ChunkDone(produced, lo == n, total_expected)) {
           Draft(d_dflash_prompt_.data(), ingest->rows, ingest->position, 0, false);
         }
       }
-      lo += m;
+      feature_rows = 0;
     }
     ledger_.AdvancePrompt(n);
     const size_t last_tok_idx = std::min<size_t>(last_m, static_cast<size_t>(verify_rows_)) - 1;
