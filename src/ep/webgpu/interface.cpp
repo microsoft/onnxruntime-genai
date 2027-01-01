@@ -5,8 +5,10 @@
 #include "config_utils.h"
 #include "search.h"
 #include "interface.h"
+#include "session_options.h"
 #include "models/graph_builder.h"
 #include "models/graph_executor.h"
+#include "models/session_options.h"
 #include "models/io/kv_cache.h"
 #include "state_update_replay.h"
 
@@ -190,14 +192,111 @@ struct InterfaceImpl : DeviceInterface {
 
   DeviceType GetType() const override { return DeviceType::WEBGPU; }
 
+  void EnsureAllocator(const Config& config) {
+    std::lock_guard lock{init_mutex_};
+    auto& slot = GetOrtGlobals()->device_allocators_[static_cast<int>(DeviceType::WEBGPU)];
+    const auto* user_options = FindInitSessionProviderOptions(config, "WebGPU");
+    Config::ProviderOptions options{"WebGPU", {}};
+    if (user_options) options.device_filtering_options = user_options->device_filtering_options;
+    ShapeInitSessionProviderOptions(options, user_options);
+
+    ValidateContextOptions(options);
+
+    // Resolve the same V2 selection as AppendExecutionProviderV2 before the allocator fast path.
+    const auto devices = FindRegisteredEpDevices("WebGpuExecutionProvider");
+    const auto* selected = devices.empty() ? nullptr : ApplyDeviceFiltering(options, devices).front();
+    const auto* memory = selected ? selected->GetMemoryInfo(OrtDeviceMemoryType_DEFAULT) : nullptr;
+    if (selected && (!memory || memory->GetDeviceId() != 0)) {
+      throw std::runtime_error("The selected WebGPU device has no registered context-0 allocator.");
+    }
+    if (slot.allocator_) {
+      if (selected != selected_device_ || (memory && !(*memory == slot.allocator_->GetInfo()))) {
+        throw std::runtime_error("The WebGPU allocator is already bound to a different device.");
+      }
+      return;
+    }
+
+    // Build locally so a failed session or allocator request leaves nothing cached.
+    options.options.emplace_back("enableGraphCapture", "0");
+    OrtGlobals::Allocator pending;
+    pending.session_options_ = OrtSessionOptions::Create();
+    AppendProvider(*pending.session_options_, selected, options);
+    pending.session_options_->SetLogSeverityLevel(ORT_LOGGING_LEVEL_ERROR);
+    const auto model = GetTrivialModel();
+    pending.session_ = OrtSession::Create(GetOrtEnv(), model.data(), model.size(), pending.session_options_.get());
+    auto legacy_memory = memory ? nullptr : GetMemoryInfo();
+    const auto& requested = memory ? *memory : *legacy_memory;
+    pending.allocator_ = Ort::Allocator::Create(*pending.session_, requested);
+    if (!pending.allocator_ || !(pending.allocator_->GetInfo() == requested)) {
+      throw std::runtime_error("The WebGPU session allocator does not match the selected device.");
+    }
+    pending.device_id_ = requested.GetDeviceId();
+    helper_options_ = std::move(options);
+    selected_device_ = selected;
+    InitOrt(*Ort::api, *pending.allocator_);
+    slot = std::move(pending);
+  }
+
+  void AppendHelperProvider(OrtSessionOptions& options) const {
+    if (!ort_allocator_) throw std::runtime_error("WebGPU helper sessions require an initialized allocator.");
+    if (selected_device_) {
+      const auto devices = FindRegisteredEpDevices("WebGpuExecutionProvider");
+      if (std::find(devices.begin(), devices.end(), selected_device_) == devices.end()) {
+        throw std::runtime_error("The WebGPU allocator device is no longer registered.");
+      }
+    }
+    // V1 factories snapshot the configuration at append time. Append after helper-specific overrides.
+    AppendProvider(options, selected_device_, helper_options_);
+  }
+
   void InitOrt(const OrtApi& /*api*/, Ort::Allocator& allocator) override {
     assert(!ort_allocator_);
-    ort_allocator_ = &allocator;
     // Cache the memory info to avoid repeated GetInfo calls
-    ort_memory_info_ = &ort_allocator_->GetInfo();
+    ort_memory_info_ = &allocator.GetInfo();
+    ort_allocator_ = &allocator;
   }
 
  private:
+  static void AppendProvider(OrtSessionOptions& session, const OrtEpDevice* selected,
+                             const Config::ProviderOptions& options) {
+    if (selected) {
+      session.AppendExecutionProvider_V2(GetOrtEnv(), {selected}, {options.options.begin(), options.options.end()});
+    } else {
+      AppendExecutionProviderV1(session, options);
+    }
+  }
+
+  void ValidateContextOptions(const Config::ProviderOptions& options) const {
+    for (const auto& [key, value] : options.options) {
+      if (key == "deviceId") {
+        // Replay and shared weights still require logical context zero.
+        int id = -1;
+        const auto* end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, id);
+        if (result.ec != std::errc{} || result.ptr != end || id != 0) {
+          throw std::invalid_argument(
+              "GenAI WebGPU currently supports only deviceId 0. Select a GPU using device filtering.");
+        }
+      } else if (ort_allocator_ && (key == "adapterIndex" || key == "webgpuInstance" || key == "webgpuDevice" ||
+                                    key == "dawnProcTable" || key == "dawnBackendType")) {
+        const auto& initialized = helper_options_.options;
+        const auto it = std::find_if(initialized.begin(), initialized.end(),
+                                     [&](const auto& item) { return item.first == key; });
+        if (it == initialized.end()) {
+          // ORT resolves the platform's default backend. Omitted native handles are null.
+          if (key == "dawnBackendType" || (key != "adapterIndex" && value == "0")) continue;
+        }
+        if (it == initialized.end() || it->second != value) {
+          throw std::runtime_error("The requested WebGPU " + key +
+                                   " differs from the initialized allocator configuration.");
+        }
+      }
+    }
+  }
+
+  std::mutex init_mutex_;
+  const OrtEpDevice* selected_device_{};
+  Config::ProviderOptions helper_options_{"WebGPU", {}};
   Ort::Allocator* ort_allocator_{};
   const OrtMemoryInfo* ort_memory_info_{};
   std::mutex replay_mutex_;
@@ -576,6 +675,14 @@ struct InterfaceImpl : DeviceInterface {
 
 std::unique_ptr<DeviceInterface> CreateWebGPUInterface() {
   return std::make_unique<WebGPU::InterfaceImpl>();
+}
+
+void WebGPUExecutionProvider::EnsureAllocator(DeviceInterface& device, const Config& config) {
+  dynamic_cast<WebGPU::InterfaceImpl&>(device).EnsureAllocator(config);
+}
+
+void WebGPUExecutionProvider::AppendHelperProvider(OrtSessionOptions& options) {
+  dynamic_cast<WebGPU::InterfaceImpl&>(*GetDeviceInterface(DeviceType::WEBGPU)).AppendHelperProvider(options);
 }
 
 }  // namespace Generators

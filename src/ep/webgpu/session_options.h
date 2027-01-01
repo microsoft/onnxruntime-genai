@@ -6,6 +6,10 @@
 
 namespace Generators::WebGPUExecutionProvider {
 
+// The initialization session and its helper graphs must target the same device.
+void EnsureAllocator(DeviceInterface& device, const Config& config);
+void AppendHelperProvider(OrtSessionOptions& options);
+
 DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
                                          const Config::ProviderOptions& provider_options,
                                          const Config& config,

@@ -78,6 +78,77 @@ TEST(WebGpuInitSessionOptionsTest, DoesNotInjectDawnCacheInterfaceWhenOmitted) {
   EXPECT_TRUE(init_options.options.empty());
 }
 
+TEST(WebGpuAllocatorTest, RejectsUnsupportedContextsBeforeUsingTheCache) {
+  auto* device = GetDeviceInterface(DeviceType::WEBGPU);
+  Config config;
+  auto& options = config.model.decoder.session_options;
+  options.providers = {"WebGPU"};
+  for (const auto* id : {"1", "-1", "0x", "4294967296"}) {
+    options.provider_options = {{"WebGPU", {{"deviceId", id}}}};
+    EXPECT_THROW(EnsureDeviceOrtInit(*device, config), std::invalid_argument);
+  }
+}
+
+TEST(WebGpuAllocatorTest, ReusesCompatibleDeviceAndRunsHelpersAfterConflict) {
+  const auto devices = FindRegisteredEpDevices("WebGpuExecutionProvider");
+  if (devices.empty()) GTEST_SKIP() << "Requires a registered WebGPU plugin.";
+  auto* device = GetDeviceInterface(DeviceType::WEBGPU);
+  Config config;
+  auto& options = config.model.decoder.session_options;
+  options.providers = {"WebGPU"};
+  options.provider_options = {{"WebGPU", {{"deviceId", "0"}}}};
+  auto& provider = options.provider_options.front();
+  auto& slot = GetOrtGlobals()->device_allocators_[static_cast<int>(DeviceType::WEBGPU)];
+  auto* original = slot.allocator_.get();
+  provider.device_filtering_options.emplace().hardware_vendor_id = std::numeric_limits<uint32_t>::max();
+  EXPECT_THROW(EnsureDeviceOrtInit(*device, config), std::runtime_error);
+  EXPECT_EQ(slot.allocator_.get(), original);
+  provider.device_filtering_options.reset();
+  EnsureDeviceOrtInit(*device, config);
+  auto* allocator = &device->GetAllocator();
+  EXPECT_EQ(allocator->GetInfo().GetDeviceId(), 0);
+  provider.options.emplace_back("enableGraphCapture", "1");
+  provider.device_filtering_options.emplace().hardware_vendor_id = devices.front()->Device()->VendorId();
+  EnsureDeviceOrtInit(*device, config);
+  EXPECT_EQ(&device->GetAllocator(), allocator);
+
+  provider.options.front().second = "1";
+  EXPECT_THROW(EnsureDeviceOrtInit(*device, config), std::invalid_argument);
+  provider.options.front().second = "0";
+  provider.options.emplace_back("adapterIndex", "4294967295");
+  EXPECT_THROW(EnsureDeviceOrtInit(*device, config), std::runtime_error);
+  provider.options.pop_back();
+  for (const auto* other : devices) {
+    if (other->Device()->VendorId() == devices.front()->Device()->VendorId()) continue;
+    provider.device_filtering_options->hardware_vendor_id = other->Device()->VendorId();
+    EXPECT_THROW(EnsureDeviceOrtInit(*device, config), std::runtime_error);
+  }
+  provider.device_filtering_options.reset();
+  EnsureDeviceOrtInit(*device, config);
+  EXPECT_EQ(&device->GetAllocator(), allocator);
+
+  const std::array<float, 4> values{1.75f, -2.5f, 3.0f, 0.f};
+  auto input = device->Allocate<float>(values.size());
+  auto copy = device->Allocate<float>(values.size());
+  auto output = device->Allocate<int32_t>(values.size());
+  input.CopyFromCpu(values);
+  copy.CopyFrom(input);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(device->Cast(copy.Span().data(), output.Span().data(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                             ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, values.size()));
+    const auto actual = output.CopyDeviceToCpu();
+    EXPECT_EQ(std::vector<int32_t>(actual.begin(), actual.end()), (std::vector<int32_t>{1, -2, 3, 0}));
+  }
+  auto& sessions = GetOrtGlobals()->graph_session_cache_.sessions_;
+  const size_t before = sessions.size();
+  for (int i = 0; i < 2; ++i) {
+    ExecuteCastOp(copy.Span().data(), output.Span().data(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                  ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, values.size(), DeviceType::WEBGPU,
+                  "WebGpuExecutionProvider", &allocator->GetInfo(), {"ep.webgpuexecutionprovider.enableInt64"}, {"0"});
+    EXPECT_EQ(sessions.size(), before + 1);
+  }
+}
+
 class WebGpuStateReplayTest : public ::testing::TestWithParam<bool> {
  protected:
   static constexpr size_t kHv = 3, kDv = 2, kDk = 4, kHk = 2, kCapacity = 4;

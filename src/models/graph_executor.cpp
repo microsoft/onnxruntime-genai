@@ -7,9 +7,11 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <cstring>
 #include "session_options.h"
+#include "ep/webgpu/session_options.h"
 
 namespace Generators {
 
@@ -56,7 +58,9 @@ std::unique_ptr<OrtSession> CreateSession(
   }
 
   // Append execution provider
-  if (!ep_name.empty()) {
+  if (device_type == DeviceType::WEBGPU) {
+    WebGPUExecutionProvider::AppendHelperProvider(*session_options);
+  } else if (!ep_name.empty()) {
     const Config::ProviderOptions provider_options{ep_name, {}};
     if (!AppendExecutionProviderV2(*session_options, provider_options,
                                    device_type, ep_name)) {
@@ -81,6 +85,14 @@ OrtSession* GetOrCreateSession(
     const std::vector<const char*>& session_config_values) {
   auto& cache = GetOrtGlobals()->graph_session_cache_;
   uint64_t key = GenerateCacheKey(config, ep_name);
+  if (device_type == DeviceType::WEBGPU) {
+    // The allocator fixes the WebGPU context for this cache's lifetime. Helper overrides can still vary.
+    const std::hash<std::string_view> hash;
+    for (size_t i = 0; i < session_config_keys.size(); ++i) {
+      key ^= hash(session_config_keys[i]) + 0x9e3779b9 + (key << 6) + (key >> 2);
+      key ^= hash(session_config_values.at(i)) + 0x9e3779b9 + (key << 6) + (key >> 2);
+    }
+  }
 
   std::lock_guard<std::mutex> lock(cache.mutex_);
 
