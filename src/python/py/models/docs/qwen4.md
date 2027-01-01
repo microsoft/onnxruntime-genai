@@ -69,7 +69,10 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   to 128 and bfloat16 logits the device samples the rows, and the next tree is drafted without the host, as for a greedy turn;
   otherwise the host samples with the same noise. Together that is 7% to 9% more tokens per second on an RTX 5090. The defaults
   (0.5 and 1.1) fit UBTree.
-- Tree verification serves one request slot (every `max_batch_size` is 1), needs a `sampled_proposal` other than
+- The experimental multi-slot UBTree path on one GPU requires unified folded prefill, GPU-accessible PLE,
+  compact state update captures and a stateless KV format. Greedy parity with serial execution is not guaranteed
+  across CUDA settings and quantization variants. Staged PLE still requires one slot.
+  Tree verification needs a `sampled_proposal` other than
   `none` (sampled turns draft their tree from the features prefill saves for the proposal), and does not support KV
   hot-cache streaming: the builders set `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. `build_ubtree_package.py` also leaves
   target variants that only verify chains (`model*.onnx`, `target/model_s*.onnx`) out of the package and points the
@@ -89,9 +92,11 @@ drafter; a chain target of an older package is migrated to the same graph (`make
 - A pool of several slots (`num_blocks`) is cut to one slot's share plus the drafter's reservation, so the slot keeps its
   context. Each runtime profile is resolved with the settings it inherits first: a profile that already served one slot from
   the base `num_blocks` gets those blocks written out.
-- `speculative.max_draft_tokens` limits the tree nodes of a step below `tree_budget`; the target graph still runs all its
-  verify rows. Turns with guidance decode without drafts, as on a chain package: their steps run on linear rows and commit
-  like those of a chain.
+- `speculative.max_draft_tokens` limits the tree nodes of a step below `tree_budget`. A target pass over several
+  request slots verifies `model.qwen4_graph.tree_batch_rows` rows in total (16 to 64, default 16), split evenly: with 16,
+  four slots get 4 rows each and eight get 2. A runtime profile can set it. When the target has `pending_state_update`
+  inputs, each slot's next pass applies its accepted recurrent and convolution updates instead of a separate replay.
+  Guided turns decode without drafts: a single-slot engine uses linear rows and a multi-slot engine uses a root-only tree.
 - A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible. The walk
   of a sampled turn stops at a stop token, at the token that completes a stop string and at the last token the turn or
   session may still produce: it draws nothing for tokens that would be dropped, so a later turn of the request continues

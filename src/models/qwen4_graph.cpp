@@ -2803,9 +2803,10 @@ void Qwen4GraphEngine::BuildTarget() {
     if (model_.config_->model.dflash2.tree_budget <= 0 || model_.config_->model.dflash2.filename.empty())
       throw std::runtime_error(
           "qwen4_graph: a target with tree_parent_ids needs a UBTree drafter (model.dflash2.tree_budget > 0)");
-    if (max_batch_ != 1 || model_.dual_gpu_ || !fold_)
-      throw std::runtime_error(
-          "qwen4_graph: tree verification supports one request slot on one GPU with the fold stack");
+    if (model_.dual_gpu_ || !fold_)
+      throw std::runtime_error("qwen4_graph: tree verification requires one GPU with the fold stack");
+    if (max_batch_ > 1 && ple_staged_)
+      throw std::runtime_error("qwen4_graph: multiple tree slots require GPU-accessible PLE");
     if (!plane_.tree_gather_rows || !plane_.tree_pool_index_keys || !plane_.prep_tree || !plane_.publish_tree)
       throw std::runtime_error("qwen4_graph: the plane library lacks the exports for tree verification");
     // The tree commit gathers and re-pools the resident QSA KV rows; streamed (hot-window) caches are not handled.
@@ -2840,6 +2841,8 @@ void Qwen4GraphEngine::BuildTarget() {
       verify_rows_ = std::max(verify_rows_, 3);
     }
   }
+  if (tree_mode_ && max_batch_ > 1 && !compact_state_updates_)
+    throw std::runtime_error("qwen4_graph: multiple tree slots require compact state update captures");
   slot_ledgers_.assign(max_batch_, Qwen4DecodeLedger{capacity_});
   if (deferred_state_updates_) {
     if (!info.HasInput(kQwen4PendingStateUpdateCount))
@@ -3490,8 +3493,8 @@ void Qwen4GraphEngine::BuildTarget() {
 
   // Every contiguous active-slot interval has fixed bindings; inactive prompts are never rows of a target Run.
   if (fold_ && max_batch_ > 1) {
-    const int rows = verify_rows_;
     for (int B = 1; B <= max_batch_; ++B) {
+      const int rows = BatchVerifyRows(B);
       RowInputs& in = B == 1 ? inputs_[rows - 1] : batch_inputs_[B - 1];
       if (B > 1) {
         auto set64 = [&](DevTensor* t, const std::vector<int64_t>& v) {
@@ -3502,7 +3505,7 @@ void Qwen4GraphEngine::BuildTarget() {
         };
         std::vector<int64_t> ones(B * rows, 1), arange(B * rows);
         for (int r = 0; r < B * rows; ++r) arange[r] = r;
-        std::vector<int32_t> cu_seq(B + 1), cap_cnt(B, rows - 1);
+        std::vector<int32_t> cu_seq(B + 1), cap_cnt(B, tree_mode_ || deferred_state_updates_ ? rows : rows - 1);
         for (int b = 0; b <= B; ++b) cu_seq[b] = b * rows;
 
         in.input_ids = NewDeviceTensor(in.tensors, "input_ids", {B, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)->ptr;
@@ -3516,6 +3519,11 @@ void Qwen4GraphEngine::BuildTarget() {
         if (info.HasInput("state_update_capture_count"))
           set32(NewDeviceTensor(in.tensors, "state_update_capture_count", {B}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
                 cap_cnt);
+        if (tree_mode_) {
+          auto* parents = NewDeviceTensor(in.tensors, kQwen4TreeParentIds, {B * rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+          in.tree_parents = parents->ptr;
+          set32(parents, std::vector<int32_t>(B * rows, -2));
+        }
         if (info.HasInput("logits_indices"))
           set64(NewDeviceTensor(in.tensors, "logits_indices", {B * rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64), arange);
         if (info.HasInput("inputs_embeds")) {
@@ -3555,7 +3563,7 @@ void Qwen4GraphEngine::BuildTarget() {
           };
           const auto i64 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
           for (const auto& name : in_names) {
-            if (BindPendingStateUpdateInput(*d.binding, name, first_slot, B, k, false)) continue;
+            if (BindPendingStateUpdateInput(*d.binding, name, first_slot, B, k, true)) continue;
             DevTensor* t = nullptr;
             switch (kinds[name]) {
               case Kind::kStore:
@@ -4334,6 +4342,7 @@ void Qwen4GraphEngine::Reset() {
   }
   plane_.Check(plane_.device_memset(ctl_.data(), 0, ctl_.size(), stream_), "clear ctl");
   SetPendingStateUpdates(-1);
+  for (int s = 0; s < max_batch_; ++s) SetSlotPendingStateUpdates(s, -1);
   std::memset(result_host_, 0, static_cast<size_t>(max_batch_) * kRing * 8 * sizeof(int64_t));
   stage_host_[0] = stage_host_[1] = ple_->params.eos;
   for (int s = 0; s < max_batch_; ++s) {
@@ -4439,6 +4448,7 @@ void Qwen4GraphEngine::ResetSlot(size_t slot_idx) {
   std::memset(result_ring_slot(s), 0, kRing * 8 * sizeof(int64_t));
   stage_host_[0] = stage_host_[1] = ple_->params.eos;
   plane_.Check(plane_.memcpy_h2d(ctx_commit_slot(s), stage_host_, 16, stream_), "slot ctx init");
+  SetSlotPendingStateUpdates(s, -1);
   const int64_t muted_val = 1;
   WriteCtlSlot(s, 3, {&muted_val, 1});
   SyncStream();
@@ -4488,12 +4498,18 @@ Qwen4GraphEngine::Direction& Qwen4GraphEngine::BatchDirection(int first_slot, in
 }
 
 void Qwen4GraphEngine::PrepBatch(int batch, int first_slot) {
-  const RowInputs& in = (batch == 1) ? inputs_[verify_rows_ - 1] : batch_inputs_[batch - 1];
-  plane_.PrepBatched(stream_, params_dev_.data(), verify_rows_, batch, ctx_commit_slot(first_slot), ctx_a_slot(first_slot),
+  const int rows = BatchVerifyRows(batch);
+  const RowInputs& in = (batch == 1) ? inputs_[rows - 1] : batch_inputs_[batch - 1];
+  plane_.PrepBatched(stream_, params_dev_.data(), rows, batch, ctx_commit_slot(first_slot), ctx_a_slot(first_slot),
                      in.input_ids, in.position_ids, in.committed, past_pos_slot(first_slot), in.ple, ctl_slot(first_slot));
   if (in.inputs_embeds) {
-    plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, batch * verify_rows_);
+    plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, batch * rows);
   }
+}
+
+int Qwen4GraphEngine::BatchVerifyRows(int batch) const {
+  if (!tree_mode_ || batch <= 1) return verify_rows_;
+  return std::clamp(model_.config_->model.qwen4_graph.tree_batch_rows / batch, 2, verify_rows_);
 }
 
 void Qwen4GraphEngine::RunTarget(int rows, int phase, const Qwen4PromptRunHints* prompt) {
@@ -4587,7 +4603,9 @@ bool Qwen4GraphEngine::BindPendingStateUpdateInput(OrtIoBinding& binding, const 
     binding.BindInput(name.c_str(), *MakeTensor(ptr, std::move(shape), type)->value);
   };
   if (name == kQwen4PendingStateUpdateCount) {
-    const size_t word = may_defer && max_batch_ == 1 ? 0 : static_cast<size_t>(max_batch_ + kMaxVerifyRows + 2);
+    const size_t word = may_defer && (max_batch_ == 1 || DefersTreeSlots())
+                            ? static_cast<size_t>(first_slot)
+                            : static_cast<size_t>(max_batch_ + kMaxVerifyRows + 2);
     view(pending_counts_.data() + word * sizeof(int32_t), {batch}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
     return true;
   }
@@ -4616,6 +4634,17 @@ void Qwen4GraphEngine::SetPendingStateUpdates(int count) {
   plane_.Check(plane_.memcpy_d2d(pending_counts_.data(), pending_counts_.data() + (2 + count) * sizeof(int32_t),
                                  sizeof(int32_t), stream_),
                "set pending state updates");
+}
+
+void Qwen4GraphEngine::SetSlotPendingStateUpdates(int slot, int count) {
+  if (!DefersTreeSlots()) return;
+  auto* const word = reinterpret_cast<int32_t*>(pending_counts_.data()) + slot;
+  if (plane_.store_int32) {
+    plane_.Check(plane_.store_int32(stream_, word, count), "set the pending state updates of a slot");
+    return;
+  }
+  const auto* const counts = reinterpret_cast<const int32_t*>(pending_counts_.data()) + max_batch_ + 1;
+  plane_.Check(plane_.memcpy_d2d(word, counts + count, sizeof(int32_t), stream_), "set the pending state updates of a slot");
 }
 
 void Qwen4GraphEngine::CommitStateUpdates(int src_bank, size_t kept_count, bool host_rows_follow) {
@@ -4807,7 +4836,8 @@ void Qwen4GraphEngine::PrefillChunkSlot(size_t slot_idx, std::span<const int32_t
 void Qwen4GraphEngine::PrefillChunksContiguous(size_t first_slot,
                                                std::span<const std::span<const int32_t>> chunks) {
   if (chunks.empty()) return;
-  if (chunks.size() == 1 || max_batch_ == 1 || !fast_ || !fast_->unified) {
+  // Keep the tree target's linear prompt path independent of its batched verify bindings.
+  if (chunks.size() == 1 || max_batch_ == 1 || tree_mode_ || !fast_ || !fast_->unified) {
     for (size_t i = 0; i < chunks.size(); ++i) {
       PrefillChunkSlot(first_slot + i, chunks[i]);
     }
@@ -4858,7 +4888,11 @@ void Qwen4GraphEngine::SetTokenSampler(size_t slot, TokenSampler sampler) {
 }
 
 void Qwen4GraphEngine::SetTokenBudget(size_t slot, size_t tokens) {
-  if (slot == 0) tree_token_budget_ = tokens;  // tree verification serves one slot
+  if (!tree_mode_) return;
+  if (max_batch_ == 1)
+    tree_token_budget_ = tokens;
+  else
+    batch_trees_.at(slot).token_budget = tokens;
 }
 
 void Qwen4GraphEngine::SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) {
@@ -5840,6 +5874,7 @@ void Qwen4GraphEngine::WaitForSequence(volatile const int64_t* word, int64_t seq
 }
 
 Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
+  if (tree_mode_ && max_batch_ > 1) return WaitBatchTree(slot_idx);
   if (slot_idx == 0 && tree_inflight_) return WaitTreeStep();
   if (sampled_inflight_[slot_idx]) return WaitSampledStep(slot_idx);
   const uint64_t expected_seq = slot_seq_[slot_idx];
@@ -5928,7 +5963,11 @@ void Qwen4GraphEngine::BeginDecodeSlot(size_t slot_idx, bool want_more) {
   const int64_t state[4] = {slot_pending_[s], static_cast<int64_t>(slot_ledgers_[s].Length()), 0, 0};
   slot_muted_[s] = false;
   WriteCtlSlot(s, 0, std::span<const int64_t>(state, 4));
-  if (dflash_ && !token_samplers_[s]) {
+  if (tree_mode_) {
+    slot_ledgers_[s].SetBank(bank_phase_);
+    SetSlotPendingStateUpdates(s, 0);
+    BeginBatchTreeSlot(s);
+  } else if (dflash_ && !token_samplers_[s]) {
     const auto last_chunk = slot_dflash_prompt_[s].TakeSavedChunk();
     if (!last_chunk) throw std::runtime_error("DFlash experiment lacks slot prompt features");
     DraftSlot(s, d_dflash_prompt_slot(s), last_chunk->rows, last_chunk->position, slot_pending_[s], true);
@@ -5960,6 +5999,10 @@ void Qwen4GraphEngine::DraftDeferredSlots(std::span<const size_t> active_slots) 
 void Qwen4GraphEngine::EnqueueBatchDecode(std::span<const size_t> active_slots) {
   const SubmitScope submit{*this};
   if (active_slots.empty()) return;
+  if (tree_mode_ && max_batch_ > 1) {
+    EnqueueBatchTrees(active_slots);
+    return;
+  }
   if (max_batch_ == 1 && active_slots.size() == 1 && active_slots[0] == 0) {
     if (token_samplers_[0])
       EnqueueSampledStep(0);
@@ -6104,14 +6147,32 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
   std::array<const void*, kMaxBatch> replay_descs{};
   std::array<int, kMaxBatch> replay_kepts{};
   int replay_slot_count = 0;
+  // The next target pass of a tree slot applies its pending recurrent and convolution updates itself.
+  const bool defers = DefersTreeSlots();
+  const int fast_count = defers ? 0 : replay_fast_count_;
+  const int generic_count = replay_generic_count_ - (defers ? replay_deferred_generic_count_ : 0);
+  const int fast_blocks = defers ? 1 : replay_fast_blocks_;
+  const size_t skipped_descs = defers ? static_cast<size_t>(replay_fast_count_) * sizeof(Qwen4StateReplayDesc) : 0;
   for (size_t i = 0; i < active_slots.size(); ++i) {
     const int s = static_cast<int>(active_slots[i]);
     const size_t step = records[i].TokenCount();
+    // The target itself writes the state after its last row, so a step that keeps every row has nothing to replay.
+    size_t step_rows = static_cast<size_t>(verify_rows_);
+    if (tree_mode_ && max_batch_ > 1) {
+      auto& tree = batch_trees_[s];
+      step_rows = static_cast<size_t>(tree.rows_per_slot);
+      SetSlotPendingStateUpdates(s, static_cast<int>(step));
+      const bool keep_features = continuation[i] != Qwen4DecodeContinuation::Stop;
+      CommitTreePath(prev_bank, s, slot_ledgers_[s].Length(), tree.path, keep_features);
+      tree.prompt_features = false;
+      tree.feature_rows = keep_features ? step : 0;
+      tree.feature_position = slot_ledgers_[s].Length();
+    }
     if (deferral_active_) {
       CommitStateUpdates(prev_bank, step);
-    } else if (compact_state_updates_ && step < static_cast<size_t>(verify_rows_)) {
-      if (plane_.replay_state_updates_batched) {
-        replay_descs[replay_slot_count] = slot_replay_descs_dev_[prev_bank % 2][s].data();
+    } else if (compact_state_updates_ && step < step_rows && fast_count + generic_count > 0) {
+      if (plane_.replay_state_updates_batched || defers) {
+        replay_descs[replay_slot_count] = slot_replay_descs_dev_[prev_bank % 2][s].data() + skipped_descs;
         replay_kepts[replay_slot_count] = static_cast<int>(step);
         ++replay_slot_count;
       } else {
@@ -6129,22 +6190,28 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
       next_active_slots.push_back(active_slots[i]);
       next_active_indices.push_back(i);
     } else if (continuation[i] == Qwen4DecodeContinuation::Stop) {
+      SetSlotPendingStateUpdates(s, -1);
       MuteSlot(s);
     }
   }
   if (replay_slot_count > 0) {
-    if (replay_slot_count == 1) {
-      plane_.Check(plane_.replay_state_updates(stream_, replay_descs[0], replay_fast_count_, replay_generic_count_,
-                                               replay_fast_blocks_, replay_kepts[0]),
-                   "replay compact state updates");
+    if (replay_slot_count == 1 || !plane_.replay_state_updates_batched) {
+      for (int i = 0; i < replay_slot_count; ++i) {
+        plane_.Check(plane_.replay_state_updates(stream_, replay_descs[i], fast_count, generic_count, fast_blocks,
+                                                 replay_kepts[i]),
+                     "replay compact state updates");
+      }
     } else {
       plane_.Check(plane_.replay_state_updates_batched(stream_, replay_descs.data(), replay_kepts.data(),
-                                                       replay_slot_count, replay_fast_count_, replay_generic_count_,
-                                                       replay_fast_blocks_),
+                                                       replay_slot_count, fast_count, generic_count, fast_blocks),
                    "replay batched compact state updates");
     }
   }
   bank_phase_ = (bank_phase_ + 1) % num_banks_;
+  if (tree_mode_ && max_batch_ > 1) {
+    if (!defer_next_cycle) EnqueueBatchDecode(next_active_slots);
+    return;
+  }
   if (next_active_slots.empty()) {
     return;
   }

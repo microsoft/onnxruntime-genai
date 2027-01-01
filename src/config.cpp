@@ -3027,6 +3027,14 @@ static float GetVerifyRowCost(JSON::Value value) {
   return static_cast<float>(cost);
 }
 
+static int GetTreeBatchRows(JSON::Value value) {
+  const int rows = SafeDoubleToInt(JSON::Get<double>(value), "tree_batch_rows");
+  if (rows < 16 || rows > 64) {
+    throw std::out_of_range("tree_batch_rows must be in [16, 64], got " + std::to_string(rows));
+  }
+  return rows;
+}
+
 struct Qwen4Graph_Element : JSON::Element {
   explicit Qwen4Graph_Element(Config::Model::Qwen4Graph& v) : v_{v} {}
 
@@ -3063,6 +3071,8 @@ struct Qwen4Graph_Element : JSON::Element {
       v_.verify_active_rows_margin = margin;
     } else if (name == "verify_row_cost") {
       v_.verify_row_cost = GetVerifyRowCost(value);
+    } else if (name == "tree_batch_rows") {
+      v_.tree_batch_rows = GetTreeBatchRows(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -3844,8 +3854,13 @@ struct RuntimeProfileQwen4Graph_Element : JSON::Element {
       : v_{v}, prefill_{v.qwen4_graph_prefill} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
-    if (name != "verify_row_cost") throw JSON::unknown_value_error{};
-    v_.qwen4_graph_verify_row_cost = GetVerifyRowCost(value);
+    if (name == "verify_row_cost") {
+      v_.qwen4_graph_verify_row_cost = GetVerifyRowCost(value);
+    } else if (name == "tree_batch_rows") {
+      v_.qwen4_graph_tree_batch_rows = GetTreeBatchRows(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
   }
 
   Element& OnObject(std::string_view name) override {
@@ -4161,8 +4176,9 @@ void ValidateRuntimeProfiles(const Config& config) {
       ValidateConfigPath(*filename, path);
     }
     const auto& prefill = profile.overlay.model.qwen4_graph_prefill;
-    const bool has_graph_overlay =
-        prefill.chunk || prefill.max_chunk || profile.overlay.model.qwen4_graph_verify_row_cost;
+    const bool has_graph_overlay = prefill.chunk || prefill.max_chunk ||
+                                   profile.overlay.model.qwen4_graph_verify_row_cost ||
+                                   profile.overlay.model.qwen4_graph_tree_batch_rows;
     if (has_graph_overlay && !ModelType::IsQwen4Graph(config.model.type)) {
       throw std::runtime_error("runtime profile '" + profile.id +
                                "' model.qwen4_graph applies only to model.type qwen4_graph, not '" +
@@ -4845,6 +4861,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.qwen4_graph_verify_row_cost) {
     candidate.model.qwen4_graph.verify_row_cost = *selected->overlay.model.qwen4_graph_verify_row_cost;
+  }
+  if (selected->overlay.model.qwen4_graph_tree_batch_rows) {
+    candidate.model.qwen4_graph.tree_batch_rows = *selected->overlay.model.qwen4_graph_tree_batch_rows;
   }
   for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
     // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
