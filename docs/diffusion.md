@@ -90,3 +90,23 @@ Use the same commands with the local `black-forest-labs/FLUX.2-dev` snapshot at 
 Use the same Diffuser API, default 512×512 size, and dimension limits as Klein. Dev defaults to 50 steps and guidance 4.0. It accepts 1 to 1000 steps and nonnegative guidance that remains finite after the denoiser's BF16 scaling (up to approximately 3.38 × 10³⁵). It uses embedded guidance, not a second denoiser pass, and does not support negative prompts, prompt upsampling, or reference images. The BF16 text encoder, denoiser, and decoder sessions remain resident together. Allow disk space for the checkpoint, exported weights, and packaged copy.
 
 The reference script generates fixed-latent cases at 256×256, 320×256, and 1024×1024 for dev. This requires CUDA with PyTorch's cuDNN SDPA backend for the text encoder. Point `ORTGENAI_TEST_DEV_CUDA_PACKAGE` and `ORTGENAI_TEST_DEV_REFERENCES` to the package and reference directories, and set `ORTGENAI_REQUIRE_DEV_CUDA=1`. Run `DiffusionImageTests.DevCudaMatchesPinnedReference` and `test/python/test_diffusion.py::test_dev_uses_shared_diffuser_api` with the matched standalone CUDA plugin described above.
+
+## FLUX.3 Image Klein (distilled)
+
+Use the BF16 Diffusers-format checkpoint of `black-forest-labs/flux-3-image-klein` at revision `3b767ff9b5261d71645e2ec49d87d298d955238d`. The export uses `text_encoder/`, `transformer/`, and `vae/` from that snapshot, not the raw weights at its root. Keep `LICENSE.md`, `NOTICE.md`, and the text encoder license with the checkpoint. Use a separate Python environment from FLUX.2:
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cu128 "torch==2.11.0+cu128"
+python -m pip install -r benchmark/python/requirements-flux3-image-klein.txt
+export PYTHONPATH=src/python/py
+python benchmark/python/export_flux3_image_klein.py "$snapshot" "$components"
+python -m models.flux3_image_klein --input "$components" --checkpoint "$snapshot" --output "$package"
+```
+
+The package uses the same `Config → Model → Diffuser` API and standalone CUDA plugin. It defaults to 1024×1024 and 16 steps. Each side must be a multiple of 16 between 256 and 1024; explicit step counts can be 1 to 1000. Use a full scene caption. The separate prompt upsampler, reference-image editing, quantized variants, and classifier-free guidance are not included. Leave `negative_prompt` empty and omit `guidance_scale` (or set it to `1.0`).
+
+The text encoder concatenates eight Qwen3-VL hidden-state taps and right-pads to a multiple of 80, capped at 8192 tokens. The flow-map denoiser takes the current and target timesteps from a constant-shift schedule and uses half-step image RoPE coordinates. The runtime reuses the FLUX Euler update, CUDA bindings, and VAE decode path. Each weighted component owns its external-data file.
+
+Generate fixed-latent reference images with `python benchmark/python/reference_flux3_image_klein.py "$snapshot" "$references"`. Set `ORTGENAI_TEST_FLUX3_CUDA_PACKAGE`, `ORTGENAI_TEST_FLUX3_REFERENCES`, `ORTGENAI_TEST_CUDA_PLUGIN`, and `ORTGENAI_REQUIRE_FLUX3_CUDA=1`. Then run `engine_unit_tests --ep_dir "$ep_dir" --gtest_filter=DiffusionImageTests.Flux3ImageKleinCudaMatchesPinnedReference` and `python -m pytest -q --noconftest test/python/test_diffusion.py::test_flux3_image_klein_uses_shared_diffuser_api` using the matching ORT core library. The fixed-latent cases cover 256×256, 320×256 with a longer caption and explicit step count, and the default 1024×1024 size.
+
+On a shared H200 with the standalone CUDA plugin and ONNX Runtime at `86fcb4d67abf59595abe32516c9c89148798cc3e`, five warm 16-step requests with an 80-token padded caption gave medians of 1.08 s at 512×512 and 3.26 s at 1024×1024. Sampled peak process VRAM was 20.8 GiB and 28.8 GiB, respectively. Profiling showed fused denoiser attention, only shape operations on CPU in the denoiser, and no denoiser or scheduler host copies.

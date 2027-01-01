@@ -15,8 +15,8 @@ import pytest
 def cuda_plugin():
     plugin = os.environ.get("ORTGENAI_TEST_CUDA_PLUGIN")
     if not plugin:
-        if any(os.environ.get(f"ORTGENAI_REQUIRE_{model}_CUDA") == "1" for model in ("KLEIN", "DEV")):
-            pytest.fail("Set ORTGENAI_TEST_CUDA_PLUGIN for required FLUX.2 CUDA tests.")
+        if any(os.environ.get(f"ORTGENAI_REQUIRE_{model}_CUDA") == "1" for model in ("KLEIN", "DEV", "FLUX3")):
+            pytest.fail("Set ORTGENAI_TEST_CUDA_PLUGIN for required CUDA diffusion tests.")
         pytest.skip("Set ORTGENAI_TEST_CUDA_PLUGIN for CUDA diffusion tests.")
     og = importlib.import_module("onnxruntime_genai")
 
@@ -101,6 +101,33 @@ def test_dev_uses_shared_diffuser_api(cuda_plugin):
     del image, diffuser
     assert pixels.shape == (256, 256, 3)
     assert pixels.dtype == np.uint8 and not pixels.flags.writeable
+
+
+def test_flux3_image_klein_uses_shared_diffuser_api(cuda_plugin):
+    package = os.environ.get("ORTGENAI_TEST_FLUX3_CUDA_PACKAGE")
+    if not package:
+        message = "Set ORTGENAI_TEST_FLUX3_CUDA_PACKAGE for CUDA FLUX.3 Image Klein tests."
+        if os.environ.get("ORTGENAI_REQUIRE_FLUX3_CUDA") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
+    diffuser = cuda_plugin.Diffuser(cuda_plugin.Model(cuda_plugin.Config(package)))
+    request = dict(prompt="Amber sunlight falls on a stone bridge over a still river.", seed=0)
+
+    def cancel_after_step(completed, total, preview):
+        assert (completed, total, preview) == (1, 16, None)
+        return False
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        diffuser.generate(**request, width=256, height=256, on_progress=cancel_after_step)
+    for options in ({"negative_prompt": "fog"}, {"guidance_scale": 3.5}):
+        with pytest.raises((ValueError, RuntimeError), match="no classifier-free guidance"):
+            diffuser.generate(**request, **options)
+    image = diffuser.generate(**request, steps=2)
+    assert image.seed == 0
+    assert image.pixels.shape == (1024, 1024, 3)
+    assert image.pixels.dtype == np.uint8 and not image.pixels.flags.writeable
+    with pytest.raises(RuntimeError, match="no image checker"):
+        diffuser.check(image)
 
 
 def test_preview_preserves_final_image_and_owns_pixels(sd15):

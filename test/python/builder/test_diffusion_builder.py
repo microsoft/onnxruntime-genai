@@ -29,6 +29,7 @@ from models.flux2_klein import (
     validate_pinned_checkpoint,
     write_export_manifest,
 )
+from models.flux3_image_klein import validate_checkpoint as validate_flux3_checkpoint
 from models.loaders.sd15_safety import Sd15SafetyHead
 
 from models import diffusion
@@ -54,6 +55,18 @@ def test_klein_checkpoint_rejects_unsharded_weight_override(tmp_path, width, ove
     assert str(error.value).startswith(f"Unexpected checkpoint entry: {override}.")
 
 
+@pytest.mark.parametrize(
+    "override", ["text_encoder/model.safetensors", "transformer/diffusion_pytorch_model.fp8.safetensors"]
+)
+def test_flux3_checkpoint_rejects_weight_overrides_before_loading(tmp_path, override):
+    for role in ("text_encoder", "transformer", "vae"):
+        (tmp_path / role).mkdir()
+    (tmp_path / override).touch()
+    with pytest.raises(ValueError, match="Unexpected checkpoint entry") as error:
+        validate_flux3_checkpoint(tmp_path)
+    assert str(error.value).startswith(f"Unexpected checkpoint entry: {override}.")
+
+
 @pytest.mark.parametrize("license_content", [None, "modified license"])
 def test_dev_package_requires_pinned_license(tmp_path, license_content):
     checkpoint = tmp_path / "checkpoint"
@@ -69,7 +82,9 @@ def test_dev_package_requires_pinned_license(tmp_path, license_content):
     assert not destination.exists()
 
 
-@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()])
+@pytest.mark.parametrize(
+    "replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()]
+)
 def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     def save(role, value):
         source = Model(graph_name=role, graph_opset=23)
