@@ -6,20 +6,26 @@ Target graph:
   * GatedDeltaNetMixer: the state updates of a verify step become inputs of the next one (deferred state updates), so the
     engine does not replay them.
   * QMoE: takes over the second projection and the gate of the shared expert (MatMulNBits and GatedAdd).
+  * A verify step of a chain computes only the rows of the tokens that were drafted. A target that verifies trees decides on
+    the rows of every step itself.
   * The recurrence's gate projection runs before the large projection that shares its input, which then directly precedes
     the mixer: the mixer loads its states while that projection runs.
+  * The projections of a sparse-attention layer run before its indexer: they load their weights while the hyper connection
+    in front of them runs, and the attention starts its loads next to the indexer.
+  * EngramInjection: everything that adds the n-gram embeddings to the streams after the first layer.
   * With --int4-dense, the dense projections that tolerate it become INT4, without the columns nothing reads. A
     sparse-attention projection that is split right after it becomes one MatMulNBits per part: the kernels cost the same and
     prompts save the copy.
 
 Drafter graph (dflash2.onnx): the LM head keeps the frequent tokens only, and everything between two projections of a
-sublayer becomes one ShiftMixTransition.
+sublayer becomes one ShiftMixTransition. DraftCandidateScores computes everything behind the LM head.
 
 Weights that change go to new files. The result needs an ONNX Runtime with these operators and inputs.
 """
 
 from __future__ import annotations
 
+import copy
 import re
 from pathlib import Path, PurePosixPath
 
@@ -28,6 +34,7 @@ import onnx
 from gdn_mixer import _topological_sort, fuse_gated_delta_net_mixer
 from onnx import TensorProto, helper, numpy_helper
 from package_io import package_relative_name, resolve_inside_root, write_text_replacing
+from tree_package import TREE_INPUT
 
 _MS = "com.microsoft"
 _ALIGNMENT = 4096
@@ -40,12 +47,29 @@ DRAFT_HEAD_TOKENS = 98304
 DRAFT_HEAD_SPECIAL_TOKENS = 320
 
 FUSED_SESSION_OPTIONS = {
+    "enable_mem_pattern": False,  # with it, the buffers of a prompt are allocated twice once a length repeats
     "ep.cuda.fpa_intb_short_gemm": "1",  # the tensor-core kernels for the rows of a verify step
     "ep.cuda.fpa_intb_large_m_reuse_min_m": "2048",  # no tuning stall in the first long prompt
 }
 INT4_SESSION_OPTIONS = {
     "ep.cuda.matmul_nbits_w8a8_prefill": "2",  # INT4 weights take the INT8 prompt kernel of SM 12.0 like INT8 ones
 }
+# Every run that a larger chunk saves makes a prompt 10 to 20 ms faster. The engine takes smaller chunks when a long
+# context needs the memory of their buffers, and moves the snapshot of a prompt to host memory rather than using up the
+# headroom. With one slot it splits a prompt into runs of about equal length, so a chunk above 8,192 tokens avoids a run
+# for many prompts; with more slots it would let the other requests wait longer.
+PROMPT_CHUNKS = {"max_chunk": 8192, "min_chunk": 2048}
+SINGLE_SLOT_PROMPT_CHUNKS = {"chunk": 10240, "max_chunk": 10240, "min_chunk": 2048}
+SNAPSHOT_MEMORY = {
+    "device_memory_headroom_bytes": 1 << 30,
+    "max_snapshots": 1,
+    "snapshot_cache": {"vram_bytes": 4 << 30, "ram_bytes": 4 << 30},
+}
+# With one slot the engine verifies only the drafts that are worth their row. A row costs 0.042 of a step with one row on
+# an RTX 5090. The rule for the selectors of a chain that do not have 16 candidates takes their probabilities as they are,
+# which are too high; the higher cost makes up for it.
+VERIFY_ROW_COST = 0.045
+RAW_VERIFY_ROW_COST = 0.08
 # With one slot the engine defers the state updates and queues the next draft early; with more it does neither. The
 # eligibility matches no device, so the profile applies only when ORTGENAI_ENABLE_RUNTIME_PROFILE names it.
 SINGLE_REQUEST_PROFILE = {
@@ -59,6 +83,33 @@ SINGLE_REQUEST_PROFILE = {
         "engine": {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1, "max_scheduled_tokens": 8192}},
     },
 }
+
+
+def adapt_resident_profiles(config):
+    """Sets the prompt chunks in the runtime profiles that keep every expert and the whole KV cache on the GPU, and in those
+    with one slot also the cost of a verify row and the memory settings of snapshots, unless they have their own. Returns
+    the IDs of the profiles."""
+    adapted = []
+    base = config.get("engine", {}).get("dynamic_batching", {})
+    drafter = config["model"].get("dflash2", {})
+    calibrated = drafter.get("tree_budget", 0) > 0 or drafter.get("selector_top_k", 16) == 16
+    for profile in config.get("runtime_profiles", []):
+        overlay = profile.get("overlay", {})
+        options = overlay.get("model", {}).get("decoder", {}).get("session_options", {})
+        if options.get("session.moe.offload.mode") != "disabled" or "ep.cuda.dsa_kv_hot_cache_tokens" in options:
+            continue
+        batching = overlay.setdefault("engine", {}).setdefault("dynamic_batching", {})
+        single_slot = batching.get("max_batch_size", base.get("max_batch_size")) == 1
+        chunks = SINGLE_SLOT_PROMPT_CHUNKS if single_slot else PROMPT_CHUNKS
+        overlay["model"].setdefault("qwen4_graph", {}).setdefault("prefill", {}).update(chunks)
+        batching["max_scheduled_tokens"] = max(batching.get("max_scheduled_tokens", 0), chunks["max_chunk"])
+        if single_slot:
+            cost = VERIFY_ROW_COST if calibrated else RAW_VERIFY_ROW_COST
+            overlay["model"]["qwen4_graph"].setdefault("verify_row_cost", cost)
+            for name, value in SNAPSHOT_MEMORY.items():
+                batching.setdefault(name, copy.deepcopy(value))
+        adapted.append(profile["id"])
+    return adapted
 
 
 def _attributes(node):
@@ -119,15 +170,18 @@ def _dims(value_info):
 def defer_state_updates(model, capacity):
     """Adds pending_<state update> inputs and pending_state_update_count to every GatedDeltaNetMixer.
 
-    A deferred step needs room for all rows of a verify step (capacity), one more than the replay of a rejected one does.
-    The engine defers the recurrent states of all layers or of none.
+    A deferred step needs room for all rows of a verify step (capacity), one more than the replay of a rejected one does;
+    a target that verifies trees has it already. The engine defers the recurrent states of all layers or of none.
     """
     graph = model.graph
-    mixers = [n for n in graph.node if n.op_type == "GatedDeltaNetMixer" and len(n.input) <= 12 and len(n.output) >= 5]
+    mixers = [
+        n for n in graph.node if n.op_type == "GatedDeltaNetMixer" and not any(n.input[12:15]) and len(n.output) >= 5
+    ]
     count = next((i for i in graph.input if i.name == "state_update_capture_count"), None)
     if not mixers or count is None:
         return 0
     old = _attributes(mixers[0])["state_update_capacity"]
+    capacity = max(capacity, old)
     for node in graph.node:
         if _attributes(node).get("state_update_capacity") == old:
             _set_int(node, "state_update_capacity", capacity)
@@ -141,14 +195,14 @@ def defer_state_updates(model, capacity):
         dim.dim_value = dim.dim_value // old * capacity
         outputs[output.name] = output
     for node in mixers:
-        node.input.extend([""] * (12 - len(node.input)))
-        for name in node.output[3:5]:
+        node.input.extend([""] * (15 - len(node.input)))
+        for i, name in enumerate(node.output[3:5]):
             output = outputs[name]
             graph.input.append(
                 helper.make_tensor_value_info(f"pending_{name}", output.type.tensor_type.elem_type, _dims(output))
             )
-            node.input.append(f"pending_{name}")
-        node.input.append("pending_state_update_count")
+            node.input[12 + i] = f"pending_{name}"
+        node.input[14] = "pending_state_update_count"
     graph.input.append(helper.make_tensor_value_info("pending_state_update_count", TensorProto.INT32, _dims(count)))
     inputs = {i.name for i in graph.input}
     if kept := [n for n in outputs if n.endswith(".recurrent_capsule") and f"pending_{n}" not in inputs]:
@@ -217,6 +271,231 @@ def order_gate_projections(model):
     del graph.node[:]
     graph.node.extend(nodes)
     return moved
+
+
+def order_attention_projections(model):
+    """Moves the projections of a sparse-attention layer, and what follows them, behind the indexer that reads their input.
+
+    ONNX Runtime runs the producers of a node beginning with the last one of the graph, so the projections then run before
+    the indexer."""
+    graph = model.graph
+    index = _Index(graph)
+    position = {id(node): i for i, node in enumerate(graph.node)}
+    order = {i: (i, 0) for i in range(len(position))}
+    moved = 0
+    for attention in (n for n in graph.node if n.op_type == "DynamicSparseAttention"):
+        indexer = index.producer.get(attention.input[7])
+        if indexer is None or indexer.op_type != "PackedSparseAttentionIndexer":
+            continue
+        # The query, the output gate, the key and the value.
+        for name in (attention.input[i] for i in (0, 20, 1, 2) if i < len(attention.input)):
+            path, node = [], index.producer.get(name)
+            while node is not None and node.op_type != "HyperConnectionLowRankMix":
+                path.append(position[id(node)])
+                node = index.producer.get(node.input[0])
+            for i in reversed(path):
+                if i < position[id(indexer)] and order[i] == (i, 0):
+                    moved += 1
+                    order[i] = (position[id(indexer)], moved)
+    nodes = [graph.node[i] for i in sorted(order, key=order.get)]
+    del graph.node[:]
+    graph.node.extend(nodes)
+    return moved
+
+
+def _remove_dead_nodes(graph):
+    """Removes the nodes that no output of the graph needs, and the initializers only they read."""
+    needed, live = {o.name for o in graph.output}, []
+    for node in reversed(graph.node):
+        if any(o in needed for o in node.output if o):
+            live.append(node)
+            needed.update(name for name in node.input if name)
+    del graph.node[:]
+    graph.node.extend(reversed(live))
+    _remove_unused_initializers(graph)
+
+
+class _Pattern:
+    """Follows a subgraph from its end to its beginning. Every step raises ValueError when the graph looks different."""
+
+    def __init__(self, graph, what):
+        self.index, self.what = _Index(graph), what
+
+    def check(self, condition, name):
+        if not condition:
+            raise ValueError(f"unexpected {self.what} at {name}")
+
+    def producer(self, name, *op_types):
+        """The node behind a chain of single-input steps: producer(x, "Cast", "TopK") is the TopK in front of the Cast."""
+        node = None
+        for op_type in op_types:
+            node = self.index.producer.get(name if node is None else node.input[0])
+            self.check(node is not None and node.op_type == op_type, name)
+        return node
+
+    def operands(self, node, first):
+        """The two inputs of a commutative node, the one that `first` produces before the other."""
+        a, b = node.input
+        found = self.index.producer.get(a)
+        if found is None or found.op_type != first:
+            a, b = b, a
+        self.producer(a, first)
+        return a, b
+
+    def reader(self, name, op_type):
+        nodes = [n for n in self.index.consumers.get(name, []) if n.op_type == op_type]
+        self.check(len(nodes) == 1, name)
+        return nodes[0]
+
+    def value(self, name):
+        """A small constant. CastLike and Reshape of it count as well."""
+        node = self.index.producer.get(name)
+        while node is not None and node.op_type in ("CastLike", "Reshape"):
+            name = node.input[0]
+            node = self.index.producer.get(name)
+        tensor = self.index.initializers.get(name)
+        if tensor is None and node is not None and node.op_type == "Constant":
+            tensor = _attributes(node).get("value")
+        self.check(tensor is not None and tensor.data_location != TensorProto.EXTERNAL, name)
+        return numpy_helper.to_array(tensor)
+
+
+def fuse_engram_injection(model):
+    """Replaces everything between the projection of the n-gram embeddings and the streams they are added to by one
+    EngramInjection, and with it the end of the hyper connection of the layer in front of it."""
+    graph = model.graph
+    nodes = {}
+    for conv in graph.node:
+        attributes = _attributes(conv)
+        if conv.op_type != "CausalConvWithState" or attributes.get("state_channels_last") != 0:
+            continue
+        p = _Pattern(graph, "n-gram embedding")
+        expected = {"activation": b"silu", "channels_last": 1, "input_channel_offset": 0, "ndim": 1}
+        p.check(all(attributes.get(k) == v for k, v in expected.items()) and not conv.input[2], conv.name)
+        value_norm = p.producer(conv.input[0], "BranchwiseRMSNorm")
+        gate_name, value_name = p.operands(p.producer(value_norm.input[0], "Reshape", "Mul"), "Sigmoid")
+        split = p.producer(value_name, "Unsqueeze", "Split")
+        sign, root = p.operands(p.producer(gate_name, "Sigmoid", "Mul"), "Sign")
+        clamp = p.producer(root, "Sqrt", "Max")
+        magnitude, score_epsilon = p.operands(clamp, "Abs")
+        score = p.producer(sign, "Sign", "Div")
+        p.check(p.producer(magnitude, "Abs", "Div") is score, magnitude)
+        product = p.producer(score.input[0], "ReduceSum", "Mul")
+        norms = [p.producer(name, "Reshape", "BranchwiseRMSNorm") for name in product.input]
+        if norms[0].input[0] != split.output[0]:
+            norms.reverse()
+        key_norm, query_norm = norms
+        p.check(
+            key_norm.input[0] == split.output[0] and value_name in p.reader(split.output[1], "Unsqueeze").output,
+            split.name,
+        )
+        norm_attributes = [_attributes(n) for n in (key_norm, query_norm, value_norm)]
+        p.check(norm_attributes[0] == norm_attributes[1] == norm_attributes[2], value_norm.name)
+        x = query_norm.input[0]
+        added = p.reader(conv.output[0], "Add")
+        p.check(value_norm.input[0] in added.input, added.name)
+        total = p.reader(added.output[0], "Add")
+        p.check(x in total.input, total.name)
+        # streams + gate * block_output, the end of the hyper connection in front of it
+        streams, block_output, post_gate = x, "", ""
+        reshape = p.index.producer.get(x)
+        if reshape is not None and reshape.op_type == "Reshape" and p.index.producer[reshape.input[0]].op_type == "Add":
+            product, base = p.operands(p.index.producer[reshape.input[0]], "Mul")
+            gate, block = p.producer(product, "Mul").input
+            gate, block = p.producer(gate, "Unsqueeze"), p.producer(block, "Unsqueeze")
+            p.check(p.value(gate.input[1]).tolist() == [-1] and p.value(block.input[1]).tolist() == [-2], gate.name)
+            streams, block_output = p.producer(base, "Reshape").input[0], block.input[0]
+            post_gate = gate.input[0]
+        nodes[id(total)] = helper.make_node(
+            "EngramInjection",
+            [
+                streams,
+                block_output,
+                post_gate,
+                split.input[0],
+                key_norm.input[1],
+                query_norm.input[1],
+                value_norm.input[1],
+                conv.input[1],
+                *conv.input[3:5],
+            ],
+            [total.output[0], *conv.output[1:]],
+            name=conv.name.replace("CausalConvWithState", "EngramInjection"),
+            domain=_MS,
+            score_divisor=float(p.value(score.input[1])),
+            score_epsilon=float(p.value(score_epsilon)),
+            **norm_attributes[0],
+            **{k: attributes[k] for k in ("dilation", "state_length", "state_update_capacity") if k in attributes},
+        )
+        nodes[id(conv)] = None
+    if nodes:
+        kept = [nodes.get(id(n), n) for n in graph.node]
+        _replace_nodes(graph, [n for n in kept if n is not None])
+        _remove_dead_nodes(graph)
+        del graph.value_info[:]
+    return len(nodes) // 2
+
+
+def fuse_draft_scores(model):
+    """Replaces everything between the LM head of a drafter and its candidates and scores by one DraftCandidateScores."""
+    graph = model.graph
+    outputs = [o.name for o in graph.output if o.name in ("draft_candidate_ids", "draft_scores")]
+    if len(outputs) != 2 or any(n.op_type == "DraftCandidateScores" for n in graph.node):
+        return 0
+    p = _Pattern(graph, "draft selector")
+    ids = p.producer("draft_candidate_ids", "Cast", "Reshape")
+    source = p.index.producer.get(ids.input[0])
+    token_ids = ""
+    if source is not None and source.op_type == "Gather":
+        token_ids, rows = source.input
+        source = p.producer(rows, "TopK")
+    p.check(source is not None and source.op_type == "TopK", ids.name)
+    top_k = int(p.value(source.input[1])[0])
+    logits = p.producer(source.input[0], "Cast").input[0]
+
+    scaled, other = p.producer("draft_scores", "Add").input
+    pair, unary = (p.producer(name, "Mul") for name in (scaled, other))
+    if p.index.producer.get(pair.input[0]) is None or p.index.producer[pair.input[0]].op_type != "Cast":
+        pair, unary = unary, pair
+    p.check(p.producer(unary.input[0], "Reshape", "Reshape").input[0] == source.output[0], unary.name)
+    product = p.producer(pair.input[0], "Cast", "MatMul")
+    successor = p.producer(product.input[1], "Transpose", "Gather")
+    left = p.producer(product.input[0], "Mul")
+    predecessor = p.producer(left.input[0], "Gather")
+    hidden = p.producer(left.input[1], "Reshape", "MatMul")
+    previous = p.producer(predecessor.input[1], "Concat")
+    anchor = p.producer(previous.input[0], "Tile", "Reshape", "Slice", "Reshape")
+    p.check(
+        successor.input[1] == ids.output[0] and p.producer(previous.input[1], "Slice").input[0] == ids.output[0],
+        previous.name,
+    )
+    fused = helper.make_node(
+        "DraftCandidateScores",
+        [
+            logits,
+            hidden.output[0],
+            anchor.input[0],
+            predecessor.input[0],
+            successor.input[0],
+            unary.input[1],
+            pair.input[1],
+            token_ids,
+        ],
+        ["draft_candidate_ids", "draft_scores"],
+        name="draft_candidate_scores",
+        domain=_MS,
+        top_k=top_k,
+    )
+    kept = [n for n in graph.node if not set(n.output) & {"draft_candidate_ids", "draft_scores"} and n is not hidden]
+    # ONNX Runtime runs the producers of a node beginning with the last one: the projection overlaps the kernels in front
+    # of the LM head that way, and nothing has to wait for it behind the LM head.
+    kept.append(hidden)
+    kept.append(fused)
+    del graph.node[:]
+    graph.node.extend(kept)
+    _remove_dead_nodes(graph)
+    del graph.value_info[:]
+    return 1
 
 
 def _set_external(tensor, location, offset, length):
@@ -297,9 +576,7 @@ class _Weights:
     def update_pool(self, graph, path, package_root=None):
         """Points the pools of a weights_pool manifest whose weight was replaced to the saved one."""
         root = Path(package_root).resolve() if package_root is not None else Path(path).resolve().parent
-        replaced = {
-            (_package_rel(self.directory, loc, root), off): name for (loc, off), name in self.replaced.items()
-        }
+        replaced = {(_package_rel(self.directory, loc, root), off): name for (loc, off), name in self.replaced.items()}
         tensors = {t.name: t for t in graph.initializer}
         lines = Path(path).read_text(encoding="utf-8").splitlines()
         for i, line in enumerate(lines):
@@ -933,21 +1210,22 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
     target, drafter = _graph_files(package, config)
     rows = config["model"]["dflash2"]["block_size"]
     counts = {}
-    weights = _Weights(target.parent)
+    weights = _Weights(target.parent, package_root=package)
     model = onnx.load(target, load_external_data=False)
-    if any(i.name == "tree_parent_ids" for i in model.graph.input):
-        raise ValueError("the target graph verifies trees; the engine cannot defer their state updates")
     if quantize is not None:
         counts["INT4 dense projections"] = requantize_dense_projections(
             model, weights, quantize, full_attention_interval, moments
         )
     order_decay_before_beta(model, weights)
     counts["fused mixers"] = fuse_gated_delta_net_mixer(model, base_dir=target.parent)
-    counts["active verify rows"] = use_active_verify_rows(model)
+    if not any(i.name == TREE_INPUT for i in model.graph.input):
+        counts["active verify rows"] = use_active_verify_rows(model)
     counts["deferred mixers"] = defer_state_updates(model, rows)
     if any(_has_nvfp4_experts(node) for node in model.graph.node):
         counts["shared experts"] = fuse_shared_experts(model)
     order_gate_projections(model)
+    order_attention_projections(model)
+    counts["n-gram embeddings"] = fuse_engram_injection(model)
     skipped_pooled = set()
     if quantize is not None:
         pooled_names = _pooled_weight_names(model.graph, weights, manifests, package)
@@ -955,10 +1233,11 @@ def apply_fused_kernels(package, config, quantize=None, full_attention_interval=
         while separated := separate_split_projections(model, weights, pooled_names, skipped_pooled):
             counts["separated projections"] += separated
 
-    draft_weights = _Weights(drafter.parent)
+    draft_weights = _Weights(drafter.parent, package_root=package)
     draft_model = onnx.load(drafter, load_external_data=False)
     counts["draft heads"] = shrink_draft_head(draft_model, draft_weights)
     counts["draft transitions"] = fuse_draft_transitions(draft_model, rows, weights=draft_weights)
+    counts["draft scores"] = fuse_draft_scores(draft_model)
     if missing := [
         name
         for name, count in counts.items()
