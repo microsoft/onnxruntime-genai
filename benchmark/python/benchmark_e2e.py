@@ -160,6 +160,8 @@ def save_results(args, results, filename, print_memory_usage=False):
             args.execution_provider,
             genai_package_name,
             genai_package_version,
+            warmup_runs=args.warmup,
+            measured_runs=args.repetitions,
         )
         record.config.batch_size = row["Batch Size"]
         record.config.customized["prompt_length"] = row["Prompt Length"]
