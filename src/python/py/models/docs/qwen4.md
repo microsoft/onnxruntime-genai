@@ -226,6 +226,11 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   `ep.cuda.hyper_connection_hc8_fused_up`, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill`, and
   `ep.cuda.router_gate_up_w8a8_prefill` to `1`, including both partitions in split prefill. An explicit session entry
   of `0` disables any of them.
+- The shared embedding table (`*embed_tokens*` pools of `weights_pool.txt`) is on the GPU, or in host memory with expert
+  offload, and the GPU then reads its rows from there. `model.qwen4_graph.host_embedding` (`true` or `false`) replaces that
+  default, so a runtime profile can set it for GPUs with little memory; `ORT_QWEN4_HOST_MAP_EMBED` (`0` or `1`) overrides
+  both. For Qwen4-35B-A3B without offload on an RTX 4090 the step time stays the same, and the 0.5 GB let a 200K prompt fit:
+  28 s to the first token instead of 148 s, when Windows had to page device memory.
 - On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
   access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
 - On Linux, a driver that cannot register the read-only PLE mapping (the 580 open kernel modules return
