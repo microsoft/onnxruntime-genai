@@ -4,7 +4,9 @@
 
 Runs calibration sequences through the package with the direct ORT runner and reads what PagedAttention stored in
 the caches: K after the weightless Q/K RMSNorm (and RoPE on sliding-window layers), V as projected. Per channel,
-the threshold is a high percentile of |x| (99.99 by default); scale = threshold / qmax (128 for INT8). On RoPE
+the threshold is a percentile of |x|, the maximum by default, times a margin; scale = threshold / qmax (128 for INT8).
+INT8 has the resolution to spare, and clipping costs more: on the NVFP4 model the KLD is 0.0549 at the 99.99th
+percentile, 0.0495 at the maximum and 0.0486 with a margin of 1.35, against 0.0479 for a BF16 cache. On RoPE
 layers K is replaced by its rotation-invariant pair envelope (the norm of channels d and d + 64), as GenAI's
 kv_cache_calibration does, so the scales hold at positions far beyond the calibration lengths; the NoPE global
 layers need no envelope.
@@ -58,7 +60,8 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--max-seqs", type=int, default=64)
     ap.add_argument("--max-len", type=int, default=8192)
-    ap.add_argument("--percentile", type=float, default=99.99)
+    ap.add_argument("--percentile", type=float, default=100.0)
+    ap.add_argument("--margin", type=float, default=1.35, help="headroom of the percentile method")
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--qmax", type=float, default=128.0, help="128 for INT8, 7 for INT4 (codes -8..7)")
     ap.add_argument("--method", choices=("percentile", "mse"), default="percentile")
@@ -106,8 +109,10 @@ def main():
             x = torch.cat(samples[(lid, kind)]).float()
             if args.method == "mse":
                 thr = mse_threshold(x.to(runner.device), args.qmax).cpu().numpy()
+            elif args.percentile >= 100:  # of every token, not only of the samples
+                thr = amax[(lid, kind)].cpu().numpy() * args.margin
             else:
-                thr = np.percentile(x.numpy(), args.percentile, axis=0)
+                thr = np.percentile(x.numpy(), args.percentile, axis=0) * args.margin
             thr = np.maximum(thr, 1e-6)
             out.append((thr / args.qmax).tolist())
         k_scales.append(out[0])
@@ -125,6 +130,7 @@ def main():
                 "layer_ids": layers,
                 "method": args.method,
                 "percentile": args.percentile,
+                "margin": args.margin,
                 "num_seqs": len(seqs),
                 "tokens": int(sum(len(s) for s in seqs)),
             }

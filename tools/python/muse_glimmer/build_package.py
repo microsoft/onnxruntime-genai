@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import torch
-from onnx import TensorProto
+from onnx import TensorProto, helper
 from onnx_graph import (
     BF16,
     F16,
@@ -45,6 +45,7 @@ from onnx_graph import (
     RMS_EPS,
     DataWriter,
     Graph,
+    Nvfp4Checkpoint,
     copy_new,
     open_checkpoint,
     resolve_block_size,
@@ -166,6 +167,9 @@ class Recipe:
     # blocks of 4) instead of a separate SwiGLU node; the DFlash 2 drafter follows the target. Needs ORT with the
     # CUDA MatMulNBits activation attribute.
     fused_swiglu: bool = False
+    # A UBTree drafter uses the fused ShiftMixTransition and DraftCandidateScores operators instead of separate convolutions,
+    # norms and selector nodes. Needs ORT with both.
+    fused_drafter: bool = True
     # Draft-tree verification (needs a GenAI runtime with UBTree tree verification): every PagedAttention takes a
     # `tree_parent_ids` input (INT32 [num_tokens], input 23), and with --dflash2 the drafter's lattice is searched for a
     # 15-node tree each round, verified in the same 16 rows as the chain. Edge scores are flattened by 1.5 before the
@@ -179,6 +183,20 @@ class Recipe:
     # GEMVs. H200: 32K prefill 9.8K -> 13.8K tok/s, SPEED-Bench c1 +9.7% (TTFT -24% to -33% per cell); KLD of rows
     # decoded after an FP8-prefilled prompt +0.0001, MMLU-Pro 200 170 -> 169. Needs ORT with the option.
     fp8_prefill: bool = False
+    # With an NVFP4 checkpoint, whose codes and scales are used as stored (the bits above do not apply): JSON of
+    # nvfp4_calibrate.py with the input scales of the attention projections. With them, prompts run the attention
+    # projections with NVFP4 activations as well (`attention_input_terms` terms per value); the release calibrated the
+    # MLP only. Empty keeps BF16 activations there.
+    attention_input_scales: str = ""
+    attention_input_terms: int = 2
+    # Terms of the activations of decode products with NVFP4 weights: each has 3.5 bits, and the error per value is 0.87%
+    # with two (about that of an INT8 activation) and 0.1% with three. Two save 0.5 ms of a 16-row step on RTX 5090 at the
+    # same KLD (0.0495 instead of 0.0492).
+    decode_terms: int = 2
+    # Prompts multiply with quantized activations on the FP4 (NVFP4 weights) or INT8 (INT4 weights) tensor cores of SM 12.x:
+    # in the base config of an NVFP4 package, whose release calibrated the activations, and in the `consumer-gpu-32gb`
+    # profile of an INT4 package. The same configs turn on the INT8 attention of prompts, which needs an INT8 KV cache.
+    quantized_prompts: bool = False
 
     def __post_init__(self):
         if self.kv_cache not in ("bf16", "int8"):
@@ -272,6 +290,10 @@ def resolve_engine_settings(args, recorded: dict | None = None) -> EngineSetting
 class GlimmerBuilder:
     def __init__(self, model_dir: Path, out_dir: Path, recipe: Recipe, max_layers: int | None = None):
         self.ckpt = open_checkpoint(model_dir)
+        self.nvfp4 = isinstance(self.ckpt, Nvfp4Checkpoint)
+        self.attention_scales = (
+            json.loads(Path(recipe.attention_input_scales).read_text()) if recipe.attention_input_scales else {}
+        )
         self.out_dir = out_dir
         self.recipe = recipe
         self.num_layers = max_layers or LAYERS
@@ -389,6 +411,84 @@ class GlimmerBuilder:
             **attrs,
         )
 
+    def nvfp4_weights(
+        self, modules: list[str], name: str, group: str, input_scale: torch.Tensor | None, swiglu: bool = False
+    ) -> list[str]:
+        """The weight inputs of a product with the stacked NVFP4 weights of `modules`, bit for bit those of the checkpoint:
+        codes, scales, tensor scale and, if given, input scale. swiglu: the modules are the gate and the up projection,
+        whose rows are interleaved (swiglu_block4_order)."""
+        g = self.g
+        codes, scales, tensor_scale = self.ckpt.nvfp4(modules)
+        if swiglu:
+            order = swiglu_block4_order(codes.shape[0])
+            codes, scales = codes[order], scales[order]
+        inputs = [g.init(f"{name}.qweight", codes), g.init(f"{name}.scales", scales)]
+        inputs.append(g.init(f"{name}.tensor_scale", tensor_scale))
+        if input_scale is not None:
+            inputs.append(g.init(f"{name}.input_scale", input_scale))
+        self.count(group, codes.numel() + scales.numel())
+        return inputs
+
+    def linear_nvfp4(
+        self,
+        x: str,
+        modules: list[str],
+        name: str,
+        group: str,
+        input_scale: torch.Tensor | None = None,
+        input_terms: int = 1,
+    ) -> str:
+        """y = x @ W^T for the stacked NVFP4 weights of `modules`."""
+        inputs = [x, *self.nvfp4_weights(modules, name, group, input_scale)]
+        attrs = {"terms": self.recipe.decode_terms}
+        if input_scale is not None:
+            attrs["input_terms"] = input_terms
+        return self.g.op(
+            "MatMulBlockQuantizedFp4Weight",
+            inputs,
+            f"{name}/MatMulBlockQuantizedFp4Weight",
+            domain=MS,
+            block_size=Nvfp4Checkpoint.BLOCK,
+            **attrs,
+        )
+
+    def attention_linear_nvfp4(self, x: str, i: int, projections: list[str], name: str, group: str) -> str:
+        scale = self.attention_scales.get(f"{i}.{group}")
+        return self.linear_nvfp4(
+            x,
+            [f"model.language_model.layers.{i}.self_attn.{p}_proj" for p in projections],
+            name,
+            group,
+            None if scale is None else torch.tensor(scale, dtype=torch.float32),
+            self.recipe.attention_input_terms,
+        )
+
+    def connect_encoded_activations(self):
+        """Lets the node before an NVFP4 product, a norm or an attention, write the activation in the encoding that the product
+        multiplies with, next to the BF16 values. The product then needs no kernel of its own for it."""
+        consumers = {}
+        for node in self.g.nodes:
+            for x in node.input:
+                consumers.setdefault(x, []).append(node)
+        encoded_input = {"MatMulBlockQuantizedFp4Weight": 6, "GatedMlpBlockQuantizedFp4Weight": 9}
+        slots = {"SandwichNorm": (4, 2), "PagedAttention": (25, 5)}  # encoding_scale input, encoded output
+
+        def put(values, at: int, value: str):
+            values.extend([""] * (at - len(values)) + [value])
+
+        for node in self.g.nodes:
+            if node.op_type not in slots:
+                continue
+            users = consumers.get(node.output[0], [])
+            if len(users) != 1 or users[0].op_type not in encoded_input or len(users[0].input) < 5:
+                continue
+            scale_input, encoded_output = slots[node.op_type]
+            encoded = f"{node.output[0]}_encoded"
+            put(node.input, scale_input, users[0].input[4])
+            put(node.output, encoded_output, encoded)
+            node.attribute.append(helper.make_attribute("terms", self.recipe.decode_terms))
+            put(users[0].input, encoded_input[users[0].op_type], encoded)
+
     # ---- norms --------------------------------------------------------------------------------
 
     def norm_scale(self, i: int | None, which: str) -> torch.Tensor:
@@ -472,10 +572,9 @@ class GlimmerBuilder:
             attrs |= {"k_cache_dtype": "int4", "v_cache_dtype": "int4"}
         return [ks, vs], attrs
 
-    def attention(self, i: int, x: str) -> str:
-        g, r, c = self.g, self.recipe, self.ckpt
-        name = f"/model/layers.{i}/attn"
-        local = i in LOCAL_LAYERS
+    def qkv_gate(self, i: int, x: str, name: str) -> tuple[str, list[str], dict]:
+        """The Q / K / V projection and the output gate: (packed QKV, PagedAttention's gate inputs, its attributes)."""
+        r, c = self.recipe, self.ckpt
         wqkv = torch.cat(
             [
                 c.layer(i, "self_attn.q_proj.weight"),
@@ -498,8 +597,20 @@ class GlimmerBuilder:
             gate = self.linear(
                 x, wgate, r.bits(i, "attn_gate"), f"{name}.gate_proj", "attn_gate", codes=self.codes_for(i, "attn_gate")
             )
-            gate_in = ["", "", gate] if r.fused else []  # rel_query, rel_pos_table, output_gate
+            # rel_query, rel_pos_table, output_gate; the unfused graph applies the gate itself.
+            gate_in = ["", "", gate]
             gate_attrs = {}
+        return qkv, gate_in, gate_attrs
+
+    def attention(self, i: int, x: str) -> str:
+        g, r, c = self.g, self.recipe, self.ckpt
+        name = f"/model/layers.{i}/attn"
+        local = i in LOCAL_LAYERS
+        if self.nvfp4:
+            qkv = self.attention_linear_nvfp4(x, i, ["q", "k", "v", "gate"], f"{name}.qkvg_proj", "attn_qkv")
+            gate_in, gate_attrs = [], {"output_gate_packed": 1}
+        else:
+            qkv, gate_in, gate_attrs = self.qkv_gate(i, x, name)
         ones = self.ones_norm()
         scales, quant = self.kv_scale_inputs(i, name)
         rope = ["/model/rotary/cos", "/model/rotary/sin"] if local else ["", ""]
@@ -519,7 +630,7 @@ class GlimmerBuilder:
             ones,
             *scales,
             "attention_metadata",
-            *gate_in,
+            *(gate_in if r.fused else []),
         ]
         if r.tree:
             # Empty optional inputs up to tree_parent_ids, PagedAttention input 23.
@@ -541,7 +652,9 @@ class GlimmerBuilder:
             **gate_attrs,
         )
         if not r.fused:
-            attn = g.op("Mul", [attn, g.op("Sigmoid", [gate], f"{name}/gate_sigmoid")], f"{name}/gated")
+            attn = g.op("Mul", [attn, g.op("Sigmoid", [gate_in[-1]], f"{name}/gate_sigmoid")], f"{name}/gated")
+        if self.nvfp4:
+            return self.attention_linear_nvfp4(attn, i, ["o"], f"{name}.o_proj", "attn_o")
         return self.linear(
             attn,
             c.layer(i, "self_attn.o_proj.weight"),
@@ -568,6 +681,21 @@ class GlimmerBuilder:
     def mlp(self, i: int, x: str) -> str:
         g, r, c = self.g, self.recipe, self.ckpt
         name = f"/model/layers.{i}/mlp"
+        if self.nvfp4:
+            gate, up, down = (f"model.language_model.layers.{i}.mlp.{p}_proj" for p in ("gate", "up", "down"))
+            if not torch.equal(c.input_scale(gate), c.input_scale(up)):
+                raise ValueError(f"layer {i}: the gate and up projections have different input scales")
+            gate_up = self.nvfp4_weights([gate, up], f"{name}.gate_up_proj", "mlp_up", c.input_scale(gate), swiglu=True)
+            down = self.nvfp4_weights([down], f"{name}.down_proj", "mlp_down", c.input_scale(down))
+            return g.op(
+                "GatedMlpBlockQuantizedFp4Weight",
+                [x, *gate_up, *down],
+                f"{name}/GatedMlpBlockQuantizedFp4Weight",
+                domain=MS,
+                block_size=Nvfp4Checkpoint.BLOCK,
+                input_terms=1,
+                terms=r.decode_terms,
+            )
         wgu = torch.cat([c.layer(i, "mlp.gate_proj.weight"), c.layer(i, "mlp.up_proj.weight")])
         bits, codes = r.bits(i, "mlp_up"), self.codes_for(i, "mlp_up")
         if r.fused_swiglu and bits == 4:
@@ -669,9 +797,12 @@ class GlimmerBuilder:
             codes = Int4Weight(head["qweight"].reshape(head["qweight"].shape[0], -1, 16), head["scales"])
         elif r.lm_head == 4 and r.nvfp4_weights:
             codes = self.fp4_weight("lm_head.safetensors", ["lm_head"])
-        raw = self.linear(
-            rows, self.ckpt.get("lm_head.weight"), r.lm_head, "lm_head", "lm_head", fp16=fp16, codes=codes
-        )
+        if self.nvfp4:
+            raw = self.linear_nvfp4(rows, ["lm_head"], "lm_head", "lm_head")
+        else:
+            raw = self.linear(
+                rows, self.ckpt.get("lm_head.weight"), r.lm_head, "lm_head", "lm_head", fp16=fp16, codes=codes
+            )
         ldt = logits_type(r)
         if ldt != (F16 if fp16 else BF16):
             raw = g.op("Cast", [raw], "/model/logits_f32" if ldt == F32 else "/model/logits_cast", to=ldt)
@@ -684,6 +815,8 @@ class GlimmerBuilder:
                 raise ValueError(f"aux_layers {r.aux_layers} must be decoder layers below {self.num_layers}")
             g.op("Concat", [aux[i] for i in r.aux_layers], "/model/aux_concat", axis=-1, outputs=["aux_hidden_states"])
             g.output("aux_hidden_states", BF16, ["num_tokens", len(r.aux_layers) * HIDDEN])
+        if self.nvfp4 and r.fused:
+            self.connect_encoded_activations()
         save_model(g, self.out_dir / "model.onnx", "muse_glimmer")
         self.writer.close()
 
@@ -691,6 +824,11 @@ class GlimmerBuilder:
         """embedding.onnx: CPU Gather over the pre-normalized BF16 table."""
         w = DataWriter(self.out_dir / "embedding.onnx.data")
         g = Graph(w)
+        if self.nvfp4:
+            self.nvfp4_embedding(g)
+            save_model(g, self.out_dir / "embedding.onnx", "muse_glimmer_embedding")
+            w.close()
+            return
         e = self.ckpt.get("model.language_model.embed_tokens.weight").float()
         table = torch.empty(VOCAB, HIDDEN, dtype=torch.bfloat16)
         for s in range(0, VOCAB, 16384):
@@ -706,10 +844,43 @@ class GlimmerBuilder:
         w.close()
         self.count("embedding_cpu", VOCAB * HIDDEN * 2)
 
+    def nvfp4_embedding(self, g: Graph):
+        """The stored codes with FP16 block scales that include the weightless RMSNorm of the token's row. The CPU kernel of
+        GatherBlockQuantized has no BF16 output, so a Cast follows."""
+        module = "model.language_model.embed_tokens"
+        codes, scales, tensor_scale = self.ckpt.nvfp4([module])
+        block_scales = torch.empty(scales.shape, dtype=torch.float16)
+        stored = scales.view(torch.float8_e4m3fn)
+        for s in range(0, VOCAB, 16384):
+            rows = slice(s, s + 16384)
+            mean_square = self.ckpt.dequantized(module, rows).pow(2).mean(-1, keepdim=True)
+            norm = tensor_scale.float() * torch.pow(mean_square + RMS_EPS, -0.5)
+            block_scales[rows] = (stored[rows].float() * norm).to(torch.float16)
+        g.input("input_ids", I64, ["num_tokens"])
+        data = g.init("embed_tokens.qweight", codes, TensorProto.FLOAT4E2M1, [VOCAB, HIDDEN])
+        rows = g.op(
+            "GatherBlockQuantized",
+            [data, "input_ids", g.init("embed_tokens.normalized_scales", block_scales)],
+            "/embedding/GatherBlockQuantized",
+            domain=MS,
+            block_size=Nvfp4Checkpoint.BLOCK,
+            gather_axis=0,
+            quantize_axis=1,
+        )
+        g.op("Cast", [rows], "/embedding/Cast", to=BF16, outputs=["inputs_embeds"])
+        g.output("inputs_embeds", BF16, ["num_tokens", HIDDEN])
+        self.count("embedding", codes.numel() + 2 * scales.numel())
+
 
 # ---------------------------------------------------------------------------------------------
 # Package files
 # ---------------------------------------------------------------------------------------------
+
+
+# INT8 activations for the prompts of INT4 MatMulNBits nodes (SM 12.x; other devices ignore the option).
+W8A8_PROMPTS = {"ep.cuda.matmul_nbits_w8a8_prefill": "2"}
+# Attention of prompts over an INT8 KV cache on the INT8 tensor cores (SM 12.0; other devices ignore the option).
+INT8_ATTENTION_PROMPTS = {"ep.cuda.paged_attention_int8_prefill": "1"}
 
 
 def paged_pool_blocks(
@@ -758,7 +929,13 @@ def recorded_engine_settings(package: Path, saved: dict, block: int) -> dict:
 
 
 def write_genai_config(
-    out_dir: Path, recipe: Recipe, block: int, settings: EngineSettings, num_layers: int, dflash2: dict | None = None
+    out_dir: Path,
+    recipe: Recipe,
+    block: int,
+    settings: EngineSettings,
+    num_layers: int,
+    dflash2: dict | None = None,
+    nvfp4: bool = False,
 ):
     local = [i for i in LOCAL_LAYERS if i < num_layers]
     slots, max_scheduled_tokens = settings.max_batch_size, settings.max_scheduled_tokens
@@ -781,6 +958,10 @@ def write_genai_config(
         "ep.cuda.gemm_tactic_cache_to_model": "1",
         "provider_options": [{"cuda": {"enable_cuda_graph": "1"}}],
     }
+    if recipe.quantized_prompts and nvfp4:
+        session_options["ep.cuda.matmul_fp4_w4a4_prefill"] = "1"
+        if recipe.kv_cache == "int8":
+            session_options.update(INT8_ATTENTION_PROMPTS)
     config = {
         "model": {
             "type": "decoder",
@@ -865,9 +1046,10 @@ def write_genai_config(
         decoder["outputs"]["aux_hidden_states"] = "aux_hidden_states"
         # The drafter reuses the target's INT8 LM head; GenAI loads these initializers once for both sessions.
         decoder["shared_initializers"] = dflash2["shared_initializers"]
-        draft_options = {
-            k: v for k, v in session_options.items() if k != "session.paged_attention.skip_input_sanitizer"
-        }
+        target_only = {"session.paged_attention.skip_input_sanitizer", *INT8_ATTENTION_PROMPTS}
+        draft_options = {k: v for k, v in session_options.items() if k not in target_only}
+        if recipe.quantized_prompts and nvfp4:
+            draft_options.update(W8A8_PROMPTS)
         config["model"]["dflash2"] = dflash2_config(
             dflash2, draft_options, tree=recipe.tree, max_verify_rows=settings.max_verify_rows
         )
@@ -889,14 +1071,34 @@ def write_genai_config(
         if base_chunk != max_scheduled_tokens:
             overlay["engine"]["dynamic_batching"]["max_scheduled_tokens"] = max_scheduled_tokens
             overlay["search"] = {"chunk_size": max_scheduled_tokens}
+    profiles = []
     if overlay:
-        config["runtime_profiles"] = [
+        profiles.append(
             {
                 "id": "datacenter-gpu-120gb",
                 "eligibility": {"minimum_total_device_memory_bytes": 120_000_000_000},
                 "overlay": overlay,
             }
-        ]
+        )
+    if recipe.quantized_prompts and not nvfp4:
+        prompts = W8A8_PROMPTS | (INT8_ATTENTION_PROMPTS if recipe.kv_cache == "int8" else {})
+        model_overlay = {"decoder": {"session_options": prompts}}
+        if dflash2:
+            from build_dflash2 import CONSUMER_INT4_TREE  # noqa: PLC0415
+
+            model_overlay["dflash2"] = {"session_options": W8A8_PROMPTS, **(CONSUMER_INT4_TREE if recipe.tree else {})}
+        profiles.append(
+            {
+                "id": "consumer-gpu-32gb",
+                "eligibility": {
+                    "minimum_total_device_memory_bytes": 30_000_000_000,
+                    "maximum_total_device_memory_bytes": 36_000_000_000,
+                },
+                "overlay": {"model": model_overlay},
+            }
+        )
+    if profiles:
+        config["runtime_profiles"] = profiles
     write_new_text(out_dir / "genai_config.json", json.dumps(config, indent=2))
 
 
@@ -943,7 +1145,15 @@ def main():
         saved = json.loads((args.out / "build_recipe.json").read_text())
         settings = resolve_engine_settings(args, recorded_engine_settings(args.out, saved, block))
         num_layers = saved.get("max_layers") or LAYERS
-        write_genai_config(args.out, Recipe(**saved["recipe"]), block, settings, num_layers, saved.get("dflash2"))
+        write_genai_config(
+            args.out,
+            Recipe(**saved["recipe"]),
+            block,
+            settings,
+            num_layers,
+            saved.get("dflash2"),
+            saved.get("nvfp4", False),
+        )
         saved["engine"] = asdict(settings)  # the next --config-only starts from the config just written
         write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
         return
@@ -956,6 +1166,7 @@ def main():
         recipe.tree = recipe.tree or "bigram_selector" in drafter_cfg["dflash_config"]
     t0 = time.time()
     b = GlimmerBuilder(args.model, args.out, recipe, args.max_layers)
+    nvfp4 = getattr(b, "nvfp4", False)
     b.build()
     if args.embedding_from:
         for f in ("embedding.onnx", "embedding.onnx.data"):
@@ -970,16 +1181,27 @@ def main():
         "max_layers": args.max_layers,
         "block_size": args.block_size,
         "engine": asdict(settings),
+        "nvfp4": nvfp4,
     }
     write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
     if args.dflash2:
-        from build_dflash2 import build_dflash2  # noqa: PLC0415
+        from build_dflash2 import NVFP4_TREE, build_dflash2  # noqa: PLC0415
 
         saved["dflash2"] = build_dflash2(args.out, args.dflash2, args.model, args.block_size)
+        if nvfp4 and recipe.tree:
+            saved["dflash2"]["tree_overrides"] = NVFP4_TREE
+            if args.max_verify_rows is None and settings.max_verify_rows > 0:
+                settings = EngineSettings(
+                    **{
+                        **asdict(settings),
+                        "max_verify_rows": max(settings.max_verify_rows, NVFP4_TREE["tree_budget"] + 1),
+                    }
+                )
+                saved["engine"] = asdict(settings)
         copy_new(HERE / "build_dflash2.py", args.out / "build_dflash2.py.txt")
         copy_new(HERE / "onnx_graph.py", args.out / "onnx_graph.py.txt")
         write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
-    write_genai_config(args.out, recipe, args.block_size, settings, b.num_layers, saved.get("dflash2"))
+    write_genai_config(args.out, recipe, args.block_size, settings, b.num_layers, saved.get("dflash2"), nvfp4)
     write_tokenizer(args.model, args.out)
     copy_new(Path(__file__), args.out / "build_package.py.txt")
     copy_new(HERE / "onnx_graph.py", args.out / "onnx_graph.py.txt")

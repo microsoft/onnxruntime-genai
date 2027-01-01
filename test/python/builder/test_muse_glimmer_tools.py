@@ -511,3 +511,83 @@ def test_the_kld_validator_runs_on_a_tree_package(tiny_decoder, tmp_path):
     assert abs(kld["off"]) < 1e-4
     if torch.cuda.get_device_capability() == (9, 0):
         assert kld["on"] > 10 * abs(kld["off"])  # E4M3 rounding: the 512-row chunk ran on the FP8 kernels
+
+
+def test_nvfp4_and_int4_quantized_prompts_config(tool, tmp_path):
+    """NVFP4 packages enable FP4 prefill + INT8 prompt attention in base config (and W8A8 on the drafter); INT4 packages
+    put W8A8 + INT8 prompt attention + full 15-node tree into the consumer-gpu-32gb profile."""
+    build_package = tool("build_package")
+    settings = build_package.EngineSettings()
+    drafter = _drafter_info(filename="ubtree.onnx")
+    kv_scales = tmp_path / "kv.json"
+    kv_scales.write_text("{}")
+
+    nvfp4_dir = tmp_path / "nvfp4"
+    nvfp4_dir.mkdir()
+    nvfp4_recipe = build_package.Recipe(kv_cache="int8", kv_scales=str(kv_scales), tree=True, quantized_prompts=True)
+    nvfp4_drafter = {**drafter, "tree_overrides": tool("build_dflash2").NVFP4_TREE}
+    build_package.write_genai_config(
+        nvfp4_dir,
+        nvfp4_recipe,
+        128,
+        build_package.EngineSettings(max_verify_rows=32),
+        build_package.LAYERS,
+        nvfp4_drafter,
+        nvfp4=True,
+    )
+    nvfp4_cfg = _config(nvfp4_dir)
+    dec_opts = nvfp4_cfg["model"]["decoder"]["session_options"]
+    dft_opts = nvfp4_cfg["model"]["dflash2"]["session_options"]
+    assert dec_opts["ep.cuda.matmul_fp4_w4a4_prefill"] == "1"
+    assert dec_opts["ep.cuda.paged_attention_int8_prefill"] == "1"
+    assert "ep.cuda.paged_attention_int8_prefill" not in dft_opts
+    assert dft_opts["ep.cuda.matmul_nbits_w8a8_prefill"] == "2"
+    assert nvfp4_cfg["model"]["dflash2"]["tree_budget"] == 31
+    assert nvfp4_cfg["model"]["dflash2"]["copy_min_match"] == 12
+    assert all(p["id"] != "consumer-gpu-32gb" for p in nvfp4_cfg.get("runtime_profiles", []))
+
+    int4_dir = tmp_path / "int4"
+    int4_dir.mkdir()
+    int4_recipe = build_package.Recipe(kv_cache="int8", kv_scales=str(kv_scales), tree=True, quantized_prompts=True)
+    build_package.write_genai_config(int4_dir, int4_recipe, 128, settings, build_package.LAYERS, drafter, nvfp4=False)
+    int4_cfg = _config(int4_dir)
+    consumer = next(p for p in int4_cfg["runtime_profiles"] if p["id"] == "consumer-gpu-32gb")
+    c_dec = consumer["overlay"]["model"]["decoder"]["session_options"]
+    c_dft = consumer["overlay"]["model"]["dflash2"]
+    assert c_dec["ep.cuda.matmul_nbits_w8a8_prefill"] == "2"
+    assert c_dec["ep.cuda.paged_attention_int8_prefill"] == "1"
+    assert c_dft["session_options"]["ep.cuda.matmul_nbits_w8a8_prefill"] == "2"
+    assert c_dft["adaptive_tree_budget"] == 0
+
+
+def test_connect_encoded_activations_wires_norm_and_attention_to_nvfp4(tool):
+    """connect_encoded_activations wires SandwichNorm and PagedAttention encoded outputs to NVFP4 consumers."""
+    build_package = tool("build_package")
+    helper = onnx.helper
+    norm = helper.make_node("SandwichNorm", ["x", "", "s"], ["norm_out"], domain="com.microsoft")
+    mlp = helper.make_node(
+        "GatedMlpBlockQuantizedFp4Weight",
+        ["norm_out", "gw", "gs", "gts", "g_in_scale", "dw", "ds", "dts", "d_in_scale"],
+        ["mlp_out"],
+        domain="com.microsoft",
+    )
+    attn = helper.make_node("PagedAttention", ["q", "k", "v"], ["attn_out"], domain="com.microsoft")
+    oproj = helper.make_node(
+        "MatMulBlockQuantizedFp4Weight",
+        ["attn_out", "ow", "os", "ots", "o_in_scale"],
+        ["o_out"],
+        domain="com.microsoft",
+    )
+    builder = object.__new__(build_package.GlimmerBuilder)
+    builder.g = SimpleNamespace(nodes=[norm, mlp, attn, oproj])
+    builder.recipe = build_package.Recipe(decode_terms=2)
+    builder.connect_encoded_activations()
+
+    assert norm.input[4] == "g_in_scale"
+    assert norm.output[2] == "norm_out_encoded"
+    assert mlp.input[9] == "norm_out_encoded"
+    assert {a.name: a.i for a in norm.attribute}["terms"] == 2
+    assert attn.input[25] == "o_in_scale"
+    assert attn.output[5] == "attn_out_encoded"
+    assert oproj.input[6] == "attn_out_encoded"
+    assert {a.name: a.i for a in attn.attribute}["terms"] == 2

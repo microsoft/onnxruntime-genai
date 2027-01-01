@@ -22,6 +22,8 @@ Muse Glimmer specifics, matching dflash2_ref.py:
   - Candidate logits use the target's INT4 or INT8 LM head without its output multiplier and soft cap. The head is not
     duplicated: the drafter references the target's `lm_head.*` initializers in `model.onnx.data`, which GenAI loads
     once for both sessions (`shared_initializers`).
+  - With `fused_drafter` (default), ShiftMixTransition nodes compute everything between two projections (convolutions,
+    residual adds and norms) and one DraftCandidateScores everything behind the LM head.
   - fc and the attention / MLP projections are INT4 (block 32, MSE scales, SM80-prepacked MatMulNBits); the
     convolution kernel projections, the candidate selector and the norms stay BF16.
 
@@ -70,6 +72,13 @@ UBTREE_CANDIDATE_K = 32
 # H200, Engine adaptive_tree_budget), else its best 7 nodes.
 ADAPTIVE_TREE_BUDGET = 7
 ADAPTIVE_TREE_COST_RATIO = 1.18
+# Copies of earlier text join the draft tree where the last 12 tokens occurred before (Engine copy_min_match).
+COPY_MIN_MATCH = 12
+# On SM 12.0, NVFP4 targets verify 32 rows in 1.06x the time of 16 (NVFP4 terms as activations), so the tree has 31
+# nodes. From 16K tokens on, the attention of the global layers costs more than the wider half of the tree earns.
+NVFP4_TREE = {"tree_budget": 31, "tree_budget_long_context": 15, "adaptive_tree_budget": 0}
+# For INT4 targets on SM 12.0 the smaller tree of ADAPTIVE_TREE_BUDGET does not pay: 8 rows cost as much as 16.
+CONSUMER_INT4_TREE = {"adaptive_tree_budget": 0}
 
 
 def shared_descriptor(tensor: onnx.TensorProto) -> dict:
@@ -84,19 +93,22 @@ def shared_descriptor(tensor: onnx.TensorProto) -> dict:
     }
 
 
-def lm_head_tensors(package: Path) -> tuple[list[onnx.TensorProto], dict]:
-    """The target's LM head initializers (external data in model.onnx.data) and its MatMulNBits attributes."""
+def lm_head_tensors(package: Path) -> tuple[list[onnx.TensorProto], onnx.NodeProto]:
+    """The initializers of the target's LM head (external data in model.onnx.data, but for a scalar) and its node: a
+    MatMulNBits, or a MatMulBlockQuantizedFp4Weight with NVFP4 weights."""
     model = onnx.load(str(package / "model.onnx"), load_external_data=False)
-    inits = {t.name: t for t in model.graph.initializer if t.name in LM_HEAD_INITS}
-    if set(inits) != set(LM_HEAD_INITS):
-        raise ValueError(f"{package}/model.onnx has no {LM_HEAD_INITS} (the LM head must be MatMulNBits)")
-    node = next(n for n in model.graph.node if n.op_type == "MatMulNBits" and n.input[1] == "lm_head.qweight")
-    attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-    if attrs.get("bits") not in (4, 8) or "aux_hidden_states" not in {o.name for o in model.graph.output}:
-        raise ValueError("the target needs an INT4 or INT8 MatMulNBits LM head and an aux_hidden_states output")
-    if inits["lm_head.scales"].data_type not in (F16, BF16):
-        raise ValueError("the target's LM head scales must be FP16 or BF16")
-    return [inits[n] for n in LM_HEAD_INITS], attrs
+    node = next((n for n in model.graph.node if len(n.input) > 1 and n.input[1] == "lm_head.qweight"), None)
+    if node is None or "aux_hidden_states" not in {o.name for o in model.graph.output}:
+        raise ValueError(f"{package}/model.onnx needs a quantized LM head and an aux_hidden_states output")
+    names = list(node.input[1:])
+    inits = {t.name: t for t in model.graph.initializer if t.name in names}
+    if node.op_type == "MatMulNBits":
+        bits = next(a.i for a in node.attribute if a.name == "bits")
+        if names != list(LM_HEAD_INITS) or bits not in (4, 8) or inits[names[1]].data_type not in (F16, BF16):
+            raise ValueError("the target needs an INT4 or INT8 MatMulNBits LM head with FP16 or BF16 scales")
+    elif node.op_type != "MatMulBlockQuantizedFp4Weight":
+        raise ValueError(f"unsupported LM head {node.op_type}")
+    return [inits[n] for n in names], node
 
 
 def check_ubtree_selector(sel: dict) -> None:
@@ -222,7 +234,8 @@ def build_dflash2(
             f"target aux_layers {recipe.get('aux_layers')} != drafter target_layer_ids "
             f"{target_layer_ids}; rebuild the target with --dflash2"
         )
-    head_inits, head_attrs = lm_head_tensors(package)
+    head_inits, head_node = lm_head_tensors(package)
+    fused = bool(recipe.get("fused_drafter", False)) and ubtree is not None
 
     w = {}
     with safe_open(str(drafter / "model.safetensors"), framework="pt") as f:
@@ -321,35 +334,36 @@ def build_dflash2(
     )
     emb = g.op("Cast", [emb], "/dflash2/embed/bf16", to=BF16)
 
-    # Block geometry: rows are whole blocks, so everything follows from the block count (shape arithmetic on the CPU).
-    # The convolution's second tap is masked at each block's first row, which leaves its state unread: all blocks and
-    # layers share one zero state.
-    rows = g.op("Gather", [g.op("Shape", [emb], "/dflash2/conv/shape"), g.const(0)], "/dflash2/conv/rows")
-    end = g.op("Add", [rows, g.const(1)], "/dflash2/conv/end")
-    offsets = g.op(
-        "Cast",
-        [g.op("Range", [g.const(0), end, g.const(block)], "/dflash2/conv/offsets64")],
-        "/dflash2/conv/offsets",
-        to=I32,
-    )
-    blocks = g.op("Div", [rows, g.const(block)], "/dflash2/conv/blocks")
-    blocks = g.op("Unsqueeze", [blocks, g.const([0])], "/dflash2/conv/blocks_1d")
-    block_mask = np.ones((block, 1), dtype=np.float32)
-    block_mask[0] = 0
-    shift_mask = g.op(
-        "Tile",
-        [
-            g.const(block_mask, BF16),
-            g.op("Concat", [blocks, g.const([1])], "/dflash2/conv/mask_repeats", axis=0),
-        ],
-        "/dflash2/conv/mask",
-    )
-    zero_state = g.op(
-        "ConstantOfShape",
-        [g.op("Concat", [blocks, g.const([hidden, 1])], "/dflash2/conv/state_shape", axis=0)],
-        "/dflash2/conv/state",
-        value=onnx.helper.make_tensor("value", BF16, [1], [0.0]),
-    )
+    if not fused:
+        # Block geometry: rows are whole blocks, so everything follows from the block count (shape arithmetic on the CPU).
+        # The convolution's second tap is masked at each block's first row, which leaves its state unread: all blocks and
+        # layers share one zero state.
+        rows = g.op("Gather", [g.op("Shape", [emb], "/dflash2/conv/shape"), g.const(0)], "/dflash2/conv/rows")
+        end = g.op("Add", [rows, g.const(1)], "/dflash2/conv/end")
+        offsets = g.op(
+            "Cast",
+            [g.op("Range", [g.const(0), end, g.const(block)], "/dflash2/conv/offsets64")],
+            "/dflash2/conv/offsets",
+            to=I32,
+        )
+        blocks = g.op("Div", [rows, g.const(block)], "/dflash2/conv/blocks")
+        blocks = g.op("Unsqueeze", [blocks, g.const([0])], "/dflash2/conv/blocks_1d")
+        block_mask = np.ones((block, 1), dtype=np.float32)
+        block_mask[0] = 0
+        shift_mask = g.op(
+            "Tile",
+            [
+                g.const(block_mask, BF16),
+                g.op("Concat", [blocks, g.const([1])], "/dflash2/conv/mask_repeats", axis=0),
+            ],
+            "/dflash2/conv/mask",
+        )
+        zero_state = g.op(
+            "ConstantOfShape",
+            [g.op("Concat", [blocks, g.const([hidden, 1])], "/dflash2/conv/state_shape", axis=0)],
+            "/dflash2/conv/state",
+            value=onnx.helper.make_tensor("value", BF16, [1], [0.0]),
+        )
 
     def conv_deltas(x: str, weight: torch.Tensor, name: str) -> str:
         proj = linear(x, weight, f"{name}.kernel_projection", quantize=False)
@@ -370,15 +384,34 @@ def build_dflash2(
         )
         return out[0]
 
-    h, residual = emb, None
+    def transition(h: str, residual: str | None, finish: str, norm: str, conv_name: str | None) -> tuple[str, str, str]:
+        """ShiftMixTransition: finish convolution of the last projection, residual add, norm and, with conv_name, the
+        prepare convolution of the next one. Returns (input of the next projection, residual, finish factors)."""
+        name = f"/dflash2/{conv_name or norm}/ShiftMixTransition"
+        inputs = ["", "", h] if residual is None else [h, finish, residual]
+        inputs.append(bf16_init(f"{norm}.weight", w[f"{norm}.weight"]))
+        outputs = [f"{name}/output_0"]
+        if conv_name:
+            inputs.append(bf16_init(f"{conv_name}.mix_weight", w[f"{conv_name}.kernel_projection.weight"].t()))
+            base = w[f"{conv_name}.base_kernel"].reshape(1, 1, 2 * TAPS, num_groups, group_size)
+            inputs.append(bf16_init(f"{conv_name}.base_mix", base))
+            outputs += [f"{name}/residual", f"{name}/finish"]
+        g.op("ShiftMixTransition", inputs, name, domain=MS, epsilon=eps, block_length=block, outputs=outputs)
+        return outputs[0], outputs[1] if conv_name else "", outputs[2] if conv_name else ""
+
+    h, residual, finish = emb, None, ""
     for i in range(num_layers):
         p = f"layers.{i}"
-        if residual is None:
+        if fused:
+            x, new_residual, finish = transition(h, residual, finish, f"{p}.input_layernorm", f"{p}.attention_conv")
+            residual = h if residual is None else new_residual
+        elif residual is None:
             x, residual = rms(h, w[f"{p}.input_layernorm.weight"], f"{p}.input_layernorm"), h
         else:
             x, residual = skip_rms(residual, h, w[f"{p}.input_layernorm.weight"], f"{p}.input_layernorm")
-        a_delta = conv_deltas(x, w[f"{p}.attention_conv.kernel_projection.weight"], f"{p}.attention_conv")
-        x = conv(x, a_delta, 0, w[f"{p}.attention_conv.base_kernel"][0], f"{p}.attention_conv.prepare")
+        if not fused:
+            a_delta = conv_deltas(x, w[f"{p}.attention_conv.kernel_projection.weight"], f"{p}.attention_conv")
+            x = conv(x, a_delta, 0, w[f"{p}.attention_conv.base_kernel"][0], f"{p}.attention_conv.prepare")
         # One projection over the block rows and the context rows; qkv_row_map orders them per request (context,
         # then block) for PagedAttention, and block_row_index picks the block rows of its output.
         qkv_rows = g.op("Concat", [x, ctx], f"/dflash2/{p}/qkv_rows", axis=0)
@@ -423,26 +456,28 @@ def build_dflash2(
         )
         attn = g.op("Gather", [attn, "block_row_index"], f"/dflash2/{p}/block_rows", axis=0)
         attn = linear(attn, w[f"{p}.self_attn.o_proj.weight"], f"{p}.self_attn.o_proj")
-        attn = conv(attn, a_delta, TAPS, w[f"{p}.attention_conv.base_kernel"][1], f"{p}.attention_conv.finish")
-        y, residual = skip_rms(
-            residual, attn, w[f"{p}.post_attention_layernorm.weight"], f"{p}.post_attention_layernorm"
-        )
-        m_delta = conv_deltas(y, w[f"{p}.mlp_conv.kernel_projection.weight"], f"{p}.mlp_conv")
-        y = conv(y, m_delta, 0, w[f"{p}.mlp_conv.base_kernel"][0], f"{p}.mlp_conv.prepare")
+        if fused:
+            y, residual, finish = transition(attn, residual, finish, f"{p}.post_attention_layernorm", f"{p}.mlp_conv")
+        else:
+            attn = conv(attn, a_delta, TAPS, w[f"{p}.attention_conv.base_kernel"][1], f"{p}.attention_conv.finish")
+            y, residual = skip_rms(
+                residual, attn, w[f"{p}.post_attention_layernorm.weight"], f"{p}.post_attention_layernorm"
+            )
+            m_delta = conv_deltas(y, w[f"{p}.mlp_conv.kernel_projection.weight"], f"{p}.mlp_conv")
+            y = conv(y, m_delta, 0, w[f"{p}.mlp_conv.base_kernel"][0], f"{p}.mlp_conv.prepare")
         wgu = torch.cat([w[f"{p}.mlp.gate_proj.weight"], w[f"{p}.mlp.up_proj.weight"]])
         if recipe.get("fused_swiglu", False):
             act = linear(y, wgu[swiglu_block4_order(wgu.shape[0])], f"{p}.mlp.gate_up", activation="swiglu")
         else:
             gu = linear(y, wgu, f"{p}.mlp.gate_up")
             act = g.op("SwiGLU", [gu], f"/dflash2/{p}/SwiGLU", domain=MS)
-        h = conv(
-            linear(act, w[f"{p}.mlp.down_proj.weight"], f"{p}.mlp.down_proj"),
-            m_delta,
-            TAPS,
-            w[f"{p}.mlp_conv.base_kernel"][1],
-            f"{p}.mlp_conv.finish",
-        )
-    final, _ = skip_rms(residual, h, w["norm.weight"], "norm")
+        h = linear(act, w[f"{p}.mlp.down_proj.weight"], f"{p}.mlp.down_proj")
+        if not fused:
+            h = conv(h, m_delta, TAPS, w[f"{p}.mlp_conv.base_kernel"][1], f"{p}.mlp_conv.finish")
+    if fused:
+        final, _, _ = transition(h, residual, finish, "norm", None)
+    else:
+        final, _ = skip_rms(residual, h, w["norm.weight"], "norm")
 
     # The 15 mask rows of each block -> raw logits of the shared LM head -> top-16 candidates.
     sel = g.op(
@@ -462,129 +497,166 @@ def build_dflash2(
         ],
         "/dflash2/sel/rows",
     )
-    # MatMulNBits takes activations of its scales' type (FP16 for the default target recipe).
-    head_type = head_inits[1].data_type
+    # The LM head's node of the target over these rows. MatMulNBits takes activations of its scales' type; an NVFP4 head
+    # takes FP16 for finer logits.
+    head_type = head_inits[1].data_type if head_node.op_type == "MatMulNBits" else F16
+    head_rows = g.op("Cast", [sel], "/dflash2/lm_head/cast", to=head_type)
     logits = g.op(
-        "MatMulNBits",
-        [g.op("Cast", [sel], "/dflash2/lm_head/cast", to=head_type), *LM_HEAD_INITS],
-        "/dflash2/lm_head/MatMulNBits",
+        head_node.op_type,
+        [head_rows, *(t.name for t in head_inits)],
+        f"/dflash2/lm_head/{head_node.op_type}",
         domain=MS,
-        K=int(head_attrs["K"]),
-        N=int(head_attrs["N"]),
-        bits=int(head_attrs["bits"]),
-        block_size=int(head_attrs["block_size"]),
-        accuracy_level=0,
-        weight_prepacked=int(head_attrs.get("weight_prepacked", 0)),
+        **{a.name: onnx.helper.get_attribute_value(a) for a in head_node.attribute},
     )
-    # TopK takes the FP16 logits as they are. ONNX Runtime has no BF16 TopK in this opset (it starts at 24).
-    if head_type == BF16:
-        logits = g.op("Cast", [logits], "/dflash2/lm_head/f32", to=F32)
-    unary, cand = g.op("TopK", [logits, g.const([top_k])], "/dflash2/topk", n_out=2, axis=-1, largest=1, sorted=1)
-    if head_type != BF16:
-        unary = g.op("Cast", [unary], "/dflash2/topk/f32", to=F32)
-    cand = g.op("Reshape", [cand, g.const([-1, n_spec, top_k])], "/dflash2/topk/cand")
-    unary = g.op("Reshape", [unary, g.const([-1, n_spec, 1, top_k])], "/dflash2/topk/unary")
-
-    # Candidate selector over the candidates of consecutive positions; position 0 transitions from the anchor.
-    selector = "bigram_selector" if ubtree is not None else "candidate_selector"
-    hp = linear(sel, w[f"{selector}.hidden_projection.weight"], f"{selector}.hidden_projection", quantize=False)
-    anchor = g.op(
-        "Slice",
-        [
-            g.op("Reshape", ["input_ids", g.const([-1, block])], "/dflash2/selector/ids"),
-            g.const([0]),
-            g.const([1]),
-            g.const([1]),
-        ],
-        "/dflash2/selector/anchor",
-    )
-    anchor = g.op(
-        "Tile",
-        [g.op("Reshape", [anchor, g.const([-1, 1, 1])], "/dflash2/selector/anchor3"), g.const([1, 1, top_k])],
-        "/dflash2/selector/anchor_tile",
-    )
-    prev = g.op(
-        "Concat",
-        [
-            anchor,
-            g.op("Slice", [cand, g.const([0]), g.const([n_spec - 1]), g.const([1])], "/dflash2/selector/prev_tail"),
-        ],
-        "/dflash2/selector/prev",
-        axis=1,
-    )
-    if ubtree is None:
-        # score(prev -> candidate) = unary[candidate] + (pred[prev] * proj(h)) . succ[candidate].
-        hp = g.op("Reshape", [hp, g.const([-1, n_spec, 1, rank])], "/dflash2/selector/hp")
-        pred = g.op(
-            "Gather",
-            [bf16_init("candidate_selector.predecessor_codebook", w["candidate_selector.predecessor_codebook"]), prev],
-            "/dflash2/selector/pred",
-        )
-        succ = g.op(
-            "Gather",
-            [bf16_init("candidate_selector.successor_codebook", w["candidate_selector.successor_codebook"]), cand],
-            "/dflash2/selector/succ",
-        )
-        pair = g.op(
-            "MatMul",
-            [
-                g.op("Mul", [pred, hp], "/dflash2/selector/pw"),
-                g.op("Transpose", [succ], "/dflash2/selector/succ_t", perm=[0, 1, 3, 2]),
-            ],
-            "/dflash2/selector/pair",
-        )
-        pair = g.op("Cast", [pair], "/dflash2/selector/pair_f32", to=F32)
-        g.op("Add", [pair, unary], "/dflash2/selector/scores", outputs=["draft_scores"])
-    else:
-        # UBTree: score_d(prev -> candidate) = alpha_d * unary[candidate] + lambda_d * (pred[prev] * proj(h)) .
-        # succ[candidate], with the factor tables materialized over the vocabulary and the pairing in FP32 (the
-        # reference harness's precision). The Engine normalizes each predecessor's row.
-        pred_table, succ_table = ubtree_factor_tables(drafter, w, model_dir)
-        stats["bf16"] += (pred_table.numel() + succ_table.numel()) * 2
+    if fused:
+        # The type of the logits throughout. ONNX Runtime runs the producers of a node beginning with the last one, so the
+        # projection overlaps the kernels in front of the LM head.
+        dtype = {F16: torch.float16, BF16: torch.bfloat16}[head_type]
+        pred_table, succ_table = (t.to(dtype) for t in ubtree_factor_tables(drafter, w, model_dir))
         alpha, lam = ubtree_depth_scales(w, n_spec)
-        hp = g.op(
-            "Reshape",
-            [g.op("Cast", [hp], "/ubtree/selector/hp_f32", to=F32), g.const([-1, n_spec, 1, rank])],
-            "/ubtree/selector/hp",
-        )
-        pred = g.op(
-            "Cast",
-            [g.op("Gather", [g.init("bigram_selector.predecessor_table", pred_table), prev], "/ubtree/selector/pred")],
-            "/ubtree/selector/pred_f32",
-            to=F32,
-        )
-        succ = g.op(
-            "Cast",
-            [g.op("Gather", [g.init("bigram_selector.successor_table", succ_table), cand], "/ubtree/selector/succ")],
-            "/ubtree/selector/succ_f32",
-            to=F32,
-        )
-        pair = g.op(
-            "MatMul",
-            [
-                g.op("Mul", [pred, hp], "/ubtree/selector/pw"),
-                g.op("Transpose", [succ], "/ubtree/selector/succ_t", perm=[0, 1, 3, 2]),
-            ],
-            "/ubtree/selector/pair",
-        )
+        projection = w["bigram_selector.hidden_projection.weight"].t().contiguous().to(dtype)
+        stats["bf16"] += (pred_table.numel() + succ_table.numel() + projection.numel()) * 2
+        projection = g.init("bigram_selector.hidden_projection.weight_t", projection)
+        hp = g.op("MatMul", [head_rows, projection], "/dflash2/bigram_selector.hidden_projection/MatMul")
         g.op(
-            "Add",
+            "DraftCandidateScores",
             [
-                g.op(
-                    "Mul",
-                    [pair, g.init("bigram_selector.correction_scale", lam.reshape(n_spec, 1, 1))],
-                    "/ubtree/selector/corr",
-                ),
-                g.op(
-                    "Mul",
-                    [unary, g.init("bigram_selector.unary_scale", alpha.reshape(n_spec, 1, 1))],
-                    "/ubtree/selector/unary",
-                ),
+                logits,
+                hp,
+                "input_ids",
+                g.init("bigram_selector.predecessor_table", pred_table),
+                g.init("bigram_selector.successor_table", succ_table),
+                g.init("bigram_selector.unary_scale", alpha),
+                g.init("bigram_selector.correction_scale", lam),
             ],
-            "/ubtree/selector/scores",
-            outputs=["draft_scores"],
+            "/ubtree/selector/DraftCandidateScores",
+            domain=MS,
+            top_k=top_k,
+            outputs=["draft_candidate_ids", "draft_scores"],
         )
-    g.op("Cast", [cand], "/dflash2/selector/cand_i32", to=I32, outputs=["draft_candidate_ids"])
+    else:
+        # TopK takes the FP16 logits as they are. ONNX Runtime has no BF16 TopK in this opset (it starts at 24).
+        if head_type == BF16:
+            logits = g.op("Cast", [logits], "/dflash2/lm_head/f32", to=F32)
+        unary, cand = g.op("TopK", [logits, g.const([top_k])], "/dflash2/topk", n_out=2, axis=-1, largest=1, sorted=1)
+        if head_type != BF16:
+            unary = g.op("Cast", [unary], "/dflash2/topk/f32", to=F32)
+        cand = g.op("Reshape", [cand, g.const([-1, n_spec, top_k])], "/dflash2/topk/cand")
+        unary = g.op("Reshape", [unary, g.const([-1, n_spec, 1, top_k])], "/dflash2/topk/unary")
+
+        # Candidate selector over the candidates of consecutive positions; position 0 transitions from the anchor.
+        selector = "bigram_selector" if ubtree is not None else "candidate_selector"
+        hp = linear(sel, w[f"{selector}.hidden_projection.weight"], f"{selector}.hidden_projection", quantize=False)
+        anchor = g.op(
+            "Slice",
+            [
+                g.op("Reshape", ["input_ids", g.const([-1, block])], "/dflash2/selector/ids"),
+                g.const([0]),
+                g.const([1]),
+                g.const([1]),
+            ],
+            "/dflash2/selector/anchor",
+        )
+        anchor = g.op(
+            "Tile",
+            [g.op("Reshape", [anchor, g.const([-1, 1, 1])], "/dflash2/selector/anchor3"), g.const([1, 1, top_k])],
+            "/dflash2/selector/anchor_tile",
+        )
+        prev = g.op(
+            "Concat",
+            [
+                anchor,
+                g.op("Slice", [cand, g.const([0]), g.const([n_spec - 1]), g.const([1])], "/dflash2/selector/prev_tail"),
+            ],
+            "/dflash2/selector/prev",
+            axis=1,
+        )
+        if ubtree is None:
+            # score(prev -> candidate) = unary[candidate] + (pred[prev] * proj(h)) . succ[candidate].
+            hp = g.op("Reshape", [hp, g.const([-1, n_spec, 1, rank])], "/dflash2/selector/hp")
+            pred = g.op(
+                "Gather",
+                [
+                    bf16_init("candidate_selector.predecessor_codebook", w["candidate_selector.predecessor_codebook"]),
+                    prev,
+                ],
+                "/dflash2/selector/pred",
+            )
+            succ = g.op(
+                "Gather",
+                [bf16_init("candidate_selector.successor_codebook", w["candidate_selector.successor_codebook"]), cand],
+                "/dflash2/selector/succ",
+            )
+            pair = g.op(
+                "MatMul",
+                [
+                    g.op("Mul", [pred, hp], "/dflash2/selector/pw"),
+                    g.op("Transpose", [succ], "/dflash2/selector/succ_t", perm=[0, 1, 3, 2]),
+                ],
+                "/dflash2/selector/pair",
+            )
+            pair = g.op("Cast", [pair], "/dflash2/selector/pair_f32", to=F32)
+            g.op("Add", [pair, unary], "/dflash2/selector/scores", outputs=["draft_scores"])
+        else:
+            # UBTree: score_d(prev -> candidate) = alpha_d * unary[candidate] + lambda_d * (pred[prev] * proj(h)) .
+            # succ[candidate], with the factor tables materialized over the vocabulary and the pairing in FP32 (the
+            # reference harness's precision). The Engine normalizes each predecessor's row.
+            pred_table, succ_table = ubtree_factor_tables(drafter, w, model_dir)
+            stats["bf16"] += (pred_table.numel() + succ_table.numel()) * 2
+            alpha, lam = ubtree_depth_scales(w, n_spec)
+            hp = g.op(
+                "Reshape",
+                [g.op("Cast", [hp], "/ubtree/selector/hp_f32", to=F32), g.const([-1, n_spec, 1, rank])],
+                "/ubtree/selector/hp",
+            )
+            pred = g.op(
+                "Cast",
+                [
+                    g.op(
+                        "Gather",
+                        [g.init("bigram_selector.predecessor_table", pred_table), prev],
+                        "/ubtree/selector/pred",
+                    )
+                ],
+                "/ubtree/selector/pred_f32",
+                to=F32,
+            )
+            succ = g.op(
+                "Cast",
+                [
+                    g.op(
+                        "Gather", [g.init("bigram_selector.successor_table", succ_table), cand], "/ubtree/selector/succ"
+                    )
+                ],
+                "/ubtree/selector/succ_f32",
+                to=F32,
+            )
+            pair = g.op(
+                "MatMul",
+                [
+                    g.op("Mul", [pred, hp], "/ubtree/selector/pw"),
+                    g.op("Transpose", [succ], "/ubtree/selector/succ_t", perm=[0, 1, 3, 2]),
+                ],
+                "/ubtree/selector/pair",
+            )
+            g.op(
+                "Add",
+                [
+                    g.op(
+                        "Mul",
+                        [pair, g.init("bigram_selector.correction_scale", lam.reshape(n_spec, 1, 1))],
+                        "/ubtree/selector/corr",
+                    ),
+                    g.op(
+                        "Mul",
+                        [unary, g.init("bigram_selector.unary_scale", alpha.reshape(n_spec, 1, 1))],
+                        "/ubtree/selector/unary",
+                    ),
+                ],
+                "/ubtree/selector/scores",
+                outputs=["draft_scores"],
+            )
+        g.op("Cast", [cand], "/dflash2/selector/cand_i32", to=I32, outputs=["draft_candidate_ids"])
     g.output("draft_candidate_ids", I32, ["batch_size", n_spec, top_k])
     g.output("draft_scores", F32, ["batch_size", n_spec, top_k, top_k])
     for i in range(num_layers):
@@ -610,7 +682,7 @@ def build_dflash2(
         "sliding_window": window,
         "target_layer_ids": target_layer_ids,
         "intermediate_size": inter,
-        "shared_initializers": [shared_descriptor(t) for t in head_inits],
+        "shared_initializers": [shared_descriptor(t) for t in head_inits if t.external_data],
     }
     if ubtree is not None:
         info["ubtree"] = ubtree_tree_defaults(ubtree, n_spec)
@@ -651,6 +723,7 @@ def tree_settings(info: dict, tree: bool) -> dict:
         settings = {"tree_budget": info["num_draft_tokens"], "tree_temperature": 1.5}
     else:
         return {}
+    settings.setdefault("copy_min_match", COPY_MIN_MATCH)
     settings.update(info.get("tree_overrides", {}))
     adaptive = settings.pop("adaptive_tree_budget", ADAPTIVE_TREE_BUDGET)
     if 0 < adaptive < settings["tree_budget"]:
