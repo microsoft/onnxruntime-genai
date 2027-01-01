@@ -403,7 +403,17 @@ copy, falling back to a host-staged copy only when ORT placed the source on the 
 
 ---
 
-## 5. API surface
+## 5. Copy branches for draft trees (`copy_min_match`)
+
+With `model.dflash2.copy_min_match` (4 to 48; `0` turns it off), a draft tree checks whether the
+request's last `copy_min_match` tokens occurred earlier in its own prompt or output
+([src/engine/copy_drafter.h](../src/engine/copy_drafter.h)). Where they match, the tokens that
+followed them form a branch of the tree, and once a copy is accepted the next tree continues copying
+from there until a token differs.
+
+---
+
+## 6. API surface
 
 ### C
 

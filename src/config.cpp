@@ -1775,6 +1775,11 @@ struct Dflash2_Element : JSON::Element {
         throw std::runtime_error(std::string{name} + " must be finite and > 0");
       }
       (name == "tree_temperature" ? v_.tree_temperature : v_.tree_tail_temperature) = static_cast<float>(temperature);
+    } else if (name == "copy_min_match") {
+      v_.copy_min_match = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.copy_min_match != 0 && (v_.copy_min_match < 4 || v_.copy_min_match > 48)) {
+        throw std::runtime_error("copy_min_match must be 0 or in [4, 48]");
+      }
     } else if (name == "adaptive_tree_budget") {
       v_.adaptive_tree_budget = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.adaptive_tree_budget < 0 || v_.adaptive_tree_budget > 31) {
