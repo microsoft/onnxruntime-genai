@@ -313,7 +313,8 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   serves its slot, a batched decode the slots that decode in it).
   Every Run also carries `ep.cuda.qmoe_in_warmup=1` during synthetic warmup and `0` afterwards; current ORT reads that entry
   rather than `ORT_QMOE_IN_WARMUP`. Reused run options are updated only when the value changes, including the reset to `0`
-  before live runs. With warmup enabled (the default), the first offloaded target warmup for each direction uses its normal
+  before live runs. With warmup enabled (the default; a runtime profile may also override `model.qwen4_graph.warmup`
+  to disable warmup when slots and KV pool leave no headroom for captured graphs), the first offloaded target warmup for each direction uses its normal
   `gpu_graph_id` and captures while the device is muted. Subsequent synthetic warmups use `gpu_graph_id=-1`, including
   batched shapes: captured replays bypass the per-run control and would otherwise score and promote dummy-token experts.
   Captured graphs are provider- and thread-owned. Acquiring the device on another thread (a model loaded on one thread and

@@ -344,6 +344,21 @@ TEST(Qwen4GraphConfigTest, ParsesPrefillMaxChunkAndRuntimeProfileOverlay) {
                std::exception);
 }
 
+TEST(Qwen4GraphConfigTest, ARuntimeProfileCanDisableWarmup) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model":{"type":"qwen4_graph","qwen4_graph":{"warmup":true}},
+    "runtime_profiles":[{
+      "id":"no-warmup",
+      "eligibility":{"minimum_total_device_memory_bytes":30000000000},
+      "overlay":{"model":{"qwen4_graph":{"warmup":false}}}
+    }]
+  })");
+  EXPECT_TRUE(config.model.qwen4_graph.warmup);
+  ApplyRuntimeProfile(config, 32000000000ULL);
+  EXPECT_FALSE(config.model.qwen4_graph.warmup);
+}
+
 TEST(Qwen4GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
   Config config;
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen4_graph":{"verify_active_rows_margin":-1}}})"),
