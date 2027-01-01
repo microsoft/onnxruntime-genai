@@ -890,7 +890,7 @@ static std::thread start_gather_thread(std::function<void()> entry) {
 // joins them before the last loader detaches, i.e. before the host unloads the library.
 struct PleGatherPool {
   qwen4_plane::ParallelPool pool{qwen4_plane::DefaultParallelWorkerCount(std::thread::hardware_concurrency()),
-                                  start_gather_thread};
+                                 start_gather_thread};
 
   // The body that every thread of the pool runs. A body must not throw (a worker that did would terminate the process, and the
   // calling thread's exception would leave through the C interface), and the scratch lists of GatherSpans are the one thing in
@@ -1067,7 +1067,7 @@ struct PleBatchMisses {
 
 // 4-way set-associative PLE batch gather for decode verify windows (rows <= 8) with batched PrefetchVirtualMemory.
 static PleBatchMisses host_gather_ple_rows_batch(StagedPleWorkspace& ws, int rows, const i64* d_toks, const i64* d_c0s,
-                                                const i64* d_c1s, unsigned char* fp8_base, size_t row_stride) {
+                                                 const i64* d_c1s, unsigned char* fp8_base, size_t row_stride) {
   const PleParams& HP = ws.params;
   const PleCacheLayout layout(ws);
   const int rb = layout.row_bytes;
@@ -2577,9 +2577,9 @@ QWEN4_PLANE_EXPORT int qwen4_plane_sizeof_ple_params(void) { return (int)sizeof(
 QWEN4_PLANE_EXPORT unsigned long long qwen4_plane_capabilities(void) { return QWEN4_PLANE_ALL_CAPABILITIES; }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_prep_fold_async(void* s, const void* P, int rows, const void* ctx_in,
-                                                    void* ctx_out, void* input_ids, void* position_ids, void* committed,
-                                                    void* past_pos, void* state, void* mapped_ple, uint32_t* ready,
-                                                    void** job) {
+                                                   void* ctx_out, void* input_ids, void* position_ids, void* committed,
+                                                   void* past_pos, void* state, void* mapped_ple, uint32_t* ready,
+                                                   void** job) {
   if (!s || !P || !ctx_in || !ctx_out || !input_ids || !position_ids || !past_pos ||
       !state || !mapped_ple || !ready || !job) return (int)cudaErrorInvalidValue;
   *job = nullptr;
@@ -2721,8 +2721,8 @@ QWEN4_PLANE_EXPORT void qwen4_plane_set_ple_host_params(const void* params) {
 }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_prep(void* s, const void* P, const void* tok_ptr, const void* pos_ptr, int pos_add, const void* ctx_in,
-                                          void* ctx_out, void* input_ids, void* position_ids, void* committed, void* past_pos,
-                                          void* ple_out, void* state) {
+                                        void* ctx_out, void* input_ids, void* position_ids, void* committed, void* past_pos,
+                                        void* ple_out, void* state) {
   // Only [-8, -2] selects the folded multi-row form; a value below it can only come from a caller that packed something else
   // into pos_add (the batched form has its own entry, qwen4_plane_prep_batched), so it fails instead of acting as a position
   // offset.
@@ -3050,7 +3050,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_post1(void* s, const void* v0, const void* i0, int nb, void* state, void* ctx_commit, const void* ctx_a,
-                                            const void* st0, int nst, void* result, int ring) {
+                                          const void* st0, int nst, void* result, int ring) {
   BeginLaunch();
   k_post1<<<1, 32, 0, (cudaStream_t)s>>>((const float*)v0, (const int*)i0, nb, (i64*)state, (i64*)ctx_commit,
                                          (const i64*)ctx_a, (const int*)st0, nst, (i64*)result, ring);
@@ -3058,7 +3058,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_post1(void* s, const void* v0, const void* i
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_post_tok(void* s, const void* tok01, void* state, void* ctx_commit, const void* ctx_a, const void* ctx_b,
-                                               const void* st0, int nst, void* result, int ring) {
+                                             const void* st0, int nst, void* result, int ring) {
   BeginLaunch();
   k_post_tok<<<1, 32, 0, (cudaStream_t)s>>>((const i64*)tok01, (i64*)state, (i64*)ctx_commit, (const i64*)ctx_a,
                                             (const i64*)ctx_b, (const int*)st0, nst, (i64*)result, ring);
@@ -3066,7 +3066,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_post_tok(void* s, const void* tok01, void* s
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_head_prep(void* s, const void* ctl, int rows, int hlen, int hidden_width, const void* src, void* dst,
-                                                void* tokens, void* positions, void* committed) {
+                                              void* tokens, void* positions, void* committed) {
   BeginLaunch();
   k_head_prep<<<1, 1024, 0, (cudaStream_t)s>>>((const i64*)ctl, rows, hlen, hidden_width, (const uint4*)src, (uint4*)dst,
                                                (i64*)tokens, (i64*)positions, (int*)committed);
@@ -3098,7 +3098,7 @@ static const void* lookup_staged_host_key_locked(const void* P) {
 // Best-effort async prefill host PLE prefetch for the next chunk while the current chunk executes on GPU.
 // Gathers directly into ws->prefill_fp8 once any in-flight k_ple_rows_staged has finished reading it.
 QWEN4_PLANE_EXPORT int qwen4_plane_prefetch_ple_rows(const void* P, const int64_t* host_tokens, int n, int64_t ctx0,
-                                                       int64_t ctx1) {
+                                                     int64_t ctx1) {
   if (!P || !host_tokens || n < 32) return 0;
   // Drain any previous prefetch job outside g_staged_ple_mu without clearing ws->prefetch_job until wait() completes.
   for (;;) {
@@ -3213,7 +3213,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_prefetch_ple_rows(const void* P, const int64_
 }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_ple_rows(void* s, const void* P, const void* tokens, int n, const void* ctx_in, void* ctx_out,
-                                              void* ple_out) {
+                                            void* ple_out) {
   if (n <= 0) return 0;
   for (;;) {
     std::shared_ptr<PleAsyncFoldJob> pending_prefetch;
@@ -3360,7 +3360,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_ple_rows(void* s, const void* P, const void* 
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_pool_keys(void* s, const void* raw, int nb, const void* knorm, const void* cosv, const void* sinv,
-                                                int width, float eps, int first_block, void* out) {
+                                              int width, float eps, int first_block, void* out) {
   if (nb <= 0) return;
   BeginLaunch();
   k_pool_keys<<<nb, 128, 0, (cudaStream_t)s>>>((const __nv_bfloat16*)raw, (const __nv_bfloat16*)knorm,
@@ -3379,7 +3379,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_transpose_f32(void* s, const void* src, void
 }
 
 QWEN4_PLANE_EXPORT void qwen4_plane_quantize_kv(void* s, const void* src, void* dst, const void* scale, int rows, int src_pitch_elems,
-                                                  int dst_pitch_elems, int mode) {
+                                                int dst_pitch_elems, int mode) {
   if (rows <= 0) return;
   BeginLaunch();
   k_quantize_kv<<<rows, 256, 0, (cudaStream_t)s>>>((const __nv_bfloat16*)src, (uint8_t*)dst, (const float*)scale, rows,
@@ -3397,7 +3397,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_embed_rows(void* s, const void* table, const
 }
 
 QWEN4_PLANE_EXPORT int qwen4_plane_embed_gather(void* s, const void* table, long long table_rows, int format, const void* ids,
-                                                  void* out, int n, int width) {
+                                                void* out, int n, int width) {
   if (n <= 0) return 0;
   if (table == nullptr || ids == nullptr || out == nullptr || table_rows <= 0 || width <= 0)
     return (int)cudaErrorInvalidValue;
@@ -3485,7 +3485,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_memcpy_d2d(void* dst, const void* src, size_t
   return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t)s);
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_memcpy2d_d2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
-                                                  void* s) {
+                                                void* s) {
   return (int)cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, (cudaStream_t)s);
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_stream_create(void** s) { return (int)cudaStreamCreateWithFlags((cudaStream_t*)s, cudaStreamNonBlocking); }
@@ -3511,8 +3511,8 @@ QWEN4_PLANE_EXPORT int qwen4_plane_get_device_count(int* count) {
   return (int)cudaGetDeviceCount(count);
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_get_device_info(int device, size_t* free_bytes, size_t* total_bytes, int* sm_count,
-                                                     int* clock_khz, int* compute_major, int* compute_minor,
-                                                     char* name_buf, size_t name_cap) {
+                                                   int* clock_khz, int* compute_major, int* compute_minor,
+                                                   char* name_buf, size_t name_cap) {
   // Without `free_bytes` only device properties are read: no CUDA context is created on `device`.
   const bool query_free = free_bytes != nullptr;
   int prev_dev = -1;
@@ -3587,7 +3587,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_enable_peer_access(int device, int peer_devic
   return err == cudaSuccess ? 1 : 0;
 }
 QWEN4_PLANE_EXPORT int qwen4_plane_memcpy_peer(void* dst, int dst_device, const void* src, int src_device,
-                                                 size_t bytes, void* s) {
+                                               size_t bytes, void* s) {
   if (bytes == 0) return 0;
   return (int)cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, (cudaStream_t)s);
 }
@@ -4009,8 +4009,8 @@ static int prep_staged_batched_fold_rows(cudaStream_t stream, const void* P, int
 // (QWEN4_PLANE_CAP_BATCHED_PREP and QWEN4_PLANE_CAP_CTX_SLOT_STRIDE; the contract is in qwen4_plane_abi.h). Both counts are
 // checked before anything is launched.
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* P, int rows, int batch, const void* ctx_in,
-                                                             void* ctx_out, void* input_ids, void* position_ids,
-                                                             void* committed, void* past_pos, void* ple_out, void* state) {
+                                                           void* ctx_out, void* input_ids, void* position_ids,
+                                                           void* committed, void* past_pos, void* ple_out, void* state) {
   if (rows < 1 || rows > QWEN4_PLANE_MAX_PREP_ROWS || batch < 1 || batch > QWEN4_PLANE_MAX_PREP_BATCH || P == nullptr ||
       ctx_in == nullptr || ctx_out == nullptr || input_ids == nullptr || position_ids == nullptr || past_pos == nullptr ||
       ple_out == nullptr || state == nullptr) {
@@ -4040,7 +4040,7 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* 
       const int rc = rows >= 2 ? prep_staged_fold_rows(stream, P, rows, ctx_in_b, ctx_out_b, input_ids_b, position_ids_b,
                                                        committed_b, past_pos_b, ple_out_b, state_b)
                                : qwen4_plane_prep(s, P, state_b, state_b + 1, 0, ctx_in_b, ctx_out_b, input_ids_b,
-                                                   position_ids_b, committed_b, past_pos_b, ple_out_b, state_b);
+                                                  position_ids_b, committed_b, past_pos_b, ple_out_b, state_b);
       if (rc != 0) return rc;
     }
     return 0;
@@ -4055,15 +4055,20 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* 
 
 // Empirical DFlash2 per-step acceptance calibration (matches verified DFlash2 calibration buckets).
 __device__ __forceinline__ float DflashCalibratedAcc(float p) {
-  return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
-       : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+  return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f
+                         : p < 0.70f   ? 0.50f
+                         : p < 0.80f   ? 0.64f
+                         : p < 0.90f   ? 0.75f
+                         : p < 0.95f   ? 0.85f
+                         : p < 0.99f   ? 0.93f
+                                       : 0.99f;
 }
 
 // Smooth piecewise-linear interpolation through the calibrated DFlash2 acceptance midpoints
 // (input p is exact top-16 conditional softmax probability without tail double-discounting).
 __device__ __forceinline__ float DflashCalibratedAccSmooth(float p) {
   constexpr float kX[9] = {0.00f, 0.15f, 0.40f, 0.60f, 0.75f, 0.85f, 0.925f, 0.97f, 1.00f};
-  constexpr float kY[9] = {0.00f, 0.12f, 0.32f, 0.50f, 0.64f, 0.75f, 0.85f,  0.93f, 0.995f};
+  constexpr float kY[9] = {0.00f, 0.12f, 0.32f, 0.50f, 0.64f, 0.75f, 0.85f, 0.93f, 0.995f};
   if (p <= 0.0f) return 0.0f;
   if (p >= 1.0f) return 0.995f;
   for (int i = 0; i < 8; ++i) {
@@ -4124,9 +4129,9 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
         sum_exp += 5.0f * expf(min_l - max_l);
       }
       const float p = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
-      const float p_step = rule_mode == 2 ? DflashCalibratedAccSmooth(p)
-                         : rule_mode == 1 ? DflashCalibratedAcc(p)
-                                          : p;
+      const float p_step = rule_mode == 2   ? DflashCalibratedAccSmooth(p)
+                           : rule_mode == 1 ? DflashCalibratedAcc(p)
+                                            : p;
       joint *= p_step;
       expected += joint;
       const int t = step + 2;

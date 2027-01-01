@@ -8982,9 +8982,9 @@ TEST_F(Qwen4PlaneTreeCommitTest, TopLogitsListsTheLargestValuesOfEveryRow) {
       std::memcpy(&bits, &v, sizeof(bits));
       logits[i] = static_cast<uint16_t>(bits >> 16);
     }
-    logits[3] = 0x7fc0;                                    // NaN
-    logits[static_cast<size_t>(vocab) + 5] = 0x7f80;       // infinity
-    logits[2 * static_cast<size_t>(vocab) + 7] = 0xff80;   // -infinity
+    logits[3] = 0x7fc0;                                   // NaN
+    logits[static_cast<size_t>(vocab) + 5] = 0x7f80;      // infinity
+    logits[2 * static_cast<size_t>(vocab) + 7] = 0xff80;  // -infinity
     const PlaneBuffer d_logits = Upload(logits);
     for (const int count : {1, 20, QWEN4_PLANE_MAX_TOP_LOGITS}) {
       SCOPED_TRACE("vocab " + std::to_string(vocab) + ", count " + std::to_string(count));

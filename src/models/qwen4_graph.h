@@ -1279,7 +1279,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // the sampled one), indexed by row - 1; empty when the tree is deterministic.
   std::vector<TargetTokenSelection> tree_distributions_;
   PlaneBuffer tree_linear_parents_;
-  PlaneHostBuffer tree_desc_host_;  // uploads of tree_rows_descs_
+  PlaneHostBuffer tree_desc_host_;     // uploads of tree_rows_descs_
   PlaneHostBuffer staged_tree_state_;  // uploads of QueueStagedTreeState
   // Per source bank: the captures of the target, the row sets that move with an accepted path (the captures, the KV rows
   // and the drafter features), as the device has them, and the QSA blocks to pool.

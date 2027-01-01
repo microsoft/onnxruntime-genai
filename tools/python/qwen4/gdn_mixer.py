@@ -314,7 +314,7 @@ def _fuse_one(g: _Graph, gdn: onnx.NodeProto) -> tuple[list[onnx.NodeProto], lis
     ]
     if tree_parents:
         mixer_inputs += ["", "", "", tree_parents]  # after the inputs of the deferred state updates
-    if _depends_on_removed(g, mixer_inputs + [last_shape], {id(n) for n in removed}):
+    if _depends_on_removed(g, [*mixer_inputs, last_shape], {id(n) for n in removed}):
         return None
 
     mixer_out = f"{norm.output[0]}/mixer"

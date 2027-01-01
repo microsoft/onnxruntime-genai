@@ -19,16 +19,16 @@ int BestQwen4SampledChainRows(std::span<const std::vector<float>> draft_probs, s
   if (draft_probs.size() != drafts) return static_cast<int>(drafts) + 1;
   // (largest probability of the distribution, acceptance)
   constexpr std::array<std::pair<float, float>, 11> kAcceptance{{{0.0f, 0.10f},
-                                                                {0.25f, 0.24f},
-                                                                {0.35f, 0.30f},
-                                                                {0.45f, 0.365f},
-                                                                {0.55f, 0.42f},
-                                                                {0.65f, 0.49f},
-                                                                {0.75f, 0.575f},
-                                                                {0.85f, 0.655f},
-                                                                {0.925f, 0.76f},
-                                                                {0.97f, 0.815f},
-                                                                {1.0f, 0.96f}}};
+                                                                 {0.25f, 0.24f},
+                                                                 {0.35f, 0.30f},
+                                                                 {0.45f, 0.365f},
+                                                                 {0.55f, 0.42f},
+                                                                 {0.65f, 0.49f},
+                                                                 {0.75f, 0.575f},
+                                                                 {0.85f, 0.655f},
+                                                                 {0.925f, 0.76f},
+                                                                 {0.97f, 0.815f},
+                                                                 {1.0f, 0.96f}}};
   // The probability that the target accepts the drafts up to this one, and the expected tokens of the rows before it.
   float reached = 1.0f, expected = 1.0f;
   for (size_t i = 0; i < drafts; ++i) {

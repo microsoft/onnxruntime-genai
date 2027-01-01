@@ -218,7 +218,8 @@ def selector_tables(drafter: Path, target: Path, device: str) -> tuple[object, o
         prefix = "bigram_selector.depth_conditioner"
         with safe_open(drafter / "model.safetensors", "pt") as handle:
             scales = [
-                handle.get_tensor(f"{prefix}.{name}_log_scale").float().exp().numpy() for name in ("unary", "correction")
+                handle.get_tensor(f"{prefix}.{name}_log_scale").float().exp().numpy()
+                for name in ("unary", "correction")
             ]
         return *tables, *scales
 
