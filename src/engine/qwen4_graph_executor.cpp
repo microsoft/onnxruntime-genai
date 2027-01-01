@@ -697,10 +697,13 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
   if (batch_inflight_) {
     for (size_t i = 0; i < inflight_slots_.size(); ++i) {
       const size_t slot = inflight_slots_[i];
-      const bool live = std::any_of(requests.begin(), requests.end(), [&](const Qwen4StepRequest& request) {
+      const auto live = std::find_if(requests.begin(), requests.end(), [&](const Qwen4StepRequest& request) {
         return MatchesInflightRow(request, i);
       });
-      if (!live) device_->SetTokenSampler(slot, {});
+      if (live == requests.end())
+        device_->SetTokenSampler(slot, {});
+      else
+        device_->SetTokenBudget(slot, std::min(live->token_budget, live->session_budget));
     }
     std::vector<Qwen4CycleRecord> records(inflight_slots_.size());
     device_->WaitBatchDecode(inflight_slots_, records);

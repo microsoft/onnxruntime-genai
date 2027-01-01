@@ -363,6 +363,25 @@ TEST(Qwen4GraphConfigTest, ARuntimeProfileCanSetTheVerifyRowCost) {
   EXPECT_THROW(OverlayConfig(invalid, profile("0")), std::exception);
 }
 
+TEST(Qwen4GraphConfigTest, ARuntimeProfileCanSetTheTreeBatchRows) {
+  const auto profile = [](const char* rows) {
+    return std::string(R"({"model":{"type":"qwen4_graph"},"runtime_profiles":[{
+      "id":"consumer-gpu-32gb",
+      "eligibility":{"minimum_total_device_memory_bytes":30000000000},
+      "overlay":{"model":{"qwen4_graph":{"tree_batch_rows":)") +
+           rows + "}}}}]}";
+  };
+  Config config;
+  OverlayConfig(config, profile("32"));
+  EXPECT_EQ(config.model.qwen4_graph.tree_batch_rows, 16);
+  ApplyRuntimeProfile(config, 32000000000ULL);
+  EXPECT_EQ(config.model.qwen4_graph.tree_batch_rows, 32);
+  for (const char* rows : {"15", "65"}) {
+    Config invalid;
+    EXPECT_THROW(OverlayConfig(invalid, profile(rows)), std::exception);
+  }
+}
+
 TEST(Qwen4GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
   Config config;
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen4_graph":{"verify_active_rows_margin":-1}}})"),
