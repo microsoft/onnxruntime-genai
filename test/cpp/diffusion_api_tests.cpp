@@ -75,10 +75,35 @@ struct Progress {
   }
 };
 
+bool OGA_API_CALL CancelImmediately(void*) { return true; }
+
 TEST(DiffusionApiTests, RequiresAValidModelHandle) {
   OgaDiffuser* diffuser{};
   EXPECT_THROW(OgaCheckResult(OgaCreateDiffuser(nullptr, &diffuser)), std::runtime_error);
   EXPECT_EQ(diffuser, nullptr);
+}
+
+TEST(DiffusionApiTests, TextOnlyKleinKeepsTheV1OptionsPrefix) {
+  const auto* package = std::getenv("ORTGENAI_TEST_KLEIN_CUDA_PACKAGE");
+  if (!package)
+    GTEST_SKIP() << "Set ORTGENAI_TEST_KLEIN_CUDA_PACKAGE to a text-only Klein package.";
+  auto model = OgaModel::Create(*OgaConfig::Create(package));
+  auto diffuser = OgaDiffuser::Create(*model);
+  auto options = Request(0);
+  options.steps = 0;
+  std::vector<uint8_t> pixels(256 * 256 * 3);
+  const OgaRgbImageInput input{pixels.data(), pixels.size(), 256, 256, 256 * 3};
+  options.reference_image = &input;
+  OgaGeneratedImage* image{};
+  OgaImageStatus status{};
+  std::unique_ptr<OgaResult> error{OgaDiffuserGenerate(
+      diffuser.get(), &options, nullptr, nullptr, nullptr, &status, &image)};
+  ASSERT_NE(error, nullptr);
+  EXPECT_EQ(image, nullptr);
+  options.struct_size = offsetof(OgaImageGenerationOptions, reference_image);
+  OgaCheckResult(OgaDiffuserGenerate(diffuser.get(), &options, nullptr, CancelImmediately, nullptr, &status, &image));
+  EXPECT_EQ(status, OgaImageStatus_Cancelled);
+  EXPECT_EQ(image, nullptr);
 }
 
 class Sd15ApiTest : public testing::TestWithParam<bool> {};

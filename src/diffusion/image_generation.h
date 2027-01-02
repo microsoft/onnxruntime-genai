@@ -14,6 +14,13 @@
 
 namespace Generators::Diffusion {
 
+struct ImageInput {
+  std::span<const uint8_t> pixels;
+  int width;
+  int height;
+  size_t row_stride;
+};
+
 struct ImageRequest {
   std::string prompt;
   std::string negative_prompt;
@@ -22,6 +29,7 @@ struct ImageRequest {
   int steps;
   std::optional<float> guidance;
   uint64_t seed;
+  std::optional<ImageInput> reference_image{};
 };
 
 struct ImageResult {

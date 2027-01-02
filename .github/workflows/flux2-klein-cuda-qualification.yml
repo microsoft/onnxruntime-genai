@@ -12,6 +12,7 @@ jobs:
     env:
       QUALIFICATION_ROOT: ${{ vars.KLEIN_CUDA_QUALIFICATION_ROOT }}
       ORTGENAI_REQUIRE_KLEIN_CUDA: "1"
+      ORTGENAI_REQUIRE_KLEIN_EDIT_CUDA: "1"
       HF_HUB_OFFLINE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,9 +58,10 @@ jobs:
           export PYTHONPATH="$PWD/src/python/py"
           checkpoint="$QUALIFICATION_ROOT/checkpoint"
           output="$PWD/build/klein-cuda"
-          python benchmark/python/export_flux2_klein.py "$checkpoint" "$output/components"
+          python benchmark/python/export_flux2_klein.py "$checkpoint" "$output/components" --image-editing
           python -m models.flux2_klein --input "$output/components" --checkpoint "$checkpoint" --output "$output/package"
           python benchmark/python/reference_flux2_klein.py "$checkpoint" "$output/references"
+          python benchmark/python/reference_flux2_klein.py "$checkpoint" "$output/references" --image-editing
 
       - name: Require mixed VAE precision, native image parity, and the public Diffuser API
         run: |
@@ -71,8 +73,11 @@ jobs:
           export ORTGENAI_TEST_CUDA_PLUGIN="$QUALIFICATION_ROOT/ep/libonnxruntime_providers_cuda.so"
           export ORTGENAI_TEST_KLEIN_CUDA_PACKAGE="$output/package"
           export ORTGENAI_TEST_KLEIN_REFERENCES="$output/references"
+          export ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE="$output/package"
+          export ORTGENAI_TEST_KLEIN_EDIT_REFERENCES="$output/references"
           "$output/Release/engine_unit_tests" --ep_dir "$QUALIFICATION_ROOT/ep" \
-            --gtest_filter=DiffusionImageTests.KleinCudaMatchesPinnedReference --gtest_output="xml:$output/parity.xml"
-          python -c 'from pathlib import Path; import xml.etree.ElementTree as ET; suite = ET.parse(Path("build/klein-cuda/parity.xml")); cases = suite.findall(".//testcase"); assert len(cases) == 1 and cases[0].get("result") == "completed"'
+            --gtest_filter='DiffusionImageTests.Klein*CudaMatchesPinnedReference' --gtest_output="xml:$output/parity.xml"
+          python -c 'import xml.etree.ElementTree as ET; cases = ET.parse("build/klein-cuda/parity.xml").findall(".//testcase"); assert len(cases) == 2 and all(case.get("result") == "completed" for case in cases)'
           python -m pytest -q --noconftest benchmark/python/test_export_flux2_klein.py \
-            test/python/test_diffusion.py::test_klein_uses_shared_diffuser_api
+            test/python/test_diffusion.py::test_klein_uses_shared_diffuser_api \
+            test/python/test_diffusion.py::test_klein_edit_uses_shared_diffuser_api

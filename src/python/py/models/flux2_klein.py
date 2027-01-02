@@ -178,9 +178,13 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def export_manifest(source, revision):
+def export_manifest(source, revision, *, optional_roles=()):
     files = {}
-    for role in ("text_encoder", "denoiser", "vae_decoder"):
+    roles = ("text_encoder", "denoiser", "vae_decoder")
+    roles += tuple(
+        role for role in optional_roles if (source / f"{role}.onnx").exists() or (source / f"{role}.onnx.data").exists()
+    )
+    for role in roles:
         graph = source / f"{role}.onnx"
         data = f"{graph.name}.data"
         loader = ComponentModelLoader(graph, role)
@@ -195,13 +199,15 @@ def export_manifest(source, revision):
 
 
 def write_export_manifest(source, revision):
-    manifest = export_manifest(source, revision)
+    manifest = export_manifest(source, revision, optional_roles=("vae_encoder",))
     (source / "klein_export.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 def validate_export_manifest(source, revision):
     path = source / "klein_export.json"
-    if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != export_manifest(source, revision):
+    if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != export_manifest(
+        source, revision, optional_roles=("vae_encoder",)
+    ):
         raise ValueError(
             "FLUX.2 assets do not match the export manifest. Export them together from the pinned checkpoint."
         )
@@ -239,6 +245,10 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
         ("denoiser", denoiser, ("noise_prediction", *latent)),
         ("vae_decoder", {"latent_sample": (bf16, (1, None, None, 128))}, ("decoded", fp32, (1, 3, None, None))),
     )
+    if (source / "vae_encoder.onnx").is_file():
+        if variant.architecture != "flux2-klein-4b":
+            raise ValueError("Image editing packages require distilled FLUX.2 Klein 4B.")
+        components += (("vae_encoder", {"pixels": (bf16, (1, 3, None, None))}, ("reference_latents", *latent)),)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         staged = Path(temp) / "package"

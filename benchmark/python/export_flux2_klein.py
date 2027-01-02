@@ -170,6 +170,27 @@ class Decoding(torch.nn.Module):
         return self.vae.decode(Flux2KleinPipeline._unpatchify_latents(normalized), return_dict=False)[0].float()
 
 
+class Encoding(torch.nn.Module):
+    def __init__(self, checkpoint):
+        super().__init__()
+        vae = AutoencoderKLFlux2.from_pretrained(
+            checkpoint / "vae", torch_dtype=torch.bfloat16, local_files_only=True, use_safetensors=True
+        )
+        self.encoder = vae.encoder
+        self.quant_conv = vae.quant_conv
+        self.latent_channels = vae.config.latent_channels
+        self.register_buffer("mean", vae.bn.running_mean.view(1, -1, 1, 1).clone())
+        self.register_buffer("std", (vae.bn.running_var + vae.config.batch_norm_eps).sqrt().view(1, -1, 1, 1))
+
+    def forward(self, pixels):
+        moments = self.encoder(pixels)
+        if self.quant_conv is not None:
+            moments = self.quant_conv(moments)
+        # The mode of the VAE posterior is the first half of its moments.
+        packed = Flux2KleinPipeline._patchify_latents(moments[:, : self.latent_channels])
+        return Flux2KleinPipeline._pack_latents((packed - self.mean) / self.std)
+
+
 def export_component(
     model, args, names, output, directory, dynamic_shapes=None, *, optimize=True, custom_translation_table=None
 ):
@@ -190,8 +211,10 @@ def export_component(
 
 
 @torch.no_grad()
-def export_components(checkpoint, destination):
+def export_components(checkpoint, destination, *, image_editing=False):
     variant = validate_pinned_checkpoint(checkpoint)
+    if image_editing and variant.architecture != "flux2-klein-4b":
+        raise ValueError("Image editing export requires distilled FLUX.2 Klein 4B.")
     dev = variant.architecture == "flux2-dev"
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
@@ -210,7 +233,7 @@ def export_components(checkpoint, destination):
                 {torch.ops.aten.scaled_dot_product_attention.default: dev_text_fp32_attention} if dev else None
             ),
         )
-        tokens = torch.export.Dim("image_tokens", min=256, max=4096)
+        tokens = torch.export.Dim("image_tokens", min=256, max=8192 if image_editing else 4096)
         args = (
             torch.zeros((1, 256, 128), dtype=torch.bfloat16),
             torch.ones(1, dtype=torch.bfloat16),
@@ -245,6 +268,15 @@ def export_components(checkpoint, destination):
             staged,
             ({1: height, 2: width},),
         )
+        if image_editing:
+            export_component(
+                Encoding(checkpoint),
+                (torch.zeros((1, 3, 256, 320), dtype=torch.bfloat16),),
+                ["pixels"],
+                ("vae_encoder", "reference_latents"),
+                staged,
+                ({2: 16 * height, 3: 16 * width},),
+            )
         write_export_manifest(staged, variant.revision)
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(destination)
@@ -255,9 +287,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("components", type=Path)
+    parser.add_argument("--image-editing", action="store_true", help="Include the reference encoder for Klein 4B.")
     args = parser.parse_args()
     torch.set_num_threads(min(8, os.cpu_count() or 1))
-    export_components(args.checkpoint, args.components)
+    export_components(args.checkpoint, args.components, image_editing=args.image_editing)
 
 
 if __name__ == "__main__":

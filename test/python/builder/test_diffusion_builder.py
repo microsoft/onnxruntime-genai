@@ -178,7 +178,8 @@ def test_dev_package_requires_pinned_license(tmp_path, license_content):
 
 
 @pytest.mark.parametrize(
-    "replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()]
+    "replacement",
+    ["revision", "denoiser.onnx", "denoiser.onnx.data", "vae_encoder.onnx.data", dev_prompt_template_filename()],
 )
 def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     def save(role, value):
@@ -189,6 +190,8 @@ def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
 
     for role in ("text_encoder", "denoiser", "vae_decoder"):
         save(role, 1)
+    if replacement == "vae_encoder.onnx.data":
+        save("vae_encoder", 2)
     revision = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
     template = dev_prompt_template_filename()
     if replacement == template:

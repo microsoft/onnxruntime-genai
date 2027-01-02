@@ -147,11 +147,24 @@ void ValidateComponents(const OrtSession& text, const OrtSession& denoiser, cons
   RequireTensor(euler, "FLUX Euler update", "next_sample", false, kBf16, {1, -1, kChannels});
 }
 
-ImageRequest ResolveRequest(ImageRequest request, FluxVariant variant) {
+ImageRequest ResolveRequest(ImageRequest request, FluxVariant variant, bool supports_editing) {
   const bool flux3 = variant == FluxVariant::ImageKlein;
+  const auto valid_size = [](int side) { return side >= 256 && side <= 1024 && side % kStride == 0; };
+  if (request.reference_image) {
+    if (!supports_editing)
+      throw std::invalid_argument("This diffusion package does not support reference images.");
+    const auto& input = *request.reference_image;
+    if (!valid_size(input.width) || !valid_size(input.height))
+      throw std::invalid_argument("Reference image dimensions must be between 256 and 1024 and divisible by 16.");
+    const auto row_bytes = static_cast<size_t>(input.width) * 3;
+    if (input.row_stride < row_bytes || input.pixels.size() < row_bytes ||
+        static_cast<size_t>(input.height - 1) > (input.pixels.size() - row_bytes) / input.row_stride)
+      throw std::invalid_argument("Reference RGB8 pixels do not cover the image dimensions and row stride.");
+    if (!request.width) request.width = input.width;
+    if (!request.height) request.height = input.height;
+  }
   if (!request.width) request.width = flux3 ? 1024 : 512;
   if (!request.height) request.height = flux3 ? 1024 : 512;
-  const auto valid_size = [](int side) { return side >= 256 && side <= 1024 && side % kStride == 0; };
   if (!valid_size(request.width) || !valid_size(request.height))
     throw std::invalid_argument("FLUX dimensions must be between 256 and 1024 and divisible by 16.");
   if (flux3) {
@@ -213,6 +226,11 @@ class FluxModel final : public DiffusionModel {
     // Keep the checkpoint's BF16 rounding boundary between the multiply and add.
     euler_ = LoadComponent(env_, "scheduler_step.onnx", true);
     ValidateComponents(*text_, *denoiser_, *vae_, *euler_, variant_);
+    if (variant_ == FluxVariant::Klein4B && fs::exists(config_->ResolvePath("vae_encoder.onnx"))) {
+      image_encoder_ = LoadComponent(env_, "vae_encoder.onnx");
+      RequireTensor(*image_encoder_, "FLUX VAE encoder", "pixels", true, kBf16, {1, 3, -1, -1});
+      RequireTensor(*image_encoder_, "FLUX VAE encoder", "reference_latents", false, kBf16, {1, -1, kChannels});
+    }
     allocator_ = Ort::Allocator::Create(*denoiser_, *p_device_->GetMemoryInfo());
 
     if (!IsFlux3())
@@ -305,7 +323,7 @@ class FluxModel final : public DiffusionModel {
   std::string prompt_template_;
   size_t prompt_offset_{};
   mutable std::mutex tokenizer_mutex_;
-  std::unique_ptr<OrtSession> text_, denoiser_, vae_, euler_;
+  std::unique_ptr<OrtSession> text_, denoiser_, vae_, euler_, image_encoder_;
   std::unique_ptr<Ort::Allocator> allocator_;
   std::unique_ptr<OrtValue> text_positions_;
 };
@@ -323,7 +341,8 @@ class FluxState final : public DiffusionState {
 
  private:
   std::unique_ptr<OrtValue> InitialLatents(Ort::Allocator& cpu, Grid grid) const;
-  std::unique_ptr<OrtValue> ImagePositions(Ort::Allocator& cpu, Grid grid) const;
+  std::unique_ptr<OrtValue> ImagePositions(Ort::Allocator& cpu, Grid grid, Grid reference_grid) const;
+  void EncodeReference(Ort::Allocator& cpu, const ImageInput& image, OrtValue& latents) const;
   ImageResult Decode(Ort::Allocator& cpu, OrtValue& sample, Grid grid) const;
 
   const FluxModel& model_;
@@ -334,7 +353,8 @@ class FluxState final : public DiffusionState {
 
 std::unique_ptr<DiffusionState> FluxModel::CreateDiffusionState(
     const ImageRequest& request, const ImageCallbacks& callbacks, std::span<const float> initial_latents) const {
-  return std::make_unique<FluxState>(*this, ResolveRequest(request, variant_), callbacks, initial_latents);
+  return std::make_unique<FluxState>(*this, ResolveRequest(request, variant_, image_encoder_ != nullptr),
+                                     callbacks, initial_latents);
 }
 
 std::unique_ptr<OrtValue> FluxState::InitialLatents(Ort::Allocator& cpu, Grid grid) const {
@@ -353,10 +373,10 @@ std::unique_ptr<OrtValue> FluxState::InitialLatents(Ort::Allocator& cpu, Grid gr
       dst[token * kChannels + channel] = RoundBf16(value);
     }
   }
-  return model_.Upload(*latents);
+  return latents;
 }
 
-std::unique_ptr<OrtValue> FluxState::ImagePositions(Ort::Allocator& cpu, Grid grid) const {
+std::unique_ptr<OrtValue> FluxState::ImagePositions(Ort::Allocator& cpu, Grid grid, Grid reference_grid) const {
   if (model_.IsFlux3()) {
     const std::array<int64_t, 2> shape{grid.Tokens(), 4};
     auto positions = OrtValue::CreateTensor<float>(cpu, shape);
@@ -371,18 +391,37 @@ std::unique_ptr<OrtValue> FluxState::ImagePositions(Ort::Allocator& cpu, Grid gr
     }
     return model_.Upload(*positions);
   }
-  const std::array<int64_t, 3> shape{1, grid.Tokens(), 4};
+  const std::array<int64_t, 3> shape{1, grid.Tokens() + reference_grid.Tokens(), 4};
   auto positions = OrtValue::CreateTensor<int64_t>(cpu, shape);
   auto* id = positions->GetTensorMutableData<int64_t>();
-  for (int64_t row = 0; row < grid.height; ++row) {
-    for (int64_t col = 0; col < grid.width; ++col) {
-      *id++ = 0;
-      *id++ = row;
-      *id++ = col;
-      *id++ = 0;
+  const auto append = [&](Grid image_grid, int64_t time) {
+    for (int64_t row = 0; row < image_grid.height; ++row) {
+      for (int64_t col = 0; col < image_grid.width; ++col) {
+        *id++ = time;
+        *id++ = row;
+        *id++ = col;
+        *id++ = 0;
+      }
+    }
+  };
+  append(grid, 0);
+  append(reference_grid, 10);  // The checkpoint places the first reference on temporal coordinate 10.
+  return model_.Upload(*positions);
+}
+
+void FluxState::EncodeReference(Ort::Allocator& cpu, const ImageInput& image, OrtValue& latents) const {
+  const std::array<int64_t, 4> shape{1, 3, image.height, image.width};
+  auto pixels = OrtValue::CreateTensor<Ort::BFloat16_t>(cpu, shape);
+  auto* dst = pixels->GetTensorMutableData<Ort::BFloat16_t>();
+  for (size_t channel = 0; channel < 3; ++channel) {
+    for (int row = 0; row < image.height; ++row) {
+      const auto* src = image.pixels.data() + row * image.row_stride + channel;
+      for (int col = 0; col < image.width; ++col)
+        *dst++ = RoundBf16(static_cast<float>(src[3 * col]) / 255.0f * 2.0f - 1.0f);
     }
   }
-  return model_.Upload(*positions);
+  auto binding = OrtIoBinding::Create(*model_.image_encoder_);
+  RunBound(*model_.image_encoder_, *binding, {{"pixels", pixels.get()}}, {{"reference_latents", &latents}});
 }
 
 ImageResult FluxState::Decode(Ort::Allocator& cpu, OrtValue& sample, Grid grid) const {
@@ -402,11 +441,36 @@ ImageResult FluxState::Run() {
   auto& cpu = Ort::Allocator::GetWithDefaultOptions();
   auto& device = *model_.allocator_;
   const Grid grid{request_.height / kStride, request_.width / kStride};
+  const auto& reference = request_.reference_image;
+  const Grid reference_grid = reference ? Grid{reference->height / kStride, reference->width / kStride} : Grid{};
+  const std::array<int64_t, 3> denoiser_shape{1, grid.Tokens() + reference_grid.Tokens(), kChannels};
   const std::array<int64_t, 3> shape{1, grid.Tokens(), kChannels};
-  auto current = InitialLatents(cpu, grid);
-  auto next = OrtValue::CreateTensor<Ort::BFloat16_t>(device, shape);
-  auto prediction = OrtValue::CreateTensor<Ort::BFloat16_t>(device, shape);
-  auto image_positions = ImagePositions(cpu, grid);
+  auto current = OrtValue::CreateTensor<Ort::BFloat16_t>(device, denoiser_shape);
+  auto next = OrtValue::CreateTensor<Ort::BFloat16_t>(device, denoiser_shape);
+  auto prediction = OrtValue::CreateTensor<Ort::BFloat16_t>(device, denoiser_shape);
+  const auto sample_bytes = static_cast<size_t>(grid.Tokens() * kChannels) * sizeof(Ort::BFloat16_t);
+  const auto output_view = [&](OrtValue& buffer) {
+    return reference ? buffer.CreateTensorView(0, sample_bytes, shape, kBf16) : nullptr;
+  };
+  auto current_view = output_view(*current);
+  auto next_view = output_view(*next);
+  auto prediction_view = output_view(*prediction);
+  {
+    auto initial = InitialLatents(cpu, grid);
+    model_.env_.CopyTensors({initial.get()}, {reference ? current_view.get() : current.get()});
+  }
+  if (reference) {
+    const std::array<int64_t, 3> ref_shape{1, reference_grid.Tokens(), kChannels};
+    const auto ref_bytes = static_cast<size_t>(reference_grid.Tokens() * kChannels) * sizeof(Ort::BFloat16_t);
+    auto current_ref = current->CreateTensorView(sample_bytes, ref_bytes, ref_shape, kBf16);
+    auto next_ref = next->CreateTensorView(sample_bytes, ref_bytes, ref_shape, kBf16);
+    CheckCancellation(callbacks_.is_cancelled);
+    EncodeReference(cpu, *reference, *current_ref);
+    // Both denoiser inputs carry the same immutable reference suffix; Euler only updates their prefixes.
+    model_.env_.CopyTensors({current_ref.get()}, {next_ref.get()});
+    CheckCancellation(callbacks_.is_cancelled);
+  }
+  auto image_positions = ImagePositions(cpu, grid, reference_grid);
   const auto values = model_.IsFlux3() ? Flux3EulerParameters(request_.steps)
                                        : EulerParameters(grid.Tokens(), request_.steps);
   const std::array<int64_t, 1> parameter_shape{static_cast<int64_t>(values.size())};
@@ -447,9 +511,12 @@ ImageResult FluxState::Run() {
     }
     model_.denoiser_->Run(nullptr, *denoise);
     RunBound(*model_.euler_, *update,
-             {{"sample", current.get()}, {"prediction", prediction.get()}, {"sigma_delta", delta.get()}},
-             {{"next_sample", next.get()}});
+             {{"sample", reference ? current_view.get() : current.get()},
+              {"prediction", reference ? prediction_view.get() : prediction.get()},
+              {"sigma_delta", delta.get()}},
+             {{"next_sample", reference ? next_view.get() : next.get()}});
     std::swap(current, next);
+    std::swap(current_view, next_view);
     if (callbacks_.progress) {
       const int completed = i + 1;
       std::optional<ImageResult> preview;

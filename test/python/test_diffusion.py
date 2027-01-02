@@ -15,7 +15,9 @@ import pytest
 def cuda_plugin():
     plugin = os.environ.get("ORTGENAI_TEST_CUDA_PLUGIN")
     if not plugin:
-        if any(os.environ.get(f"ORTGENAI_REQUIRE_{model}_CUDA") == "1" for model in ("KLEIN", "DEV", "FLUX3")):
+        if any(
+            os.environ.get(f"ORTGENAI_REQUIRE_{model}_CUDA") == "1" for model in ("KLEIN", "KLEIN_EDIT", "DEV", "FLUX3")
+        ):
             pytest.fail("Set ORTGENAI_TEST_CUDA_PLUGIN for required CUDA diffusion tests.")
         pytest.skip("Set ORTGENAI_TEST_CUDA_PLUGIN for CUDA diffusion tests.")
     og = importlib.import_module("onnxruntime_genai")
@@ -73,6 +75,28 @@ def test_klein_uses_shared_diffuser_api(cuda_plugin):
     assert image.seed == 0
     with pytest.raises(RuntimeError, match="no image checker"):
         diffuser.check(image)
+
+
+def test_klein_edit_uses_shared_diffuser_api(cuda_plugin):
+    package = os.environ.get("ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE")
+    if not package:
+        message = "Set ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE for CUDA Klein editing tests."
+        if os.environ.get("ORTGENAI_REQUIRE_KLEIN_EDIT_CUDA") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
+    diffuser = cuda_plugin.Diffuser(cuda_plugin.Model(cuda_plugin.Config(package)))
+    reference = np.full((256, 320, 3), [198, 51, 93], dtype=np.uint8)
+    request = dict(prompt="Turn the image blue", seed=0)
+    for invalid in (reference.astype(np.float32), reference[..., 0], reference[:, ::-1]):
+        with pytest.raises(ValueError, match="C-contiguous uint8 NumPy array"):
+            diffuser.generate(**request, reference_image=invalid)
+    with pytest.raises((ValueError, RuntimeError), match="Reference image dimensions"):
+        diffuser.generate(**request, reference_image=reference[:, :319].copy())
+    image = diffuser.generate(**request, reference_image=reference)
+    assert image.pixels.shape == reference.shape
+    assert image.seed == 0
+    text_only = diffuser.generate(**request, width=320, height=256)
+    assert not np.array_equal(image.pixels, text_only.pixels)
 
 
 def test_dev_uses_shared_diffuser_api(cuda_plugin):

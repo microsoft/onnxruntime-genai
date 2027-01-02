@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -38,6 +39,19 @@ std::vector<T> ReadFixture(const fs::path& path, size_t count) {
       file.peek() != std::char_traits<char>::eof())
     throw std::runtime_error("Invalid FLUX reference fixture: " + path.string());
   return output;
+}
+
+void ExpectRgbMatch(std::span<const uint8_t> actual, std::span<const uint8_t> expected) {
+  ASSERT_EQ(actual.size(), expected.size());
+  size_t sum = 0;
+  size_t within_tolerance = 0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const auto error = std::abs(static_cast<int>(actual[i]) - expected[i]);
+    sum += error;
+    within_tolerance += error <= 35;
+  }
+  EXPECT_LE(static_cast<double>(sum) / expected.size(), 3.5);
+  EXPECT_GE(static_cast<double>(within_tolerance) / expected.size(), 0.99);
 }
 
 enum class Variant { Klein,
@@ -116,15 +130,7 @@ void MatchFluxReference(Variant variant) {
     EXPECT_EQ(image.seed, 42U);
     EXPECT_EQ(evaluations, steps);
     EXPECT_EQ(flux.Check(image), std::nullopt);
-    size_t sum = 0;
-    size_t within_tolerance = 0;
-    for (size_t i = 0; i < expected.size(); ++i) {
-      const auto error = std::abs(static_cast<int>(image.rgb[i]) - expected[i]);
-      sum += error;
-      within_tolerance += error <= 35;
-    }
-    EXPECT_LE(static_cast<double>(sum) / expected.size(), 3.5);
-    EXPECT_GE(static_cast<double>(within_tolerance) / expected.size(), 0.99);
+    ExpectRgbMatch(image.rgb, expected);
   }
   ImageRequest invalid{"test", "", 256, 256, dev || flux3 ? -1 : 5, std::nullopt, 42};
   EXPECT_THROW(flux.CreateDiffusionState(invalid, {}), std::invalid_argument);
@@ -143,6 +149,51 @@ void MatchFluxReference(Variant variant) {
 }
 
 TEST(DiffusionImageTests, KleinCudaMatchesPinnedReference) { MatchFluxReference(Variant::Klein); }
+
+TEST(DiffusionImageTests, KleinEditCudaMatchesPinnedReference) {
+  const auto package = Generators::GetEnv("ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE");
+  const auto references = Generators::GetEnv("ORTGENAI_TEST_KLEIN_EDIT_REFERENCES");
+  if (package.empty() || references.empty()) {
+    bool required = false;
+    Generators::GetEnv("ORTGENAI_REQUIRE_KLEIN_EDIT_CUDA", required);
+    ASSERT_FALSE(required) << "Set ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE and ORTGENAI_TEST_KLEIN_EDIT_REFERENCES";
+    GTEST_SKIP() << "Set ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE and ORTGENAI_TEST_KLEIN_EDIT_REFERENCES";
+  }
+  auto model = Generators::CreateModel(Generators::GetOrtEnv(), package.c_str());
+  const auto& flux = dynamic_cast<const DiffusionModel&>(*model);
+  const fs::path dir{references};
+  const auto latent = ReadFixture<float>(dir / "klein-edit-256x320.latents", 16 * 20 * 128);
+  const auto expected = ReadFixture<uint8_t>(dir / "klein-edit-256x320.rgb", 256 * 320 * 3);
+  constexpr size_t row_bytes = 320 * 3;
+  constexpr size_t stride = row_bytes + 17;
+  const auto packed = ReadFixture<uint8_t>(dir / "klein-edit-256x320.reference", row_bytes * 256);
+  std::vector<uint8_t> padded(stride * 255 + row_bytes);
+  for (size_t row = 0; row < 256; ++row)
+    std::copy_n(packed.data() + row * row_bytes, row_bytes, padded.data() + row * stride);
+  ImageRequest request{"Make the red ball blue. Keep the background and composition unchanged.",
+                       "", 256, 320, 0, std::nullopt, 42, ImageInput{padded, 320, 256, stride}};
+  int previews = 0;
+  ImageCallbacks callbacks;
+  callbacks.preview_interval = 2;
+  callbacks.progress = [&](int completed, int total, ImageResult* preview) {
+    EXPECT_EQ(total, 4);
+    EXPECT_EQ(preview != nullptr, completed == 2);
+    if (preview) {
+      ++previews;
+      EXPECT_EQ(preview->width, 256);
+      EXPECT_EQ(preview->height, 320);
+    }
+    return true;
+  };
+  const auto image = flux.CreateDiffusionState(request, callbacks, latent)->Run();
+  EXPECT_EQ(previews, 1);
+  EXPECT_EQ(image.width, 256);
+  EXPECT_EQ(image.height, 320);
+  ExpectRgbMatch(image.rgb, expected);
+
+  request.reference_image->pixels = std::span<const uint8_t>{padded}.first(padded.size() - 1);
+  EXPECT_THROW(flux.CreateDiffusionState(request, {}), std::invalid_argument);
+}
 
 TEST(DiffusionImageTests, DevCudaMatchesPinnedReference) { MatchFluxReference(Variant::Dev); }
 

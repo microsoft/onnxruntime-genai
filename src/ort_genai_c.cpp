@@ -2514,6 +2514,14 @@ OgaResult* OGA_API_CALL OgaDiffuserGenerate(
       options->prompt, options->negative_prompt ? options->negative_prompt : "",
       options->width, options->height, options->steps,
       options->has_guidance_scale ? std::optional<float>{options->guidance_scale} : std::nullopt, seed};
+  constexpr auto reference_size = offsetof(OgaImageGenerationOptions, reference_image) + sizeof(OgaRgbImageInput*);
+  if (options->struct_size >= reference_size && options->reference_image) {
+    const auto& input = *options->reference_image;
+    if (!input.pixels || !input.byte_count)
+      throw std::invalid_argument("A reference image requires RGB8 pixels.");
+    request.reference_image = diffusion::ImageInput{
+        {input.pixels, input.byte_count}, input.width, input.height, input.row_stride};
+  }
   diffusion::ImageCallbacks callbacks;
   callbacks.preview_interval = options->preview_interval;
   if (is_cancelled)

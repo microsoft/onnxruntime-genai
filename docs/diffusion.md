@@ -58,7 +58,7 @@ Use `benchmark/python/benchmark_sd15.py "$package" "$plugin" --ort-source "$ort_
 
 ## FLUX.2 [klein] 4B (distilled)
 
-The initial CUDA path uses the same `Config`, `Model`, and `Diffuser` APIs. It supports text-to-image with the standalone CUDA plugin, four FlowMatch Euler steps, guidance scale 1.0, and no negative prompt. The default size is 512×512; dimensions must be multiples of 16 between 256 and 1024. The package has no image checker. No quantization, editing, batch generation, or other execution providers are supported by this path.
+The CUDA path uses the same `Config`, `Model`, and `Diffuser` APIs. It supports text-to-image and, with an optional package component, single-reference image editing. Both use the standalone CUDA plugin, four FlowMatch Euler steps, guidance scale 1.0, and no negative prompt. Text-to-image defaults to 512×512. Dimensions must be multiples of 16 between 256 and 1024. The package has no image checker. This path does not support quantization, batching, or other execution providers.
 
 Use the local Diffusers-format snapshot of `black-forest-labs/FLUX.2-klein-4B` at revision `e7b7dc27f91deacad38e78976d1f2b499d76a294`. In a Python 3.12 virtual environment, install PyTorch 2.11.0 (CPU for export only or CUDA 12.8 for export and reference generation), then install the pinned export dependencies. Run these commands from the GenAI repository root:
 
@@ -75,7 +75,28 @@ The exporter and reference generator verify the pinned checkpoint, including the
 
 Klein was qualified with ORT revision `86fcb4d67abf59595abe32516c9c89148798cc3e` and the standalone CUDA 12.8 plugin built from the same revision. Generate the 256×256 and 320×256 fixed-latent fixtures with `python benchmark/python/reference_flux2_klein.py "$klein_snapshot" "$fixtures"`. Set `ORT_LIB_PATH` to the matched runtime, set `ORTGENAI_TEST_CUDA_PLUGIN` to the exact standalone plugin, and point `ORTGENAI_TEST_KLEIN_CUDA_PACKAGE` and `ORTGENAI_TEST_KLEIN_REFERENCES` to the generated directories. Use `ORTGENAI_REQUIRE_KLEIN_CUDA=1` for qualification so missing inputs fail instead of skipping. Run `engine_unit_tests --ep_dir "$ep_dir" --gtest_filter=DiffusionImageTests.KleinCudaMatchesPinnedReference` and `python -m pytest -q --noconftest test/python/test_diffusion.py::test_klein_uses_shared_diffuser_api`.
 
-The on-demand **FLUX.2 Klein CUDA qualification** workflow builds the branch, checks the packaged decoder's precision, and runs both runtime tests without skips. Configure the repository variable `KLEIN_CUDA_QUALIFICATION_ROOT` to a directory on the CUDA runner containing the pinned `checkpoint/`, matched `ort/include/`, `ort/lib/`, and `ep/` (standalone plugin only), the CUDA 12.8 toolkit at `cuda/`, and cuDNN libraries at `cudnn/lib/`. The large checkpoint and matching runtime are staged on the runner; the workflow always exports its own graphs, package and fixtures.
+The on-demand **FLUX.2 Klein CUDA qualification** workflow builds the branch, checks the packaged decoder's precision, and runs native parity and Python API tests for both generation and editing without skips. Configure the repository variable `KLEIN_CUDA_QUALIFICATION_ROOT` to a directory on the CUDA runner containing the pinned `checkpoint/`, matched `ort/include/`, `ort/lib/`, and `ep/` (standalone plugin only), the CUDA 12.8 toolkit at `cuda/`, and cuDNN libraries at `cudnn/lib/`. The large checkpoint and matching runtime are staged on the runner; the workflow always exports its own graphs, package and fixtures.
+
+### Editing with a reference image
+
+Add `--image-editing` to the 4B export command above, then package the components as usual. The editing package adds `vae_encoder.onnx` and its own external weights. The same denoiser processes both modes. Omitting the reference still generates from text alone, including with older text-only packages.
+
+```python
+import numpy as np
+from PIL import Image
+
+# Decode and size the input before calling GenAI. This example assumes a supported size.
+reference = np.asarray(Image.open("reference.png").convert("RGB"))
+result = diffuser.generate("Make the red ball blue and leave the background unchanged.",
+                           reference_image=reference, seed=42)
+Image.fromarray(result.pixels).save("edit.png")
+```
+
+Pass one contiguous `uint8` NumPy array shaped `(height, width, 3)`. C and C++ callers can set `OgaImageGenerationOptions.reference_image` to a borrowed `OgaRgbImageInput`, optionally with padded rows. Both reference sides must be multiples of 16 between 256 and 1024; GenAI does not resize, crop, or decode reference images. If omitted, each output dimension defaults to the corresponding reference dimension. Callers must not modify the reference pixels until generation returns.
+
+If large edits run out of GPU memory, try setting `session.use_env_allocators` to `"1"` under `diffusion.session_options` before loading the model. This lets the component sessions share the ONNX Runtime allocator; the editing package does not change the default.
+
+For fixed-latent qualification, add `--image-editing` to the reference generator command. Set `ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE`, `ORTGENAI_TEST_KLEIN_EDIT_REFERENCES`, and `ORTGENAI_REQUIRE_KLEIN_EDIT_CUDA=1`. Run `DiffusionImageTests.KleinEditCudaMatchesPinnedReference` with the matched plugin and `test_klein_edit_uses_shared_diffuser_api` in the Python diffusion tests.
 
 ## FLUX.2 [klein] 9B (distilled)
 

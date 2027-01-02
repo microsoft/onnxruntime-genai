@@ -1890,6 +1890,15 @@ typedef uint32_t OgaImageStatus;
 #define OgaImageStatus_Cancelled ((OgaImageStatus)2)
 #define OgaImageStatus_CheckerUnavailable ((OgaImageStatus)3)
 
+/** Borrowed RGB8 input in row-major RGB order, with optional padding between rows. */
+typedef struct OgaRgbImageInput {
+  const uint8_t* pixels;
+  size_t byte_count;
+  int32_t width;
+  int32_t height;
+  size_t row_stride; /**< Distance in bytes between consecutive rows. */
+} OgaRgbImageInput;
+
 /** Zero-initialize and set struct_size to sizeof(OgaImageGenerationOptions). */
 typedef struct OgaImageGenerationOptions {
   size_t struct_size;
@@ -1903,6 +1912,8 @@ typedef struct OgaImageGenerationOptions {
   bool has_guidance_scale;
   bool has_seed;
   int32_t preview_interval; /**< Zero disables previews; otherwise requires a progress callback. */
+  const OgaRgbImageInput* reference_image; /**< Optional. Requires a package with image editing support and dimensions
+                                               that are multiples of 16 between 256 and 1024. */
 } OgaImageGenerationOptions;
 
 /** Synchronous on the calling thread. Return false to cancel. A non-null preview is owned by the
@@ -1925,7 +1936,9 @@ typedef struct OgaRgbImageView {
 OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateDiffuser(const OgaModel* model, OgaDiffuser** out);
 OGA_EXPORT void OGA_API_CALL OgaDestroyDiffuser(OgaDiffuser* diffuser);
 
-/** Generates one owned image. Options, strings and context must remain valid until return.
+/** Generates one owned image. Options, strings, reference pixels and context must remain valid until return.
+ * Reference pixels must not be modified during the call. An edit uses the reference dimensions
+ * for any unspecified output dimension.
  * Busy and cancellation are returned via status with no image and no OgaResult error. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaDiffuserGenerate(
     OgaDiffuser* diffuser, const OgaImageGenerationOptions* options, OgaImageProgressCallback progress,
