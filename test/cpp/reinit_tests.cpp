@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "ort_genai.h"
+#include "ep/amdgpu/logit_reductions.h"
 #include "generator/generators.h"  // Generators::GetDeviceInterface / DeviceType (from the genai object library)
 #include "telemetry/telemetry.h"
 #if USE_DML
@@ -137,6 +138,20 @@ void ExerciseDeviceInterface(const std::string& provider) {
 }
 
 }  // namespace
+
+TEST(AmdGpuLogitReductionsTests, RejectsCpuLogits) {
+  Generators::GetOrtEnv();  // initialize the ORT API for the tensor below
+  auto& allocator = Ort::Allocator::GetWithDefaultOptions();
+  auto row = OrtValue::CreateTensor<float>(allocator, std::array<int64_t, 3>{1, 1, 4});
+  Generators::AMDGPU::LogitReductions reductions;
+  std::array<int32_t, 2> ids{-1, -1};
+  std::array<float, 2> scores{};
+  EXPECT_FALSE(reductions.Prepare(*row, 4, 0));
+  EXPECT_FALSE(reductions.Prepare(*row, 4, 2));
+  EXPECT_FALSE(reductions.Run(*row, 4, 0, ids.data(), nullptr));
+  EXPECT_FALSE(reductions.Run(*row, 4, 2, ids.data(), scores.data()));
+  EXPECT_EQ(ids, (std::array<int32_t, 2>{-1, -1}));
+}
 
 // Primary driver: after OgaShutdown() GenAI returns to a just-loaded state and the next
 // GenAI call re-initializes cleanly with a fresh OrtEnv. Each cycle registers the discovered plugin
