@@ -303,6 +303,12 @@ struct OrtGlobals {
 std::unique_ptr<OrtGlobals>& GetOrtGlobals();
 void Shutdown();  // Do this once at exit, Ort code will fail after this call
 OrtEnv& GetOrtEnv();
+// GenAI's OrtEnv while its globals exist; nullptr before first use or after Shutdown(). Never creates the globals.
+OrtEnv* TryGetOrtEnv();
+// A new reference to ONNX Runtime's process-wide environment (created if nothing holds one), with GenAI's logging
+// level, for ONNX Runtime calls that must not create GenAI's globals. Throws once GenAI's process-exit handler has run;
+// exit callbacks a host registered after GenAI's first use run before that handler and are not detected.
+std::unique_ptr<OrtEnv> CreateTransientOrtEnv();
 
 std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, const char* config_path, const RuntimeSettings* settings = nullptr);
 std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> config);

@@ -565,6 +565,77 @@ TEST(ReInitTests, DmlInterfaceNotCachedAcrossReload) {
 }
 #endif  // USE_DML
 
+namespace {
+
+// Unregisters an EP library through the C API: an empty string if that succeeded, else its error.
+std::string UnregisterEpLibrary(const char* registration_name) {
+  std::unique_ptr<OgaResult> result{OgaUnregisterExecutionProviderLibrary(registration_name)};
+  return result ? result->GetError() : "";
+}
+
+}  // namespace
+
+// Unregistering a name with no library returns ONNX Runtime's error instead of throwing across the C API.
+TEST(ReInitTests, UnregisterUnknownEpLibraryReturnsError) {
+  RunGenerateOnce("");
+  EXPECT_NE(UnregisterEpLibrary("NoSuchExecutionProvider").find("was not registered"), std::string::npos);
+  EXPECT_NE(Generators::TryGetOrtEnv(), nullptr);
+  OgaShutdown();
+}
+
+// Null arguments and a library that cannot be loaded return an error instead of throwing across the C API.
+TEST(ReInitTests, EpLibraryRegistrationErrorsReturnResult) {
+  const auto error = [](OgaResult* raw) {
+    std::unique_ptr<OgaResult> result{raw};
+    return result ? std::string{result->GetError()} : std::string{};
+  };
+
+  EXPECT_NE(error(OgaRegisterExecutionProviderLibrary(nullptr, "lib")).find("must not be null"), std::string::npos);
+  EXPECT_NE(error(OgaRegisterExecutionProviderLibrary("Name", nullptr)).find("must not be null"), std::string::npos);
+  EXPECT_NE(error(OgaUnregisterExecutionProviderLibrary(nullptr)).find("must not be null"), std::string::npos);
+  EXPECT_NE(error(OgaRegisterExecutionProviderLibrary("NoSuchExecutionProvider", "no_such_ep_library"))
+                .find("Failed to register execution provider library 'NoSuchExecutionProvider'"),
+            std::string::npos);
+  OgaShutdown();
+}
+
+// A host such as Foundry Local unregisters EP libraries after OgaShutdown(). That must not re-create GenAI's globals,
+// and when the name has no library (OgaShutdown released the last env reference) it returns an error.
+TEST(ReInitTests, UnregisterAfterShutdownDoesNotReinitialize) {
+  RunGenerateOnce("");
+  OgaShutdown();
+  ASSERT_EQ(Generators::TryGetOrtEnv(), nullptr);
+
+  EXPECT_NE(UnregisterEpLibrary("NoSuchExecutionProvider").find("was not registered"), std::string::npos);
+  EXPECT_EQ(Generators::TryGetOrtEnv(), nullptr);
+
+  // GenAI still initializes normally afterwards.
+  RunGenerateOnce("");
+  OgaShutdown();
+}
+
+// A host that holds its own reference to ONNX Runtime's environment keeps the libraries registered on it across
+// OgaShutdown(), and can still unregister them through GenAI afterwards without re-creating GenAI's globals.
+TEST(ReInitTests, UnregisterAfterShutdownWhileHostHoldsEnv) {
+  auto host_env = OrtEnv::Create();
+  if (!g_ep_registrar.AnyDiscovered())
+    GTEST_SKIP() << "No plugin EP library was found to register (pass --ep_dir <dir>)";
+
+  g_ep_registrar.RegisterAll();
+  const auto handles = g_ep_registrar.RegisteredHandles();
+  if (handles.empty()) {
+    OgaShutdown();
+    FAIL() << "Plugin EP libraries were found but none registered";
+  }
+
+  OgaShutdown();
+  for (const auto& handle : handles) {
+    EXPECT_EQ(UnregisterEpLibrary(handle.c_str()), "") << handle;
+    EXPECT_NE(UnregisterEpLibrary(handle.c_str()).find("was not registered"), std::string::npos) << handle;
+  }
+  EXPECT_EQ(Generators::TryGetOrtEnv(), nullptr);
+}
+
 int main(int argc, char** argv) {
   // Suppress telemetry before any Oga call, including across each re-initialization cycle.
   Generators::test::SuppressTelemetryForTests();

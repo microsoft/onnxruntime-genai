@@ -43,7 +43,7 @@ bool RegisterEpLibrary() {
   const auto library = EnvOrEmpty("ORT_GENAI_VITISAI_EP_LIBRARY");
   if (library.empty())
     return false;
-  OgaRegisterExecutionProviderLibrary("VitisAIExecutionProvider", library.c_str());
+  OgaCheckResult(OgaRegisterExecutionProviderLibrary("VitisAIExecutionProvider", library.c_str()));
   return true;
 }
 
@@ -138,17 +138,10 @@ TEST(VitisAIDeviceTests, MarianRejectsCpuEncoderWithRyzenAIModeDecoder) {
 
 namespace {
 
-// Unregisters the EP library: an empty string if that succeeded, else its error. OgaUnregisterExecutionProviderLibrary
-// reports errors by throwing, as OgaRegisterExecutionProviderLibrary does. MSVC (/EHsc) assumes a direct call to an
-// extern "C" function never throws and drops a handler around only that call, so the call goes through a pointer.
+// Unregisters the EP library: an empty string if that succeeded, else its error.
 std::string TryUnregisterEpLibrary() {
-  void(OGA_API_CALL* volatile unregister)(const char*) = &OgaUnregisterExecutionProviderLibrary;
-  try {
-    unregister("VitisAIExecutionProvider");
-  } catch (const std::exception& e) {
-    return e.what();
-  }
-  return {};
+  std::unique_ptr<OgaResult> result{OgaUnregisterExecutionProviderLibrary("VitisAIExecutionProvider")};
+  return result ? result->GetError() : "";
 }
 
 }  // namespace
@@ -189,7 +182,7 @@ TEST(VitisAIDeviceTests, UnregisterAfterFailedLoad) {
   OgaShutdown();
 }
 
-// Unregistering the EP library while a RyzenAI-mode model is loaded throws the documented error and leaves the library
+// Unregistering the EP library while a RyzenAI-mode model is loaded returns the documented error and leaves the library
 // registered: the model still generates the same tokens. Once the model is destroyed, unregistering succeeds, and
 // GenAI shuts down cleanly.
 TEST(VitisAIDeviceTests, UnregisterWhileModelLoadedIsRefused) {

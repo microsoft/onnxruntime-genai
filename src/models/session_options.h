@@ -87,7 +87,8 @@ DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
 
 // OgaUnregisterExecutionProviderLibrary: unregisters the EP library registered under this name. If a provider keeps
 // something from the library, its unregister hook releases that first, or throws, leaving the library registered,
-// while it is in use (the Vitis AI EP's, for RyzenAI mode). Other libraries are unregistered directly.
+// while it is in use (the Vitis AI EP's, for RyzenAI mode). Other libraries are unregistered directly. Without GenAI's
+// globals (before first use or after OgaShutdown) it unregisters from ONNX Runtime's environment without creating them.
 void UnregisterExecutionProviderLibrary(const char* registration_name);
 
 // Gets a trivial ONNX model that just returns a single float constant.

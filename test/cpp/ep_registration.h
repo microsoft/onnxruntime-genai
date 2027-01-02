@@ -115,7 +115,7 @@ class EpRegistrar {
       try {
         std::cout << "Registering execution provider library '" << f.registration_name << "' -> "
                   << f.path.string() << std::endl;
-        OgaRegisterExecutionProviderLibrary(f.registration_name.c_str(), f.path.string().c_str());
+        OgaCheckResult(OgaRegisterExecutionProviderLibrary(f.registration_name.c_str(), f.path.string().c_str()));
         registered_handles_.push_back(f.registration_name);
         if (!f.provider_name.empty())
           providers_.push_back(f.provider_name);
@@ -137,6 +137,9 @@ class EpRegistrar {
 
   // genai provider names available from the most recent RegisterAll().
   const std::vector<std::string>& Providers() const { return providers_; }
+  const std::vector<std::string>& RegisteredHandles() const { return registered_handles_; }
+  // True if discovery found any plugin EP library, whether or not it registered.
+  bool AnyDiscovered() const { return !found_.empty(); }
 
  private:
   struct Found {

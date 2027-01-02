@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   if (std::getenv("LILICORR_TEST_DIR") != nullptr) {
     if (const char* library = std::getenv("LILICORR_EP_LIBRARY")) {
-      OgaRegisterExecutionProviderLibrary("CUDAExecutionProvider", library);
+      OgaCheckResult(OgaRegisterExecutionProviderLibrary("CUDAExecutionProvider", library));
     }
     auto config = OgaConfig::Create(MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
     config->ClearProviders();

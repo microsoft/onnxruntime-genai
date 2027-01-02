@@ -165,7 +165,7 @@ void RunBenchmark(const benchmark::Options& opts) {
     const auto library_path = std::filesystem::absolute(opts.ep_library_path).string();
     std::cout << "Registering plugin EP library: " << library_path << std::endl;
     // Register on GenAI's OrtEnv, which owns the library until OgaHandle shuts it down.
-    OgaRegisterExecutionProviderLibrary("model_benchmark_plugin", library_path.c_str());
+    OgaCheckResult(OgaRegisterExecutionProviderLibrary("model_benchmark_plugin", library_path.c_str()));
   }
 
   std::cout << "Execution provider: " << opts.execution_provider << std::endl;
