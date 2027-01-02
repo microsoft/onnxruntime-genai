@@ -58,16 +58,22 @@ std::shared_ptr<OgaGeneratedImage> GenerateImage(
     pybind11::object on_progress, int32_t preview_interval, pybind11::object is_cancelled) {
   if (prompt.find('\0') != std::string::npos || negative_prompt.find('\0') != std::string::npos)
     throw std::invalid_argument("Image prompts must not contain embedded nulls.");
-  OgaImageGenerationOptions options{
-      sizeof(OgaImageGenerationOptions), prompt.c_str(), negative_prompt.c_str(), width, height, steps,
-      guidance_scale.value_or(0), seed.value_or(0), guidance_scale.has_value(), seed.has_value(), preview_interval};
+  auto options = OgaImageGenerationOptions::Create(prompt.c_str());
+  options->SetNegativePrompt(negative_prompt.c_str());
+  options->SetSize(width, height);
+  options->SetSteps(steps);
+  if (guidance_scale)
+    options->SetGuidanceScale(*guidance_scale);
+  if (seed)
+    options->SetSeed(*seed);
+  options->SetPreviewInterval(preview_interval);
   ImageCallbacks callbacks{std::move(on_progress), std::move(is_cancelled), {}};
   const auto progress = callbacks.progress.is_none() ? nullptr : &ImageCallbacks::Progress;
   const auto cancelled = callbacks.cancelled.is_none() ? nullptr : &ImageCallbacks::Cancelled;
   std::unique_ptr<OgaGeneratedImage> image;
   try {
     pybind11::gil_scoped_release release;
-    image = diffuser.Generate(options, progress, cancelled, &callbacks);
+    image = diffuser.Generate(*options, progress, cancelled, &callbacks);
   } catch (...) {
     if (callbacks.error)
       std::rethrow_exception(callbacks.error);
@@ -877,14 +883,14 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
 
   pybind11::class_<OgaGeneratedImage, std::shared_ptr<OgaGeneratedImage>>(m, "GeneratedImage")
       .def_property_readonly("pixels", [](pybind11::object self) {
-        const auto view = self.cast<const OgaGeneratedImage&>().GetView();
-        pybind11::array_t<uint8_t> rgb({view.height, view.width, 3}, view.pixels, self);
+        const auto& image = self.cast<const OgaGeneratedImage&>();
+        pybind11::array_t<uint8_t> rgb({image.GetHeight(), image.GetWidth(), 3}, image.GetPixels(), self);
         rgb.attr("setflags")(false);
         return rgb;
       })
-      .def_property_readonly("width", [](const OgaGeneratedImage& image) { return image.GetView().width; })
-      .def_property_readonly("height", [](const OgaGeneratedImage& image) { return image.GetView().height; })
-      .def_property_readonly("seed", [](const OgaGeneratedImage& image) { return image.GetView().seed; });
+      .def_property_readonly("width", &OgaGeneratedImage::GetWidth)
+      .def_property_readonly("height", &OgaGeneratedImage::GetHeight)
+      .def_property_readonly("seed", &OgaGeneratedImage::GetSeed);
 
   pybind11::class_<OgaDiffuser>(m, "Diffuser")
       .def(pybind11::init([](const OgaModel& model) { return OgaDiffuser::Create(model); }))
