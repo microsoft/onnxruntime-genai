@@ -10,12 +10,15 @@ import numpy as np
 import torch
 from diffusers import Flux2KleinPipeline, Flux2Pipeline
 from models.flux2_klein import validate_pinned_checkpoint
+from PIL import Image, ImageDraw
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 @torch.inference_mode()
-def write_references(snapshot: Path, destination: Path, device: str) -> None:
+def write_references(snapshot: Path, destination: Path, device: str, *, image_editing=False) -> None:
     variant = validate_pinned_checkpoint(snapshot)
+    if image_editing and variant.architecture != "flux2-klein-4b":
+        raise ValueError("Image editing references require distilled FLUX.2 Klein 4B.")
     dev = variant.architecture == "flux2-dev"
     if dev and (
         torch.device(device).type != "cuda" or not torch.cuda.is_available() or torch.backends.cudnn.version() is None
@@ -46,9 +49,16 @@ def write_references(snapshot: Path, destination: Path, device: str) -> None:
     )
     if dev:
         cases += ((1024, "A stone bridge at dawn"),)
+    reference = None
+    if image_editing:
+        reference = Image.new("RGB", (320, 256), (225, 217, 197))
+        draw = ImageDraw.Draw(reference)
+        draw.rectangle((0, 170, 319, 255), fill=(96, 77, 58))
+        draw.ellipse((96, 80, 224, 195), fill=(184, 48, 38))
+        cases = ((256, "Make the red ball blue. Keep the background and composition unchanged."),)
     scale = 2 * pipe.vae_scale_factor
     for width, prompt in cases:
-        height = 1024 if width == 1024 else 256
+        height = 320 if image_editing else (1024 if width == 1024 else 256)
         explicit_dev = dev and width == 320
         generator = torch.Generator(device="cpu").manual_seed(42)
         shape = (1, 128, height // scale, width // scale)
@@ -59,6 +69,8 @@ def write_references(snapshot: Path, destination: Path, device: str) -> None:
             with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
                 prompt_embeds, _ = pipe.encode_prompt(prompt)
             conditioning = {"prompt_embeds": prompt_embeds}
+        if reference is not None:
+            conditioning["image"] = reference
         pixels = pipe(
             **conditioning,
             width=width,
@@ -69,9 +81,12 @@ def write_references(snapshot: Path, destination: Path, device: str) -> None:
             output_type="np",
         ).images
         destination.mkdir(parents=True, exist_ok=True)
-        prefix = destination / f"{'dev' if dev else 'klein'}-{width}x{height}"
+        name = "klein-edit" if image_editing else ("dev" if dev else "klein")
+        prefix = destination / f"{name}-{width}x{height}"
         initial.numpy().astype("<f4", copy=False).tofile(prefix.with_suffix(".latents"))
         np.rint(pixels * 255).astype(np.uint8).tofile(prefix.with_suffix(".rgb"))
+        if reference is not None:
+            np.asarray(reference).tofile(prefix.with_suffix(".reference"))
 
 
 def main():
@@ -79,8 +94,9 @@ def main():
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--image-editing", action="store_true", help="Generate the fixed-latent Klein 4B edit fixture.")
     args = parser.parse_args()
-    write_references(args.snapshot, args.output, args.device)
+    write_references(args.snapshot, args.output, args.device, image_editing=args.image_editing)
 
 
 if __name__ == "__main__":

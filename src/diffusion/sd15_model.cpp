@@ -133,6 +133,8 @@ class Sd15Model final : public DiffusionModel {
 };
 
 void ValidateRequest(const ImageRequest& request) {
+  if (request.reference_image)
+    throw std::invalid_argument("This diffusion package does not support reference images.");
   const auto valid_size = [](int side) { return side >= 256 && side <= 1024 && side % 64 == 0; };
   if (!valid_size(request.width) || !valid_size(request.height))
     throw std::invalid_argument("Image dimensions must be between 256 and 1024 and divisible by 64.");

@@ -178,7 +178,15 @@ def test_dev_package_requires_pinned_license(tmp_path, license_content):
 
 
 @pytest.mark.parametrize(
-    "replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()]
+    "replacement",
+    [
+        "revision",
+        "denoiser.onnx",
+        "denoiser.onnx.data",
+        "vae_encoder.onnx.data",
+        "vae_encoder.onnx",
+        dev_prompt_template_filename(),
+    ],
 )
 def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     def save(role, value):
@@ -189,6 +197,8 @@ def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
 
     for role in ("text_encoder", "denoiser", "vae_decoder"):
         save(role, 1)
+    if replacement.startswith("vae_encoder."):
+        save("vae_encoder", 2)
     revision = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
     template = dev_prompt_template_filename()
     if replacement == template:
@@ -197,6 +207,17 @@ def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     write_export_manifest(tmp_path, revision)
     validate_export_manifest(tmp_path, revision)
     path = tmp_path / replacement
+    if replacement == "vae_encoder.onnx":
+        moved = tmp_path / "other" / path.name
+        moved.parent.mkdir()
+        path.rename(moved)
+        try:
+            path.symlink_to(moved)
+        except (OSError, NotImplementedError) as error:
+            pytest.skip(f"Cannot create a symbolic link: {error}")
+        with pytest.raises(ValueError, match="must not be symbolic links"):
+            validate_export_manifest(tmp_path, revision)
+        return
     if replacement == "revision":
         revision = "1498bcb8aaebb230bae82c34b02ecc4087beebac"
     elif path.suffix == ".onnx":

@@ -139,6 +139,7 @@ struct ImageGenerationOptions {
   std::optional<float> guidance_scale;
   std::optional<uint64_t> seed;
   int32_t preview_interval{};
+  std::optional<Generators::Diffusion::ImageInput> reference_image;
 };
 
 struct OgaImageGenerationOptions : ImageGenerationOptions, OgaAbstract {};
@@ -2558,6 +2559,23 @@ OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetSeed, uint64_t, seed)
 OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetPreviewInterval, int32_t, preview_interval)
 #undef OGA_IMAGE_OPTION_SETTER
 
+OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetReferenceImage(
+    OgaImageGenerationOptions* options, const uint8_t* pixels, size_t byte_count,
+    int32_t width, int32_t height, size_t row_stride) {
+  OGA_TRY
+  if (!options)
+    throw std::invalid_argument("Image generation options are required.");
+  if (!pixels) {
+    options->reference_image.reset();
+  } else {
+    if (!byte_count)
+      throw std::invalid_argument("A reference image requires RGB8 pixels.");
+    options->reference_image = Generators::Diffusion::ImageInput{{pixels, byte_count}, width, height, row_stride};
+  }
+  return nullptr;
+  OGA_CATCH
+}
+
 OgaResult* OGA_API_CALL OgaDiffuserGenerate(
     OgaDiffuser* diffuser, const OgaImageGenerationOptions* options, OgaImageProgressCallback progress,
     OgaImageCancellationCallback is_cancelled, void* context, OgaImageStatus* status, OgaGeneratedImage** out) {
@@ -2578,7 +2596,7 @@ OgaResult* OGA_API_CALL OgaDiffuserGenerate(
   }
   diffusion::ImageRequest request{
       options->prompt, options->negative_prompt, options->width, options->height, options->steps,
-      options->guidance_scale, seed};
+      options->guidance_scale, seed, options->reference_image};
   diffusion::ImageCallbacks callbacks;
   callbacks.preview_interval = options->preview_interval;
   if (is_cancelled)

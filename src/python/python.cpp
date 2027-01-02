@@ -55,7 +55,8 @@ struct ImageCallbacks {
 std::shared_ptr<OgaGeneratedImage> GenerateImage(
     OgaDiffuser& diffuser, const std::string& prompt, const std::string& negative_prompt,
     int32_t width, int32_t height, int32_t steps, std::optional<float> guidance_scale, std::optional<uint64_t> seed,
-    pybind11::object on_progress, int32_t preview_interval, pybind11::object is_cancelled) {
+    pybind11::object on_progress, int32_t preview_interval, pybind11::object is_cancelled,
+    pybind11::object reference_image) {
   if (prompt.find('\0') != std::string::npos || negative_prompt.find('\0') != std::string::npos)
     throw std::invalid_argument("Image prompts must not contain embedded nulls.");
   auto options = OgaImageGenerationOptions::Create(prompt.c_str());
@@ -67,6 +68,20 @@ std::shared_ptr<OgaGeneratedImage> GenerateImage(
   if (seed)
     options->SetSeed(*seed);
   options->SetPreviewInterval(preview_interval);
+  if (!reference_image.is_none()) {
+    using RgbArray = pybind11::array_t<uint8_t, pybind11::array::c_style>;
+    if (!pybind11::isinstance<RgbArray>(reference_image))
+      throw std::invalid_argument("reference_image must be a C-contiguous uint8 NumPy array of shape (H, W, 3).");
+    const auto array = pybind11::reinterpret_borrow<RgbArray>(reference_image);
+    constexpr auto max_dim = std::numeric_limits<int32_t>::max();
+    if (array.ndim() != 3 || array.shape(2) != 3 || array.shape(0) > max_dim || array.shape(1) > max_dim)
+      throw std::invalid_argument("reference_image must be a C-contiguous uint8 NumPy array of shape (H, W, 3).");
+    if (array.size() == 0)
+      throw std::invalid_argument("A reference image requires RGB8 pixels.");
+    options->SetReferenceImage(array.data(), static_cast<size_t>(array.nbytes()),
+                               static_cast<int32_t>(array.shape(1)), static_cast<int32_t>(array.shape(0)),
+                               static_cast<size_t>(array.strides(0)));
+  }
   ImageCallbacks callbacks{std::move(on_progress), std::move(is_cancelled), {}};
   const auto progress = callbacks.progress.is_none() ? nullptr : &ImageCallbacks::Progress;
   const auto cancelled = callbacks.cancelled.is_none() ? nullptr : &ImageCallbacks::Cancelled;
@@ -897,7 +912,7 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("generate", &GenerateImage, "prompt"_a, pybind11::kw_only(), "negative_prompt"_a = "",
            "width"_a = 0, "height"_a = 0, "steps"_a = 0, "guidance_scale"_a = pybind11::none(),
            "seed"_a = pybind11::none(), "on_progress"_a = pybind11::none(), "preview_interval"_a = 0,
-           "is_cancelled"_a = pybind11::none())
+           "is_cancelled"_a = pybind11::none(), "reference_image"_a = pybind11::none())
       .def("check", &OgaDiffuser::Check, "image"_a, pybind11::call_guard<pybind11::gil_scoped_release>());
 
   pybind11::class_<PyGenerator>(m, "Generator")

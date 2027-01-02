@@ -1899,7 +1899,7 @@ OGA_EXPORT void OGA_API_CALL OgaDestroyImageGenerationOptions(OgaImageGeneration
 /** Copies the UTF-8 negative prompt. Pass nullptr to clear it. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetNegativePrompt(
     OgaImageGenerationOptions* options, const char* negative_prompt);
-/** Each zero dimension uses the model default. */
+/** Each zero dimension uses the corresponding reference image dimension if set, or the model default. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetSize(
     OgaImageGenerationOptions* options, int32_t width, int32_t height);
 /** Zero uses the model default. */
@@ -1910,6 +1910,13 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetSeed(OgaImageGene
 /** Zero disables previews; a positive interval requires a progress callback. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetPreviewInterval(
     OgaImageGenerationOptions* options, int32_t preview_interval);
+/** Borrows RGB8 pixels for a package with image editing support. Width and height must be multiples
+ * of 16 between 256 and 1024. row_stride is the distance in bytes between rows and may include padding.
+ * Keep the buffer valid and unchanged through each generation that uses it. Pass a null pixels
+ * pointer to clear the reference; the remaining arguments are ignored in that case. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetReferenceImage(
+    OgaImageGenerationOptions* options, const uint8_t* pixels, size_t byte_count,
+    int32_t width, int32_t height, size_t row_stride);
 
 /** Synchronous on the calling thread. Return false to cancel. A non-null preview is owned by the
  * callback, which must destroy it with OgaDestroyGeneratedImage when done. */

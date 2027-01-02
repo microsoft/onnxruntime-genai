@@ -381,6 +381,9 @@ struct OgaImageGenerationOptions : OgaAbstract {
   void SetGuidanceScale(float value) { OgaCheckResult(OgaImageGenerationOptionsSetGuidanceScale(this, value)); }
   void SetSeed(uint64_t value) { OgaCheckResult(OgaImageGenerationOptionsSetSeed(this, value)); }
   void SetPreviewInterval(int32_t value) { OgaCheckResult(OgaImageGenerationOptionsSetPreviewInterval(this, value)); }
+  void SetReferenceImage(const uint8_t* pixels, size_t byte_count, int32_t width, int32_t height, size_t row_stride) {
+    OgaCheckResult(OgaImageGenerationOptionsSetReferenceImage(this, pixels, byte_count, width, height, row_stride));
+  }
 
   static void operator delete(void* p) {
     OgaDestroyImageGenerationOptions(static_cast<OgaImageGenerationOptions*>(p));
