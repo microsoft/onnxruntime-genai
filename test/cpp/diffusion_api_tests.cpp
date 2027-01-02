@@ -78,6 +78,38 @@ TEST(DiffusionApiTests, RequiresAValidModelHandle) {
   EXPECT_EQ(diffuser, nullptr);
 }
 
+TEST(DiffusionApiTests, ClearingKleinReferenceRestoresTextOnlyGeneration) {
+  const auto* package = std::getenv("ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE");
+  if (!package || !*package)
+    GTEST_SKIP() << "Set ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE and register the standalone CUDA plugin.";
+
+  const auto model = OgaModel::Create(*OgaConfig::Create(package));
+  const auto diffuser = OgaDiffuser::Create(*model);
+  constexpr auto prompt = "Turn the image blue";
+  constexpr int32_t width = 320, height = 256;
+  constexpr size_t row_stride = width * 3;
+  const std::vector<uint8_t> reference(row_stride * height, 128);
+  auto options = OgaImageGenerationOptions::Create(prompt);
+  options->SetSize(0, height);
+  options->SetSeed(0);
+  options->SetReferenceImage(reference.data(), reference.size(), width, height, row_stride);
+  const auto edited = diffuser->Generate(*options);
+  ASSERT_EQ(edited->GetWidth(), width);
+  ASSERT_EQ(edited->GetHeight(), height);
+
+  options->SetReferenceImage(nullptr, 0, 0, 0, 0);
+  const auto cleared = diffuser->Generate(*options);
+  const auto fresh = OgaImageGenerationOptions::Create(prompt);
+  fresh->SetSize(0, height);
+  fresh->SetSeed(0);
+  const auto text_only = diffuser->Generate(*fresh);
+  ASSERT_NE(text_only->GetWidth(), edited->GetWidth());
+  ASSERT_EQ(cleared->GetWidth(), text_only->GetWidth());
+  ASSERT_EQ(cleared->GetHeight(), text_only->GetHeight());
+  EXPECT_EQ(cleared->GetSeed(), text_only->GetSeed());
+  EXPECT_TRUE(Pixels(*cleared) == Pixels(*text_only)) << "Clearing the reference changed the same-seed text output.";
+}
+
 class Sd15ApiTest : public testing::TestWithParam<bool> {};
 
 TEST_P(Sd15ApiTest, SharedModelRequestsAndPreviewAreIsolated) {

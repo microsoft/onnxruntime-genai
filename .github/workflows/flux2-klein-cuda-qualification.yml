@@ -48,7 +48,7 @@ jobs:
           python build.py --update --skip_examples --config Release --build_dir build/klein-cuda \
             --cmake_generator Ninja --use_cuda --cuda_home "$QUALIFICATION_ROOT/cuda" \
             --ort_home "$QUALIFICATION_ROOT/ort" --cmake_extra_defines CMAKE_CUDA_ARCHITECTURES=86
-          cmake --build build/klein-cuda/Release --target engine_unit_tests python --parallel 8
+          cmake --build build/klein-cuda/Release --target engine_unit_tests unit_tests python --parallel 8
 
       - name: Check CUDA plugin execution before exporting
         run: |
@@ -99,6 +99,10 @@ jobs:
           "$output/Release/engine_unit_tests" --ep_dir "$QUALIFICATION_ROOT/ep" \
             --gtest_filter='DiffusionImageTests.Klein*CudaMatchesPinnedReference' --gtest_output="xml:$output/parity.xml"
           python -c 'import xml.etree.ElementTree as ET; cases = ET.parse("build/klein-cuda/parity.xml").findall(".//testcase"); assert len(cases) == 2 and all(case.get("result") == "completed" for case in cases)'
+          "$output/Release/unit_tests" --ep_dir "$QUALIFICATION_ROOT/ep" \
+            --gtest_filter=DiffusionApiTests.ClearingKleinReferenceRestoresTextOnlyGeneration \
+            --gtest_output="xml:$output/reference-clear.xml"
+          python -c 'import sys, xml.etree.ElementTree as ET; cases = ET.parse(sys.argv[1]).findall(".//testcase"); assert len(cases) == 1 and cases[0].get("name") == "ClearingKleinReferenceRestoresTextOnlyGeneration" and cases[0].get("result") == "completed"' "$output/reference-clear.xml"
           python -m pytest -q --noconftest benchmark/python/test_export_flux2_klein.py \
             test/python/test_diffusion.py::test_klein_uses_shared_diffuser_api \
             test/python/test_diffusion.py::test_klein_edit_uses_shared_diffuser_api
