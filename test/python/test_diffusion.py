@@ -111,7 +111,7 @@ def test_flux3_image_klein_uses_shared_diffuser_api(cuda_plugin):
             pytest.fail(message)
         pytest.skip(message)
     diffuser = cuda_plugin.Diffuser(cuda_plugin.Model(cuda_plugin.Config(package)))
-    request = dict(prompt="Amber sunlight falls on a stone bridge over a still river.", seed=0)
+    request = dict(prompt="\nAmber sunlight falls on a stone bridge over a still river.", seed=0)
 
     def cancel_after_step(completed, total, preview):
         assert (completed, total, preview) == (1, 16, None)

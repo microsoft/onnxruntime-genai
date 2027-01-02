@@ -200,6 +200,12 @@ class FluxModel final : public DiffusionModel {
           prompt_template_.find('\0') != std::string::npos)
         throw std::invalid_argument("Invalid FLUX.2 dev prompt template.");
     }
+    if (IsFlux3()) {
+      // A caption's leading whitespace can merge with the template newline.
+      const auto probe = tokenizer_.Encode("<|im_start|>user\nA cabin");
+      if (probe.size() < 3 || probe[0] != 151644 || probe[1] != 872 || probe[2] != 198)
+        throw std::invalid_argument("FLUX.3 Image Klein requires its Qwen tokenizer.");
+    }
     ConfigureCudaSessions(config_->diffusion->session_options);
     text_ = LoadComponent(env_, "text_encoder.onnx");
     denoiser_ = LoadComponent(env_, "denoiser.onnx");
@@ -267,7 +273,8 @@ class FluxModel final : public DiffusionModel {
     }();
     if (IsDev() && (tokens.size() < 2 || tokens[0] != 1 || tokens[1] != 17))
       throw std::invalid_argument("FLUX.2 dev requires its Pixtral tokenizer.");
-    if (!IsDev() && (tokens.size() < 3 || tokens[0] != 151644 || tokens[1] != 872 || tokens[2] != 198))
+    if (!IsDev() && !IsFlux3() &&
+        (tokens.size() < 3 || tokens[0] != 151644 || tokens[1] != 872 || tokens[2] != 198))
       throw std::invalid_argument("FLUX Klein requires its Qwen tokenizer.");
     const auto count = std::min(tokens.size(), static_cast<size_t>(IsFlux3() ? kFlux3Context : kContext));
     const auto context = IsFlux3()
