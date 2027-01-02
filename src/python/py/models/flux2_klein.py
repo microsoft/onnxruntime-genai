@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Package distilled FLUX.2 Klein ONNX components for GenAI."""
+"""Package FLUX.2 ONNX components for GenAI."""
 
 import argparse
 import hashlib
@@ -20,10 +20,18 @@ from .loaders.component import ComponentModelLoader
 
 
 @dataclass(frozen=True)
-class KleinCheckpoint:
+class Flux2Checkpoint:
     architecture: str
     revision: str
     conditioning_width: int
+
+
+def dev_checkpoint():
+    return Flux2Checkpoint("flux2-dev", "e8af80c9dd820ab07ee4171d024f03e5c4b3024b", 15360)
+
+
+def dev_prompt_template_filename():
+    return "prompt_template.txt"
 
 
 class KleinEulerModel(Model):
@@ -42,6 +50,28 @@ class KleinEulerModel(Model):
         self.make_cast("next_sample", "next_fp32/output_0", bf16, latent)
         self.rename_value("next_sample/output_0", "next_sample")
         self.graph.outputs.append(self.values["next_sample"])
+
+
+def validate_dev_checkpoint(checkpoint, verify_weights):
+    license_path = checkpoint / "LICENSE.md"
+    if not license_path.is_file() or sha256(license_path) != (
+        "468d9f4332c0c895e9132c035982a40a12750092603a2e910913cb49aa887d3b"
+    ):
+        raise ValueError(f"{license_path.name} does not match the pinned FLUX.2 dev checkpoint.")
+    assets = [checkpoint / "model_index.json"]
+    for role in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
+        assets.extend((checkpoint / role).iterdir())
+    metadata, weights = hashlib.sha256(), hashlib.sha256()
+    for path in sorted(assets):
+        if path.suffix == ".safetensors" and not verify_weights:
+            continue
+        digest = weights if path.suffix == ".safetensors" else metadata
+        digest.update(f"{path.relative_to(checkpoint).as_posix()}\0{sha256(path)}\n".encode())
+    if metadata.hexdigest() != "4593eacb73bb04ef3c7fceca529c4ee85f0f0999d6599f45235abb872dfd7f09" or (
+        verify_weights and weights.hexdigest() != "6ed39d5c940291fb294646a6184712575517ad2a2f0b8141a5e59f7368f4770d"
+    ):
+        raise ValueError("Expected the pinned FLUX.2 dev checkpoint.")
+    return dev_checkpoint()
 
 
 def validate_checkpoint(checkpoint):
@@ -83,6 +113,8 @@ def validate_checkpoint(checkpoint):
 def validate_pinned_checkpoint(checkpoint, *, verify_weights=True):
     transformer = json.loads((checkpoint / "transformer" / "config.json").read_text(encoding="utf-8"))
     width = transformer.get("joint_attention_dim")
+    if width == 15360:
+        return validate_dev_checkpoint(checkpoint, verify_weights)
     if transformer.get("in_channels") != 128 or width not in (7680, 12288):
         raise ValueError("Expected a pinned distilled FLUX.2 Klein 4B or 9B transformer.")
     expected = {
@@ -100,7 +132,7 @@ def validate_pinned_checkpoint(checkpoint, *, verify_weights=True):
         "vae/diffusion_pytorch_model.safetensors": "ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04",
     }
     if width == 7680:
-        variant = KleinCheckpoint("flux2-klein-4b", "e7b7dc27f91deacad38e78976d1f2b499d76a294", width)
+        variant = Flux2Checkpoint("flux2-klein-4b", "e7b7dc27f91deacad38e78976d1f2b499d76a294", width)
         expected.update(
             {
                 "text_encoder/config.json": "214b4c29a0d975e9fddf9994a5673f22cb2c4c5750352f9227c2c3251ebeab40",
@@ -112,7 +144,7 @@ def validate_pinned_checkpoint(checkpoint, *, verify_weights=True):
             }
         )
     else:
-        variant = KleinCheckpoint("flux2-klein-9b", "1498bcb8aaebb230bae82c34b02ecc4087beebac", width)
+        variant = Flux2Checkpoint("flux2-klein-9b", "1498bcb8aaebb230bae82c34b02ecc4087beebac", width)
         expected.update(
             {
                 "LICENSE.md": "468d9f4332c0c895e9132c035982a40a12750092603a2e910913cb49aa887d3b",
@@ -156,6 +188,9 @@ def export_manifest(source, revision):
         if {str(tensor.location) for tensor in tensors} != {data}:
             raise ValueError(f"{graph.name} must use its own {data} file.")
         files.update({name: sha256(source / name) for name in (graph.name, data)})
+    if revision == dev_checkpoint().revision:
+        template = dev_prompt_template_filename()
+        files[template] = sha256(source / template)
     return {"checkpoint_revision": revision, "sha256": files}
 
 
@@ -168,7 +203,7 @@ def validate_export_manifest(source, revision):
     path = source / "klein_export.json"
     if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != export_manifest(source, revision):
         raise ValueError(
-            "Klein ONNX components do not match the export manifest. Export them together from the pinned checkpoint."
+            "FLUX.2 assets do not match the export manifest. Export them together from the pinned checkpoint."
         )
 
 
@@ -178,25 +213,30 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Destination already exists: {destination}")
     variant = validate_pinned_checkpoint(checkpoint, verify_weights=False)
-    tokenizer = validate_checkpoint(checkpoint)
+    dev = variant.architecture == "flux2-dev"
+    tokenizer = None if dev else validate_checkpoint(checkpoint)
     validate_export_manifest(source, variant.revision)
+    if dev:
+        template_path = source / dev_prompt_template_filename()
+        template = template_path.read_text(encoding="utf-8")
+        if template.count("{prompt}") != 1 or not template.startswith("<s>[SYSTEM_PROMPT]") or "\0" in template:
+            raise ValueError("Invalid FLUX.2 dev prompt template.")
     bf16, ints, fp32 = (ir.DataType.BFLOAT16,), (ir.DataType.INT64,), (ir.DataType.FLOAT,)
     text = (ints, (1, 512))
     condition = (bf16, (1, 512, variant.conditioning_width))
     latent = (bf16, (1, None, 128))
+    denoiser = {
+        "hidden_states": latent,
+        "timestep": (bf16, (1,)),
+        "encoder_hidden_states": condition,
+        "txt_ids": (ints, (1, 512, 4)),
+        "img_ids": (ints, (1, None, 4)),
+    }
+    if dev:
+        denoiser["guidance"] = (fp32, (1,))
     components = (
         ("text_encoder", {"input_ids": text, "attention_mask": text}, ("encoder_hidden_states", *condition)),
-        (
-            "denoiser",
-            {
-                "hidden_states": latent,
-                "timestep": (bf16, (1,)),
-                "encoder_hidden_states": condition,
-                "txt_ids": (ints, (1, 512, 4)),
-                "img_ids": (ints, (1, None, 4)),
-            },
-            ("noise_prediction", *latent),
-        ),
+        ("denoiser", denoiser, ("noise_prediction", *latent)),
         ("vae_decoder", {"latent_sample": (bf16, (1, None, None, 128))}, ("decoded", fp32, (1, 3, None, None))),
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -207,10 +247,17 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
             load_diffusion_component(source / f"{role}.onnx", role, inputs, output).save_model(staged)
         step = KleinEulerModel()
         step.save_onnx_model(step.model, staged / "scheduler_step.onnx", inline_small_initializers=True)
-        tokenizer.save_pretrained(staged / "tokenizer")
-        for license_file in checkpoint.glob("LICENSE*"):
-            if license_file.is_file():
-                shutil.copyfile(license_file, staged / license_file.name)
+        if dev:
+            (staged / "tokenizer").mkdir()
+            for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+                shutil.copyfile(checkpoint / "tokenizer" / name, staged / "tokenizer" / name)
+            shutil.copyfile(template_path, staged / template_path.name)
+            shutil.copyfile(checkpoint / "LICENSE.md", staged / "LICENSE.md")
+        else:
+            tokenizer.save_pretrained(staged / "tokenizer")
+            for license_file in checkpoint.glob("LICENSE*"):
+                if license_file.is_file():
+                    shutil.copyfile(license_file, staged / license_file.name)
         (staged / "genai_config.json").write_text(
             json.dumps({"diffusion": {"version": 1, "architecture": variant.architecture}}, indent=2) + "\n",
             encoding="utf-8",
@@ -222,9 +269,9 @@ def package_flux2_klein(source: Path, destination: Path, checkpoint: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True, help="Local directory with Klein ONNX components.")
+    parser.add_argument("--input", type=Path, required=True, help="Local directory with FLUX.2 ONNX components.")
     parser.add_argument("--output", type=Path, required=True, help="New GenAI diffusion package directory.")
-    parser.add_argument("--checkpoint", type=Path, required=True, help="Original local FLUX.2 Klein checkpoint.")
+    parser.add_argument("--checkpoint", type=Path, required=True, help="Original local FLUX.2 checkpoint.")
     args = parser.parse_args()
     package_flux2_klein(args.input, args.output, args.checkpoint)
 

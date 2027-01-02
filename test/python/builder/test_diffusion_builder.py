@@ -22,6 +22,9 @@ from models.builders.sd15_safety import Sd15SafetyCheckerModel
 from models.diffusion import Sd15UpdateModel, load_sd15_component
 from models.flux2_klein import (
     KleinEulerModel,
+    dev_checkpoint,
+    dev_prompt_template_filename,
+    package_flux2_klein,
     validate_export_manifest,
     validate_pinned_checkpoint,
     write_export_manifest,
@@ -51,8 +54,23 @@ def test_klein_checkpoint_rejects_unsharded_weight_override(tmp_path, width, ove
     assert str(error.value).startswith(f"Unexpected checkpoint entry: {override}.")
 
 
-@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data"])
-def test_klein_export_manifest_rejects_mixed_exports(tmp_path, replacement):
+@pytest.mark.parametrize("license_content", [None, "modified license"])
+def test_dev_package_requires_pinned_license(tmp_path, license_content):
+    checkpoint = tmp_path / "checkpoint"
+    (checkpoint / "transformer").mkdir(parents=True)
+    (checkpoint / "transformer/config.json").write_text('{"joint_attention_dim": 15360}', encoding="utf-8")
+    if license_content is not None:
+        (checkpoint / "LICENSE.md").write_text(license_content, encoding="utf-8")
+    source = tmp_path / "components"
+    source.mkdir()
+    destination = tmp_path / "package"
+    with pytest.raises(ValueError, match=r"LICENSE\.md does not match the pinned FLUX\.2 dev checkpoint"):
+        package_flux2_klein(source, destination, checkpoint)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()])
+def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     def save(role, value):
         source = Model(graph_name=role, graph_opset=23)
         source.make_initializer(np.full(1024, value, dtype=np.float32), "weights")
@@ -62,6 +80,10 @@ def test_klein_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     for role in ("text_encoder", "denoiser", "vae_decoder"):
         save(role, 1)
     revision = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
+    template = dev_prompt_template_filename()
+    if replacement == template:
+        revision = dev_checkpoint().revision
+        (tmp_path / template).write_text("<s>[SYSTEM_PROMPT]Reference[/SYSTEM_PROMPT][INST]{prompt}[/INST]")
     write_export_manifest(tmp_path, revision)
     validate_export_manifest(tmp_path, revision)
     path = tmp_path / replacement
@@ -71,6 +93,8 @@ def test_klein_export_manifest_rejects_mixed_exports(tmp_path, replacement):
         graph = onnx.load(path, load_external_data=False)
         graph.doc_string = "replacement graph"
         onnx.save(graph, path)
+    elif replacement == template:
+        path.write_text("<s>[SYSTEM_PROMPT]Different[/SYSTEM_PROMPT][INST]{prompt}[/INST]")
     else:
         path.write_bytes(bytes(path.stat().st_size))
     with pytest.raises(ValueError, match="do not match the export manifest"):

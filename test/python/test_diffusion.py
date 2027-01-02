@@ -15,8 +15,8 @@ import pytest
 def cuda_plugin():
     plugin = os.environ.get("ORTGENAI_TEST_CUDA_PLUGIN")
     if not plugin:
-        if os.environ.get("ORTGENAI_REQUIRE_KLEIN_CUDA") == "1":
-            pytest.fail("Set ORTGENAI_TEST_CUDA_PLUGIN for required CUDA Klein tests.")
+        if any(os.environ.get(f"ORTGENAI_REQUIRE_{model}_CUDA") == "1" for model in ("KLEIN", "DEV")):
+            pytest.fail("Set ORTGENAI_TEST_CUDA_PLUGIN for required FLUX.2 CUDA tests.")
         pytest.skip("Set ORTGENAI_TEST_CUDA_PLUGIN for CUDA diffusion tests.")
     og = importlib.import_module("onnxruntime_genai")
 
@@ -73,6 +73,34 @@ def test_klein_uses_shared_diffuser_api(cuda_plugin):
     assert image.seed == 0
     with pytest.raises(RuntimeError, match="no image checker"):
         diffuser.check(image)
+
+
+def test_dev_uses_shared_diffuser_api(cuda_plugin):
+    package = os.environ.get("ORTGENAI_TEST_DEV_CUDA_PACKAGE")
+    if not package:
+        message = "Set ORTGENAI_TEST_DEV_CUDA_PACKAGE for CUDA dev tests."
+        if os.environ.get("ORTGENAI_REQUIRE_DEV_CUDA") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
+    diffuser = cuda_plugin.Diffuser(cuda_plugin.Model(cuda_plugin.Config(package)))
+    request = dict(prompt="Un pont de pierre \u00e0 l'aube [IMG]", width=256, height=256, seed=0)
+
+    def cancel_after_step(completed, total, preview):
+        assert (completed, total, preview) == (1, 50, None)
+        return False
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        diffuser.generate(**request, on_progress=cancel_after_step)
+    with pytest.raises((ValueError, RuntimeError), match="no negative prompt"):
+        diffuser.generate(**request, negative_prompt="fog")
+    image = diffuser.generate(**request, steps=2, guidance_scale=0.0)
+    pixels = image.pixels
+    assert image.seed == 0
+    with pytest.raises(RuntimeError, match="no image checker"):
+        diffuser.check(image)
+    del image, diffuser
+    assert pixels.shape == (256, 256, 3)
+    assert pixels.dtype == np.uint8 and not pixels.flags.writeable
 
 
 def test_preview_preserves_final_image_and_owns_pixels(sd15):
