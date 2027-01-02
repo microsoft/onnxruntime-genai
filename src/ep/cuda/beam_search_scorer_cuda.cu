@@ -145,7 +145,7 @@ __global__ void BeamSearchScorer_Process(BeamScorerState& state_cpu,
 
     //  Check if we are done so that we can save a pad step if all(done)
     if (beam_hyp.beams_used_ == state.num_beams_) {
-      if (state.early_stopping_ || !beam_hyp.CanImprove(*std::max_element(next_scores + batch_start, next_scores + batch_start + top_k), sequence_length)) {
+      if (state.early_stopping_ || !beam_hyp.CanImprove(*std::max_element(next_scores + batch * top_k, next_scores + (batch + 1) * top_k), sequence_length)) {
         beam_hyp.done_ = true;
         if (atomicAdd(&state.not_done_count_, -1) == 1)
           state_cpu.not_done_count_ = 0;  // Update the CPU side
