@@ -35,7 +35,7 @@ class DiffusionModel : public Model {
 
 std::shared_ptr<Model> CreateModel(std::unique_ptr<Config> config, OrtEnv& env);
 std::shared_ptr<DiffusionModel> CreateSd15Model(std::unique_ptr<Config> config, OrtEnv& env);
-std::shared_ptr<DiffusionModel> CreateFlux2Model(std::unique_ptr<Config> config, OrtEnv& env);
+std::shared_ptr<DiffusionModel> CreateFluxModel(std::unique_ptr<Config> config, OrtEnv& env);
 
 using Binding = std::pair<const char*, OrtValue*>;
 void RunBound(OrtSession& session, OrtIoBinding& binding, std::initializer_list<Binding> inputs,

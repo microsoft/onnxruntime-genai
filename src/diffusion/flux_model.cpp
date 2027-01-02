@@ -23,8 +23,35 @@ constexpr int kSteps = 4;
 constexpr int64_t kStride = 16;
 constexpr int64_t kChannels = 128;
 constexpr int64_t kContext = 512;
+constexpr int64_t kFlux3Context = 8192;
+constexpr int64_t kFlux3PadMultiple = 80;
 constexpr std::array<int64_t, 1> kScalarShape{1};
-constexpr std::array<int64_t, 2> kTextShape{1, kContext};
+
+enum class FluxVariant { Klein4B,
+                         Klein9B,
+                         Dev,
+                         ImageKlein };
+
+FluxVariant GetVariant(std::string_view architecture) {
+  if (architecture == "flux3-image-klein") return FluxVariant::ImageKlein;
+  if (architecture == "flux2-dev") return FluxVariant::Dev;
+  if (architecture == "flux2-klein-9b") return FluxVariant::Klein9B;
+  return FluxVariant::Klein4B;
+}
+
+int64_t ConditioningWidth(FluxVariant variant) {
+  switch (variant) {
+    case FluxVariant::Klein4B:
+      return 7680;
+    case FluxVariant::Klein9B:
+      return 12288;
+    case FluxVariant::Dev:
+      return 15360;
+    case FluxVariant::ImageKlein:
+      return 20480;
+  }
+  throw std::logic_error("Unknown FLUX variant.");
+}
 
 struct Grid {
   int64_t height;
@@ -55,6 +82,22 @@ std::vector<Ort::BFloat16_t> EulerParameters(int64_t tokens, int steps) {
   return parameters;
 }
 
+std::vector<Ort::BFloat16_t> Flux3EulerParameters(int steps) {
+  constexpr float shift = 6.93f;
+  std::vector<float> sigmas(steps + 1);
+  for (int i = 0; i < steps; ++i) {
+    const auto sigma = static_cast<float>(1.0 - static_cast<double>(i) / steps);
+    sigmas[i] = shift * sigma / (1.0f + (shift - 1.0f) * sigma);
+  }
+  // The final target timestep is zero, with no corresponding Euler delta.
+  std::vector<Ort::BFloat16_t> parameters(2 * steps + 1);
+  for (int i = 0; i < steps; ++i) {
+    parameters[2 * i] = RoundBf16((sigmas[i] * 1000.0f) / 1000.0f);
+    parameters[2 * i + 1] = RoundBf16(sigmas[i + 1] - sigmas[i]);
+  }
+  return parameters;
+}
+
 void RequireTensor(const OrtSession& session, const char* component, const char* port, bool input,
                    ONNXTensorElementDataType type, std::initializer_list<int64_t> shape) {
   const auto names = input ? session.GetInputNames() : session.GetOutputNames();
@@ -75,33 +118,49 @@ void RequireTensor(const OrtSession& session, const char* component, const char*
 }
 
 void ValidateComponents(const OrtSession& text, const OrtSession& denoiser, const OrtSession& vae,
-                        const OrtSession& euler, int64_t conditioning_width, bool dev) {
+                        const OrtSession& euler, FluxVariant variant) {
+  const bool flux3 = variant == FluxVariant::ImageKlein;
+  const int64_t context = flux3 ? -1 : kContext;
+  const auto conditioning_width = ConditioningWidth(variant);
   for (const char* port : {"input_ids", "attention_mask"})
-    RequireTensor(text, "FLUX.2 text encoder", port, true, kInt64, {1, kContext});
-  RequireTensor(text, "FLUX.2 text encoder", "encoder_hidden_states", false, kBf16, {1, kContext, conditioning_width});
-  RequireTensor(denoiser, "FLUX.2 denoiser", "hidden_states", true, kBf16, {1, -1, kChannels});
-  RequireTensor(denoiser, "FLUX.2 denoiser", "timestep", true, kBf16, {1});
-  if (dev)
+    RequireTensor(text, "FLUX text encoder", port, true, kInt64, {1, context});
+  RequireTensor(text, "FLUX text encoder", "encoder_hidden_states", false, kBf16, {1, context, conditioning_width});
+  RequireTensor(denoiser, "FLUX denoiser", "hidden_states", true, kBf16, {1, -1, kChannels});
+  RequireTensor(denoiser, "FLUX denoiser", "timestep", true, kBf16, {1});
+  if (variant == FluxVariant::Dev)
     RequireTensor(denoiser, "FLUX.2 denoiser", "guidance", true, kFloat32, {1});
-  RequireTensor(denoiser, "FLUX.2 denoiser", "encoder_hidden_states", true, kBf16, {1, kContext, conditioning_width});
-  RequireTensor(denoiser, "FLUX.2 denoiser", "txt_ids", true, kInt64, {1, kContext, 4});
-  RequireTensor(denoiser, "FLUX.2 denoiser", "img_ids", true, kInt64, {1, -1, 4});
-  RequireTensor(denoiser, "FLUX.2 denoiser", "noise_prediction", false, kBf16, {1, -1, kChannels});
-  RequireTensor(vae, "FLUX.2 VAE", "latent_sample", true, kBf16, {1, -1, -1, kChannels});
-  RequireTensor(vae, "FLUX.2 VAE", "decoded", false, kFloat32, {1, 3, -1, -1});
+  RequireTensor(denoiser, "FLUX denoiser", "encoder_hidden_states", true, kBf16, {1, context, conditioning_width});
+  if (flux3) {
+    RequireTensor(denoiser, "FLUX.3 denoiser", "target_timestep", true, kBf16, {1});
+    for (const char* port : {"txt_ids", "img_ids"})
+      RequireTensor(denoiser, "FLUX.3 denoiser", port, true, kFloat32, {-1, 4});
+  } else {
+    RequireTensor(denoiser, "FLUX.2 denoiser", "txt_ids", true, kInt64, {1, kContext, 4});
+    RequireTensor(denoiser, "FLUX.2 denoiser", "img_ids", true, kInt64, {1, -1, 4});
+  }
+  RequireTensor(denoiser, "FLUX denoiser", "noise_prediction", false, kBf16, {1, -1, kChannels});
+  RequireTensor(vae, "FLUX VAE", "latent_sample", true, kBf16, {1, -1, -1, kChannels});
+  RequireTensor(vae, "FLUX VAE", "decoded", false, kFloat32, {1, 3, -1, -1});
   for (const char* port : {"sample", "prediction"})
-    RequireTensor(euler, "FLUX.2 Euler update", port, true, kBf16, {1, -1, kChannels});
-  RequireTensor(euler, "FLUX.2 Euler update", "sigma_delta", true, kBf16, {1});
-  RequireTensor(euler, "FLUX.2 Euler update", "next_sample", false, kBf16, {1, -1, kChannels});
+    RequireTensor(euler, "FLUX Euler update", port, true, kBf16, {1, -1, kChannels});
+  RequireTensor(euler, "FLUX Euler update", "sigma_delta", true, kBf16, {1});
+  RequireTensor(euler, "FLUX Euler update", "next_sample", false, kBf16, {1, -1, kChannels});
 }
 
-ImageRequest ResolveRequest(ImageRequest request, bool dev) {
-  if (!request.width) request.width = 512;
-  if (!request.height) request.height = 512;
+ImageRequest ResolveRequest(ImageRequest request, FluxVariant variant) {
+  const bool flux3 = variant == FluxVariant::ImageKlein;
+  if (!request.width) request.width = flux3 ? 1024 : 512;
+  if (!request.height) request.height = flux3 ? 1024 : 512;
   const auto valid_size = [](int side) { return side >= 256 && side <= 1024 && side % kStride == 0; };
   if (!valid_size(request.width) || !valid_size(request.height))
-    throw std::invalid_argument("FLUX.2 dimensions must be between 256 and 1024 and divisible by 16.");
-  if (dev) {
+    throw std::invalid_argument("FLUX dimensions must be between 256 and 1024 and divisible by 16.");
+  if (flux3) {
+    if (!request.steps) request.steps = 16;
+    if (request.steps < 1 || request.steps > 1000 ||
+        request.guidance.value_or(1.0f) != 1.0f || !request.negative_prompt.empty())
+      throw std::invalid_argument(
+          "Distilled FLUX.3 Image Klein requires 1 to 1000 steps and no classifier-free guidance.");
+  } else if (variant == FluxVariant::Dev) {
     if (!request.steps) request.steps = 50;
     request.guidance = request.guidance.value_or(4.0f);
     if (request.steps < 1 || request.steps > 1000 || !std::isfinite(*request.guidance) ||
@@ -123,16 +182,16 @@ ImageRequest ResolveRequest(ImageRequest request, bool dev) {
   return request;
 }
 
-class Flux2State;
+class FluxState;
 
-class Flux2Model final : public DiffusionModel {
+class FluxModel final : public DiffusionModel {
  public:
-  Flux2Model(std::unique_ptr<Config> config, OrtEnv& env)
+  FluxModel(std::unique_ptr<Config> config, OrtEnv& env)
       : DiffusionModel{std::move(config)},
         env_{env},
-        dev_{config_->diffusion->architecture == "flux2-dev"},
+        variant_{GetVariant(config_->diffusion->architecture)},
         tokenizer_{config_->ResolvePath("tokenizer"), false} {
-    if (dev_) {
+    if (IsDev()) {
       auto file = config_->ResolvePath("prompt_template.txt").open(std::ios::binary);
       prompt_template_.assign(std::istreambuf_iterator<char>{file}, {});
       prompt_offset_ = prompt_template_.find(kPromptPlaceholder);
@@ -141,24 +200,23 @@ class Flux2Model final : public DiffusionModel {
           prompt_template_.find('\0') != std::string::npos)
         throw std::invalid_argument("Invalid FLUX.2 dev prompt template.");
     }
+    if (IsFlux3()) {
+      // A caption's leading whitespace can merge with the template newline.
+      const auto probe = tokenizer_.Encode("<|im_start|>user\nA cabin");
+      if (probe.size() < 3 || probe[0] != 151644 || probe[1] != 872 || probe[2] != 198)
+        throw std::invalid_argument("FLUX.3 Image Klein requires its Qwen tokenizer.");
+    }
     ConfigureCudaSessions(config_->diffusion->session_options);
     text_ = LoadComponent(env_, "text_encoder.onnx");
     denoiser_ = LoadComponent(env_, "denoiser.onnx");
     vae_ = LoadComponent(env_, "vae_decoder.onnx");
     // Keep the checkpoint's BF16 rounding boundary between the multiply and add.
     euler_ = LoadComponent(env_, "scheduler_step.onnx", true);
-    const int64_t width = dev_ ? 15360 : config_->diffusion->architecture == "flux2-klein-9b" ? 12288
-                                                                                              : 7680;
-    ValidateComponents(*text_, *denoiser_, *vae_, *euler_, width, dev_);
+    ValidateComponents(*text_, *denoiser_, *vae_, *euler_, variant_);
     allocator_ = Ort::Allocator::Create(*denoiser_, *p_device_->GetMemoryInfo());
 
-    constexpr std::array<int64_t, 3> shape{1, kContext, 4};
-    auto ids = OrtValue::CreateTensor<int64_t>(Ort::Allocator::GetWithDefaultOptions(), shape);
-    auto* positions = ids->GetTensorMutableData<int64_t>();
-    std::fill_n(positions, kContext * 4, 0);
-    for (int64_t i = 0; i < kContext; ++i)
-      positions[4 * i + 3] = i;
-    text_positions_ = Upload(*ids);
+    if (!IsFlux3())
+      text_positions_ = TextPositions<int64_t>(std::array<int64_t, 3>{1, kContext, 4}, kContext);
   }
 
   std::unique_ptr<DiffusionState> CreateDiffusionState(const ImageRequest&, const ImageCallbacks&,
@@ -166,8 +224,21 @@ class Flux2Model final : public DiffusionModel {
   std::optional<bool> Check(const ImageResult&) const override { return std::nullopt; }
 
  private:
-  friend class Flux2State;
+  friend class FluxState;
   static constexpr std::string_view kPromptPlaceholder{"{prompt}"};
+
+  bool IsFlux3() const { return variant_ == FluxVariant::ImageKlein; }
+  bool IsDev() const { return variant_ == FluxVariant::Dev; }
+
+  template <typename T, size_t N>
+  std::unique_ptr<OrtValue> TextPositions(const std::array<int64_t, N>& shape, int64_t context) const {
+    std::unique_ptr<OrtValue> ids = OrtValue::CreateTensor<T>(Ort::Allocator::GetWithDefaultOptions(), shape);
+    auto* positions = ids->GetTensorMutableData<T>();
+    std::fill_n(positions, context * 4, T{});
+    for (int64_t i = 0; i < context; ++i)
+      positions[4 * i + 3] = static_cast<T>(i);
+    return Upload(*ids);
+  }
 
   std::unique_ptr<OrtValue> Upload(const OrtValue& host) const {
     const auto info = host.GetTensorTypeAndShapeInfo();
@@ -178,7 +249,7 @@ class Flux2Model final : public DiffusionModel {
 
   std::unique_ptr<OrtValue> Encode(std::string_view prompt, Ort::Allocator& cpu) const {
     std::string text;
-    if (dev_) {
+    if (IsDev()) {
       std::string sanitized;
       auto pos = prompt.find("[IMG]");
       while (pos != std::string_view::npos) {
@@ -192,24 +263,32 @@ class Flux2Model final : public DiffusionModel {
     } else {
       text = "<|im_start|>user\n";
       text.append(prompt);
-      text += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+      text += "<|im_end|>\n<|im_start|>assistant\n";
+      if (!IsFlux3())
+        text += "<think>\n\n</think>\n\n";
     }
     const auto tokens = [&] {
       std::scoped_lock lock{tokenizer_mutex_};
       return tokenizer_.Encode(text.c_str());
     }();
-    if (dev_ && (tokens.size() < 2 || tokens[0] != 1 || tokens[1] != 17))
+    if (IsDev() && (tokens.size() < 2 || tokens[0] != 1 || tokens[1] != 17))
       throw std::invalid_argument("FLUX.2 dev requires its Pixtral tokenizer.");
-    if (!dev_ && (tokens.size() < 3 || tokens[0] != 151644 || tokens[1] != 872 || tokens[2] != 198))
-      throw std::invalid_argument("FLUX.2 Klein requires its Qwen tokenizer.");
-    auto ids = OrtValue::CreateTensor<int64_t>(cpu, kTextShape);
-    auto mask = OrtValue::CreateTensor<int64_t>(cpu, kTextShape);
-    const auto count = std::min(tokens.size(), static_cast<size_t>(kContext));
+    if (!IsDev() && !IsFlux3() &&
+        (tokens.size() < 3 || tokens[0] != 151644 || tokens[1] != 872 || tokens[2] != 198))
+      throw std::invalid_argument("FLUX Klein requires its Qwen tokenizer.");
+    const auto count = std::min(tokens.size(), static_cast<size_t>(IsFlux3() ? kFlux3Context : kContext));
+    const auto context = IsFlux3()
+                             ? std::min(kFlux3Context, (static_cast<int64_t>(count) + kFlux3PadMultiple - 1) /
+                                                           kFlux3PadMultiple * kFlux3PadMultiple)
+                             : kContext;
+    const std::array<int64_t, 2> shape{1, context};
+    auto ids = OrtValue::CreateTensor<int64_t>(cpu, shape);
+    auto mask = OrtValue::CreateTensor<int64_t>(cpu, shape);
     auto* ids_data = ids->GetTensorMutableData<int64_t>();
     auto* mask_data = mask->GetTensorMutableData<int64_t>();
-    const auto offset = dev_ ? kContext - count : 0;
-    std::fill_n(ids_data, kContext, dev_ ? 11 : 151643);
-    std::fill_n(mask_data, kContext, 0);
+    const auto offset = IsDev() ? context - count : 0;
+    std::fill_n(ids_data, context, IsDev() ? 11 : 151643);
+    std::fill_n(mask_data, context, 0);
     std::copy_n(tokens.begin(), count, ids_data + offset);
     std::fill_n(mask_data + offset, count, 1);
     auto binding = OrtIoBinding::Create(*text_);
@@ -221,7 +300,7 @@ class Flux2Model final : public DiffusionModel {
   }
 
   OrtEnv& env_;
-  const bool dev_;
+  const FluxVariant variant_;
   Tokenizer tokenizer_;
   std::string prompt_template_;
   size_t prompt_offset_{};
@@ -231,10 +310,10 @@ class Flux2Model final : public DiffusionModel {
   std::unique_ptr<OrtValue> text_positions_;
 };
 
-class Flux2State final : public DiffusionState {
+class FluxState final : public DiffusionState {
  public:
-  Flux2State(const Flux2Model& model, ImageRequest request, ImageCallbacks callbacks,
-             std::span<const float> initial_latents)
+  FluxState(const FluxModel& model, ImageRequest request, ImageCallbacks callbacks,
+            std::span<const float> initial_latents)
       : model_{model},
         request_{std::move(request)},
         callbacks_{std::move(callbacks)},
@@ -247,18 +326,18 @@ class Flux2State final : public DiffusionState {
   std::unique_ptr<OrtValue> ImagePositions(Ort::Allocator& cpu, Grid grid) const;
   ImageResult Decode(Ort::Allocator& cpu, OrtValue& sample, Grid grid) const;
 
-  const Flux2Model& model_;
+  const FluxModel& model_;
   const ImageRequest request_;
   const ImageCallbacks callbacks_;
   const std::span<const float> initial_latents_;
 };
 
-std::unique_ptr<DiffusionState> Flux2Model::CreateDiffusionState(
+std::unique_ptr<DiffusionState> FluxModel::CreateDiffusionState(
     const ImageRequest& request, const ImageCallbacks& callbacks, std::span<const float> initial_latents) const {
-  return std::make_unique<Flux2State>(*this, ResolveRequest(request, dev_), callbacks, initial_latents);
+  return std::make_unique<FluxState>(*this, ResolveRequest(request, variant_), callbacks, initial_latents);
 }
 
-std::unique_ptr<OrtValue> Flux2State::InitialLatents(Ort::Allocator& cpu, Grid grid) const {
+std::unique_ptr<OrtValue> FluxState::InitialLatents(Ort::Allocator& cpu, Grid grid) const {
   const auto tokens = grid.Tokens();
   const auto elements = static_cast<size_t>(tokens * kChannels);
   if (!initial_latents_.empty() && initial_latents_.size() != elements)
@@ -277,7 +356,21 @@ std::unique_ptr<OrtValue> Flux2State::InitialLatents(Ort::Allocator& cpu, Grid g
   return model_.Upload(*latents);
 }
 
-std::unique_ptr<OrtValue> Flux2State::ImagePositions(Ort::Allocator& cpu, Grid grid) const {
+std::unique_ptr<OrtValue> FluxState::ImagePositions(Ort::Allocator& cpu, Grid grid) const {
+  if (model_.IsFlux3()) {
+    const std::array<int64_t, 2> shape{grid.Tokens(), 4};
+    auto positions = OrtValue::CreateTensor<float>(cpu, shape);
+    auto* id = positions->GetTensorMutableData<float>();
+    for (int64_t row = 0; row < grid.height; ++row) {
+      for (int64_t col = 0; col < grid.width; ++col) {
+        *id++ = 0.0f;
+        *id++ = static_cast<float>(row) * 0.5f;
+        *id++ = static_cast<float>(col) * 0.5f;
+        *id++ = 0.0f;
+      }
+    }
+    return model_.Upload(*positions);
+  }
   const std::array<int64_t, 3> shape{1, grid.Tokens(), 4};
   auto positions = OrtValue::CreateTensor<int64_t>(cpu, shape);
   auto* id = positions->GetTensorMutableData<int64_t>();
@@ -292,7 +385,7 @@ std::unique_ptr<OrtValue> Flux2State::ImagePositions(Ort::Allocator& cpu, Grid g
   return model_.Upload(*positions);
 }
 
-ImageResult Flux2State::Decode(Ort::Allocator& cpu, OrtValue& sample, Grid grid) const {
+ImageResult FluxState::Decode(Ort::Allocator& cpu, OrtValue& sample, Grid grid) const {
   const std::array<int64_t, 4> shape{1, grid.height, grid.width, kChannels};
   const auto bytes = static_cast<size_t>(grid.Tokens() * kChannels) * sizeof(Ort::BFloat16_t);
   auto input = sample.CreateTensorView(0, bytes, shape, kBf16);
@@ -304,7 +397,7 @@ ImageResult Flux2State::Decode(Ort::Allocator& cpu, OrtValue& sample, Grid grid)
   return {request_.width, request_.height, request_.seed, PackRgb(*pixels.front(), request_.width, request_.height)};
 }
 
-ImageResult Flux2State::Run() {
+ImageResult FluxState::Run() {
   CheckCancellation(callbacks_.is_cancelled);
   auto& cpu = Ort::Allocator::GetWithDefaultOptions();
   auto& device = *model_.allocator_;
@@ -314,23 +407,29 @@ ImageResult Flux2State::Run() {
   auto next = OrtValue::CreateTensor<Ort::BFloat16_t>(device, shape);
   auto prediction = OrtValue::CreateTensor<Ort::BFloat16_t>(device, shape);
   auto image_positions = ImagePositions(cpu, grid);
-  const std::array<int64_t, 1> parameter_shape{2 * request_.steps};
+  const auto values = model_.IsFlux3() ? Flux3EulerParameters(request_.steps)
+                                       : EulerParameters(grid.Tokens(), request_.steps);
+  const std::array<int64_t, 1> parameter_shape{static_cast<int64_t>(values.size())};
   auto host_parameters = OrtValue::CreateTensor<Ort::BFloat16_t>(cpu, parameter_shape);
-  const auto values = EulerParameters(grid.Tokens(), request_.steps);
   std::copy(values.begin(), values.end(), host_parameters->GetTensorMutableData<Ort::BFloat16_t>());
   auto parameters = model_.Upload(*host_parameters);
   auto conditioning = model_.Encode(request_.prompt, cpu);
   auto denoise = OrtIoBinding::Create(*model_.denoiser_);
   auto update = OrtIoBinding::Create(*model_.euler_);
   std::unique_ptr<OrtValue> guidance;
-  if (model_.dev_) {
+  if (model_.IsDev()) {
     auto host = OrtValue::CreateTensor<float>(cpu, kScalarShape);
     *host->GetTensorMutableData<float>() = *request_.guidance;
     guidance = model_.Upload(*host);
     denoise->BindInput("guidance", *guidance);
   }
   denoise->BindInput("encoder_hidden_states", *conditioning);
-  denoise->BindInput("txt_ids", *model_.text_positions_);
+  std::unique_ptr<OrtValue> flux3_text_positions;
+  if (model_.IsFlux3()) {
+    const auto context = conditioning->GetTensorTypeAndShapeInfo()->GetShape()[1];
+    flux3_text_positions = model_.TextPositions<float>(std::array<int64_t, 2>{context, 4}, context);
+  }
+  denoise->BindInput("txt_ids", flux3_text_positions ? *flux3_text_positions : *model_.text_positions_);
   denoise->BindInput("img_ids", *image_positions);
   denoise->BindOutput("noise_prediction", *prediction);
   constexpr size_t parameter_bytes = sizeof(Ort::BFloat16_t);
@@ -340,6 +439,12 @@ ImageResult Flux2State::Run() {
     auto delta = parameters->CreateTensorView((2 * i + 1) * parameter_bytes, parameter_bytes, kScalarShape, kBf16);
     denoise->BindInput("hidden_states", *current);
     denoise->BindInput("timestep", *timestep);
+    std::unique_ptr<OrtValue> target_timestep;
+    if (model_.IsFlux3()) {
+      target_timestep = parameters->CreateTensorView(
+          2 * (i + 1) * parameter_bytes, parameter_bytes, kScalarShape, kBf16);
+      denoise->BindInput("target_timestep", *target_timestep);
+    }
     model_.denoiser_->Run(nullptr, *denoise);
     RunBound(*model_.euler_, *update,
              {{"sample", current.get()}, {"prediction", prediction.get()}, {"sigma_delta", delta.get()}},
@@ -365,8 +470,8 @@ ImageResult Flux2State::Run() {
 
 }  // namespace
 
-std::shared_ptr<DiffusionModel> CreateFlux2Model(std::unique_ptr<Config> config, OrtEnv& env) {
-  return std::make_shared<Flux2Model>(std::move(config), env);
+std::shared_ptr<DiffusionModel> CreateFluxModel(std::unique_ptr<Config> config, OrtEnv& env) {
+  return std::make_shared<FluxModel>(std::move(config), env);
 }
 
 }  // namespace Generators::Diffusion

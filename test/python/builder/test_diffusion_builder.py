@@ -5,6 +5,7 @@ import json
 import shutil
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import ml_dtypes
 import numpy as np
@@ -24,14 +25,16 @@ from models.flux2_klein import (
     KleinEulerModel,
     dev_checkpoint,
     dev_prompt_template_filename,
+    export_manifest,
     package_flux2_klein,
     validate_export_manifest,
     validate_pinned_checkpoint,
     write_export_manifest,
 )
+from models.flux3_image_klein import validate_checkpoint as validate_flux3_checkpoint
 from models.loaders.sd15_safety import Sd15SafetyHead
 
-from models import diffusion
+from models import diffusion, flux3_image_klein
 
 
 @pytest.mark.parametrize(
@@ -54,6 +57,111 @@ def test_klein_checkpoint_rejects_unsharded_weight_override(tmp_path, width, ove
     assert str(error.value).startswith(f"Unexpected checkpoint entry: {override}.")
 
 
+@pytest.mark.parametrize(
+    "override", ["text_encoder/model.safetensors", "transformer/diffusion_pytorch_model.fp8.safetensors"]
+)
+def test_flux3_checkpoint_rejects_weight_overrides_before_loading(tmp_path, override):
+    for role in ("text_encoder", "transformer", "vae"):
+        (tmp_path / role).mkdir()
+    (tmp_path / override).touch()
+    with pytest.raises(ValueError, match="Unexpected checkpoint entry") as error:
+        validate_flux3_checkpoint(tmp_path)
+    assert str(error.value).startswith(f"Unexpected checkpoint entry: {override}.")
+
+
+@pytest.mark.parametrize(
+    ("port", "defect", "error"),
+    [
+        (None, None, None),
+        ("target_timestep", "missing", r"denoiser must have inputs .*target_timestep"),
+        ("target_timestep", "dtype", r"'target_timestep' has unsupported dtype"),
+        ("target_timestep", "rank", r"'target_timestep' has incompatible rank"),
+        ("txt_ids", "dtype", r"'txt_ids' has unsupported dtype"),
+        ("img_ids", "rank", r"'img_ids' has incompatible rank"),
+    ],
+)
+def test_flux3_package_contract_and_owned_weights(tmp_path, monkeypatch, port, defect, error):
+    source = tmp_path / "source"
+    checkpoint = source / "checkpoint"
+    (checkpoint / "text_encoder").mkdir(parents=True)
+    for name in ("LICENSE.md", "NOTICE.md", "text_encoder/LICENSE"):
+        (checkpoint / name).write_text("test fixture", encoding="utf-8")
+    # Use small ONNX fixtures; the pinned checkpoint and tokenizer are qualified separately.
+    monkeypatch.setattr(flux3_image_klein, "validate_checkpoint", Mock())
+    tokenizer = Mock(pad_token_id=151643)
+    tokenizer.apply_chat_template.return_value = "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+    tokenizer.save_pretrained.side_effect = lambda path: path.mkdir()
+    monkeypatch.setattr(flux3_image_klein, "prompt_tokenizer", lambda _: tokenizer)
+
+    ints, bf16, fp32 = ir.DataType.INT64, ir.DataType.BFLOAT16, ir.DataType.FLOAT
+    latent = (bf16, [1, "image_tokens", 128])
+    condition = (bf16, [1, "text_tokens", 20480])
+    denoiser_inputs = {
+        "hidden_states": latent,
+        "timestep": (bf16, [1]),
+        "target_timestep": (bf16, [1]),
+        "encoder_hidden_states": condition,
+        "txt_ids": (fp32, ["text_tokens", 4]),
+        "img_ids": (fp32, ["image_tokens", 4]),
+    }
+    if defect == "missing":
+        del denoiser_inputs[port]
+    elif defect == "dtype":
+        denoiser_inputs[port] = (ints, denoiser_inputs[port][1])
+    elif defect == "rank":
+        dtype, dims = denoiser_inputs[port]
+        denoiser_inputs[port] = (dtype, [1, *dims])
+
+    weights = {}
+    components = (
+        (
+            "text_encoder",
+            {name: (ints, [1, "text_tokens"]) for name in ("input_ids", "attention_mask")},
+            "encoder_hidden_states",
+            condition,
+        ),
+        ("denoiser", denoiser_inputs, "noise_prediction", latent),
+        ("vae_decoder", {"latent_sample": (bf16, [1, "h", "w", 128])}, "decoded", (fp32, [1, 3, "height", "width"])),
+    )
+    for i, (role, inputs, output, (dtype, dims)) in enumerate(components, 1):
+        model = Model(graph_name=role, graph_opset=23)
+        for name, (input_dtype, shape) in inputs.items():
+            model.graph.inputs.append(model.make_value(name, input_dtype, shape))
+        array_dtype = ml_dtypes.bfloat16 if dtype == bf16 else np.float32
+        weights[role] = np.full([dim if isinstance(dim, int) else 32 for dim in dims], i, dtype=array_dtype)
+        model.make_initializer(weights[role], "weights")
+        model.make_node("Identity", inputs=["weights"], outputs=[output], name="output")
+        model.graph.outputs.append(model.make_value(output, dtype, dims))
+        model.save_onnx_model(model.model, source / f"{role}.onnx")
+    (source / "flux3_export.json").write_text(
+        json.dumps(export_manifest(source, flux3_image_klein.checkpoint_revision())), encoding="utf-8"
+    )
+
+    destination = tmp_path / "package"
+    if error:
+        with pytest.raises(ValueError, match=error):
+            flux3_image_klein.package_flux3_image_klein(source, destination, checkpoint)
+        assert not destination.exists()
+        return
+
+    flux3_image_klein.package_flux3_image_klein(source, destination, checkpoint)
+    shutil.rmtree(source)
+    relocated = destination.rename(tmp_path / "relocated")
+    for role, expected in weights.items():
+        path = relocated / f"{role}.onnx"
+        graph = onnx.load(path, load_external_data=False).graph
+        locations = {
+            entry.value for tensor in graph.initializer for entry in tensor.external_data if entry.key == "location"
+        }
+        assert locations == {f"{role}.onnx.data"}
+        onnx.checker.check_model(path)
+        reloaded = onnx.load(path).graph
+        tensor = next(tensor for tensor in reloaded.initializer if tensor.name == "weights")
+        actual = onnx.numpy_helper.to_array(tensor)
+        assert actual.dtype == expected.dtype
+        np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize("license_content", [None, "modified license"])
 def test_dev_package_requires_pinned_license(tmp_path, license_content):
     checkpoint = tmp_path / "checkpoint"
@@ -69,7 +177,9 @@ def test_dev_package_requires_pinned_license(tmp_path, license_content):
     assert not destination.exists()
 
 
-@pytest.mark.parametrize("replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()])
+@pytest.mark.parametrize(
+    "replacement", ["revision", "denoiser.onnx", "denoiser.onnx.data", dev_prompt_template_filename()]
+)
 def test_flux2_export_manifest_rejects_mixed_exports(tmp_path, replacement):
     def save(role, value):
         source = Model(graph_name=role, graph_opset=23)

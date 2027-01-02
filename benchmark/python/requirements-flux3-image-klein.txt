@@ -1,0 +1,10 @@
+accelerate==1.16.0
+diffusers==0.44.0
+huggingface_hub==1.33.0
+numpy==2.3.5
+onnx==1.24.0
+onnx-ir==1.2.0
+onnxruntime==1.32.0
+onnxscript==0.7.2
+safetensors==0.9.0rc1
+transformers==5.13.0

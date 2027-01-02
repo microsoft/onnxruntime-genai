@@ -1,6 +1,6 @@
 # ONNX Runtime GenAI Model Builder
 
-For Stable Diffusion 1.5 and FLUX.2 [klein] 4B and 9B, see the [diffusion export and packaging guide](../../../../docs/diffusion.md).
+For Stable Diffusion 1.5, FLUX.2, and distilled FLUX.3 Image Klein, see the [diffusion export and packaging guide](../../../../docs/diffusion.md).
 
 This folder contains the model builder for quickly creating optimized and quantized ONNX models within a few minutes that run with ONNX Runtime GenAI.
 
