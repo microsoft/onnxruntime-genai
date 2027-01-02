@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -239,6 +240,87 @@ inline int32_t SampleCategoricalToken(std::span<const int32_t> indices,
   return indices[static_cast<size_t>(distribution(rng))];
 }
 
+// Compact the unmasked candidates in place. Keep one candidate beyond k so
+// the last kept rank can be checked for a tie even at the top-k boundary.
+inline bool FilterTopKCandidatesForSampling(std::span<int32_t> ids, std::span<float> scores,
+                                            size_t k, std::span<const int32_t> masked_ids) {
+  if (k == 0 || ids.size() != scores.size() || ids.size() <= k)
+    return false;
+  size_t kept = 0;
+  for (size_t i = 0; i < ids.size() && kept <= k; ++i) {
+    if (std::find(masked_ids.begin(), masked_ids.end(), ids[i]) != masked_ids.end())
+      continue;
+    if (!std::isfinite(scores[i]) || (kept > 0 && scores[i] > scores[kept - 1]))
+      return false;
+    ids[kept] = ids[i];
+    scores[kept++] = scores[i];
+  }
+  return kept > k;
+}
+
+// Build a distribution from a nonempty list of token IDs in descending score order.
+// score_at_rank reads the raw logit for that rank, independently of the token ID.
+// The caller owns candidate membership and tie ordering.
+template <typename ScoreAtRank>
+inline void ComputeSampledCategoricalFromSortedTopK(std::span<const int32_t> sorted_ids,
+                                                    ScoreAtRank score_at_rank, float top_p,
+                                                    float temperature, SampledCategorical& out) {
+  const float inv_temp = 1.0f / temperature;
+  const float max_score = score_at_rank(0);
+  out.probs.resize(sorted_ids.size());
+  float sum = 0.0f;
+  for (size_t j = 0; j < sorted_ids.size(); ++j) {
+    out.probs[j] = std::exp((score_at_rank(j) - max_score) * inv_temp);
+    sum += out.probs[j];
+  }
+  if (sum > 0.0f)
+    for (auto& v : out.probs) v /= sum;
+
+  size_t keep = sorted_ids.size();
+  if (top_p > 0.0f && top_p < 1.0f) {
+    float cumulative = 0.0f;
+    for (size_t j = 0; j < keep; ++j) {
+      cumulative += out.probs[j];
+      if (cumulative >= top_p) {
+        keep = j + 1;
+        break;
+      }
+    }
+  }
+
+  out.indices.assign(sorted_ids.begin(), sorted_ids.begin() + keep);
+  out.probs.resize(keep);
+  float keep_sum = 0.0f;
+  for (float probability : out.probs) keep_sum += probability;
+  const float inv = keep_sum > 0.0f ? 1.0f / keep_sum : 0.0f;
+  for (auto& probability : out.probs) probability *= inv;
+}
+
+// CPU partial_sort may permute tied IDs, but the ranked probabilities and
+// sampled rank are identical. Retry on the full row only if the draw lands
+// in a tie. In that case the reference path must see the original RNG state.
+inline std::optional<int32_t> TrySampleRankedTopK(std::span<const int32_t> ids, std::span<const float> scores,
+                                                size_t k, float top_p, float temperature, std::mt19937& rng) {
+  SampledCategorical distribution;
+  ComputeSampledCategoricalFromSortedTopK(
+      ids.first(k), [&](size_t rank) { return scores[rank]; }, top_p, temperature, distribution);
+  const auto draw = std::span{distribution.indices};
+  const auto with_witness = scores.first(draw.size() + 1);
+  if (std::adjacent_find(with_witness.begin(), with_witness.end()) == with_witness.end() &&
+      with_witness[draw.size() - 1] != std::numeric_limits<float>::lowest())
+    return SampleCategoricalToken(draw, distribution.probs, rng);
+
+  auto trial_rng = rng;
+  const auto token = SampleCategoricalToken(draw, distribution.probs, trial_rng);
+  const auto rank = static_cast<size_t>(std::find(draw.begin(), draw.end(), token) - draw.begin());
+  const float score = scores[rank];
+  if (score == std::numeric_limits<float>::lowest() || (rank > 0 && scores[rank - 1] == score) ||
+      scores[rank + 1] == score)
+    return std::nullopt;
+  rng = trial_rng;
+  return token;
+}
+
 // New function consolidating the top-k/top-p/top-k+top-p paths from search.cpp's SampleTop*;
 // added so standard and speculative decoding build the distribution through one shared routine.
 // Inputs: scores (logits), top_k, top_p, temperature; output struct out
@@ -247,11 +329,9 @@ inline void ComputeSampledCategorical(std::span<const float> scores, int top_k,
                                       float top_p, float temperature,
                                       SampledCategorical& out) {
   const int vocab_size = static_cast<int>(scores.size());
-  const float inv_temp = 1.0f / temperature;
   out.scratch.resize(vocab_size);
 
   const bool apply_topk = (top_k > 1);
-  const bool apply_topp = (top_p > 0.0f && top_p < 1.0f);
 
   if (apply_topk) {
     // Restrict to the top-k logits (matches SampleTopK / SampleTopKTopP).
@@ -260,40 +340,15 @@ inline void ComputeSampledCategorical(std::span<const float> scores, int top_k,
     std::partial_sort(out.scratch.begin(), out.scratch.begin() + m, out.scratch.end(),
                       [&scores](int32_t i, int32_t j) { return scores[i] > scores[j]; });
 
-    const float max_score = scores[out.scratch[0]];
-    std::vector<float> probs(m);
-    float sum = 0.0f;
-    for (int j = 0; j < m; j++) {
-      probs[j] = std::exp((scores[out.scratch[j]] - max_score) * inv_temp);
-      sum += probs[j];
-    }
-    if (sum > 0.0f)
-      for (auto& v : probs) v /= sum;
-
-    // Optional nucleus cutoff within the top-k (matches SampleTopKTopP).
-    int keep = m;
-    if (apply_topp) {
-      float cum = 0.0f;
-      for (int j = 0; j < m; j++) {
-        cum += probs[j];
-        if (cum >= top_p) {
-          keep = j + 1;
-          break;
-        }
-      }
-    }
-
-    // Renormalize the kept set (equivalent to re-softmax over the kept logits).
-    float keep_sum = 0.0f;
-    for (int j = 0; j < keep; j++) keep_sum += probs[j];
-    out.indices.assign(out.scratch.begin(), out.scratch.begin() + keep);
-    out.probs.resize(keep);
-    const float inv = keep_sum > 0.0f ? 1.0f / keep_sum : 0.0f;
-    for (int j = 0; j < keep; j++) out.probs[j] = probs[j] * inv;
+    const auto ids = std::span<const int32_t>(out.scratch).first(static_cast<size_t>(m));
+    ComputeSampledCategoricalFromSortedTopK(
+        ids, [&](size_t rank) { return scores[ids[rank]]; },
+        top_p, temperature, out);
     return;
   }
 
   // Nucleus over the full vocabulary (matches SampleTopP).
+  const float inv_temp = 1.0f / temperature;
   float max_score = *std::max_element(scores.begin(), scores.end());
   int cutoff = FindNucleus(scores, {out.scratch.data(), out.scratch.size()}, top_p, max_score, inv_temp);
 

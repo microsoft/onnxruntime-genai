@@ -53,6 +53,7 @@ struct DecoderOnly_State : State {
   ~DecoderOnly_State() override;
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  Logits* GetTokenSelectionLogits() { return &logits_; }
 
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices,

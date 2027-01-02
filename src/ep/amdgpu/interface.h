@@ -30,6 +30,12 @@ bool HasLiveAMDGPUModel();
 // pointers from the prior session within the same model.
 void ResetAMDGPUInterfaceAllocatorState();
 
+// The caller must be running a HIP-profile decoder. The reduction also checks
+// the row's actual memory placement. k == 0 requests ArgMax.
+bool PrepareAMDGPUFullRowReduction(DeviceInterface& device, const OrtValue& row, int vocab_size, int k);
+bool RunAMDGPUFullRowReduction(DeviceInterface& device, const OrtValue& row, int vocab_size, int k,
+                              int32_t* ids, float* scores);
+
 // Full per-model teardown (mirrors CloseDmlInterface): destroys the interface singletons and
 // unregisters the umbrella EP library so the plugin releases its process-global device, allocators,
 // and outstanding allocation handles. Called from Model::~Model. The next model re-registers a fresh

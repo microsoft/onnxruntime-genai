@@ -41,6 +41,26 @@ DeviceInterface& DeviceForTensor(const OrtValue& value, DeviceInterface& device)
   return on_cpu ? *GetDeviceInterface(DeviceType::CPU) : device;
 }
 
+bool HasAsyncRunOption(const std::optional<Config::RunOptions>& options) {
+  return options && std::any_of(options->begin(), options->end(), [](const auto& option) {
+    return option.first == "disable_synchronize_execution_providers" && option.second == "1";
+  });
+}
+
+const OrtMemoryInfo* GetDeviceInputMemory(const OrtSession& session, const char* name) {
+  const auto names = session.GetInputNames();
+  const auto it = std::find(names.begin(), names.end(), name);
+  if (it == names.end())
+    return nullptr;
+  std::vector<const OrtMemoryInfo*> memory(names.size());
+  if (auto* status = Ort::api->SessionGetMemoryInfoForInputs(&session, memory.data(), memory.size())) {
+    Ort::api->ReleaseStatus(status);
+    return nullptr;
+  }
+  const auto* info = memory[static_cast<size_t>(it - names.begin())];
+  return info && info->GetDeviceType() == OrtMemoryInfoDeviceType_GPU ? info : nullptr;
+}
+
 const char* TypeToString(ONNXTensorElementDataType type) {
   switch (type) {
     case Ort::TypeToTensorType<uint8_t>:

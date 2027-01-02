@@ -7,6 +7,8 @@
 #include <array>
 #include <charconv>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -64,6 +66,7 @@
 #include "qwen4_graph_plane.h"
 #include "qwen_vl_model.h"
 #include "ep/amdgpu/interface.h"
+#include "ep/amdgpu/logit_reductions.h"
 #include "ep/dml/interface.h"
 #include "ep/openvino/interface.h"
 #include "ep/qnn/interface.h"
@@ -821,7 +824,7 @@ int State::GraphIdForLength(int graph_capture_length, int graph_capture_variant)
   // Replaying an older adapter set would bypass the new inputs and kernel selection.
   const auto known_ids = graph_ids_.size();
   const int id = graph_ids_.Id({static_cast<size_t>(graph_capture_length), static_cast<size_t>(graph_capture_variant),
-                                adapter_names_.size()});
+                                adapter_names_.size(), static_cast<size_t>(device_logits_selection_)});
   if (g_log.enabled && g_log.graph_capture) {
     if (graph_ids_.size() != known_ids) {
       Log("graph_capture") << "State graph id=" << id << " length=" << graph_capture_length
@@ -947,6 +950,13 @@ void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* val
     return;
   }
   run_options.AddConfigEntry(key, value);
+}
+
+bool State::IsRunSynchronous() const {
+  if (!run_options_)
+    return true;
+  const char* value = Ort::api->GetRunConfigEntry(run_options_.get(), "disable_synchronize_execution_providers");
+  return !value || std::string_view(value) != "1";
 }
 
 void State::SetRunOption(const char* key, const char* value) {
@@ -1928,10 +1938,52 @@ OrtSessionOptions* Model::GetSessionOptions(const std::string& model_id) const {
   return session_options_.get();
 }
 
+std::unique_ptr<OrtSession> Model::TryCreateDecoderWithArgMax(OrtEnv& ort_env, const std::string& model_filename,
+                                                              const OrtSessionOptions& options) {
+  const auto& decoder = config_->model.decoder;
+  if (model_filename != decoder.filename || GetEnv("ORTGENAI_ENABLE_AMDGPU_IN_GRAPH_ARGMAX", 1) != "1")
+    return {};
+  const bool report = GetEnv("ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS", 1) == "1";
+  if (config_->memory_assets_only_ || config_->model_data_spans_.contains(model_filename) ||
+      !config_->package_root.string().empty() || !decoder.pipeline.empty() ||
+      p_device_->GetType() != DeviceType::AMDGPU ||
+      !(dynamic_cast<const DecoderOnly_Model*>(this) || dynamic_cast<const MultiModalLanguageModel*>(this))) {
+    if (report)
+      std::fprintf(stderr, "AMDGPU decoder ArgMax requires a standard file-backed decoder\n");
+    return {};
+  }
+  const bool hip = std::any_of(decoder.session_options.provider_options.begin(), decoder.session_options.provider_options.end(),
+                               [](const auto& provider) {
+                                 return provider.name == "AMDGPU" &&
+                                        std::find(provider.options.begin(), provider.options.end(),
+                                                  std::pair<std::string, std::string>{"profile", "hip"}) != provider.options.end();
+                               });
+  if (!hip) {
+    if (report)
+      std::fprintf(stderr, "AMDGPU decoder ArgMax requires the HIP profile\n");
+    return {};
+  }
+  const auto path = config_->config_path / fs::path(model_filename);
+  try {
+    auto session = AMDGPU::CreateDecoderWithArgMax(ort_env, path.c_str(), options, decoder.outputs.logits.c_str(),
+                                                   config_->model.vocab_size, config_->model.eos_token_id);
+    if (report)
+      std::fprintf(stderr, "AMDGPU decoder ArgMax enabled\n");
+    return session;
+  } catch (const std::exception& error) {
+    if (report)
+      std::fprintf(stderr, "AMDGPU decoder ArgMax unavailable: %s\n", error.what());
+    return {};
+  }
+}
+
 std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::string& model_filename,
                                                  OrtSessionOptions* session_options, bool is_session_recreation) {
   std::unique_ptr<OrtSession> session;
-  if (config_->memory_assets_only_) {
+  if (!is_session_recreation && session_options == session_options_.get() &&
+      (session = TryCreateDecoderWithArgMax(ort_env, model_filename, *session_options))) {
+    has_in_graph_argmax_ = true;
+  } else if (config_->memory_assets_only_) {
     auto graph = config_->model_data_spans_.find(model_filename);
     if (graph == config_->model_data_spans_.end() || graph->second.empty()) {
       throw std::runtime_error("Memory asset bundle is missing graph: " + model_filename);
@@ -2008,6 +2060,13 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       }
     }
     if (!session) session = OrtSession::Create(ort_env, path.c_str(), session_options);
+  }
+
+  if (!is_session_recreation && session_options == session_options_.get() &&
+      model_filename == config_->model.decoder.filename && config_->model.decoder.pipeline.empty() &&
+      !config_->model.decoder.state_groups && p_device_ && p_device_->GetType() == DeviceType::AMDGPU &&
+      (dynamic_cast<const DecoderOnly_Model*>(this) || dynamic_cast<const MultiModalLanguageModel*>(this))) {
+    AMDGPU::PrepareDefaultSampling(*p_device_, *config_, *session);
   }
 
   if (config_->model.decoder.state_groups &&

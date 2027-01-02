@@ -214,6 +214,7 @@ DecoderOnly_State::DecoderOnly_State(const DecoderOnly_Model& model, DeviceSpan<
     }
   }
   input_ids_.Add();
+  input_ids_.ConfigureDeviceTokenInput(*model_.session_decoder_, logits_, TokenConsumer::Decoder);
   position_inputs_->Add();
   const auto& rope_context_name = model_.rope_context_input_;
   if (!rope_context_name.empty()) {
@@ -323,6 +324,7 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
   UpdateInputsOutputs(next_tokens, next_indices, total_length, valid_range,
                       /*is_sliding_prefill=*/false, row_valid_lengths, is_prefill);
   if (engram_state_) {
+    engram_state_->ConfigureDeviceTokenInput(logits_);
     engram_state_->UpdateInputsOutputs(next_tokens);
     engram_state_->Run(total_length, next_tokens, next_indices);
     engram_embeddings_->UpdateSequenceLength(num_tokens / params_->BatchBeamSize());
@@ -337,7 +339,7 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
   // each captured length getting its own annotation id / static buffers.
   const int seq_len = static_cast<int>(input_ids_.GetShape()[1]);
   const bool graph_capture_this_run =
-      params_->use_graph_capture && seq_len >= 1 && seq_len <= params_->max_graph_capture_length &&
+      params_->use_graph_capture && !model_.HasInGraphArgMax() && seq_len >= 1 && seq_len <= params_->max_graph_capture_length &&
       (!indexer_cache_ || !indexer_cache_->UsesHostSequenceLength());
   int graph_capture_variant = recurrent_state_ ? recurrent_state_->GraphCaptureVariant() : 0;
   if (ple_state_) {

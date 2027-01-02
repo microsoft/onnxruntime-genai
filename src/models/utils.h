@@ -8,6 +8,7 @@
 #include "ortx_utils.h"
 #include "../span.h"
 #include "onnxruntime_api.h"
+#include "config.h"
 
 namespace Generators {
 
@@ -25,6 +26,9 @@ struct OrtxPtr {
 };
 
 const char* TypeToString(ONNXTensorElementDataType type);
+// A consumer must finish reading a handoff slot before the producer can reuse it.
+bool HasAsyncRunOption(const std::optional<Config::RunOptions>& options);
+const OrtMemoryInfo* GetDeviceInputMemory(const OrtSession& session, const char* name);
 
 int64_t ElementCountFromShape(std::span<const int64_t> shape);
 

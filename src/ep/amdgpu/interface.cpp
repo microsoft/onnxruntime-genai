@@ -15,6 +15,7 @@
 #include "models/session_options.h"
 #include "models/io/kv_cache.h"
 #include "interface.h"
+#include "logit_reductions.h"
 #include "session_options.h"  // AMDGPUExecutionProvider::ReleaseOwnedUmbrellaEp (teardown ownership gate)
 #include "state_update_replay.h"
 
@@ -218,6 +219,7 @@ struct InterfaceImpl : DeviceInterface {
   // ort_allocator_ satisfies InitOrt's assert(!ort_allocator_), and clearing ort_pinned_allocator_
   // makes InitDeviceAllocators re-fetch the host-accessible allocator.
   void ResetOrt() {
+    reductions_.Clear();
     ort_allocator_ = nullptr;
     ort_memory_info_ = nullptr;
     ort_pinned_allocator_ = nullptr;
@@ -265,7 +267,7 @@ struct InterfaceImpl : DeviceInterface {
   // Pick up the host-accessible allocator advertised on the same device as the compute allocator,
   // so the pinned decode inputs live on the device that runs the model. If the EP advertises none,
   // this leaves the allocator null and callers keep the default device-memory path.
-  void InitDeviceAllocators(const ProviderOptions* /*user_options*/, int device_id) override {
+  void InitDeviceAllocators(const ProviderOptions*, int device_id) override {
     if (ort_pinned_allocator_)
       return;
     try {
@@ -307,6 +309,14 @@ struct InterfaceImpl : DeviceInterface {
 
   std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override {
     return GetDeviceInterface(DeviceType::CPU)->CreateBeam(params);
+  }
+
+  bool PrepareReduction(const OrtValue& row, int vocab_size, int k) {
+    return reductions_.Prepare(row, vocab_size, k);
+  }
+
+  bool RunReduction(const OrtValue& row, int vocab_size, int k, int32_t* ids, float* scores) {
+    return reductions_.Run(row, vocab_size, k, ids, scores);
   }
 
   std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
@@ -456,6 +466,8 @@ struct InterfaceImpl : DeviceInterface {
   const OrtMemoryInfo* ort_memory_info_{};
   // Host-accessible allocator, set by InitDeviceAllocators when the EP advertises one.
   Ort::Allocator* ort_pinned_allocator_{};
+  LogitReductions reductions_;
+
   int device_id_{};
 };
 
@@ -542,6 +554,15 @@ DeviceInterface* GetAMDGPUInterface() {
   if (!g_amdgpu_device)
     g_amdgpu_device = std::make_unique<AMDGPU::InterfaceImpl>();
   return g_amdgpu_device.get();
+}
+
+bool PrepareAMDGPUFullRowReduction(DeviceInterface& device, const OrtValue& row, int vocab_size, int k) {
+  return g_amdgpu_device.get() == &device && g_amdgpu_device->PrepareReduction(row, vocab_size, k);
+}
+
+bool RunAMDGPUFullRowReduction(DeviceInterface& device, const OrtValue& row, int vocab_size, int k,
+                              int32_t* ids, float* scores) {
+  return g_amdgpu_device.get() == &device && g_amdgpu_device->RunReduction(row, vocab_size, k, ids, scores);
 }
 
 void ResetAMDGPUInterfaceAllocatorState() {
