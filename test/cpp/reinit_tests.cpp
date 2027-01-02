@@ -583,6 +583,22 @@ TEST(ReInitTests, UnregisterUnknownEpLibraryReturnsError) {
   OgaShutdown();
 }
 
+// Null arguments and a library that cannot be loaded return an error instead of throwing across the C API.
+TEST(ReInitTests, EpLibraryRegistrationErrorsReturnResult) {
+  const auto error = [](OgaResult* raw) {
+    std::unique_ptr<OgaResult> result{raw};
+    return result ? std::string{result->GetError()} : std::string{};
+  };
+
+  EXPECT_NE(error(OgaRegisterExecutionProviderLibrary(nullptr, "lib")).find("must not be null"), std::string::npos);
+  EXPECT_NE(error(OgaRegisterExecutionProviderLibrary("Name", nullptr)).find("must not be null"), std::string::npos);
+  EXPECT_NE(error(OgaUnregisterExecutionProviderLibrary(nullptr)).find("must not be null"), std::string::npos);
+  EXPECT_NE(error(OgaRegisterExecutionProviderLibrary("NoSuchExecutionProvider", "no_such_ep_library"))
+                .find("Failed to register execution provider library 'NoSuchExecutionProvider'"),
+            std::string::npos);
+  OgaShutdown();
+}
+
 // A host such as Foundry Local unregisters EP libraries after OgaShutdown(). That must not re-create GenAI's globals,
 // and when the name has no library (OgaShutdown released the last env reference) it returns an error.
 TEST(ReInitTests, UnregisterAfterShutdownDoesNotReinitialize) {
@@ -602,11 +618,14 @@ TEST(ReInitTests, UnregisterAfterShutdownDoesNotReinitialize) {
 // OgaShutdown(), and can still unregister them through GenAI afterwards without re-creating GenAI's globals.
 TEST(ReInitTests, UnregisterAfterShutdownWhileHostHoldsEnv) {
   auto host_env = OrtEnv::Create();
+  if (!g_ep_registrar.AnyDiscovered())
+    GTEST_SKIP() << "No plugin EP library was found to register (pass --ep_dir <dir>)";
+
   g_ep_registrar.RegisterAll();
   const auto handles = g_ep_registrar.RegisteredHandles();
   if (handles.empty()) {
     OgaShutdown();
-    GTEST_SKIP() << "No plugin EP library was found to register (pass --ep_dir <dir>)";
+    FAIL() << "Plugin EP libraries were found but none registered";
   }
 
   OgaShutdown();

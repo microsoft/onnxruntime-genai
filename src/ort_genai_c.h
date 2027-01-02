@@ -1911,7 +1911,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaRegisterExecutionProviderLibrary(const cha
  * After OgaShutdown() (or before any other GenAI call) this does not re-initialize GenAI: GenAI keeps nothing from any
  * library then, so it unregisters the library from ONNX Runtime's process-wide environment, which succeeds while a
  * host still holds a reference to that environment and the library is registered on it, and returns an error
- * otherwise. During process-exit teardown it returns an error without calling ONNX Runtime.
+ * otherwise. Once GenAI's own process-exit handler has run it returns an error without calling ONNX Runtime; exit
+ * callbacks a host registered after its first GenAI call run before that handler, so they should not call this.
  *
  * \note Earlier releases declared this function void and reported errors by throwing a C++ exception across the C ABI.
  *       It now returns an OgaResult (as a pointer in the return register, so binaries built against the void

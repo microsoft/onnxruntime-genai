@@ -136,12 +136,18 @@ struct EnsureShutdown {
   }
 };
 
-std::unique_ptr<OrtGlobals>& GetOrtGlobals() {
+// Installs the process-exit handler once. Every path that may create an OrtEnv calls this first, so g_process_exiting
+// is set at exit even when GenAI's globals were never created.
+static void InstallExitHandler() {
   // The final Shutdown clears these registries, so construct them before registering its exit handler.
   ElasticKvMoeCoordinator::InitializeRegistries();
   // Registered once; its destructor runs at process exit (before g_ort_globals is destroyed) and
   // performs the final Shutdown().
   static EnsureShutdown ensure_shutdown;
+}
+
+std::unique_ptr<OrtGlobals>& GetOrtGlobals() {
+  InstallExitHandler();
   // The OrtGlobals constructor does not re-enter GetOrtGlobals() (it bootstraps the CPU interface
   // via the OrtGlobals member accessor), so acquiring this lock here cannot deadlock. The lock is
   // released before the returned reference is dereferenced by callers, so it does not nest with
@@ -223,6 +229,7 @@ OrtEnv* TryGetOrtEnv() {
 }
 
 std::unique_ptr<OrtEnv> CreateTransientOrtEnv() {
+  InstallExitHandler();
   {
     std::scoped_lock lock{g_ort_globals_mutex};
     // Creating or releasing an ORT env during static destruction can abort (see Shutdown()).

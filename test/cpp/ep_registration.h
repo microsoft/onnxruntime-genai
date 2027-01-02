@@ -138,6 +138,8 @@ class EpRegistrar {
   // genai provider names available from the most recent RegisterAll().
   const std::vector<std::string>& Providers() const { return providers_; }
   const std::vector<std::string>& RegisteredHandles() const { return registered_handles_; }
+  // True if discovery found any plugin EP library, whether or not it registered.
+  bool AnyDiscovered() const { return !found_.empty(); }
 
  private:
   struct Found {
