@@ -75,6 +75,7 @@ typedef struct OgaTensor OgaTensor;
 typedef struct OgaImages OgaImages;
 typedef struct OgaDiffuser OgaDiffuser;
 typedef struct OgaGeneratedImage OgaGeneratedImage;
+typedef struct OgaImageGenerationOptions OgaImageGenerationOptions;
 typedef struct OgaNamedTensors OgaNamedTensors;
 typedef struct OgaMultiModalProcessor OgaMultiModalProcessor;
 typedef struct OgaAudios OgaAudios;
@@ -1890,20 +1891,25 @@ typedef uint32_t OgaImageStatus;
 #define OgaImageStatus_Cancelled ((OgaImageStatus)2)
 #define OgaImageStatus_CheckerUnavailable ((OgaImageStatus)3)
 
-/** Zero-initialize and set struct_size to sizeof(OgaImageGenerationOptions). */
-typedef struct OgaImageGenerationOptions {
-  size_t struct_size;
-  const char* prompt;          /**< Required, UTF-8. An empty prompt is allowed. */
-  const char* negative_prompt; /**< Optional, UTF-8. */
-  int32_t width;               /**< Zero uses the model default. */
-  int32_t height;              /**< Zero uses the model default. */
-  int32_t steps;               /**< Zero uses the model default. */
-  float guidance_scale;
-  uint64_t seed;
-  bool has_guidance_scale;
-  bool has_seed;
-  int32_t preview_interval; /**< Zero disables previews; otherwise requires a progress callback. */
-} OgaImageGenerationOptions;
+/** Creates options with model defaults and a random seed. Copies the required UTF-8 prompt (which may be empty). */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateImageGenerationOptions(
+    const char* prompt, OgaImageGenerationOptions** out);
+OGA_EXPORT void OGA_API_CALL OgaDestroyImageGenerationOptions(OgaImageGenerationOptions* options);
+
+/** Copies the UTF-8 negative prompt. Pass nullptr to clear it. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetNegativePrompt(
+    OgaImageGenerationOptions* options, const char* negative_prompt);
+/** Each zero dimension uses the model default. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetSize(
+    OgaImageGenerationOptions* options, int32_t width, int32_t height);
+/** Zero uses the model default. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetSteps(OgaImageGenerationOptions* options, int32_t steps);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetGuidanceScale(
+    OgaImageGenerationOptions* options, float guidance_scale);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetSeed(OgaImageGenerationOptions* options, uint64_t seed);
+/** Zero disables previews; a positive interval requires a progress callback. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetPreviewInterval(
+    OgaImageGenerationOptions* options, int32_t preview_interval);
 
 /** Synchronous on the calling thread. Return false to cancel. A non-null preview is owned by the
  * callback, which must destroy it with OgaDestroyGeneratedImage when done. */
@@ -1912,20 +1918,11 @@ typedef bool(OGA_API_CALL* OgaImageProgressCallback)(void* context, int32_t comp
 /** Synchronous on the calling thread between stages. Return true to cancel. */
 typedef bool(OGA_API_CALL* OgaImageCancellationCallback)(void* context);
 
-typedef struct OgaRgbImageView {
-  const uint8_t* pixels;
-  size_t byte_count;
-  int32_t width;
-  int32_t height;
-  size_t row_stride;
-  uint64_t seed;
-} OgaRgbImageView;
-
 /** Retains model. Separate diffusers may share the same model. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateDiffuser(const OgaModel* model, OgaDiffuser** out);
 OGA_EXPORT void OGA_API_CALL OgaDestroyDiffuser(OgaDiffuser* diffuser);
 
-/** Generates one owned image. Options, strings and context must remain valid until return.
+/** Generates one owned image. Keep options and context valid until return; do not modify options during the call.
  * Busy and cancellation are returned via status with no image and no OgaResult error. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaDiffuserGenerate(
     OgaDiffuser* diffuser, const OgaImageGenerationOptions* options, OgaImageProgressCallback progress,
@@ -1935,8 +1932,11 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaDiffuserGenerate(
 OGA_EXPORT OgaResult* OGA_API_CALL OgaDiffuserCheck(OgaDiffuser* diffuser, const OgaGeneratedImage* image,
                                                     OgaImageStatus* status, bool* flagged);
 
-/** Returns a packed RGB8 view valid until the image is destroyed, independent of the model's lifetime. */
-OGA_EXPORT OgaResult* OGA_API_CALL OgaGeneratedImageGetView(const OgaGeneratedImage* image, OgaRgbImageView* out);
+/** Returns tightly packed RGB8 pixels valid until the image is destroyed. byte_count may be nullptr. */
+OGA_EXPORT const uint8_t* OGA_API_CALL OgaGeneratedImageGetPixels(const OgaGeneratedImage* image, size_t* byte_count);
+OGA_EXPORT int32_t OGA_API_CALL OgaGeneratedImageGetWidth(const OgaGeneratedImage* image);
+OGA_EXPORT int32_t OGA_API_CALL OgaGeneratedImageGetHeight(const OgaGeneratedImage* image);
+OGA_EXPORT uint64_t OGA_API_CALL OgaGeneratedImageGetSeed(const OgaGeneratedImage* image);
 OGA_EXPORT void OGA_API_CALL OgaDestroyGeneratedImage(OgaGeneratedImage* image);
 
 /**
