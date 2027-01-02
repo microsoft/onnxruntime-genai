@@ -75,7 +75,7 @@ The exporter and reference generator verify the pinned checkpoint, including the
 
 Klein was qualified with ORT revision `86fcb4d67abf59595abe32516c9c89148798cc3e` and the standalone CUDA 12.8 plugin built from the same revision. Generate the 256×256 and 320×256 fixed-latent fixtures with `python benchmark/python/reference_flux2_klein.py "$klein_snapshot" "$fixtures"`. Set `ORT_LIB_PATH` to the matched runtime, set `ORTGENAI_TEST_CUDA_PLUGIN` to the exact standalone plugin, and point `ORTGENAI_TEST_KLEIN_CUDA_PACKAGE` and `ORTGENAI_TEST_KLEIN_REFERENCES` to the generated directories. Use `ORTGENAI_REQUIRE_KLEIN_CUDA=1` for qualification so missing inputs fail instead of skipping. Run `engine_unit_tests --ep_dir "$ep_dir" --gtest_filter=DiffusionImageTests.KleinCudaMatchesPinnedReference` and `python -m pytest -q --noconftest test/python/test_diffusion.py::test_klein_uses_shared_diffuser_api`.
 
-The on-demand **FLUX.2 Klein CUDA qualification** workflow builds the branch, checks the packaged decoder's precision, and runs native parity and Python API tests for both generation and editing without skips. Configure the repository variable `KLEIN_CUDA_QUALIFICATION_ROOT` to a directory on the CUDA runner containing the pinned `checkpoint/`, matched `ort/include/`, `ort/lib/`, and `ep/` (standalone plugin only), the CUDA 12.8 toolkit at `cuda/`, and cuDNN libraries at `cudnn/lib/`. The large checkpoint and matching runtime are staged on the runner; the workflow always exports its own graphs, package and fixtures.
+The **FLUX.2 Klein CUDA qualification** workflow can be dispatched once the workflow file exists on the repository's default branch. Configure `KLEIN_CUDA_QUALIFICATION_ROOT` on the A10 runner with the pinned `checkpoint/`, matched `ort/include/` and `ort/lib/`, a standalone CUDA plugin in `ep/` built for SM 86, the CUDA 12.8 toolkit in `cuda/`, and cuDNN libraries in `cudnn/lib/`. An SM 90a-only plugin cannot run on the A10. The workflow executes the BF16 Euler graph on the plugin with CPU fallback disabled before exporting the full package. Before the workflow is dispatchable, use the local export, reference generation, and test commands in this section with a matched plugin built for your GPU.
 
 ### Editing with a reference image
 
@@ -97,6 +97,8 @@ Pass one contiguous `uint8` NumPy array shaped `(height, width, 3)`. C and C++ c
 If large edits run out of GPU memory, try setting `session.use_env_allocators` to `"1"` under `diffusion.session_options` before loading the model. This lets the component sessions share the ONNX Runtime allocator; the editing package does not change the default.
 
 For fixed-latent qualification, add `--image-editing` to the reference generator command. Set `ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE`, `ORTGENAI_TEST_KLEIN_EDIT_REFERENCES`, and `ORTGENAI_REQUIRE_KLEIN_EDIT_CUDA=1`. Run `DiffusionImageTests.KleinEditCudaMatchesPinnedReference` with the matched plugin and `test_klein_edit_uses_shared_diffuser_api` in the Python diffusion tests.
+
+To check C ABI compatibility locally, set `ORTGENAI_TEST_KLEIN_TEXT_ONLY_CUDA_PACKAGE` to a package built without `--image-editing`, then run `unit_tests --ep_dir "$ep_dir" --gtest_filter=DiffusionApiTests.TextOnlyKleinKeepsTheV1OptionsPrefix`.
 
 ## FLUX.2 [klein] 9B (distilled)
 

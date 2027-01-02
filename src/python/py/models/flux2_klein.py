@@ -182,16 +182,20 @@ def export_manifest(source, revision, *, optional_roles=()):
     files = {}
     roles = ("text_encoder", "denoiser", "vae_decoder")
     roles += tuple(
-        role for role in optional_roles if (source / f"{role}.onnx").exists() or (source / f"{role}.onnx.data").exists()
+        role
+        for role in optional_roles
+        if any(path.exists() or path.is_symlink() for path in (source / f"{role}.onnx", source / f"{role}.onnx.data"))
     )
     for role in roles:
         graph = source / f"{role}.onnx"
-        data = f"{graph.name}.data"
+        data = source / f"{graph.name}.data"
+        if graph.is_symlink() or data.is_symlink():
+            raise ValueError(f"{graph.name} and {data.name} must not be symbolic links.")
         loader = ComponentModelLoader(graph, role)
         tensors = loader.load().meta["builder_config.external_tensors"]
-        if {str(tensor.location) for tensor in tensors} != {data}:
-            raise ValueError(f"{graph.name} must use its own {data} file.")
-        files.update({name: sha256(source / name) for name in (graph.name, data)})
+        if {str(tensor.location) for tensor in tensors} != {data.name}:
+            raise ValueError(f"{graph.name} must use its own {data.name} file.")
+        files.update({path.name: sha256(path) for path in (graph, data)})
     if revision == dev_checkpoint().revision:
         template = dev_prompt_template_filename()
         files[template] = sha256(source / template)

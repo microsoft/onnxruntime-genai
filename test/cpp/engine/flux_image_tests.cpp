@@ -11,6 +11,8 @@
 #include "diffusion/diffusion_model.h"
 #include "generator/generators.h"
 #include "models/env_utils.h"
+#include "models/session_options.h"
+#include "models/utils.h"
 
 namespace {
 
@@ -149,6 +151,35 @@ void MatchFluxReference(Variant variant) {
 }
 
 TEST(DiffusionImageTests, KleinCudaMatchesPinnedReference) { MatchFluxReference(Variant::Klein); }
+
+TEST(DiffusionImageTests, KleinCudaPluginExecutesEuler) {
+  const auto path = Generators::GetEnv("ORTGENAI_TEST_KLEIN_CUDA_SMOKE_MODEL");
+  if (path.empty())
+    GTEST_SKIP() << "Set ORTGENAI_TEST_KLEIN_CUDA_SMOKE_MODEL to a Klein Euler graph.";
+  auto devices = Generators::FindRegisteredEpDevices("CUDAExecutionProvider");
+  ASSERT_FALSE(devices.empty());
+  auto& env = Generators::GetOrtEnv();
+  auto options = OrtSessionOptions::Create();
+  options->AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+  options->SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  options->AppendExecutionProvider_V2(env, {devices.front()}, {});
+  auto session = OrtSession::Create(env, fs::path{path}.c_str(), options.get());
+  auto& cpu = Ort::Allocator::GetWithDefaultOptions();
+  const std::array<int64_t, 3> latent{1, 1, 128};
+  const std::array<int64_t, 1> scalar{1};
+  auto sample = OrtValue::CreateTensor<Ort::BFloat16_t>(cpu, latent);
+  auto sigma = OrtValue::CreateTensor<Ort::BFloat16_t>(cpu, scalar);
+  const auto bf16 = [](float x) { return Ort::BFloat16_t{Generators::Float32ToBFloat16RoundNearestEven(x)}; };
+  std::fill_n(sample->GetTensorMutableData<Ort::BFloat16_t>(), 128, bf16(2.0f));
+  *sigma->GetTensorMutableData<Ort::BFloat16_t>() = bf16(-0.5f);
+  const char* inputs[]{"sample", "prediction", "sigma_delta"};
+  const OrtValue* values[]{sample.get(), sample.get(), sigma.get()};
+  const char* outputs[]{"next_sample"};
+  auto result = session->Run(nullptr, inputs, values, std::size(inputs), outputs, std::size(outputs));
+  const auto* next = result.front()->GetTensorData<Ort::BFloat16_t>();
+  for (size_t i = 0; i < 128; ++i)
+    EXPECT_EQ(Generators::ToFloat32(next[i]), 1.0f);
+}
 
 TEST(DiffusionImageTests, KleinEditCudaMatchesPinnedReference) {
   const auto package = Generators::GetEnv("ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE");

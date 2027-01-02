@@ -48,18 +48,41 @@ jobs:
           python build.py --update --skip_examples --config Release --build_dir build/klein-cuda \
             --cmake_generator Ninja --use_cuda --cuda_home "$QUALIFICATION_ROOT/cuda" \
             --ort_home "$QUALIFICATION_ROOT/ort" --cmake_extra_defines CMAKE_CUDA_ARCHITECTURES=86
-          cmake --build build/klein-cuda/Release --target engine_unit_tests python --parallel 8
+          cmake --build build/klein-cuda/Release --target engine_unit_tests unit_tests python --parallel 8
 
-      - name: Rebuild the package and reference fixtures
+      - name: Check CUDA plugin execution before exporting
         run: |
           set -euo pipefail
           python -m pip install --index-url https://download.pytorch.org/whl/cu128 "torch==2.11.0+cu128"
           python -m pip install -r benchmark/python/requirements-flux2-klein.txt pytest
+          output="$PWD/build/klein-cuda"
+          export ORT_LIB_PATH="$QUALIFICATION_ROOT/ort/lib/libonnxruntime.so"
+          export LD_LIBRARY_PATH="$QUALIFICATION_ROOT/cuda/lib64:$QUALIFICATION_ROOT/cudnn/lib:$QUALIFICATION_ROOT/ort/lib:${LD_LIBRARY_PATH:-}"
+          export PYTHONPATH="$PWD/src/python/py"
+          export ORTGENAI_TEST_KLEIN_CUDA_SMOKE_MODEL="$output/smoke_euler.onnx"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from models.flux2_klein import KleinEulerModel
+
+          model = KleinEulerModel()
+          model.save_onnx_model(model.model, Path(os.environ["ORTGENAI_TEST_KLEIN_CUDA_SMOKE_MODEL"]),
+                                inline_small_initializers=True)
+          PY
+          "$output/Release/engine_unit_tests" --ep_dir "$QUALIFICATION_ROOT/ep" \
+            --gtest_filter=DiffusionImageTests.KleinCudaPluginExecutesEuler --gtest_output="xml:$output/smoke.xml"
+          python -c 'import sys, xml.etree.ElementTree as ET; cases = ET.parse(sys.argv[1]).findall(".//testcase"); assert len(cases) == 1 and cases[0].get("name") == "KleinCudaPluginExecutesEuler" and cases[0].get("result") == "completed"' "$output/smoke.xml"
+
+      - name: Rebuild the package and reference fixtures
+        run: |
+          set -euo pipefail
           export PYTHONPATH="$PWD/src/python/py"
           checkpoint="$QUALIFICATION_ROOT/checkpoint"
           output="$PWD/build/klein-cuda"
           python benchmark/python/export_flux2_klein.py "$checkpoint" "$output/components" --image-editing
           python -m models.flux2_klein --input "$output/components" --checkpoint "$checkpoint" --output "$output/package"
+          cp -al "$output/package" "$output/text-only-package"
+          rm -- "$output/text-only-package/vae_encoder.onnx" "$output/text-only-package/vae_encoder.onnx.data"
           python benchmark/python/reference_flux2_klein.py "$checkpoint" "$output/references"
           python benchmark/python/reference_flux2_klein.py "$checkpoint" "$output/references" --image-editing
 
@@ -72,12 +95,16 @@ jobs:
           export PYTHONPATH="$output/Release/wheel:$PWD/src/python/py"
           export ORTGENAI_TEST_CUDA_PLUGIN="$QUALIFICATION_ROOT/ep/libonnxruntime_providers_cuda.so"
           export ORTGENAI_TEST_KLEIN_CUDA_PACKAGE="$output/package"
+          export ORTGENAI_TEST_KLEIN_TEXT_ONLY_CUDA_PACKAGE="$output/text-only-package"
           export ORTGENAI_TEST_KLEIN_REFERENCES="$output/references"
           export ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE="$output/package"
           export ORTGENAI_TEST_KLEIN_EDIT_REFERENCES="$output/references"
           "$output/Release/engine_unit_tests" --ep_dir "$QUALIFICATION_ROOT/ep" \
             --gtest_filter='DiffusionImageTests.Klein*CudaMatchesPinnedReference' --gtest_output="xml:$output/parity.xml"
           python -c 'import xml.etree.ElementTree as ET; cases = ET.parse("build/klein-cuda/parity.xml").findall(".//testcase"); assert len(cases) == 2 and all(case.get("result") == "completed" for case in cases)'
+          "$output/Release/unit_tests" --ep_dir "$QUALIFICATION_ROOT/ep" \
+            --gtest_filter=DiffusionApiTests.TextOnlyKleinKeepsTheV1OptionsPrefix --gtest_output="xml:$output/abi.xml"
+          python -c 'import sys, xml.etree.ElementTree as ET; cases = ET.parse(sys.argv[1]).findall(".//testcase"); assert len(cases) == 1 and cases[0].get("name") == "TextOnlyKleinKeepsTheV1OptionsPrefix" and cases[0].get("result") == "completed"' "$output/abi.xml"
           python -m pytest -q --noconftest benchmark/python/test_export_flux2_klein.py \
             test/python/test_diffusion.py::test_klein_uses_shared_diffuser_api \
             test/python/test_diffusion.py::test_klein_edit_uses_shared_diffuser_api

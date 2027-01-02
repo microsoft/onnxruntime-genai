@@ -84,9 +84,13 @@ TEST(DiffusionApiTests, RequiresAValidModelHandle) {
 }
 
 TEST(DiffusionApiTests, TextOnlyKleinKeepsTheV1OptionsPrefix) {
-  const auto* package = std::getenv("ORTGENAI_TEST_KLEIN_CUDA_PACKAGE");
-  if (!package)
-    GTEST_SKIP() << "Set ORTGENAI_TEST_KLEIN_CUDA_PACKAGE to a text-only Klein package.";
+  const auto* package = std::getenv("ORTGENAI_TEST_KLEIN_TEXT_ONLY_CUDA_PACKAGE");
+  if (!package || !*package) {
+    const auto* required = std::getenv("ORTGENAI_REQUIRE_KLEIN_CUDA");
+    ASSERT_FALSE(required && std::string_view{required} == "1")
+        << "Set ORTGENAI_TEST_KLEIN_TEXT_ONLY_CUDA_PACKAGE to a text-only Klein package.";
+    GTEST_SKIP() << "Set ORTGENAI_TEST_KLEIN_TEXT_ONLY_CUDA_PACKAGE to a text-only Klein package.";
+  }
   auto model = OgaModel::Create(*OgaConfig::Create(package));
   auto diffuser = OgaDiffuser::Create(*model);
   auto options = Request(0);
