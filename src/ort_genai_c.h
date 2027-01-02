@@ -187,7 +187,9 @@ typedef uint32_t OgaErrorCode;
  *       (the next call enters it again). A host that has to replace the add-on file has to restart the process.
  *
  * \note If a host registered execution provider libraries directly on its own OrtEnv reference, it should unregister
- *       them (on that reference) and release the reference after OgaShutdown(), once all GenAI usage is finished.
+ *       them (on that reference, or with OgaUnregisterExecutionProviderLibrary) and release the reference after
+ *       OgaShutdown(), once all GenAI usage is finished. Libraries registered with
+ *       OgaRegisterExecutionProviderLibrary while no host holds such a reference are unregistered by OgaShutdown().
  */
 OGA_EXPORT void OGA_API_CALL OgaShutdown();
 
@@ -1886,20 +1888,36 @@ OGA_EXPORT void OGA_API_CALL OgaDestroyRequest(OgaRequest* request);
  * \brief Registers an execution provider library with ONNXRuntime API.
  * \param registration_name name for registration.
  * \param path provider path.
+ * \return OgaResult containing the error message if the registration failed.
  *
+ * \note Earlier releases declared this function void and reported errors by throwing a C++ exception across the C ABI.
+ *       It now returns an OgaResult (as a pointer in the return register, so binaries built against the void
+ *       declaration still run) and never throws. Callers that relied on the exception must check the result.
  */
-OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_name, const char* library_path);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_name,
+                                                                       const char* library_path);
 
 /**
  * \brief Unregisters an execution provider library with ONNXRuntime API.
  * \param registration_name name for registration.
+ * \return OgaResult containing the error message if the library could not be unregistered, for example because no
+ *         library is registered under that name.
  *
  * GenAI first releases what it keeps from the library. For the Vitis AI EP in RyzenAI mode (provider option
  * enable_rmm=1) that is the RMM allocator and its session. While a model with a session in RyzenAI mode (its primary
  * session or a pipeline stage, from when its setup starts using the NPU), or a tensor in its memory, is alive, this
- * throws instead and the library stays registered: destroy them, then unregister it again.
+ * returns an error instead and the library stays registered: destroy them, then unregister it again.
+ *
+ * After OgaShutdown() (or before any other GenAI call) this does not re-initialize GenAI: GenAI keeps nothing from any
+ * library then, so it unregisters the library from ONNX Runtime's process-wide environment, which succeeds while a
+ * host still holds a reference to that environment and the library is registered on it, and returns an error
+ * otherwise. During process-exit teardown it returns an error without calling ONNX Runtime.
+ *
+ * \note Earlier releases declared this function void and reported errors by throwing a C++ exception across the C ABI.
+ *       It now returns an OgaResult (as a pointer in the return register, so binaries built against the void
+ *       declaration still run) and never throws. Callers that relied on the exception must check the result.
  */
-OGA_EXPORT void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name);
 
 /**
  * \brief Creates a StreamingProcessor for mel spectrogram extraction from raw audio.

@@ -217,6 +217,21 @@ OrtEnv& GetOrtEnv() {
   return *GetOrtGlobals()->env_;
 }
 
+OrtEnv* TryGetOrtEnv() {
+  std::scoped_lock lock{g_ort_globals_mutex};
+  return g_ort_globals ? g_ort_globals->env_.get() : nullptr;
+}
+
+std::unique_ptr<OrtEnv> CreateTransientOrtEnv() {
+  {
+    std::scoped_lock lock{g_ort_globals_mutex};
+    // Creating or releasing an ORT env during static destruction can abort (see Shutdown()).
+    if (g_process_exiting)
+      throw std::runtime_error("GenAI is shutting down at process exit.");
+  }
+  return OrtEnv::Create(GetDefaultOrtLoggingLevel());
+}
+
 // Fallback to copy between two separate device buffers by going through CPU memory (slow unless we're the CPU device)
 void CopyThroughCpu(DeviceBuffer& dest, size_t begin_dest, DeviceBuffer& source, size_t begin_source, size_t size_in_bytes) {
   source.CopyDeviceToCpu();

@@ -410,8 +410,17 @@ void UnregisterExecutionProviderLibrary(const char* registration_name) {
       {"VitisAIExecutionProvider", VitisAIExecutionProvider::UnregisterExecutionProviderLibrary},
   };
 
-  auto& env = GetOrtEnv();
-  const auto unregister = [&] { Ort::UnregisterExecutionProviderLibrary(&env, registration_name); };
+  // Before first use or after OgaShutdown GenAI keeps nothing from any EP library, so skip the provider hooks (they
+  // would re-create GenAI's globals) and unregister from ONNX Runtime's process-wide environment, which a host may
+  // still hold.
+  auto* env = TryGetOrtEnv();
+  if (!env) {
+    auto transient_env = CreateTransientOrtEnv();
+    Ort::UnregisterExecutionProviderLibrary(transient_env.get(), registration_name);
+    return;
+  }
+
+  const auto unregister = [&] { Ort::UnregisterExecutionProviderLibrary(env, registration_name); };
   const auto hook = registration_name ? unregister_hooks.find(registration_name) : unregister_hooks.end();
   if (hook != unregister_hooks.end())
     hook->second(unregister);

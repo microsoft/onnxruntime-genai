@@ -2475,15 +2475,11 @@ void OGA_API_CALL OgaDestroyTurnOptions(OgaTurnOptions* p) {
   delete static_cast<Generators::TurnOptions*>(p);
 }
 
-#if defined(_MSC_VER)
-#pragma warning(push)
-// C4297: this extern "C" entry point is assumed non-throwing under /EHc, but it intentionally
-// throws to report a registration failure to the caller -- exactly as the ORT registration call it
-// wraps already does (that throw is simply not visible to the compiler because it is in another
-// translation unit). The exception propagates and is caught by callers normally.
-#pragma warning(disable : 4297)
-#endif
-void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_name, const char* library_path) {
+OgaResult* OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_name, const char* library_path) {
+  OGA_TRY
+  if (!registration_name || !library_path)
+    throw std::invalid_argument("registration_name and library_path must not be null.");
+
   // Pre-flight the provider library before registering it. A failed ORT registration (e.g. a
   // hardware EP whose native runtime cannot initialize because the GPU was removed or disabled) can
   // leave ONNX Runtime with a half-registered library that crashes at environment teardown. By
@@ -2496,15 +2492,20 @@ void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_n
                              "removed or disabled).");
 
   Ort::RegisterExecutionProviderLibrary(&(Generators::GetOrtEnv()), registration_name, fs::path(library_path).c_str());
+  return nullptr;
+  OGA_CATCH
 }
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
 
-void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name) {
+OgaResult* OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name) {
+  OGA_TRY
+  if (!registration_name)
+    throw std::invalid_argument("registration_name must not be null.");
+
   // ONNX Runtime requires every session on a library to be gone before it is unregistered, so the provider that keeps
-  // sessions on it first releases them (or throws, leaving the library registered, while they are still in use).
+  // sessions on it first releases them (or fails, leaving the library registered, while they are still in use).
   Generators::UnregisterExecutionProviderLibrary(registration_name);
+  return nullptr;
+  OGA_CATCH
 }
 
 OgaResult* OGA_API_CALL OgaCreateStreamingProcessor(OgaModel* model, OgaStreamingProcessor** out) {
