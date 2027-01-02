@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <random>
 #include "span.h"
 #include "ort_genai_c.h"
 #include "generator/generators.h"
@@ -33,6 +34,7 @@
 #include "telemetry/model_telemetry.h"
 #include "telemetry/telemetry.h"
 #include "dll_load_error.h"
+#include "diffusion/diffusion_model.h"
 
 namespace Generators {
 
@@ -100,6 +102,8 @@ struct OgaGenerator : Generators::Generator, OgaAbstract {};
 struct OgaGeneratorParams : Generators::GeneratorParams, OgaAbstract {};
 struct OgaMtpGenerator : Generators::MtpGenerator, OgaAbstract {};
 struct OgaImages : Generators::Images, OgaAbstract {};
+struct OgaDiffuser : Generators::Diffusion::Diffuser, OgaAbstract {};
+struct OgaGeneratedImage : Generators::Diffusion::ImageResult, OgaAbstract {};
 struct OgaModel : Generators::Model, OgaAbstract {};
 struct OgaMultiModalProcessor : Generators::MultiModalProcessor, OgaAbstract {};
 struct OgaNamedTensors : Generators::NamedTensors, OgaAbstract {};
@@ -125,6 +129,19 @@ struct OgaRequestOptions : Generators::RequestOptions, OgaAbstract {};
 struct OgaTurnOptions : Generators::TurnOptions, OgaAbstract {};
 struct OgaTurnUsage : Generators::TurnUsage, OgaAbstract {};
 struct OgaStreamingProcessor : Generators::StreamingProcessor, OgaAbstract {};
+
+struct ImageGenerationOptions {
+  std::string prompt;
+  std::string negative_prompt;
+  int32_t width{};
+  int32_t height{};
+  int32_t steps{};
+  std::optional<float> guidance_scale;
+  std::optional<uint64_t> seed;
+  int32_t preview_interval{};
+};
+
+struct OgaImageGenerationOptions : ImageGenerationOptions, OgaAbstract {};
 
 // Helper function to return a shared pointer as a raw pointer. It won't compile if the types are wrong.
 // Exposed types that are internally owned by shared_ptrs inherit from ExternalRefCounted. Then we
@@ -633,6 +650,8 @@ OgaResult* OGA_API_CALL OgaModelGetDeviceType(const OgaModel* model, const char*
 
 OgaResult* OGA_API_CALL OgaCreateGeneratorParams(const OgaModel* model, OgaGeneratorParams** out) {
   OGA_TRY
+  if (model->config_->diffusion)
+    throw std::invalid_argument("Diffusion models do not support token generation. Create a diffuser instead.");
   auto params = std::make_shared<Generators::GeneratorParams>(*model);
   *out = ReturnShared<OgaGeneratorParams>(params);
   return nullptr;
@@ -2468,6 +2487,155 @@ void OGA_API_CALL OgaDestroyEngineEventBuffer(OgaEngineEventBuffer* p) {
   delete static_cast<Generators::EngineEventBuffer*>(p);
 }
 void OGA_API_CALL OgaDestroyRequest(OgaRequest* p) { p->ExternalRelease(); }
+
+OgaResult* OGA_API_CALL OgaCreateDiffuser(const OgaModel* model, OgaDiffuser** out) {
+  OGA_TRY
+  if (!out)
+    throw std::invalid_argument("A diffuser output pointer is required.");
+  *out = nullptr;
+  if (!model)
+    throw std::invalid_argument("A model is required.");
+  *out = ReturnUnique<OgaDiffuser>(std::make_unique<Generators::Diffusion::Diffuser>(*model));
+  return nullptr;
+  OGA_CATCH
+}
+
+void OGA_API_CALL OgaDestroyDiffuser(OgaDiffuser* diffuser) {
+  delete static_cast<Generators::Diffusion::Diffuser*>(diffuser);
+}
+
+OgaResult* OGA_API_CALL OgaCreateImageGenerationOptions(const char* prompt, OgaImageGenerationOptions** out) {
+  OGA_TRY
+  if (!out)
+    throw std::invalid_argument("An image generation options output pointer is required.");
+  *out = nullptr;
+  if (!prompt)
+    throw std::invalid_argument("An image prompt is required.");
+  auto options = std::make_unique<ImageGenerationOptions>();
+  options->prompt = prompt;
+  *out = ReturnUnique<OgaImageGenerationOptions>(std::move(options));
+  return nullptr;
+  OGA_CATCH
+}
+
+void OGA_API_CALL OgaDestroyImageGenerationOptions(OgaImageGenerationOptions* options) {
+  delete static_cast<ImageGenerationOptions*>(options);
+}
+
+OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetNegativePrompt(
+    OgaImageGenerationOptions* options, const char* negative_prompt) {
+  OGA_TRY
+  if (!options)
+    throw std::invalid_argument("Image generation options are required.");
+  options->negative_prompt = negative_prompt ? negative_prompt : "";
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetSize(
+    OgaImageGenerationOptions* options, int32_t width, int32_t height) {
+  OGA_TRY
+  if (!options)
+    throw std::invalid_argument("Image generation options are required.");
+  options->width = width;
+  options->height = height;
+  return nullptr;
+  OGA_CATCH
+}
+
+#define OGA_IMAGE_OPTION_SETTER(function, type, field)                               \
+  OgaResult* OGA_API_CALL function(OgaImageGenerationOptions* options, type value) { \
+    OGA_TRY                                                                          \
+    if (!options)                                                                    \
+      throw std::invalid_argument("Image generation options are required.");         \
+    options->field = value;                                                          \
+    return nullptr;                                                                  \
+    OGA_CATCH                                                                        \
+  }
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetSteps, int32_t, steps)
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetGuidanceScale, float, guidance_scale)
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetSeed, uint64_t, seed)
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetPreviewInterval, int32_t, preview_interval)
+#undef OGA_IMAGE_OPTION_SETTER
+
+OgaResult* OGA_API_CALL OgaDiffuserGenerate(
+    OgaDiffuser* diffuser, const OgaImageGenerationOptions* options, OgaImageProgressCallback progress,
+    OgaImageCancellationCallback is_cancelled, void* context, OgaImageStatus* status, OgaGeneratedImage** out) {
+  OGA_TRY
+  namespace diffusion = Generators::Diffusion;
+  if (!out || !status)
+    throw std::invalid_argument("Image and status output pointers are required.");
+  *out = nullptr;
+  *status = OgaImageStatus_Ok;
+  if (!diffuser || !options)
+    throw std::invalid_argument("A diffuser and image generation options are required.");
+  if (options->preview_interval < 0 || (options->preview_interval != 0 && !progress))
+    throw std::invalid_argument("A positive preview interval requires a progress callback.");
+  uint64_t seed = options->seed.value_or(0);
+  if (!options->seed) {
+    std::random_device entropy;
+    seed = (uint64_t{entropy()} << 32) | entropy();
+  }
+  diffusion::ImageRequest request{
+      options->prompt, options->negative_prompt, options->width, options->height, options->steps,
+      options->guidance_scale, seed};
+  diffusion::ImageCallbacks callbacks;
+  callbacks.preview_interval = options->preview_interval;
+  if (is_cancelled)
+    callbacks.is_cancelled = [&] { return is_cancelled(context); };
+  if (progress)
+    callbacks.progress = [&](int completed, int total, diffusion::ImageResult* preview) {
+      auto* owned = preview ? ReturnUnique<OgaGeneratedImage>(std::make_unique<diffusion::ImageResult>(
+                                  std::move(*preview)))
+                            : nullptr;
+      return progress(context, completed, total, owned);
+    };
+  try {
+    auto image = diffuser->Generate(request, callbacks);
+    *out = ReturnUnique<OgaGeneratedImage>(std::make_unique<diffusion::ImageResult>(std::move(image)));
+  } catch (const diffusion::Cancelled&) {
+    *status = OgaImageStatus_Cancelled;
+  } catch (const diffusion::Busy&) {
+    *status = OgaImageStatus_Busy;
+  }
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaDiffuserCheck(OgaDiffuser* diffuser, const OgaGeneratedImage* image,
+                                         OgaImageStatus* status, bool* flagged) {
+  OGA_TRY
+  if (!diffuser || !image || !status || !flagged)
+    throw std::invalid_argument("A diffuser, image, status and flag output are required.");
+  *status = OgaImageStatus_Ok;
+  *flagged = false;
+  try {
+    const auto checked = diffuser->Check(*image);
+    if (!checked)
+      *status = OgaImageStatus_CheckerUnavailable;
+    else
+      *flagged = *checked;
+  } catch (const Generators::Diffusion::Busy&) {
+    *status = OgaImageStatus_Busy;
+  }
+  return nullptr;
+  OGA_CATCH
+}
+
+const uint8_t* OGA_API_CALL OgaGeneratedImageGetPixels(const OgaGeneratedImage* image, size_t* byte_count) {
+  if (byte_count)
+    *byte_count = image ? image->rgb.size() : 0;
+  return image ? image->rgb.data() : nullptr;
+}
+
+int32_t OGA_API_CALL OgaGeneratedImageGetWidth(const OgaGeneratedImage* image) { return image ? image->width : 0; }
+int32_t OGA_API_CALL OgaGeneratedImageGetHeight(const OgaGeneratedImage* image) { return image ? image->height : 0; }
+uint64_t OGA_API_CALL OgaGeneratedImageGetSeed(const OgaGeneratedImage* image) { return image ? image->seed : 0; }
+
+void OGA_API_CALL OgaDestroyGeneratedImage(OgaGeneratedImage* image) {
+  delete static_cast<Generators::Diffusion::ImageResult*>(image);
+}
+
 void OGA_API_CALL OgaDestroyRequestOptions(OgaRequestOptions* p) {
   delete static_cast<Generators::RequestOptions*>(p);
 }

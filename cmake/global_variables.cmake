@@ -72,6 +72,8 @@ file(GLOB generator_srcs CONFIGURE_DEPENDS
   "${GENERATOR_ROOT}/*.cpp"
   "${GENERATORS_ROOT}/decoding/*.h"
   "${GENERATORS_ROOT}/decoding/*.cpp"
+  "${GENERATORS_ROOT}/diffusion/*.h"
+  "${GENERATORS_ROOT}/diffusion/*.cpp"
   "${GENERATORS_ROOT}/ep/cpu/*.h"
   "${GENERATORS_ROOT}/ep/cpu/*.cpp"
   "${GENERATORS_ROOT}/ep/qnn/*.h"

@@ -505,6 +505,8 @@ BackendCapabilities ResolveBackendCapabilities(
 
 EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model) {
   if (!model) throw std::invalid_argument("Engine backend construction requires a model.");
+  if (model->config_->diffusion)
+    throw std::invalid_argument("Diffusion models do not support the text generation engine. Use a diffuser.");
   auto& batching = model->config_->engine.dynamic_batching;
   if (batching && batching->device_memory_budget_bytes &&
       !std::dynamic_pointer_cast<Qwen4GraphModel>(model) &&

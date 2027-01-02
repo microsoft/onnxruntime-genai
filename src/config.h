@@ -167,6 +167,20 @@ struct Config {
 
   using RunOptions = std::vector<NamedString>;  // Entries go into OrtRunOptions::AddConfigEntry
 
+  struct Diffusion {
+    bool version_supported{};
+    std::string architecture;
+    SessionOptions session_options;
+  };
+  std::optional<Diffusion> diffusion;
+
+  SessionOptions& PrimarySessionOptions() {
+    return diffusion ? diffusion->session_options : model.decoder.session_options;
+  }
+  const SessionOptions& PrimarySessionOptions() const {
+    return diffusion ? diffusion->session_options : model.decoder.session_options;
+  }
+
   enum class TimestampLevel {
     Off,      // Do not collect or return timestamp metadata.
     Word,     // Return completed word records.

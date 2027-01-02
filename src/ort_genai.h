@@ -356,6 +356,77 @@ struct OgaModel : OgaAbstract {
   static void operator delete(void* p) { OgaDestroyModel(reinterpret_cast<OgaModel*>(p)); }
 };
 
+struct OgaImageStatusError : std::runtime_error {
+  const OgaImageStatus status;
+
+  explicit OgaImageStatusError(OgaImageStatus value)
+      : std::runtime_error(value == OgaImageStatus_Busy        ? "Diffuser is busy."
+                           : value == OgaImageStatus_Cancelled ? "Image generation cancelled."
+                                                               : "This model has no image checker."),
+        status{value} {}
+};
+
+struct OgaImageGenerationOptions : OgaAbstract {
+  static std::unique_ptr<OgaImageGenerationOptions> Create(const char* prompt) {
+    OgaImageGenerationOptions* options{};
+    OgaCheckResult(OgaCreateImageGenerationOptions(prompt, &options));
+    return std::unique_ptr<OgaImageGenerationOptions>{options};
+  }
+
+  void SetNegativePrompt(const char* value) { OgaCheckResult(OgaImageGenerationOptionsSetNegativePrompt(this, value)); }
+  void SetSize(int32_t width, int32_t height) {
+    OgaCheckResult(OgaImageGenerationOptionsSetSize(this, width, height));
+  }
+  void SetSteps(int32_t value) { OgaCheckResult(OgaImageGenerationOptionsSetSteps(this, value)); }
+  void SetGuidanceScale(float value) { OgaCheckResult(OgaImageGenerationOptionsSetGuidanceScale(this, value)); }
+  void SetSeed(uint64_t value) { OgaCheckResult(OgaImageGenerationOptionsSetSeed(this, value)); }
+  void SetPreviewInterval(int32_t value) { OgaCheckResult(OgaImageGenerationOptionsSetPreviewInterval(this, value)); }
+
+  static void operator delete(void* p) {
+    OgaDestroyImageGenerationOptions(static_cast<OgaImageGenerationOptions*>(p));
+  }
+};
+
+struct OgaGeneratedImage : OgaAbstract {
+  const uint8_t* GetPixels(size_t* byte_count = nullptr) const { return OgaGeneratedImageGetPixels(this, byte_count); }
+  int32_t GetWidth() const { return OgaGeneratedImageGetWidth(this); }
+  int32_t GetHeight() const { return OgaGeneratedImageGetHeight(this); }
+  uint64_t GetSeed() const { return OgaGeneratedImageGetSeed(this); }
+
+  static void operator delete(void* p) { OgaDestroyGeneratedImage(static_cast<OgaGeneratedImage*>(p)); }
+};
+
+struct OgaDiffuser : OgaAbstract {
+  static std::unique_ptr<OgaDiffuser> Create(const OgaModel& model) {
+    OgaDiffuser* diffuser{};
+    OgaCheckResult(OgaCreateDiffuser(&model, &diffuser));
+    return std::unique_ptr<OgaDiffuser>{diffuser};
+  }
+
+  std::unique_ptr<OgaGeneratedImage> Generate(const OgaImageGenerationOptions& options,
+                                              OgaImageProgressCallback progress = nullptr,
+                                              OgaImageCancellationCallback is_cancelled = nullptr,
+                                              void* context = nullptr) {
+    OgaImageStatus status{};
+    OgaGeneratedImage* image{};
+    OgaCheckResult(OgaDiffuserGenerate(this, &options, progress, is_cancelled, context, &status, &image));
+    if (status != OgaImageStatus_Ok)
+      throw OgaImageStatusError{status};
+    return std::unique_ptr<OgaGeneratedImage>{image};
+  }
+
+  bool Check(const OgaGeneratedImage& image) {
+    OgaImageStatus status{};
+    bool flagged{};
+    OgaCheckResult(OgaDiffuserCheck(this, &image, &status, &flagged));
+    if (status != OgaImageStatus_Ok)
+      throw OgaImageStatusError{status};
+    return flagged;
+  }
+
+  static void operator delete(void* p) { OgaDestroyDiffuser(static_cast<OgaDiffuser*>(p)); }
+};
+
 struct OgaSequences : OgaAbstract {
   static std::unique_ptr<OgaSequences> Create() {
     OgaSequences* p;

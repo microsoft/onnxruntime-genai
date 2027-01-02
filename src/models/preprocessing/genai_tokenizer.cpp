@@ -68,11 +68,9 @@ Tokenizer::Tokenizer(const Config& config) : bos_token_id_{config.model.bos_toke
                                              eot_token_id_{config.model.eot_token_id},
                                              bor_token_id_{config.model.bor_token_id},
                                              eor_token_id_{config.model.eor_token_id} {
-  // Default tokenizer options
-  const char* keys[] = {"add_special_tokens", "skip_special_tokens"};
-  const char* values[] = {"false", "true"};
-
   if (config.memory_assets_only_) {
+    const char* keys[] = {"add_special_tokens", "skip_special_tokens"};
+    const char* values[] = {"false", "true"};
     memory_data_ = config.tokenizer_memory_data_;
     if (!memory_data_) {
       throw std::runtime_error("Memory asset bundle is missing tokenizer data.");
@@ -83,16 +81,25 @@ Tokenizer::Tokenizer(const Config& config) : bos_token_id_{config.model.bos_toke
     CheckResult(OrtxUpdateTokenizerOptions(tokenizer_, keys, values, 2));
   } else {
     // Resolve tokenizer_dir (may be empty, relative, absolute, or a "sha256:" shared-asset reference).
-    const fs::path tokenizer_dir = config.ResolvePath(config.model.tokenizer_dir);
-    CheckResult(OrtxCreateTokenizerWithOptions(tokenizer_.Address(), tokenizer_dir.string().c_str(), keys, values, 2));
+    LoadFromDirectory(config.ResolvePath(config.model.tokenizer_dir), /*add_special_tokens=*/false);
   }
 
-  // Resolve any unset bot/eot/bor/eor IDs via model-type fallback strings.
   // Resolve any unset bot/eot/bor/eor IDs via model-type fallback.
   if (!bot_token_id_) bot_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::BotTokenIdName), *this);
   if (!eot_token_id_) eot_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::EotTokenIdName), *this);
   if (!bor_token_id_) bor_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::BorTokenIdName), *this);
   if (!eor_token_id_) eor_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::EorTokenIdName), *this);
+}
+
+Tokenizer::Tokenizer(const fs::path& directory, bool add_special_tokens, bool clip_text_normalization) {
+  LoadFromDirectory(directory, add_special_tokens, clip_text_normalization);
+}
+
+void Tokenizer::LoadFromDirectory(const fs::path& directory, bool add_special_tokens, bool clip_text_normalization) {
+  const char* keys[] = {"add_special_tokens", "skip_special_tokens", "clip_text_normalization"};
+  const char* values[] = {add_special_tokens ? "true" : "false", "true", "true"};
+  CheckResult(OrtxCreateTokenizerWithOptions(tokenizer_.Address(), directory.string().c_str(), keys, values,
+                                             clip_text_normalization ? 3 : 2));
 }
 
 int32_t Tokenizer::GetBotTokenId() const {
