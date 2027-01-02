@@ -92,7 +92,11 @@ class Sd15UpdateModel(Model):
 
 
 def load_sd15_component(source, role, inputs, output):
-    builder = OnnxSourceModel.from_pretrained(source / role / "model.onnx", extra_options={"filename": f"{role}.onnx"})
+    return load_diffusion_component(source / role / "model.onnx", role, inputs, output)
+
+
+def load_diffusion_component(path, role, inputs, output):
+    builder = OnnxSourceModel.from_pretrained(path, extra_options={"filename": f"{role}.onnx"})
     if {value.name for value in builder.graph.inputs} != set(inputs):
         raise ValueError(f"{role} must have inputs {', '.join(inputs)}.")
     outputs = {value.name: value for value in builder.graph.outputs}

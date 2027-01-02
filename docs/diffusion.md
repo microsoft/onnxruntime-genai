@@ -55,3 +55,24 @@ Build the GenAI CUDA add-on with `python build.py --config Release --use_cuda --
 Qualification uses `benchmark/python/reference_sd15_images.py` to prepare fixed-latent RGB fixtures. Pass `--component-fixtures` to also write FP32 tensors for CLIP, the first UNet evaluation, every PNDM update, and the final VAE decode. Use `benchmark/python/qualify_diffusion_component.py` to check tensor parity and placement. Set `ORTGENAI_TEST_SD15_CUDA_PACKAGE` (FP32), `ORTGENAI_TEST_SD15_FP16_PACKAGE`, and `ORTGENAI_TEST_SD15_REFERENCES`, and pass the absolute `--ep_dir` containing the standalone plugin to the native test runners. Python GPU tests additionally read `ORTGENAI_TEST_CUDA_PLUGIN` (the exact library path).
 
 Use `benchmark/python/benchmark_sd15.py "$package" "$plugin" --ort-source "$ort_source" --cuda-home "$cuda_home"` to measure first-image and warm latency with recorded artifact hashes. Set `ORT_LIB_PATH` explicitly, and pass `--cudnn-home "$cudnn_home"` if cuDNN is installed separately. Use separate runs for `--profile-prefix`, `--sample-vram`, or optional checker and preview costs (`--checker` and `--preview-interval`). The VRAM result is a sampled per-process peak, not an allocation trace or a supported minimum. Run client hardware measurements separately from engineering GPU tests.
+
+## FLUX.2 [klein] 4B (distilled)
+
+The initial CUDA path uses the same `Config`, `Model`, and `Diffuser` APIs. It supports text-to-image with the standalone CUDA plugin, four FlowMatch Euler steps, guidance scale 1.0, and no negative prompt. The default size is 512×512; dimensions must be multiples of 16 between 256 and 1024. The package has no image checker. No quantization, editing, batch generation, or other execution providers are supported by this path.
+
+Use the local Diffusers-format snapshot of `black-forest-labs/FLUX.2-klein-4B` at revision `e7b7dc27f91deacad38e78976d1f2b499d76a294`. In a Python 3.12 virtual environment, install PyTorch 2.11.0 (CPU for export only or CUDA 12.8 for export and reference generation), then install the pinned export dependencies. Run these commands from the GenAI repository root:
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cu128 "torch==2.11.0+cu128"
+python -m pip install -r benchmark/python/requirements-flux2-klein.txt
+export PYTHONPATH="$PWD/src/python/py"
+python benchmark/python/export_flux2_klein.py "$klein_snapshot" "$klein_components"
+python -m models.flux2_klein \
+    --input "$klein_components" --checkpoint "$klein_snapshot" --output "$klein_package"
+```
+
+The exporter and reference generator verify the pinned checkpoint, including the shard index, and reject alternate files that could override the expected weights. The exporter emits `text_encoder.onnx` (Qwen conditioning from IDs and the attention mask, including padded positions), `denoiser.onnx` (BF16 joint denoising with text and image position IDs), and `vae_decoder.onnx` (packed latents to FP32 RGB in the range [−1, 1]). The VAE decodes in BF16 except for three nearest-neighbor `Resize` operations, which use FP32 because the matched CUDA plugin does not support BF16 `Resize`. Keep each component with its own external data and the generated `klein_export.json`. The packager checks component hashes against that manifest to catch accidentally mixed exports, validates the graph interfaces, and emits the BF16 Euler update. The manifest is a consistency check for outputs from the trusted exporter, not a signature for third-party artifacts.
+
+Klein was qualified with ORT revision `86fcb4d67abf59595abe32516c9c89148798cc3e` and the standalone CUDA 12.8 plugin built from the same revision. Generate the 256×256 and 320×256 fixed-latent fixtures with `python benchmark/python/reference_flux2_klein.py "$klein_snapshot" "$fixtures"`. Set `ORT_LIB_PATH` to the matched runtime, set `ORTGENAI_TEST_CUDA_PLUGIN` to the exact standalone plugin, and point `ORTGENAI_TEST_KLEIN_CUDA_PACKAGE` and `ORTGENAI_TEST_KLEIN_REFERENCES` to the generated directories. Use `ORTGENAI_REQUIRE_KLEIN_CUDA=1` for qualification so missing inputs fail instead of skipping. Run `engine_unit_tests --ep_dir "$ep_dir" --gtest_filter=DiffusionImageTests.KleinCudaMatchesPinnedReference` and `python -m pytest -q --noconftest test/python/test_diffusion.py::test_klein_uses_shared_diffuser_api`.
+
+The on-demand **FLUX.2 Klein CUDA qualification** workflow builds the branch, checks the packaged decoder's precision, and runs both runtime tests without skips. Configure the repository variable `KLEIN_CUDA_QUALIFICATION_ROOT` to a directory on the CUDA runner containing the pinned `checkpoint/`, matched `ort/include/`, `ort/lib/`, and `ep/` (standalone plugin only), the CUDA 12.8 toolkit at `cuda/`, and cuDNN libraries at `cudnn/lib/`. The large checkpoint and matching runtime are staged on the runner; the workflow always exports its own graphs, package and fixtures.

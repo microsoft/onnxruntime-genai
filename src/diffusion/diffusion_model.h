@@ -6,6 +6,7 @@
 #include "models/model.h"
 
 #include <atomic>
+#include <initializer_list>
 
 namespace Generators::Diffusion {
 
@@ -24,13 +25,23 @@ class DiffusionModel : public Model {
 
  protected:
   explicit DiffusionModel(std::unique_ptr<Config> config);
+  void ConfigureCudaSessions(Config::SessionOptions options);
+  std::unique_ptr<OrtSession> LoadComponent(OrtEnv& env, const char* filename, bool unoptimized_cuda = false) const;
 
  private:
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const final;
+  std::optional<std::string> profile_prefix_;
 };
 
 std::shared_ptr<Model> CreateModel(std::unique_ptr<Config> config, OrtEnv& env);
 std::shared_ptr<DiffusionModel> CreateSd15Model(std::unique_ptr<Config> config, OrtEnv& env);
+std::shared_ptr<DiffusionModel> CreateFlux2KleinModel(std::unique_ptr<Config> config, OrtEnv& env);
+
+using Binding = std::pair<const char*, OrtValue*>;
+void RunBound(OrtSession& session, OrtIoBinding& binding, std::initializer_list<Binding> inputs,
+              std::initializer_list<Binding> outputs);
+void CheckCancellation(const std::function<bool()>& is_cancelled);
+std::vector<uint8_t> PackRgb(const OrtValue& pixels, int width, int height);
 
 class Diffuser {
  public:
