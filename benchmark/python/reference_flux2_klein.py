@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Generate fixed-latent FLUX.2 Klein 4B image fixtures with Diffusers."""
+"""Generate fixed-latent FLUX.2 Klein image fixtures with Diffusers."""
 
 import argparse
 from pathlib import Path
@@ -14,12 +14,16 @@ from models.flux2_klein import validate_pinned_checkpoint
 
 @torch.inference_mode()
 def write_references(snapshot: Path, destination: Path, device: str) -> None:
-    validate_pinned_checkpoint(snapshot)
+    variant = validate_pinned_checkpoint(snapshot)
     pipe = Flux2KleinPipeline.from_pretrained(
         snapshot, torch_dtype=torch.bfloat16, local_files_only=True, use_safetensors=True
     )
-    if not pipe.config.is_distilled or pipe.transformer.config.in_channels != 128:
-        raise ValueError("Expected the distilled FLUX.2 Klein 4B checkpoint.")
+    if (
+        not pipe.config.is_distilled
+        or pipe.transformer.config.in_channels != 128
+        or pipe.transformer.config.joint_attention_dim != variant.conditioning_width
+    ):
+        raise ValueError(f"Expected the distilled checkpoint for {variant.architecture}.")
     pipe.to(device)
     pipe.set_progress_bar_config(disable=True)
     destination.mkdir(parents=True, exist_ok=True)
