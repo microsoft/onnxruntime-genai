@@ -188,8 +188,10 @@ typedef uint32_t OgaErrorCode;
  *
  * \note If a host registered execution provider libraries directly on its own OrtEnv reference, it should unregister
  *       them (on that reference, or with OgaUnregisterExecutionProviderLibrary) and release the reference after
- *       OgaShutdown(), once all GenAI usage is finished. Libraries registered with
- *       OgaRegisterExecutionProviderLibrary while no host holds such a reference are unregistered by OgaShutdown().
+ *       OgaShutdown(), once all GenAI usage is finished. ONNX Runtime's environment is reference counted, so libraries
+ *       registered with OgaRegisterExecutionProviderLibrary are unregistered by OgaShutdown() only when it releases the
+ *       last reference. If a host holds one at that point, whenever it acquired it, they stay registered until they are
+ *       unregistered explicitly or the host releases that reference.
  */
 OGA_EXPORT void OGA_API_CALL OgaShutdown();
 
