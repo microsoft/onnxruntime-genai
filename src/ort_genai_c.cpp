@@ -130,6 +130,20 @@ struct OgaTurnOptions : Generators::TurnOptions, OgaAbstract {};
 struct OgaTurnUsage : Generators::TurnUsage, OgaAbstract {};
 struct OgaStreamingProcessor : Generators::StreamingProcessor, OgaAbstract {};
 
+struct ImageGenerationOptions {
+  std::string prompt;
+  std::string negative_prompt;
+  int32_t width{};
+  int32_t height{};
+  int32_t steps{};
+  std::optional<float> guidance_scale;
+  std::optional<uint64_t> seed;
+  int32_t preview_interval{};
+  std::optional<Generators::Diffusion::ImageInput> reference_image;
+};
+
+struct OgaImageGenerationOptions : ImageGenerationOptions, OgaAbstract {};
+
 // Helper function to return a shared pointer as a raw pointer. It won't compile if the types are wrong.
 // Exposed types that are internally owned by shared_ptrs inherit from ExternalRefCounted. Then we
 // manage external C API ownership through ExternalAddRef/ExternalRelease. This function to return
@@ -2491,6 +2505,77 @@ void OGA_API_CALL OgaDestroyDiffuser(OgaDiffuser* diffuser) {
   delete static_cast<Generators::Diffusion::Diffuser*>(diffuser);
 }
 
+OgaResult* OGA_API_CALL OgaCreateImageGenerationOptions(const char* prompt, OgaImageGenerationOptions** out) {
+  OGA_TRY
+  if (!out)
+    throw std::invalid_argument("An image generation options output pointer is required.");
+  *out = nullptr;
+  if (!prompt)
+    throw std::invalid_argument("An image prompt is required.");
+  auto options = std::make_unique<ImageGenerationOptions>();
+  options->prompt = prompt;
+  *out = ReturnUnique<OgaImageGenerationOptions>(std::move(options));
+  return nullptr;
+  OGA_CATCH
+}
+
+void OGA_API_CALL OgaDestroyImageGenerationOptions(OgaImageGenerationOptions* options) {
+  delete static_cast<ImageGenerationOptions*>(options);
+}
+
+OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetNegativePrompt(
+    OgaImageGenerationOptions* options, const char* negative_prompt) {
+  OGA_TRY
+  if (!options)
+    throw std::invalid_argument("Image generation options are required.");
+  options->negative_prompt = negative_prompt ? negative_prompt : "";
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetSize(
+    OgaImageGenerationOptions* options, int32_t width, int32_t height) {
+  OGA_TRY
+  if (!options)
+    throw std::invalid_argument("Image generation options are required.");
+  options->width = width;
+  options->height = height;
+  return nullptr;
+  OGA_CATCH
+}
+
+#define OGA_IMAGE_OPTION_SETTER(function, type, field)                               \
+  OgaResult* OGA_API_CALL function(OgaImageGenerationOptions* options, type value) { \
+    OGA_TRY                                                                          \
+    if (!options)                                                                    \
+      throw std::invalid_argument("Image generation options are required.");         \
+    options->field = value;                                                          \
+    return nullptr;                                                                  \
+    OGA_CATCH                                                                        \
+  }
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetSteps, int32_t, steps)
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetGuidanceScale, float, guidance_scale)
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetSeed, uint64_t, seed)
+OGA_IMAGE_OPTION_SETTER(OgaImageGenerationOptionsSetPreviewInterval, int32_t, preview_interval)
+#undef OGA_IMAGE_OPTION_SETTER
+
+OgaResult* OGA_API_CALL OgaImageGenerationOptionsSetReferenceImage(
+    OgaImageGenerationOptions* options, const uint8_t* pixels, size_t byte_count,
+    int32_t width, int32_t height, size_t row_stride) {
+  OGA_TRY
+  if (!options)
+    throw std::invalid_argument("Image generation options are required.");
+  if (!pixels) {
+    options->reference_image.reset();
+  } else {
+    if (!byte_count)
+      throw std::invalid_argument("A reference image requires RGB8 pixels.");
+    options->reference_image = Generators::Diffusion::ImageInput{{pixels, byte_count}, width, height, row_stride};
+  }
+  return nullptr;
+  OGA_CATCH
+}
+
 OgaResult* OGA_API_CALL OgaDiffuserGenerate(
     OgaDiffuser* diffuser, const OgaImageGenerationOptions* options, OgaImageProgressCallback progress,
     OgaImageCancellationCallback is_cancelled, void* context, OgaImageStatus* status, OgaGeneratedImage** out) {
@@ -2500,28 +2585,18 @@ OgaResult* OGA_API_CALL OgaDiffuserGenerate(
     throw std::invalid_argument("Image and status output pointers are required.");
   *out = nullptr;
   *status = OgaImageStatus_Ok;
-  constexpr auto v1_min_size = offsetof(OgaImageGenerationOptions, preview_interval) + sizeof(int32_t);
-  if (!diffuser || !options || options->struct_size < v1_min_size || !options->prompt)
-    throw std::invalid_argument("A diffuser, valid image generation options and prompt are required.");
+  if (!diffuser || !options)
+    throw std::invalid_argument("A diffuser and image generation options are required.");
   if (options->preview_interval < 0 || (options->preview_interval != 0 && !progress))
     throw std::invalid_argument("A positive preview interval requires a progress callback.");
-  uint64_t seed = options->seed;
-  if (!options->has_seed) {
+  uint64_t seed = options->seed.value_or(0);
+  if (!options->seed) {
     std::random_device entropy;
     seed = (uint64_t{entropy()} << 32) | entropy();
   }
   diffusion::ImageRequest request{
-      options->prompt, options->negative_prompt ? options->negative_prompt : "",
-      options->width, options->height, options->steps,
-      options->has_guidance_scale ? std::optional<float>{options->guidance_scale} : std::nullopt, seed};
-  constexpr auto reference_size = offsetof(OgaImageGenerationOptions, reference_image) + sizeof(OgaRgbImageInput*);
-  if (options->struct_size >= reference_size && options->reference_image) {
-    const auto& input = *options->reference_image;
-    if (!input.pixels || !input.byte_count)
-      throw std::invalid_argument("A reference image requires RGB8 pixels.");
-    request.reference_image = diffusion::ImageInput{
-        {input.pixels, input.byte_count}, input.width, input.height, input.row_stride};
-  }
+      options->prompt, options->negative_prompt, options->width, options->height, options->steps,
+      options->guidance_scale, seed, options->reference_image};
   diffusion::ImageCallbacks callbacks;
   callbacks.preview_interval = options->preview_interval;
   if (is_cancelled)
@@ -2565,15 +2640,15 @@ OgaResult* OGA_API_CALL OgaDiffuserCheck(OgaDiffuser* diffuser, const OgaGenerat
   OGA_CATCH
 }
 
-OgaResult* OGA_API_CALL OgaGeneratedImageGetView(const OgaGeneratedImage* image, OgaRgbImageView* out) {
-  OGA_TRY
-  if (!image || !out)
-    throw std::invalid_argument("An image and view output pointer are required.");
-  *out = {image->rgb.data(), image->rgb.size(), image->width, image->height,
-          static_cast<size_t>(image->width) * 3, image->seed};
-  return nullptr;
-  OGA_CATCH
+const uint8_t* OGA_API_CALL OgaGeneratedImageGetPixels(const OgaGeneratedImage* image, size_t* byte_count) {
+  if (byte_count)
+    *byte_count = image ? image->rgb.size() : 0;
+  return image ? image->rgb.data() : nullptr;
 }
+
+int32_t OGA_API_CALL OgaGeneratedImageGetWidth(const OgaGeneratedImage* image) { return image ? image->width : 0; }
+int32_t OGA_API_CALL OgaGeneratedImageGetHeight(const OgaGeneratedImage* image) { return image ? image->height : 0; }
+uint64_t OGA_API_CALL OgaGeneratedImageGetSeed(const OgaGeneratedImage* image) { return image ? image->seed : 0; }
 
 void OGA_API_CALL OgaDestroyGeneratedImage(OgaGeneratedImage* image) {
   delete static_cast<Generators::Diffusion::ImageResult*>(image);

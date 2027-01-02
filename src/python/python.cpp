@@ -59,7 +59,15 @@ std::shared_ptr<OgaGeneratedImage> GenerateImage(
     pybind11::object reference_image) {
   if (prompt.find('\0') != std::string::npos || negative_prompt.find('\0') != std::string::npos)
     throw std::invalid_argument("Image prompts must not contain embedded nulls.");
-  OgaRgbImageInput input{};
+  auto options = OgaImageGenerationOptions::Create(prompt.c_str());
+  options->SetNegativePrompt(negative_prompt.c_str());
+  options->SetSize(width, height);
+  options->SetSteps(steps);
+  if (guidance_scale)
+    options->SetGuidanceScale(*guidance_scale);
+  if (seed)
+    options->SetSeed(*seed);
+  options->SetPreviewInterval(preview_interval);
   if (!reference_image.is_none()) {
     using RgbArray = pybind11::array_t<uint8_t, pybind11::array::c_style>;
     if (!pybind11::isinstance<RgbArray>(reference_image))
@@ -68,20 +76,19 @@ std::shared_ptr<OgaGeneratedImage> GenerateImage(
     constexpr auto max_dim = std::numeric_limits<int32_t>::max();
     if (array.ndim() != 3 || array.shape(2) != 3 || array.shape(0) > max_dim || array.shape(1) > max_dim)
       throw std::invalid_argument("reference_image must be a C-contiguous uint8 NumPy array of shape (H, W, 3).");
-    input = {array.data(), static_cast<size_t>(array.nbytes()), static_cast<int32_t>(array.shape(1)),
-             static_cast<int32_t>(array.shape(0)), static_cast<size_t>(array.strides(0))};
+    if (array.size() == 0)
+      throw std::invalid_argument("A reference image requires RGB8 pixels.");
+    options->SetReferenceImage(array.data(), static_cast<size_t>(array.nbytes()),
+                               static_cast<int32_t>(array.shape(1)), static_cast<int32_t>(array.shape(0)),
+                               static_cast<size_t>(array.strides(0)));
   }
-  OgaImageGenerationOptions options{
-      sizeof(OgaImageGenerationOptions), prompt.c_str(), negative_prompt.c_str(), width, height, steps,
-      guidance_scale.value_or(0), seed.value_or(0), guidance_scale.has_value(), seed.has_value(), preview_interval,
-      reference_image.is_none() ? nullptr : &input};
   ImageCallbacks callbacks{std::move(on_progress), std::move(is_cancelled), {}};
   const auto progress = callbacks.progress.is_none() ? nullptr : &ImageCallbacks::Progress;
   const auto cancelled = callbacks.cancelled.is_none() ? nullptr : &ImageCallbacks::Cancelled;
   std::unique_ptr<OgaGeneratedImage> image;
   try {
     pybind11::gil_scoped_release release;
-    image = diffuser.Generate(options, progress, cancelled, &callbacks);
+    image = diffuser.Generate(*options, progress, cancelled, &callbacks);
   } catch (...) {
     if (callbacks.error)
       std::rethrow_exception(callbacks.error);
@@ -891,14 +898,14 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
 
   pybind11::class_<OgaGeneratedImage, std::shared_ptr<OgaGeneratedImage>>(m, "GeneratedImage")
       .def_property_readonly("pixels", [](pybind11::object self) {
-        const auto view = self.cast<const OgaGeneratedImage&>().GetView();
-        pybind11::array_t<uint8_t> rgb({view.height, view.width, 3}, view.pixels, self);
+        const auto& image = self.cast<const OgaGeneratedImage&>();
+        pybind11::array_t<uint8_t> rgb({image.GetHeight(), image.GetWidth(), 3}, image.GetPixels(), self);
         rgb.attr("setflags")(false);
         return rgb;
       })
-      .def_property_readonly("width", [](const OgaGeneratedImage& image) { return image.GetView().width; })
-      .def_property_readonly("height", [](const OgaGeneratedImage& image) { return image.GetView().height; })
-      .def_property_readonly("seed", [](const OgaGeneratedImage& image) { return image.GetView().seed; });
+      .def_property_readonly("width", &OgaGeneratedImage::GetWidth)
+      .def_property_readonly("height", &OgaGeneratedImage::GetHeight)
+      .def_property_readonly("seed", &OgaGeneratedImage::GetSeed);
 
   pybind11::class_<OgaDiffuser>(m, "Diffuser")
       .def(pybind11::init([](const OgaModel& model) { return OgaDiffuser::Create(model); }))

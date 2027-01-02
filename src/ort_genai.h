@@ -366,12 +366,35 @@ struct OgaImageStatusError : std::runtime_error {
         status{value} {}
 };
 
-struct OgaGeneratedImage : OgaAbstract {
-  OgaRgbImageView GetView() const {
-    OgaRgbImageView view{};
-    OgaCheckResult(OgaGeneratedImageGetView(this, &view));
-    return view;
+struct OgaImageGenerationOptions : OgaAbstract {
+  static std::unique_ptr<OgaImageGenerationOptions> Create(const char* prompt) {
+    OgaImageGenerationOptions* options{};
+    OgaCheckResult(OgaCreateImageGenerationOptions(prompt, &options));
+    return std::unique_ptr<OgaImageGenerationOptions>{options};
   }
+
+  void SetNegativePrompt(const char* value) { OgaCheckResult(OgaImageGenerationOptionsSetNegativePrompt(this, value)); }
+  void SetSize(int32_t width, int32_t height) {
+    OgaCheckResult(OgaImageGenerationOptionsSetSize(this, width, height));
+  }
+  void SetSteps(int32_t value) { OgaCheckResult(OgaImageGenerationOptionsSetSteps(this, value)); }
+  void SetGuidanceScale(float value) { OgaCheckResult(OgaImageGenerationOptionsSetGuidanceScale(this, value)); }
+  void SetSeed(uint64_t value) { OgaCheckResult(OgaImageGenerationOptionsSetSeed(this, value)); }
+  void SetPreviewInterval(int32_t value) { OgaCheckResult(OgaImageGenerationOptionsSetPreviewInterval(this, value)); }
+  void SetReferenceImage(const uint8_t* pixels, size_t byte_count, int32_t width, int32_t height, size_t row_stride) {
+    OgaCheckResult(OgaImageGenerationOptionsSetReferenceImage(this, pixels, byte_count, width, height, row_stride));
+  }
+
+  static void operator delete(void* p) {
+    OgaDestroyImageGenerationOptions(static_cast<OgaImageGenerationOptions*>(p));
+  }
+};
+
+struct OgaGeneratedImage : OgaAbstract {
+  const uint8_t* GetPixels(size_t* byte_count = nullptr) const { return OgaGeneratedImageGetPixels(this, byte_count); }
+  int32_t GetWidth() const { return OgaGeneratedImageGetWidth(this); }
+  int32_t GetHeight() const { return OgaGeneratedImageGetHeight(this); }
+  uint64_t GetSeed() const { return OgaGeneratedImageGetSeed(this); }
 
   static void operator delete(void* p) { OgaDestroyGeneratedImage(static_cast<OgaGeneratedImage*>(p)); }
 };

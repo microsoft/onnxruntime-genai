@@ -19,7 +19,7 @@ Default generation uses 512×512, 20 PNDM steps, and guidance 7.5. Pass `negativ
 
 Prompts must be valid UTF-8. The native CLIP tokenizer applies NFC, folds character width and typographic quotes, and normalizes whitespace and semicolon-terminated HTML entities in plain text. Version-1 packages built without `tokenizer/html_entities.json` still load, but do not decode HTML entities until repackaged. The runtime does not attempt `ftfy`'s heuristic recovery of text decoded with the wrong character encoding.
 
-In C++ use `OgaConfig::Create`, `OgaModel::Create`, `OgaDiffuser::Create`, `Generate` and `Check`. Initialize the C request options to zero and set `struct_size` to `sizeof(OgaImageGenerationOptions)` before setting fields. The C functions are `OgaCreateDiffuser`, `OgaDiffuserGenerate`, `OgaDiffuserCheck`, and the image view and destroy helpers in `ort_genai_c.h`.
+In C++ use `OgaConfig::Create`, `OgaModel::Create`, `OgaDiffuser::Create`, and `OgaImageGenerationOptions::Create(prompt)`. Set any overrides on the options, then call `Generate` and optionally `Check`. In C, use `OgaCreateImageGenerationOptions` and `OgaDestroyImageGenerationOptions` to manage the options handle. The generated image exposes its dimensions, seed, and borrowed packed RGB8 pixels through getters in `ort_genai_c.h`.
 
 Separate diffusers sharing a loaded model can accept requests concurrently; actual GPU execution depends on the provider and stream. One diffuser accepts only one active operation. Progress callbacks run synchronously on the caller's thread and receive `(completed, total, preview)`; return `False` to cancel. `preview` is normally `None`. Set `preview_interval` to opt into intermediate RGB previews, which add VAE decode and readback. The PNDM startup uses an extra denoiser evaluation, so progress counts evaluations, not nominal steps. Cancellation is cooperative between evaluations and stages and does not return a partial final image.
 
@@ -92,13 +92,11 @@ result = diffuser.generate("Make the red ball blue and leave the background unch
 Image.fromarray(result.pixels).save("edit.png")
 ```
 
-Pass one contiguous `uint8` NumPy array shaped `(height, width, 3)`. C and C++ callers can set `OgaImageGenerationOptions.reference_image` to a borrowed `OgaRgbImageInput`, optionally with padded rows. Both reference sides must be multiples of 16 between 256 and 1024; GenAI does not resize, crop, or decode reference images. If omitted, each output dimension defaults to the corresponding reference dimension. Callers must not modify the reference pixels until generation returns.
+Pass one contiguous `uint8` NumPy array shaped `(height, width, 3)`. C and C++ callers can pass a borrowed RGB8 buffer, optionally with padded rows, to `OgaImageGenerationOptionsSetReferenceImage` or `options->SetReferenceImage`. Pass a null pixel pointer to clear a previously set reference. Both reference sides must be multiples of 16 between 256 and 1024; GenAI does not resize, crop, or decode reference images. If omitted, each output dimension defaults to the corresponding reference dimension. Keep the reference pixels valid and unchanged through each generation that uses them.
 
 If large edits run out of GPU memory, try setting `session.use_env_allocators` to `"1"` under `diffusion.session_options` before loading the model. This lets the component sessions share the ONNX Runtime allocator; the editing package does not change the default.
 
 For fixed-latent qualification, add `--image-editing` to the reference generator command. Set `ORTGENAI_TEST_KLEIN_EDIT_CUDA_PACKAGE`, `ORTGENAI_TEST_KLEIN_EDIT_REFERENCES`, and `ORTGENAI_REQUIRE_KLEIN_EDIT_CUDA=1`. Run `DiffusionImageTests.KleinEditCudaMatchesPinnedReference` with the matched plugin and `test_klein_edit_uses_shared_diffuser_api` in the Python diffusion tests.
-
-To check C ABI compatibility locally, set `ORTGENAI_TEST_KLEIN_TEXT_ONLY_CUDA_PACKAGE` to a package built without `--image-editing`, then run `unit_tests --ep_dir "$ep_dir" --gtest_filter=DiffusionApiTests.TextOnlyKleinKeepsTheV1OptionsPrefix`.
 
 ## FLUX.2 [klein] 9B (distilled)
 
